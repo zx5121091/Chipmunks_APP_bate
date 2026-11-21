@@ -351,7 +351,7 @@ describe.each(variants)('$name home document shortcut', variant => {
     await mount([sameNumberInOtherWarehouse, ...newer, target]);
     expect(list(root).props.data).toEqual([target, sameNumberInOtherWarehouse, ...newer]);
     expect(variant.read).toHaveBeenCalledTimes(1);
-    expect(variant.read).toHaveBeenCalledWith(no, 'W1');
+    expect(variant.read).toHaveBeenCalledWith(no, 'W1', ...(variant.name === 'inbound' ? ['shanghai-chipmunk'] : []));
     expect(isExpanded()).toBe(true);
     expect(root.root.findAllByType('Notice').filter(node => node.props.visible !== false)).toHaveLength(0);
   });
@@ -399,7 +399,7 @@ describe.each(variants)('$name home document shortcut', variant => {
     expect(variant.read).not.toHaveBeenCalled();
     expect(root.root.findByType('Notice').props.text).toContain('记录加载失败');
     await refresh(root);
-    expect(variant.read).toHaveBeenCalledWith(no, 'W1');
+    expect(variant.read).toHaveBeenCalledWith(no, 'W1', ...(variant.name === 'inbound' ? ['shanghai-chipmunk'] : []));
     expect(isExpanded()).toBe(true);
   });
 
@@ -482,7 +482,7 @@ describe.each(variants)('$name repeat document sync', variant => {
     await pressSync();
     expect(variant.read).toHaveBeenCalledTimes(2);
     const no = variant.name === 'inbound' ? 'II-A' : 'PD-A';
-    expect(variant.read).toHaveBeenLastCalledWith(no, 'W1');
+    expect(variant.read).toHaveBeenLastCalledWith(no, 'W1', ...(variant.name === 'inbound' ? ['shanghai-chipmunk'] : []));
     expect(syncExcelToComputer).toHaveBeenCalledTimes(2);
     const calls = jest.mocked(syncExcelToComputer).mock.calls;
     const fileName = variant.name === 'inbound'
@@ -495,7 +495,8 @@ describe.each(variants)('$name repeat document sync', variant => {
     ]);
     expect(calls[1][1]).toBe(variant.name === 'inbound' ? '/inbound' : '/inventory');
     expect(calls[1][0]).toEqual(variant.name === 'inbound' ? buildInboundSheets(rows) : buildInventorySheets(rows.map(row => ({ ...row, account_name: '账套 A' }))));
-    expect(variant.update).toHaveBeenLastCalledWith(no, 'W1', 'success', fileName, undefined);
+    expect(variant.update).toHaveBeenLastCalledWith(no, 'W1', 'success', fileName, undefined,
+      ...(variant.name === 'inbound' ? ['shanghai-chipmunk'] : []));
     expect(button().props.disabled).toBe(false);
   });
 

@@ -23,10 +23,16 @@ import { logger } from '@/utils/logger';
 import { buildRuleConflictDiagnostic, formatRuleConflictDiagnostic } from '@/utils/ruleConflictDiagnosis';
 import { GEEHY_SCAN_SAMPLES } from '@/utils/testFixtures/geehyScans';
 
+let mockInboundScreenFocused = true;
+let mockInboundVoucherCode: string | undefined;
+
 jest.mock('@react-native-async-storage/async-storage', () =>
   jest.requireActual('@react-native-async-storage/async-storage/jest/async-storage-mock'));
 jest.mock('expo-router', () => ({
-  useFocusEffect: (callback: () => void) => require('react').useEffect(callback, [callback]),
+  useFocusEffect: (callback: () => void) => require('react').useEffect(
+    () => mockInboundScreenFocused ? callback() : undefined,
+    [callback, mockInboundScreenFocused]
+  ),
 }));
 // These screen unit tests mock navigation; inventory also registers a removal guard.
 jest.mock('expo-router/react-navigation', () => ({ usePreventRemove: jest.fn() }));
@@ -34,7 +40,10 @@ jest.mock('@/hooks/useSafeRouter', () => {
   const router = { back: jest.fn(), push: jest.fn() };
   return {
     useSafeRouter: () => router,
-    useSafeSearchParams: () => ({ accountKey: 'shanghai-chipmunk', voucherCode: 'II-2026-09-06-01' }),
+    useSafeSearchParams: () => ({
+      accountKey: 'shanghai-chipmunk',
+      voucherCode: mockInboundVoucherCode ?? 'II-2026-09-06-01',
+    }),
   };
 });
 jest.mock('@/hooks/useTheme', () => {
@@ -90,7 +99,7 @@ jest.mock('@/utils/database', () => ({
   getInventorySupplierById: jest.fn(), getInventoryBindingByCode: jest.fn(),
   getActiveRules: jest.fn(), detectRule: jest.fn(), parseWithRule: jest.fn(),
   inspectQRCodeRule: jest.requireActual('@/utils/database').inspectQRCodeRule,
-  QRCodeRuleConflictError: class QRCodeRuleConflictError extends Error {},
+  QRCodeRuleConflictError: jest.requireActual('@/utils/database').QRCodeRuleConflictError,
   generateId: jest.fn(), updateInboundDocumentSyncStatus: jest.fn(),
   generateCheckNo: jest.fn(), addInventoryCheckRecordsBatch: jest.fn(), updateInventoryCheckDocumentSyncStatus: jest.fn(),
 }));
@@ -111,8 +120,8 @@ const stockQueryResult = (
 const no = 'II-2026-09-06-01';
 const warehouse = { id: 'W1', name: account.expectedWarehouseName, is_default: true, created_at: '' };
 const draftKey = `inbound_scan_records:${account.key}:${warehouse.id}:${no}`;
-const voucher = (quantity = 300) => erp.mapPurchaseReceiveVoucher(account, {
-  Code: no, Partner: { Name: 'Demo supplier' }, Warehouse: { Name: warehouse.name },
+const voucher = (quantity = 300, code = no) => erp.mapPurchaseReceiveVoucher(account, {
+  Code: code, Partner: { Name: 'Demo supplier' }, Warehouse: { Name: warehouse.name },
   VoucherState: { Code: '00', Name: '未审' },
   RDRecordDetails: [{ Inventory: { Code: 'A', Specification: 'Model A' }, Quantity: quantity }],
 });
@@ -137,6 +146,8 @@ async function refresh() {
 }
 
 beforeEach(async () => {
+  mockInboundScreenFocused = true;
+  mockInboundVoucherCode = undefined;
   jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   jest.clearAllMocks();
@@ -298,8 +309,7 @@ describe.each([
 
 it('shows a read-only diagnostic for a true rule conflict without saving inbound data', async () => {
   await mount();
-  const ConflictError = database.QRCodeRuleConflictError as unknown as new (message?: string) => Error;
-  jest.mocked(database.detectRule).mockRejectedValueOnce(new ConflictError('规则冲突'));
+  jest.mocked(database.detectRule).mockRejectedValueOnce(new database.QRCodeRuleConflictError(['规则 A', '规则 B']));
   jest.mocked(buildRuleConflictDiagnostic).mockResolvedValue({
     candidates: [{
       ruleId: 'rule-a',
@@ -322,11 +332,143 @@ it('shows a read-only diagnostic for a true rule conflict without saving inbound
   expect(database.addInboundRecordsBatch).not.toHaveBeenCalled();
   expect(useCustomAlert().showAlert).toHaveBeenCalledWith(
     '解析规则冲突',
-    '规则冲突诊断',
+    expect.stringContaining('规则冲突诊断\n待处理 1 条已暂停'),
     expect.any(Array),
     'warning'
   );
   expect(feedbackWarning).toHaveBeenCalled();
+});
+
+it('preserves the conflicting scan and the queued scans in order through repeated rule conflicts', async () => {
+  const saved = 'Model A/SAVED/100';
+  const conflict = 'Model A/CONFLICT/100';
+  const next = 'Model A/NEXT/100';
+  const last = 'Model A/LAST/100';
+  const late = 'Model A/LATE/100';
+  const ruleConflict = new database.QRCodeRuleConflictError(['规则 A', '规则 B']);
+  jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(500));
+  jest.mocked(buildRuleConflictDiagnostic).mockResolvedValue({ candidates: [], hiddenCandidateCount: 0 });
+  await mount();
+  await scan(saved);
+
+  let rejectRule!: (error: Error) => void;
+  jest.mocked(database.detectRule).mockImplementationOnce(() => new Promise((_, reject) => {
+    rejectRule = reject;
+  }));
+  await scan(conflict);
+  await scan(next);
+  await scan(last);
+  await act(async () => { rejectRule(ruleConflict); });
+  await tick();
+
+  const parsedCodes = () => jest.mocked(database.detectRule).mock.calls.map(([raw]) => raw);
+  expect(parsedCodes()).toEqual([saved, conflict]);
+  expect(scanner().props.placeholder).toBe('待处理 3 条，点右侧继续');
+  expect(complete().props.disabled).toBe(true);
+  expect(feedbackSuccess).toHaveBeenCalledTimes(1);
+  await scan(late);
+  expect(parsedCodes()).toEqual([saved, conflict]);
+  expect(scanner().props.placeholder).toBe('待处理 4 条，点右侧继续');
+
+  const resume = async () => {
+    expect(scanner().props.actionLabel).toBe('继续处理待扫码队列');
+    await act(async () => { scanner().props.onActionPress(); });
+    await tick();
+  };
+  jest.mocked(database.detectRule).mockRejectedValueOnce(ruleConflict);
+  await resume();
+  expect(parsedCodes()).toEqual([saved, conflict, conflict]);
+  expect(scanner().props.placeholder).toBe('待处理 4 条，点右侧继续');
+  expect(feedbackSuccess).toHaveBeenCalledTimes(1);
+
+  const updatedRule = { id: 'fixed-rule', name: '固定规则', separator: '/' } as database.QRCodeRule;
+  jest.mocked(database.getActiveRules).mockResolvedValue([updatedRule]);
+  jest.mocked(database.detectRule).mockResolvedValue(updatedRule);
+  await resume();
+  expect(parsedCodes()).toEqual([saved, conflict, conflict, conflict, next, last, late]);
+  expect(database.detectRule).toHaveBeenLastCalledWith(late, [updatedRule]);
+  expect(feedbackSuccess).toHaveBeenCalledTimes(5);
+  const draft = JSON.parse((await AsyncStorage.getItem(draftKey))!) as { rawContent: string }[];
+  expect(draft.map(record => record.rawContent)).toEqual([late, last, next, conflict, saved]);
+  expect(scanner().props.editable).toBe(true);
+  expect(complete().props.disabled).toBe(false);
+  expect(database.addInboundRecordsBatch).not.toHaveBeenCalled();
+});
+
+it.each([true, false])('scopes paused scans to their inbound document after visiting rule settings (same voucher=%s)', async sameVoucher => {
+  const conflict = 'Model A/CONFLICT/100';
+  jest.mocked(database.detectRule).mockRejectedValueOnce(new database.QRCodeRuleConflictError(['规则 A', '规则 B']));
+  jest.mocked(buildRuleConflictDiagnostic).mockResolvedValue({ candidates: [], hiddenCandidateCount: 0 });
+  await mount();
+  await scan(conflict);
+  expect(scanner().props.actionLabel).toBe('继续处理待扫码队列');
+
+  const goToRules = jest.mocked(useCustomAlert().showAlert).mock.calls.at(-1)![2]!
+    .find(button => button.text === '去配置规则')!.onPress!;
+  await act(async () => {
+    goToRules();
+    mockInboundScreenFocused = false;
+    root!.update(<InboundScreen />);
+  });
+  expect(useSafeRouter().push).toHaveBeenCalledWith('/rules');
+  if (!sameVoucher) {
+    mockInboundVoucherCode = 'II-2026-09-06-02';
+    jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(300, mockInboundVoucherCode));
+  }
+  await act(async () => {
+    mockInboundScreenFocused = true;
+    root!.update(<InboundScreen />);
+  });
+  await tick();
+  expect(database.detectRule).toHaveBeenCalledTimes(1);
+
+  if (sameVoucher) {
+    expect(scanner().props.placeholder).toBe('待处理 1 条，点右侧继续');
+    await act(async () => { scanner().props.onActionPress(); });
+    await tick();
+    expect(database.detectRule).toHaveBeenCalledTimes(2);
+    expect(feedbackSuccess).toHaveBeenCalledTimes(1);
+    expect(JSON.parse((await AsyncStorage.getItem(draftKey))!)).toEqual([
+      expect.objectContaining({ rawContent: conflict }),
+    ]);
+  } else {
+    expect(scanner().props.actionLabel).toBe('提交入库扫码内容');
+    expect(scanner().props.editable).toBe(true);
+    expect(useToast().showToast).toHaveBeenCalledWith(
+      '入库作业已变更，原单有 1 条待处理扫码未计入，请核对后重扫', 'warning'
+    );
+    expect(feedbackSuccess).not.toHaveBeenCalled();
+    expect(AsyncStorage.multiSet).not.toHaveBeenCalled();
+  }
+});
+
+it('preserves pending scans when conflict diagnostics fail and only discards them after confirmation', async () => {
+  await mount();
+  await scan();
+  const savedDraft = await AsyncStorage.getItem(draftKey);
+  jest.mocked(database.detectRule).mockRejectedValueOnce(new database.QRCodeRuleConflictError(['规则 A', '规则 B']));
+  jest.mocked(buildRuleConflictDiagnostic).mockRejectedValueOnce(new Error('diagnostic read failed'));
+  await scan('Model A/CONFLICT/100');
+
+  expect(scanner().props.placeholder).toBe('待处理 1 条，点右侧继续');
+  expect(formatRuleConflictDiagnostic).not.toHaveBeenCalled();
+  expect(useCustomAlert().showAlert).toHaveBeenCalledWith(
+    '解析规则冲突',
+    expect.stringContaining('待处理 1 条已暂停'),
+    expect.any(Array),
+    'warning'
+  );
+
+  await act(async () => { root!.root.findByType(UiPageHeader).props.onBack(); });
+  expect(useSafeRouter().back).not.toHaveBeenCalled();
+  expect(scanner().props.actionLabel).toBe('继续处理待扫码队列');
+  const [title, message, discard] = jest.mocked(useCustomAlert().showConfirm).mock.lastCall!;
+  expect(title).toBe('放弃待处理扫码？');
+  expect(message).toContain('有 1 条待处理扫码尚未计入');
+  await act(async () => { discard(); });
+  expect(scanner().props.actionLabel).toBe('提交入库扫码内容');
+  expect(await AsyncStorage.getItem(draftKey)).toBe(savedDraft);
+  expect(feedbackSuccess).toHaveBeenCalledTimes(1);
 });
 
 it('silently ignores even short one-dimensional stock scans without clearing the previous result', async () => {
@@ -366,7 +508,7 @@ it.each(ERP_ACCOUNTS)('queries only the selected account $key and announces one 
   expect(feedbackQuerySuccess).toHaveBeenCalledTimes(1);
   expect(feedbackQueryFailed).not.toHaveBeenCalled();
   await act(async () => { scanner().props.onChangeText('Model A/100'); });
-  await tick(149);
+  await tick(499);
   expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledTimes(1);
   await tick(1);
   expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledTimes(2);

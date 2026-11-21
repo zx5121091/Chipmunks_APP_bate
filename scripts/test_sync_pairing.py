@@ -11,7 +11,7 @@ from unittest.mock import patch
 from wsgiref.util import setup_testing_defaults
 
 from scripts import label_sync_server as server
-from scripts.sync_pairing_settings import save_pairing_settings
+from scripts.sync_pairing_settings import initialize_pairing_settings, save_pairing_settings
 from scripts.test_label_reprint import make_payload
 
 
@@ -30,7 +30,7 @@ class SyncPairingTest(unittest.TestCase):
         with open(server.SYNC_CONFIG_FILE, 'w', encoding='utf-8') as output:
             json.dump(config, output)
 
-    def request(self, endpoint, method='POST', key=None, payload=b'not parsed'):
+    def request(self, endpoint, method='POST', key=None, payload=b'not parsed', origin=None):
         app = server.cherrypy.Application(endpoint, config={
             '/': {
                 'request.dispatch': server.cherrypy.dispatch.MethodDispatcher(),
@@ -46,6 +46,8 @@ class SyncPairingTest(unittest.TestCase):
         })
         if key is not None:
             environ['HTTP_X_SYNC_PAIRING_KEY'] = key
+        if origin is not None:
+            environ['HTTP_ORIGIN'] = origin
         captured = {}
 
         def start_response(status, headers, _exc_info=None):
@@ -71,6 +73,26 @@ class SyncPairingTest(unittest.TestCase):
             self.assertEqual(server.read_sync_pairing_key(), 'env-key')
         with patch.dict(os.environ, {server.SYNC_PAIRING_ENV: ''}):
             self.assertEqual(server.read_sync_pairing_key(), '')
+
+    def test_new_installation_generates_a_key_and_preserves_it_on_restart(self):
+        initialize_pairing_settings(server.SYNC_CONFIG_FILE)
+        key = server.read_sync_pairing_key()
+        self.assertGreaterEqual(len(key), 32)
+        initialize_pairing_settings(server.SYNC_CONFIG_FILE, legacy_installation=True)
+        self.assertEqual(server.read_sync_pairing_key(), key)
+        captured, result = self.request(server.LabelReprint())
+        self.assertEqual(captured['status'], '401 Unauthorized')
+        self.assertEqual(result['code'], 'SYNC_PAIRING_REQUIRED')
+
+    def test_upgrade_preserves_legacy_native_connections_but_denies_untrusted_browser_writes(self):
+        initialize_pairing_settings(server.SYNC_CONFIG_FILE, legacy_installation=True)
+        self.assertEqual(server.read_sync_pairing_key(), '')
+        with patch.object(server, 'submit_native_label_reprint') as reprint:
+            captured, result = self.request(server.LabelReprint(), payload=b'{}', origin='https://untrusted.example')
+        self.assertEqual(captured['status'], '403 Forbidden')
+        self.assertEqual(result['code'], 'SYNC_ORIGIN_DENIED')
+        self.assertNotIn('Access-Control-Allow-Origin', captured['headers'])
+        reprint.assert_not_called()
 
     def test_all_mutation_routes_reject_missing_or_wrong_key_before_any_side_effect(self):
         self.write_config({'pairingKey': 'pair-SECRET'})

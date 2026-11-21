@@ -94,6 +94,7 @@ export function AppPillToast({ text: inputText, type: inputType = 'success', bot
           accessibilityRole={persistentError ? 'alert' : undefined}
           style={[
             styles.text,
+            ...(text.includes('\n') && !persistentError ? [styles.multilineText] : []),
             ...(persistentError ? [styles.persistentErrorText] : []),
             { color: foregroundColor },
           ]}
@@ -145,6 +146,9 @@ const createStyles = () => StyleSheet.create({
     ...Typography.feedback,
     textAlign: 'center',
     includeFontPadding: false,
+  },
+  multilineText: {
+    flexShrink: 1,
   },
   persistentErrorText: {
     flex: 1,

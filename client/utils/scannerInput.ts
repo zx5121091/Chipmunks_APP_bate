@@ -121,17 +121,21 @@ export const sanitizeStructuredScannerInput = (rawText: string) => {
   return content.trim() ? content : '';
 };
 
+/** Match SQLite's ASCII text folding while retaining the printed value. */
+export const getTraceIdentity = (value?: string | null): string =>
+  (value ?? '').trim().replace(/[a-z]/g, character => character.toUpperCase());
+
 export const hasMatchingTraceNo = <T extends { traceNo?: string | null }>(
   records: readonly T[],
   traceNo?: string | null
 ) => {
-  const normalizedTraceNo = traceNo?.trim().toUpperCase();
+  const normalizedTraceNo = getTraceIdentity(traceNo);
   if (!normalizedTraceNo) {
     return false;
   }
 
   return records.some(
-    (record) => record.traceNo?.trim().toUpperCase() === normalizedTraceNo
+    (record) => getTraceIdentity(record.traceNo) === normalizedTraceNo
   );
 };
 

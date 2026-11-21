@@ -190,6 +190,7 @@ interface PendingOutboundUnpack {
   materialId?: string;
   genericBinding?: boolean;
   internalPackage?: InternalLabelPackage;
+  warehouseWarning?: string;
 }
 
 interface OutboundScanOptions {
@@ -904,9 +905,16 @@ export default function PDAScanScreen() {
   }, [notifyToast, pausePendingScans]);
 
   const submitPrintTask = useCallback(async (pairId: string, no: string, warehouseId: string,
-    sessionId = pageSessionRef.current, options?: { closeOnSuccess?: boolean; retryConfirmed?: boolean }) => {
+    sessionId = pageSessionRef.current, options?: {
+      closeOnSuccess?: boolean;
+      retryConfirmed?: boolean;
+      warehouseWarning?: string;
+    }) => {
     const ownsCurrentOrder = () => isCurrentSession(sessionId) && orderNoRef.current === no &&
       currentWarehouseRef.current?.id === warehouseId;
+    const notifyPrintStatus = (message: string, type: 'success' | 'warning') => {
+      notifyToast([message, options?.warehouseWarning].filter(Boolean).join('\n'), type);
+    };
     if (isCurrentSession(sessionId)) setRetryingPrintTask(pairId);
     try {
       const task = await submitUnpackPrintTask(pairId, undefined, { retryConfirmed: options?.retryConfirmed === true });
@@ -914,18 +922,18 @@ export default function PDAScanScreen() {
         await refreshPrintTasks(no, warehouseId, sessionId);
         if (!ownsCurrentOrder()) return;
         if (task.status === 'submitted') {
-          notifyToast('标签任务已提交同步助手', 'success');
+          notifyPrintStatus('标签任务已提交同步助手', 'success');
           if (options?.closeOnSuccess) setShowPrintTasks(false);
         }
-        else if (task.status === 'skipped') notifyToast('该供应商标签按策略跳过打印', 'warning');
-        else if (task.status === 'failed') notifyToast(`标签任务失败，记录已保留：${task.last_error || '请打开标签任务处理'}`, 'warning');
-        else notifyToast('标签任务仍在处理中，请查看任务状态', 'warning');
+        else if (task.status === 'skipped') notifyPrintStatus('该供应商标签按策略跳过打印', 'warning');
+        else if (task.status === 'failed') notifyPrintStatus(`标签任务失败，记录已保留：${task.last_error || '请打开标签任务处理'}`, 'warning');
+        else notifyPrintStatus('标签任务仍在处理中，请查看任务状态', 'warning');
       }
     } catch (error) {
       if (ownsCurrentOrder()) {
         await refreshPrintTasks(no, warehouseId, sessionId).catch(logger.warn);
         if (!ownsCurrentOrder()) return;
-        notifyToast(`拆包已保存，标签待处理：${getUnpackSyncFailureMessage(error)}`, 'warning');
+        notifyPrintStatus(`拆包已保存，标签待处理：${getUnpackSyncFailureMessage(error)}`, 'warning');
       }
     } finally {
       if (isCurrentSession(sessionId)) setRetryingPrintTask((current) => current === pairId ? null : current);
@@ -1859,10 +1867,7 @@ export default function PDAScanScreen() {
       let activeCustomerName = customerNameRef.current;
       const activeWarehouse = currentWarehouseRef.current;
       let activeErpVoucher = erpVoucherRef.current;
-      logger.log('[processScan] 开始处理扫码:', code);
-      logger.log('[processScan] 当前订单号:', activeOrderNo);
-      logger.log('[processScan] 当前客户名称:', activeCustomerName);
-      logger.log('[processScan] 当前仓库:', activeWarehouse ? activeWarehouse.name : 'null');
+      logger.log('[扫码出库] 开始处理扫码', { codeLength: code.length });
 
       if (!code || !isCurrentSession(sessionId) || processingRef.current || pendingOutboundUnpackRef.current || initializationError) return;
 
@@ -2269,11 +2274,7 @@ export default function PDAScanScreen() {
         }
 
         if (normalizedQuantity === null) {
-          logger.warn('[扫码出库] 忽略数量字段无效的扫码内容:', {
-            code,
-            quantity: parsed.quantity,
-            model: normalizedModel,
-          });
+          logger.warn('[扫码出库] 要求正整数数量', { codeLength: code.length });
           showToast('二维码数量无效，请重新扫描', 'error');
           void feedbackError('二维码数量无效，请重新扫描');
           return;
@@ -2327,13 +2328,6 @@ export default function PDAScanScreen() {
         const isReturnScan = !!activeErpVoucher &&
           getSaleDispatchDirection(activeErpVoucher.lines) === 'sales_return';
         // 退货走独立验收表；正出库的重复检查不能拦截原包装退回。
-        logger.log('[扫码出库] 开始检查重复和查找存货编码，参数:', {
-          orderNo: activeOrderNo,
-          model: normalizedModel,
-          batch: parsed.batch,
-          traceNo: parsed.traceNo,
-          quantity: normalizedQuantity,
-        });
         if (options.recoveryItem) {
           const committed = isReturnScan ? await getSalesReturnById(eventId) : await getMaterialById(eventId);
           ensureCurrent();
@@ -2350,16 +2344,18 @@ export default function PDAScanScreen() {
           }
         }
         const [check, bindingMatch] = await Promise.all([
-          isReturnScan ? Promise.resolve({ material: null, isUnpacked: false, canRescan: false }) : checkMaterialExists(
-            activeOrderNo,
-            normalizedModel,
-            parsed.batch,
-            parsed.sourceNo,
-            parsed.traceNo,
-            normalizedQuantity.toString(),
-            internalPackage ? undefined : workWarehouse.id,
-            ...(packageKey ? [packageKey] : [])
-          ),
+          isReturnScan
+            ? Promise.resolve({ material: null, isUnpacked: false, canRescan: false, warning: undefined })
+            : checkMaterialExists(
+                activeOrderNo,
+                normalizedModel,
+                parsed.batch,
+                parsed.sourceNo,
+                parsed.traceNo,
+                normalizedQuantity.toString(),
+                internalPackage ? undefined : workWarehouse.id,
+                ...(packageKey ? [packageKey] : [])
+              ),
           internalPackage ? Promise.resolve({ inventoryCode: internalPackage.inventoryCode, matchKind: 'none' as const }) : (async () => {
             const key = JSON.stringify([normalizedModel, parsed.version?.trim() || '']);
             const cached = inventoryBindingsRef.current.get(key);
@@ -2373,15 +2369,12 @@ export default function PDAScanScreen() {
         const inventoryCode = bindingMatch.inventoryCode;
         if (!internalPackage) await assertRuleSupplierForScan({ rule: selectedRule, inventoryCode });
         ensureCurrent();
-        logger.log('[扫码出库] 重复检查结果:', check);
-        logger.log('[扫码出库] 存货编码:', inventoryCode);
 
         if (check.material && !check.canRescan) {
-          showToast(packageKey ? '此包装已出库或已拆包，请核对标签' : '已扫过此追溯码', 'warning');
+          showToast(packageKey ? '此包装已出库或已拆包，请核对标签' : (check.warning ?? '已扫过此追溯码'), 'warning');
           feedbackDuplicate();
           return;
         }
-
         if (!isCurrentSession(sessionId) || orderNoRef.current !== activeOrderNo ||
             orderMaterialsKeyRef.current !== buildOrderMaterialsKey(activeOrderNo, workWarehouse.id)) {
           throw new Error('出库作业已变化或记录未恢复，请重新扫描');
@@ -2483,6 +2476,7 @@ export default function PDAScanScreen() {
               materialId: eventId,
               genericBinding: bindingMatch.matchKind === 'generic',
               internalPackage,
+              warehouseWarning: check.warning,
             };
             ensureCurrent();
             setOutboundUnpackNotes('');
@@ -2587,10 +2581,11 @@ export default function PDAScanScreen() {
             isSaleDispatchOrderComplete(activeErpVoucher.lines, nextRecords);
         }
 
-        showToast(
-          `${orderJustCompleted ? (isReturnScan ? '本单退货已收齐，已收物料可再次出库' : '本单已扫完，可扫描下一单') : successToastText}${bindingMatch.matchKind === 'generic' ? ' · 使用通用绑定' : ''}`,
-          'success'
-        );
+        const resultText = orderJustCompleted
+          ? (isReturnScan ? '本单退货已收齐，已收物料可再次出库' : '本单已扫完，可扫描下一单')
+          : successToastText;
+        const bindingHint = bindingMatch.matchKind === 'generic' ? ' · 使用通用绑定' : '';
+        showToast([`${resultText}${bindingHint}`, check.warning].filter(Boolean).join('\n'), 'success');
         void (isReturnScan ? feedbackSalesReturnSaved(orderJustCompleted)
           : orderJustCompleted ? feedbackOutboundOrderComplete() : feedbackSuccess());
       } catch (e) {
@@ -2650,7 +2645,7 @@ export default function PDAScanScreen() {
           markErpVoucherUnverified();
           setErpVoucherRecoveryRequired(true);
         }
-        logger.error('[扫码出库] 处理失败:', e);
+        logger.error('[扫码出库] 处理失败', { codeLength: code.length, saved: materialSaved });
         const errorMessage = formatUserFacingErrorMessage(e, '扫码处理失败，请重新扫描');
         showToast(materialSaved ? `数据已保存，后续处理失败：${errorMessage}` : `处理失败：${errorMessage}`, materialSaved ? 'warning' : 'error');
         void (materialSaved ? feedbackWarning('数据已保存，请检查界面提示') : feedbackError(failureSpeech));
@@ -2865,6 +2860,7 @@ export default function PDAScanScreen() {
           批次: {item.batch || '-'} | 生产日期: {item.productionDate || '-'} | 数量:{' '}
           {parseInt(item.quantity, 10) || 0}
         </Text>
+        <Text style={styles.detailText}>追溯码: {item.traceNo?.trim() || '-'}</Text>
       </TouchableOpacity>
     ),
     [handleDeleteItem, styles.detailItem, styles.detailText]
@@ -3406,12 +3402,10 @@ export default function PDAScanScreen() {
       setPendingOutboundUnpack(null);
       setOutboundUnpackNotes('');
       setOutboundUnpacking(false);
-      showToast(
-        orderJustCompleted
-          ? `拆包完成：出库 ${pending.shippedQuantity}，本单已扫完，可扫描下一单`
-          : `拆包完成：出库 ${pending.shippedQuantity}，剩余 ${pending.remainingQuantity}`,
-        'success'
-      );
+      const resultText = orderJustCompleted
+        ? `拆包完成：出库 ${pending.shippedQuantity}，本单已扫完，可扫描下一单`
+        : `拆包完成：出库 ${pending.shippedQuantity}，剩余 ${pending.remainingQuantity}`;
+      showToast([resultText, pending.warehouseWarning].filter(Boolean).join('\n'), 'success');
       void (orderJustCompleted ? feedbackOutboundOrderComplete(true) : feedbackUnpackComplete());
       resumePendingScanCodes(120, sessionId);
     } catch (error) {
@@ -3449,7 +3443,11 @@ export default function PDAScanScreen() {
       }
     }
 
-    if (pendingPrintPairId) void submitPrintTask(pendingPrintPairId, savedPayload.orderNo, warehouse.id, sessionId);
+    if (pendingPrintPairId) {
+      void submitPrintTask(pendingPrintPairId, savedPayload.orderNo, warehouse.id, sessionId, {
+        warehouseWarning: pending.warehouseWarning,
+      });
+    }
   }, [
     forceRefreshErpVoucherForOrder,
     isCurrentSession,
@@ -3848,7 +3846,8 @@ export default function PDAScanScreen() {
           <AppModalViewport style={styles.modalOverlay}>
             <AppModalCard
               title="拆包出库"
-              subtitle="按本单剩余数量拆出，并生成剩余标签"
+              subtitle={['按本单剩余数量拆出，并生成剩余标签', pendingOutboundUnpack?.warehouseWarning]
+                .filter(Boolean).join('\n')}
               onClose={closePendingOutboundUnpack}
               style={styles.outboundUnpackModalContent}
               bodyStyle={styles.modalBody}
@@ -3909,7 +3908,7 @@ export default function PDAScanScreen() {
                 </View>
 
                 <AppFormField label={pendingOutboundUnpack?.internalPackage ? '内部包号'
-                  : pendingOutboundUnpack?.savedPayload.package_key ? '拆包箱号' : '新追踪码（自动生成）'}>
+                  : pendingOutboundUnpack?.savedPayload.package_key ? '拆包箱号' : '新追溯码（自动生成）'}>
                   <View style={[styles.unpackTextInput, styles.readOnlyInputContent]}>
                     <Text style={styles.unpackTraceText} numberOfLines={2}>
                       {pendingOutboundUnpack?.internalPackage

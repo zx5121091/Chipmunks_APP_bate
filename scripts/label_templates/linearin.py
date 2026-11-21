@@ -5,6 +5,7 @@ from .common import (
     assert_native_text_width,
     build_native_text_bitmap,
     build_reprint_qr_image,
+    fit_native_text_size,
     get_excel_cell_text,
     get_native_arial_font,
     get_native_image_mask,
@@ -125,9 +126,15 @@ def build_native_linearin_label(record, _template=None, copies=NATIVE_LABEL_COPI
     ]
     for index, (key, caption, name) in enumerate(_ROWS):
         value = values[key] or '-'
-        assert_native_text_width(value, _VALUE_RIGHT - _VALUE_X, field_name=name)
         y = _FIRST_ROW_Y + index * _ROW_STEP
-        text_items.extend(((_LABEL_X, y, caption, False), (_VALUE_X, y, value, False)))
+        text_items.append((_LABEL_X, y, caption, False))
+        width = _VALUE_RIGHT - _VALUE_X
+        if key == 'model':
+            size = fit_native_text_size(value, width, field_name=name)
+            text_items.append((_VALUE_X, y, value, False, size))
+        else:
+            assert_native_text_width(value, width, field_name=name)
+            text_items.append((_VALUE_X, y, value, False))
 
     qr = build_reprint_qr_image(payload, 184, (552, 148, 792, 392), 582, 182, center_x=672)
     logo = get_native_image_mask('linearin-logo.png', 400)

@@ -141,16 +141,13 @@ export const isQRCode = (
 
   const trimmed = content.trim();
   if (isInternalLabelInput(trimmed)) return true;
+  if (isURL(trimmed)) return false;
 
   if (detectBracketFormat(trimmed)) {
     return true;
   }
 
   for (const sep of COMMON_SEPARATORS) {
-    // URL 中的 // 不是字段分隔符。
-    if (sep === '//' && isURL(trimmed)) {
-      continue;
-    }
     if (trimmed.includes(sep)) {
       return true;
     }
@@ -232,6 +229,7 @@ export const parseQRCodeSync = (
   const trimmedContent = content.trim();
 
   // 检测分隔符
+  if (isURL(trimmedContent)) return null;
   let separator = '';
   let fields: string[] = [];
 
@@ -247,7 +245,6 @@ export const parseQRCodeSync = (
   } else {
     // 再尝试常用分隔符。
     for (const sep of COMMON_SEPARATORS) {
-      if (sep === '//' && isURL(trimmedContent)) continue;
       const parts = trimmedContent.split(sep).map(s => s.trim());
       if (parts.length >= 2) {
         separator = sep;

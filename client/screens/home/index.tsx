@@ -207,7 +207,8 @@ export default function HomeScreen() {
       }
       navigateToRoute(
         document.type === 'inbound' ? '/inbound-records' : '/inventory-records',
-        { documentNo: document.document_no, warehouseId: document.warehouse_id }
+        { documentNo: document.document_no, warehouseId: document.warehouse_id,
+          ...(document.type === 'inbound' ? { accountKey: document.erp_account_key ?? '' } : {}) }
       );
     },
     [navigateToRoute]
@@ -336,7 +337,7 @@ export default function HomeScreen() {
                         : '盘点';
                   return (
                     <TouchableOpacity
-                      key={`${document.type}:${document.warehouse_id || 'none'}:${document.document_no}`}
+                      key={`${document.type}:${document.warehouse_id || 'none'}:${document.document_no}:${document.erp_account_key || ''}`}
                       style={[styles.recentRow, index > 0 && styles.rowDivider]}
                       activeOpacity={0.86}
                       onPress={() => handleRecentDocumentPress(document)}

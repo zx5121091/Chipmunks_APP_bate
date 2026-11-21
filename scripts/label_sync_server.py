@@ -33,7 +33,7 @@ try:
     from .sync_export_folders import WAREHOUSE_ARCHIVE_API_VERSION, ensure_warehouse_folders, get_document_save_path
     from .sync_connection_qr import ConnectionQrWindow
     from .sync_log_window import LogWindow, RuntimeLogBuffer
-    from .sync_pairing_settings import PAIRING_ENV as SYNC_PAIRING_ENV, PairingSettingsWindow, hide_pairing_config, read_pairing_settings
+    from .sync_pairing_settings import PAIRING_ENV as SYNC_PAIRING_ENV, PairingSettingsWindow, hide_pairing_config, initialize_pairing_settings, read_pairing_settings
     from .label_templates import (
         NATIVE_LABEL_COPIES,
         NATIVE_LABEL_TEMPLATE_BY_SUPPLIER,
@@ -50,7 +50,7 @@ except ImportError:
     from sync_export_folders import WAREHOUSE_ARCHIVE_API_VERSION, ensure_warehouse_folders, get_document_save_path
     from sync_connection_qr import ConnectionQrWindow
     from sync_log_window import LogWindow, RuntimeLogBuffer
-    from sync_pairing_settings import PAIRING_ENV as SYNC_PAIRING_ENV, PairingSettingsWindow, hide_pairing_config, read_pairing_settings
+    from sync_pairing_settings import PAIRING_ENV as SYNC_PAIRING_ENV, PairingSettingsWindow, hide_pairing_config, initialize_pairing_settings, read_pairing_settings
     from label_templates import (
         NATIVE_LABEL_COPIES,
         NATIVE_LABEL_TEMPLATE_BY_SUPPLIER,
@@ -817,7 +817,7 @@ def validate_reprint_characters(text, field_name, allow_non_ascii=False, allow_l
 def get_safe_reprint_template_error(error):
     """Return only recognized diagnostics; never echo arbitrary payload/errors."""
     message = str(error)
-    fields = r'(?:型号|数量|批次|生产日期|封装|追溯码|箱号|版本号|P/N|标题|标签文字|标签字段)'
+    fields = r'(?:型号|数量|批次|生产日期|封装|追溯码|箱号|版本号|产地|Code NO|P/N|标题|标签文字|标签字段)'
     if isinstance(error, ValueError):
         patterns = (
             fields + r'(?:文字|条码)宽度\d+点，模板可用\d+(?:\.\d+)?点，无法完整打印',
@@ -849,10 +849,8 @@ def get_safe_reprint_template_error(error):
             '原始二维码内容过长，无法完整放入当前标签模板',
             '沁恒原始二维码须包含完整的九个字段',
             '沁恒原始二维码型号与解析结果不一致',
-            '沁恒原始二维码数量须为有效的正整数',
-            '沁恒原始二维码数量与解析结果不一致或数量无效',
-            '沁恒标签二维码内容过长，无法完整放入标签',
-            '盈力标签二维码内容过长，无法放入右下角',
+            '沁恒标签数量须为有效的正整数',
+            '沁恒标签数量与解析结果不一致或数量无效',
             '东微原始二维码须包含完整的七个字段',
             '东微原始二维码须包含完整的六个或七个字段',
             '东微二维码段数须为6或7，请核对原码和解析规则',
@@ -1013,6 +1011,7 @@ def submit_native_internal_label(record, job_id, retry_confirmed, copies_per_lab
 
 def submit_native_label_reprint(payload):
     """Create internal labels once; keep reprints in pairs and deduplicate retries."""
+    global LABEL_REPRINT_SESSION_ID
     if not isinstance(payload, dict):
         return reprint_failure('INVALID_REQUEST', '标签补打请求须为 JSON 对象')
     if payload.get('reprint_session_id') != LABEL_REPRINT_SESSION_ID:
@@ -1041,6 +1040,12 @@ def submit_native_label_reprint(payload):
     ).encode('utf-8')).hexdigest()
 
     with NATIVE_PRINT_LOCK:
+        # A request may have waited for the printer during a session rollover.
+        if payload['reprint_session_id'] != LABEL_REPRINT_SESSION_ID:
+            return reprint_failure(
+                'SESSION_CHANGED', '同步助手补打会话已更新，请先核对标签是否已出纸，再重试。',
+                retry_allowed=True, result_unknown=True,
+            )
         existing = EPHEMERAL_REPRINT_JOBS.get(job_id)
         if existing:
             if existing['fingerprint'] != fingerprint:
@@ -1050,8 +1055,13 @@ def submit_native_label_reprint(payload):
             if existing['receipt'].get('resultUnknown') and not retry_confirmed:
                 return existing['receipt'].copy()
         elif len(EPHEMERAL_REPRINT_JOBS) >= MAX_EPHEMERAL_REPRINT_JOBS:
+            # Seal the previous session before releasing any receipt. Stale
+            # retries must never be mistaken for new print requests.
+            LABEL_REPRINT_SESSION_ID = uuid.uuid4().hex
+            EPHEMERAL_REPRINT_JOBS.clear()
             return reprint_failure(
-                'MEMORY_CAPACITY', '本次同步助手已处理较多补打任务，请先核对出纸后重启同步助手',
+                'SESSION_ROLLED', '补打会话已更新，本次未提交，请重试当前任务。',
+                retry_allowed=True,
             )
 
         def remember(receipt):
@@ -1232,6 +1242,14 @@ def sync_pairing_matches(expected):
 
 def require_sync_pairing():
     """返回拒绝响应或 None；必须在读取、写入业务数据和打印之前调用。"""
+    origin = cherrypy.request.headers.get('Origin', '')
+    if origin and not is_allowed_sync_origin(origin):
+        cherrypy.response.status = 403
+        return json_response({
+            'success': False, 'code': 'SYNC_ORIGIN_DENIED',
+            'message': '当前网页来源未获同步助手授权。本次未保存或打印。',
+            'resultUnknown': False, 'retryAllowed': False,
+        })
     try:
         expected = read_sync_pairing_key()
     except ValueError:
@@ -1248,9 +1266,20 @@ def require_sync_pairing():
     })
 
 
+def is_allowed_sync_origin(origin):
+    allowed_origins = os.environ.get('PALM_WAREHOUSE_SYNC_WEB_ORIGINS', '').split(',')
+    return (
+        bool(re.fullmatch(r'https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?', origin))
+        or origin in {value.strip() for value in allowed_origins if value.strip()}
+    )
+
+
 def enable_cors():
-    """启用CORS跨域支持"""
-    cherrypy.response.headers['Access-Control-Allow-Origin'] = '*'
+    """Allow local previews or explicitly configured browser origins."""
+    origin = cherrypy.request.headers.get('Origin', '')
+    cherrypy.response.headers['Vary'] = 'Origin'
+    if origin and is_allowed_sync_origin(origin):
+        cherrypy.response.headers['Access-Control-Allow-Origin'] = origin
     cherrypy.response.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
     cherrypy.response.headers['Access-Control-Allow-Headers'] = (
         f'Content-Type, X-Backend-Access-Key, {SYNC_PAIRING_HEADER}'
@@ -2070,6 +2099,17 @@ def main():
     """主函数"""
     # 确保数据目录存在
     os.makedirs(DATA_ROOT, exist_ok=True)
+    legacy_markers = (
+        '.warehouse-archive.json', 'native-label-print-history.json', 'native-label-print-history.sqlite3',
+    )
+    legacy_installation = any(
+        name in legacy_markers or name.lower().endswith('.xlsx') for name in os.listdir(DATA_ROOT)
+    )
+    try:
+        initialize_pairing_settings(SYNC_CONFIG_FILE, legacy_installation=legacy_installation)
+    except (OSError, ValueError):
+        log('无法初始化同步助手配对设置。请检查同步目录的读取和写入权限后重启。')
+        return
     # Upgrade existing configs as well; hiding must not create or rewrite one.
     hide_pairing_config(SYNC_CONFIG_FILE)
     

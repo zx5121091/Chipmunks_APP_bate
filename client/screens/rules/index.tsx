@@ -1433,9 +1433,8 @@ export default function RulesScreen() {
           {editorSection === 'packaging' && (
             <>
               <Text style={styles.inputLabel}>勾选用于区分每一包货的字段</Text>
-              <Text style={styles.settingsValue}>有原厂追溯码时照常识别。无码时按勾选字段判重，全不勾选则沿用原扫码方式。</Text>
-              <Text style={styles.settingsValue}>例如选型号、批次和箱号。只有字段组合能区分每一包时才启用。数量会随作业变化，通常无需勾选。</Text>
-              <Text style={styles.settingsValue}>如需按箱号拆包，请勾选箱号。标签缺少箱号和追溯码时仍可按原方式扫码。</Text>
+              <Text style={styles.settingsValue}>有原厂追溯码时按追溯码识别。无码时，勾选箱号并搭配能区分每包的字段，例如型号和批次。</Text>
+              <Text style={styles.settingsValue}>未勾选箱号或标签没有箱号时，无码标签可重复扫描。数量会随作业变化，通常无需勾选。</Text>
               {availablePackagingFields.length === 0 && <Text style={styles.noFieldsHint}>请先设置手动字段顺序</Text>}
               {availablePackagingFields.map(field => {
                 const checked = selectedPackagingFields.includes(field);

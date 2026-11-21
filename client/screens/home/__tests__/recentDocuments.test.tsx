@@ -51,7 +51,7 @@ describe('home recent document navigation', () => {
 
   it.each([
     { document: recentDocuments[0], label: '出库', route: '/orders', params: { orderNo: 'IO-2026-11-03-01', warehouseId: 'W1' } },
-    { document: recentDocuments[1], label: '入库', route: '/inbound-records', params: { documentNo: 'II-2026-11-03-01', warehouseId: 'W2' } },
+    { document: recentDocuments[1], label: '入库', route: '/inbound-records', params: { documentNo: 'II-2026-11-03-01', warehouseId: 'W2', accountKey: '' } },
     { document: recentDocuments[2], label: '盘点', route: '/inventory-records', params: { documentNo: 'PD-2026-11-03-01', warehouseId: 'W3' } },
   ])('opens the selected $label document with its own identity', async ({ document, label, route, params }) => {
     await act(async () => { root = TestRenderer.create(<HomeScreen />); });

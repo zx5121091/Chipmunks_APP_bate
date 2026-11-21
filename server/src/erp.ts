@@ -1383,6 +1383,7 @@ const callTplus = async (req: Request, res: Response, path: string): Promise<voi
       setTiming(0);
       res.status(200).json({
         success: true,
+        accountKey: getLocalErpAccountKey(),
         data: cached.data,
       });
       return;
@@ -1453,6 +1454,7 @@ const callTplus = async (req: Request, res: Response, path: string): Promise<voi
 
   res.status(200).json({
     success: true,
+    accountKey: getLocalErpAccountKey(),
     data,
   });
 };

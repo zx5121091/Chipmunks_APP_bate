@@ -29,12 +29,14 @@ export interface InboundExportRecord {
 
 export const buildInboundExportFileNameFromNo = (
   warehouseName: string,
-  inboundNo: string
+  inboundNo: string,
+  conflictingAccountKey?: string
 ): string => {
   return [
     sanitizeExportFileSegment('入库单'),
     sanitizeExportFileSegment(warehouseName || '未命名仓库'),
     sanitizeExportFileSegment(inboundNo || '未命名单据'),
+    ...(conflictingAccountKey ? [sanitizeExportFileSegment(conflictingAccountKey)] : []),
   ].join('_') + '.xlsx';
 };
 

@@ -1,13 +1,11 @@
 """WCH data routing and printable-content checks; never access a printer."""
 
-import re
 import unittest
 from unittest.mock import patch
 
 from openpyxl import Workbook
 import qrcode
 from qrcode.constants import ERROR_CORRECT_L
-from qrcode.util import MODE_8BIT_BYTE, QRData
 
 from scripts.label_templates import (
     NATIVE_LABEL_TEMPLATE_WCH,
@@ -16,7 +14,7 @@ from scripts.label_templates import (
     get_native_label_template,
 )
 from scripts.label_templates import wch
-from scripts.label_templates.common import get_native_arial_font
+from scripts.label_templates.common import build_reprint_qr_image, get_native_arial_font, get_native_text_width
 
 
 SUPPLIER = '南京沁恒微电子股份有限公司'
@@ -54,7 +52,7 @@ def make_workbook():
     return workbook
 
 
-def build_and_capture(record):
+def build_and_capture(record, source_qr=None):
     captured = {}
 
     def bitmap(text_items, image_items=(), **_options):
@@ -62,16 +60,15 @@ def build_and_capture(record):
         captured['images'] = image_items
         return b'BITMAP-CAPTURE\r\n'
 
-    with patch.object(wch, 'build_native_text_bitmap', side_effect=bitmap):
-        result = build_native_label(record, NATIVE_LABEL_TEMPLATE_WCH)
-    match = re.search(
-        rb'QRCODE (\d+),(\d+),L,(\d+),A,0,J2,M2,S7,"([^"\r\n]*)"',
-        result,
-    )
-    if not match:
-        raise AssertionError('WCH print job does not contain one valid QR command')
-    captured['qr'] = tuple(int(match.group(i)) for i in (1, 2, 3))
-    captured['payload'] = match.group(4).decode('ascii')
+    def capture_qr(payload, *args, **kwargs):
+        captured['payload'] = payload
+        captured['qr'] = build_reprint_qr_image(payload, *args, **kwargs)
+        return captured['qr']
+
+    with patch.object(wch, 'build_native_text_bitmap', side_effect=bitmap), patch.object(
+        wch, 'build_reprint_qr_image', side_effect=capture_qr,
+    ):
+        result = build_native_label(record, NATIVE_LABEL_TEMPLATE_WCH, source_qr=source_qr)
     return result, captured
 
 
@@ -108,7 +105,7 @@ class WchLabelTest(unittest.TestCase):
             'CH32V203C8T6,V1.0,---,LQFP48,LOT2607,2300,2638,China,WCH2607001-2',
         )
         self.assertEqual(len(captured['payload'].split(',')), 9)
-        self.assertEqual(result.count(b'QRCODE '), 1)
+        self.assertNotIn(b'QRCODE ', result)
         self.assertIn(b'PRINT 1,2\r\n', result)
         self.assertEqual(len(captured['text']), 17)  # eight captions/values + trace
         self.assertEqual(
@@ -121,8 +118,9 @@ class WchLabelTest(unittest.TestCase):
         )
         self.assertEqual(captured['text'][-1][2], 'WCH2607001-2')
         trace = captured['text'][-1]
-        trace_width = get_native_arial_font(size_pixels=23).getlength(trace[2])
-        self.assertAlmostEqual(trace[0] + trace_width / 2, captured['qr'][0], delta=0.5)
+        trace_width = get_native_text_width(trace[2], trace[4])
+        qr = captured['qr']
+        self.assertAlmostEqual(trace[0] + trace_width / 2, qr.symbol_x + qr.symbol_size / 2, delta=0.5)
 
     def test_unrecognized_supplier_never_selects_wch_by_substring(self):
         for supplier in ('沁恒', 'WCH', '南京沁恒微电子有限公司', '', SUPPLIER + '分公司'):
@@ -158,7 +156,7 @@ class WchLabelTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         build_and_capture(make_record(**{field: value}))
 
-    def test_all_text_keeps_fixed_eight_point_arial(self):
+    def test_short_fields_keep_eight_point_arial(self):
         model = 'W' * 14
         _result, captured = build_and_capture(make_record(model=model))
         value_item = captured['text'][1]
@@ -170,11 +168,19 @@ class WchLabelTest(unittest.TestCase):
         font = get_native_arial_font(size_pixels=23)
         self.assertLessEqual(value_item[0] + font.getlength(model), 480)
 
-    def test_model_cannot_shrink_to_fit_a_fixed_font_label(self):
-        record = make_record(model='W' * 19)
-        with self.assertRaisesRegex(ValueError, '内容过长'):
-            build_and_capture(record)
-        self.assertEqual(record['model'], 'W' * 19)
+    def test_long_model_shrinks_and_prints_identically_for_both_routes(self):
+        model = 'W' * 18
+        record = make_record(model=model)
+        _split_capture, captured = build_and_capture(record)
+        value_item = captured['text'][1]
+        self.assertEqual(value_item[2], model)
+        self.assertLess(value_item[4], 23)
+        self.assertLessEqual(value_item[0] + get_native_text_width(model, value_item[4]), 480)
+        self.assertEqual(captured['payload'].split(',')[0], model)
+        self.assertEqual(
+            build_native_label(record, NATIVE_LABEL_TEMPLATE_WCH),
+            build_native_label(record, NATIVE_LABEL_TEMPLATE_WCH, source_qr=captured['payload']),
+        )
 
     def test_user_sample_retains_exact_payload_without_a_trailing_separator(self):
         _result, captured = build_and_capture(make_record(
@@ -193,19 +199,21 @@ class WchLabelTest(unittest.TestCase):
             with self.subTest(trace=trace):
                 _result, captured = build_and_capture(make_record(trace_no=trace))
                 trace_item = captured['text'][-1]
-                width = get_native_arial_font(size_pixels=23).getlength(trace)
+                width = get_native_text_width(trace, trace_item[4])
+                qr = captured['qr']
                 self.assertAlmostEqual(
-                    trace_item[0] + width / 2, captured['qr'][0], delta=0.5,
+                    trace_item[0] + width / 2, qr.symbol_x + qr.symbol_size / 2, delta=0.5,
                 )
 
     def test_logo_fits_twenty_by_five_millimetre_box_without_distortion(self):
         from PIL import Image
 
         _result, captured = build_and_capture(make_record())
-        [(logo, position)] = captured['images']
+        (logo, position), _qr_item = captured['images']
         self.assertLessEqual(logo.width, 160)
         self.assertLessEqual(logo.height, 40)
-        self.assertAlmostEqual(position[0] + logo.width / 2, captured['qr'][0], delta=0.5)
+        qr = captured['qr']
+        self.assertAlmostEqual(position[0] + logo.width / 2, qr.symbol_x + qr.symbol_size / 2, delta=0.5)
         with Image.open('scripts/assets/wch-logo.png') as source:
             source_ratio = source.width / source.height
         self.assertAlmostEqual(logo.width / logo.height, source_ratio, delta=0.03)
@@ -213,48 +221,47 @@ class WchLabelTest(unittest.TestCase):
     def test_unprintably_long_model_and_trace_are_rejected_not_truncated(self):
         for field in ('model', 'trace_no'):
             record = make_record(**{field: 'W' * 80})
-            with self.subTest(field=field), self.assertRaisesRegex(ValueError, '内容过长'):
-                build_and_capture(record)
+            values = dict(record, code_no='---', origin='China')
+            payload = ','.join(values[key] for key in (
+                'model', 'version', 'code_no', 'package', 'batch', 'quantity',
+                'production_date', 'origin', 'trace_no',
+            ))
+            for source_qr in (None, payload):
+                with self.subTest(field=field, reprint=source_qr is not None):
+                    with self.assertRaisesRegex(ValueError, '文字超出模板宽度'):
+                        build_and_capture(record, source_qr=source_qr)
             self.assertEqual(record[field], 'W' * 80)
 
     def test_qr_all_capacity_boundaries_have_full_payload_and_clear_quiet_zone(self):
-        for length, expected_cell in (
-            (78, 6), (79, 5), (134, 5), (135, 4),
-            (192, 4), (193, 3), (367, 3),
-        ):
+        for length in (78, 79, 134, 135, 192, 193, 367):
             with self.subTest(length=length):
                 _result, captured = build_and_capture(record_for_payload_length(length))
                 payload = captured['payload']
                 self.assertEqual(len(payload.encode('ascii')), length)
-                x, y, cell = captured['qr']
-                self.assertEqual(cell, expected_cell)
-                qr = qrcode.QRCode(error_correction=ERROR_CORRECT_L, border=4)
-                qr.add_data(QRData(payload.encode('ascii'), mode=MODE_8BIT_BYTE), optimize=0)
-                qr.make(fit=True)
-                # Calculate from a real byte-mode QR, not a guessed fixed symbol.
-                half_symbol_width = qr.modules_count * cell / 2
-                quiet_left = x - half_symbol_width - 4 * cell
-                quiet_top = y - 4 * cell
-                quiet_right = x + half_symbol_width + 4 * cell
-                quiet_bottom = y + (qr.modules_count + 4) * cell
-                self.assertGreaterEqual(quiet_left, 0)
-                self.assertLessEqual(quiet_right, 800)
-                self.assertGreaterEqual(quiet_top, 0)
-                self.assertLessEqual(quiet_bottom, 400)
+                rendered = captured['qr']
+                cell = rendered.cell_dots
+                self.assertGreaterEqual(cell, 3)
+                qr = qrcode.QRCode(error_correction=ERROR_CORRECT_L, mask_pattern=7, border=4, box_size=cell)
+                qr.add_data(payload.encode('ascii'))
+                expected = qr.make_image(fill_color='white', back_color='black').get_image().convert('1')
+                self.assertEqual(rendered.image.tobytes(), expected.tobytes())
+                self.assertGreaterEqual(rendered.x, 484)
+                self.assertLessEqual(rendered.quiet_right, 800)
+                self.assertGreaterEqual(rendered.y, 78)
+                self.assertLessEqual(rendered.quiet_bottom, 326)
                 for item in captured['text'][:-1]:
                     ix, _iy, text, _bold, *sizes = item
-                    font = get_native_arial_font(size_pixels=sizes[0] if sizes else 23)
-                    self.assertLessEqual(ix + font.getlength(text), quiet_left)
+                    self.assertLessEqual(ix + get_native_text_width(text, sizes[0] if sizes else 23), rendered.x)
                 trace = captured['text'][-1]
-                self.assertGreater(trace[1], quiet_bottom)
-                trace_font = get_native_arial_font(size_pixels=23)
+                self.assertGreater(trace[1], rendered.quiet_bottom)
                 self.assertAlmostEqual(
-                    trace[0] + trace_font.getlength(trace[2]) / 2, x, delta=0.5,
+                    trace[0] + get_native_text_width(trace[2], trace[4]) / 2,
+                    rendered.symbol_x + rendered.symbol_size / 2, delta=1,
                 )
-                for image, (ix, iy) in captured['images']:
-                    self.assertLessEqual(iy + image.height, quiet_top)
-                    self.assertGreaterEqual(ix, 0)
-                    self.assertLessEqual(ix + image.width, 800)
+                (logo, (logo_x, logo_y)), _qr_item = captured['images']
+                self.assertLessEqual(logo_y + logo.height, rendered.y)
+                self.assertGreaterEqual(logo_x, 0)
+                self.assertLessEqual(logo_x + logo.width, 800)
 
     def test_payload_over_maximum_is_rejected_without_truncation(self):
         record = record_for_payload_length(368)

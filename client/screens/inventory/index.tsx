@@ -44,11 +44,12 @@ import {
   updateInventoryCheckDocumentSyncStatus,
 } from '@/utils/database';
 import { isQRCode, recoverConfirmedScannerContent, shouldWaitForQRCodeContinuation } from '@/utils/qrcodeParser';
-import { buildPackageKey, packageFieldValue } from '@/utils/packageRecognition';
+import { buildPackageKey, packageFieldValue, packageKeysMatch } from '@/utils/packageRecognition';
 import { assertRuleSupplierForScan } from '@/utils/ruleSupplierValidation';
 import { fetchCurrentStockByInventoryCode } from '@/utils/erpCurrentStock';
 import { assertInternalLabelStockMatches, internalLabelPackageKey, INTERNAL_LABEL_RULE_ID, INTERNAL_LABEL_RULE_NAME, isInternalLabelInput, isInternalLabelPackageKey } from '@/utils/internalLabelCode';
 import { parseQuantity } from '@/utils/quantity';
+import { buildInboundModelKey, buildInboundModelVersionKey } from '@/utils/inboundRecords';
 import {
   feedbackSuccess,
   feedbackError,
@@ -236,6 +237,7 @@ export default function InventoryScreen() {
   }, []);
 
   const draftMutationQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const draftStoreSnapshotRef = useRef<{ raw: string; store: InventoryDraftStore } | null>(null);
 
   const enqueueDraftMutation = useCallback(<T,>(task: () => Promise<T>): Promise<T> => {
     const queuedTask = draftMutationQueueRef.current.then(task, task);
@@ -249,15 +251,26 @@ export default function InventoryScreen() {
   const readCheckDraftStore = useCallback(async (): Promise<InventoryDraftStore> => {
     const savedRecords = await AsyncStorage.getItem(INVENTORY_CHECK_RECORDS_KEY);
     if (!savedRecords) {
+      draftStoreSnapshotRef.current = null;
       return {};
     }
+    const cached = draftStoreSnapshotRef.current;
+    if (cached?.raw === savedRecords) return cached.store;
 
     const parsed = safeJsonParseNullable<unknown>(savedRecords, 'inventory.scanRecords');
     if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') {
       throw new Error('盘点草稿格式异常，未覆盖原草稿');
     }
 
-    return parsed as InventoryDraftStore;
+    const store = parsed as InventoryDraftStore;
+    draftStoreSnapshotRef.current = { raw: savedRecords, store };
+    return store;
+  }, []);
+
+  const writeCheckDraftStore = useCallback(async (store: InventoryDraftStore) => {
+    const raw = JSON.stringify(store);
+    await AsyncStorage.setItem(INVENTORY_CHECK_RECORDS_KEY, raw);
+    draftStoreSnapshotRef.current = { raw, store };
   }, []);
 
   const getDraftRecords = useCallback(
@@ -270,17 +283,7 @@ export default function InventoryScreen() {
       }
 
       await draftMutationQueueRef.current;
-      const savedRecords = await AsyncStorage.getItem(INVENTORY_CHECK_RECORDS_KEY);
-      if (!savedRecords) {
-        return [];
-      }
-
-      const parsed = safeJsonParseNullable<unknown>(savedRecords, 'inventory.scanRecords');
-      if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') {
-        throw new Error('盘点草稿格式异常，未覆盖原草稿');
-      }
-
-      const store = parsed as InventoryDraftStore;
+      const store = await readCheckDraftStore();
       const records = store[getDraftScopeKey(accountKey, warehouse.id)];
       if (records !== undefined && !Array.isArray(records)) {
         throw new Error('本账套盘点草稿格式异常，未覆盖原草稿');
@@ -301,7 +304,7 @@ export default function InventoryScreen() {
         return specification ? { ...record, internalSpecification: specification } : record;
       });
     },
-    []
+    [readCheckDraftStore]
   );
 
   // 每个 ERP 账套拥有独立盘点草稿；仓库由账套固定映射。
@@ -341,7 +344,7 @@ export default function InventoryScreen() {
             return false;
           }
 
-          const store = await readCheckDraftStore();
+          const store = { ...await readCheckDraftStore() };
           const scopeKey = getDraftScopeKey(accountKey, warehouse.id);
 
           if (records.length > 0) {
@@ -350,7 +353,7 @@ export default function InventoryScreen() {
             delete store[scopeKey];
           }
 
-          await AsyncStorage.setItem(INVENTORY_CHECK_RECORDS_KEY, JSON.stringify(store));
+          await writeCheckDraftStore(store);
           return true;
         } catch (error) {
           logger.error('[盘点] 保存记录失败:', error);
@@ -358,7 +361,7 @@ export default function InventoryScreen() {
         }
       });
     },
-    [enqueueDraftMutation, readCheckDraftStore]
+    [enqueueDraftMutation, readCheckDraftStore, writeCheckDraftStore]
   );
 
   // 清空指定账套和仓库的盘点草稿。
@@ -370,10 +373,10 @@ export default function InventoryScreen() {
             return false;
           }
 
-          const store = await readCheckDraftStore();
+          const store = { ...await readCheckDraftStore() };
           delete store[getDraftScopeKey(accountKey, warehouse.id)];
 
-          await AsyncStorage.setItem(INVENTORY_CHECK_RECORDS_KEY, JSON.stringify(store));
+          await writeCheckDraftStore(store);
           return true;
         } catch (error) {
           logger.error('[盘点] 清空记录失败:', error);
@@ -381,7 +384,7 @@ export default function InventoryScreen() {
         }
       });
     },
-    [enqueueDraftMutation, readCheckDraftStore]
+    [enqueueDraftMutation, readCheckDraftStore, writeCheckDraftStore]
   );
 
   // 任意盘点明细都可修正实盘数量，扫描时默认使用标签数量。
@@ -586,6 +589,7 @@ export default function InventoryScreen() {
 
       return () => {
         isActive = false;
+        draftStoreSnapshotRef.current = null;
         inventorySessionRef.current += 1;
         draftReadyRef.current = false;
         screenActiveRef.current = false;
@@ -713,7 +717,7 @@ export default function InventoryScreen() {
         if (!isCurrent()) return;
         if (!rule && !internal) {
           showToast('没有匹配的二维码解析规则，请先在设置中配置', 'error');
-          logger.error('[盘点] 无法识别二维码格式:', code);
+          logger.error('[盘点] 无法识别二维码格式', { codeLength: code.length });
           feedbackError();
           return;
         }
@@ -735,11 +739,7 @@ export default function InventoryScreen() {
         }
 
         if (quantity === null) {
-          logger.warn('[盘点] 忽略数量字段无效的扫码内容:', {
-            code,
-            quantity: standardFields.quantity,
-            model,
-          });
+          logger.warn('[盘点] 要求正整数数量', { codeLength: code.length });
           showToast('二维码数量无效，请重新扫描', 'error');
           feedbackError();
           return;
@@ -765,7 +765,7 @@ export default function InventoryScreen() {
         if (packageKey && !internal) await assertPackageIsNotSplit(packageKey);
         if (!isCurrent()) return;
         if (hasMatchingTraceNo(scanRecordsRef.current, traceNo) ||
-            (packageKey && scanRecordsRef.current.some(record => record.package_key === packageKey ||
+            (packageKey && scanRecordsRef.current.some(record => packageKeysMatch(record.package_key, packageKey) ||
               (rule && !record.package_key && record.ruleId === rule.id && matchesLegacyPackage(packageKey, rule, record.traceCode))))) {
           showToast(packageKey ? '本盘点单已扫过此包装' : '已扫过此追溯码', 'warning');
           feedbackDuplicate();
@@ -807,7 +807,7 @@ export default function InventoryScreen() {
         feedbackSuccess();
       } catch (e) {
         if (!isCurrent()) return;
-        logger.error('[盘点] 处理失败:', e);
+        logger.error('[盘点] 处理失败', { codeLength: code.length });
         showToast(e instanceof Error && e.message ? e.message : '处理失败，请重新扫描', 'error');
         feedbackError();
       } finally {
@@ -854,11 +854,16 @@ export default function InventoryScreen() {
     if (!code) return;
     lastConsumedInputRef.current = { text: rawCode, at: Date.now() };
     if (processingRef.current) {
+      if (scanQueueRef.current.length >= 100) {
+        showToast('已有 100 条扫码待处理，本次未接收，请等待后重扫', 'error');
+        feedbackError();
+        return;
+      }
       scanQueueRef.current.push({ code, previousNativeText });
       return;
     }
     processScan(code, previousNativeText);
-  }, [processScan]);
+  }, [processScan, showToast]);
 
   // 字段齐全不代表末段收完；回车保持快速提交，无回车时等待静默收尾。
   const handleInputChange = useCallback((text: string, nativeSnapshotOnly = false) => {
@@ -1242,7 +1247,7 @@ export default function InventoryScreen() {
               return;
             }
             replaceScanRecords([]);
-            showToast('盘点记录已清空', 'warning');
+            showToast('盘点记录已清空', 'success');
             void feedbackClear();
           } finally {
             finishSaveOperation(operation, session);
@@ -1253,27 +1258,6 @@ export default function InventoryScreen() {
     );
   };
 
-  // 使用相同的分组规则计算列表与累计数量。
-  const modelVersionTotals = useMemo(() => {
-    const totals: { [key: string]: { qty: number; actualQty: number; count: number } } = {};
-    scanRecords.forEach((r) => {
-      const key = buildInventoryGroupKey(r);
-      if (!totals[key]) {
-        totals[key] = { qty: 0, actualQty: 0, count: 0 };
-      }
-      totals[key].qty += r.quantity;
-      totals[key].actualQty += r.actualQuantity !== undefined ? r.actualQuantity : r.quantity;
-      totals[key].count += 1;
-    });
-    return totals;
-  }, [scanRecords]);
-
-  // 计算总数量
-  const totalQuantity = useMemo(() => {
-    return Object.values(modelVersionTotals).reduce((sum, t) => {
-      return sum + t.actualQty;
-    }, 0);
-  }, [modelVersionTotals]);
   const totalDraftCount = scanRecords.length;
   const currentInventoryStep =
     scanRecords.length === 0
@@ -1335,6 +1319,25 @@ export default function InventoryScreen() {
       .sort((a, b) => (b.records[0]?.id || '').localeCompare(a.records[0]?.id || ''));
   }, [scanRecords]);
 
+  // 盘点以存货编码区分物料。旧草稿缺少编码时，使用当时保存的型号和版本。
+  const modelCount = useMemo(() => {
+    const inventoryCodes = new Set<string>();
+    const legacyModels = new Set<string>();
+    for (const record of scanRecords) {
+      const code = getInventoryCodeLookupKey(record.inventoryCode || '');
+      if (code) {
+        inventoryCodes.add(code);
+      } else {
+        const model = record.internalSpecification || record.model;
+        if (buildInboundModelKey(model)) {
+          legacyModels.add(buildInboundModelVersionKey(model, record.version));
+        }
+      }
+    }
+    return inventoryCodes.size + legacyModels.size;
+  }, [scanRecords]);
+  const modelCountLabel = `${modelCount} 个型号`;
+
   const inventoryListState = useMemo(
     () => `${[...expandedGroups].join('|')}::${selectedAccount.key}`,
     [expandedGroups, selectedAccount.key]
@@ -1344,7 +1347,7 @@ export default function InventoryScreen() {
       {
         key: 'drafts',
         label: '本次盘点',
-        value: `${scanRecords.length} 条 / ${totalQuantity.toLocaleString()} PCS`,
+        value: modelCountLabel,
         icon: 'layers' as const,
         color: totalDraftCount > 0 ? theme.success : theme.textMuted,
       },
@@ -1358,11 +1361,10 @@ export default function InventoryScreen() {
     ],
     [
       currentWarehouse.name,
-      scanRecords.length,
+      modelCountLabel,
       theme.primary,
       theme.success,
       theme.textMuted,
-      totalQuantity,
       totalDraftCount,
     ]
   );
@@ -1585,9 +1587,7 @@ export default function InventoryScreen() {
         <View style={styles.listSection}>
           <View style={styles.listHeader}>
             <Text style={styles.listTitle}>扫描记录</Text>
-            <Text style={styles.listCount}>
-              {scanRecords.length} 条 / {totalQuantity} PCS
-            </Text>
+            <Text style={styles.listCount}>{modelCountLabel}</Text>
           </View>
           <FlatList
             style={styles.list}

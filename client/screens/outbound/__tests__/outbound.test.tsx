@@ -7,7 +7,7 @@ import { getErpAccountByOutboundOrderNo } from '@/utils/erpAccounts';
 import { WarehouseScanInput } from '@/components/WarehouseScanInput';
 import { UiPageHeader, UiToolbarButton, UiWorkflowSummary } from '@/components/UiRedesign';
 import { AppModalCard } from '@/components/AppModalCard';
-import { feedbackError, feedbackSuccess, feedbackWarning, feedbackUnpackRequired, feedbackUnpackComplete, feedbackOutboundOrderComplete, feedbackOutboundOrderReady, feedbackOverQuantity, feedbackNotBound, feedbackSalesReturnOrderReady, feedbackSalesReturnSaved } from '@/utils/feedback';
+import { feedbackDuplicate, feedbackError, feedbackSuccess, feedbackWarning, feedbackUnpackRequired, feedbackUnpackComplete, feedbackOutboundOrderComplete, feedbackOutboundOrderReady, feedbackOverQuantity, feedbackNotBound, feedbackSalesReturnOrderReady, feedbackSalesReturnSaved } from '@/utils/feedback';
 import { useToast } from '@/utils/toast';
 import { STORAGE_KEYS } from '@/constants/config';
 import { useCustomAlert } from '@/components/CustomAlert';
@@ -289,7 +289,10 @@ describe('unsupported order formats and legacy local history', () => {
     }));
     jest.mocked(database.getMaterialsByOrder).mockImplementation(async (orderNo, warehouseId) =>
       orderNo === legacyOrderNo && (!warehouseId || warehouseId === shanghaiWarehouse.id)
-        ? [{ ...historical(), order_no: legacyOrderNo, warehouse_id: shanghaiWarehouse.id, warehouse_name: shanghaiWarehouse.name }]
+        ? [{
+            ...historical(), order_no: legacyOrderNo, warehouse_id: shanghaiWarehouse.id,
+            warehouse_name: shanghaiWarehouse.name, traceNo: 'LOCAL-TRACE-1',
+          }]
         : []);
     await act(async () => { root = TestRenderer.create(<PDAScanScreen />); });
     await tick();
@@ -301,6 +304,24 @@ describe('unsupported order formats and legacy local history', () => {
     expect(root.root.findByType(FlatList).props.data[0].totalQuantity).toBe(100);
     expect(JSON.parse((await AsyncStorage.getItem(STORAGE_KEYS.GLOBAL_WAREHOUSE))!).id).toBe(shanghaiWarehouse.id);
     expect(JSON.parse((await AsyncStorage.getItem(STORAGE_KEYS.OUTBOUND_WORK_DRAFT))!).warehouseId).toBe(shanghaiWarehouse.id);
+
+    const renderCard = () => {
+      const list = root.root.findByType(FlatList);
+      return list.props.renderItem({ item: list.props.data[0] });
+    };
+    const collapsedGroup = renderCard().props;
+    await act(async () => { collapsedGroup.onToggle(collapsedGroup.groupKey); });
+    const expandedGroup = renderCard().props;
+    expect(expandedGroup.isExpanded).toBe(true);
+    let detail!: TestRenderer.ReactTestRenderer;
+    await act(async () => { detail = TestRenderer.create(expandedGroup.renderDetail(expandedGroup.records[0])); });
+    try {
+      expect(detail.root.findAll(node => typeof node.props.onLongPress === 'function')).not.toHaveLength(0);
+      const traceText = detail.root.findAllByType(Text).map(node => node.props.children).flat().join('');
+      expect(traceText).toContain('追溯码: LOCAL-TRACE-1');
+    } finally {
+      await act(async () => { detail.unmount(); });
+    }
   });
 });
 
@@ -1514,6 +1535,68 @@ it('does not announce completion when the unpack dialog is cancelled', async () 
   expect(database.saveUnpackOperation).not.toHaveBeenCalled();
   expect(feedbackUnpackComplete).not.toHaveBeenCalled();
   expect(feedbackOutboundOrderComplete).not.toHaveBeenCalled();
+});
+
+describe('outbound trace matches with an unknown historical warehouse', () => {
+  const warning = '历史出库记录缺少仓库，请核对';
+  const traceNo = 'LEGACY-TRACE';
+
+  function mockLegacyMatch(quantity: number, canRescan: boolean) {
+    jest.mocked(database.parseWithRule).mockReturnValue({
+      standardFields: { model: 'Model A', quantity: String(quantity), traceNo }, customFields: {},
+    });
+    jest.mocked(database.checkMaterialExists).mockResolvedValueOnce({
+      material: { ...historical(quantity), order_no: 'PREVIOUS', warehouse_id: undefined, traceNo },
+      isUnpacked: false, canRescan, warning,
+    });
+  }
+
+  it('shows the historical warehouse warning and does not save a blocked scan', async () => {
+    await scan(no);
+    mockLegacyMatch(20, false);
+    await scan(`Model A/20/${traceNo}`);
+
+    expect(useToast().showToast).toHaveBeenLastCalledWith(warning, 'warning');
+    expect(feedbackDuplicate).toHaveBeenCalledTimes(1);
+    expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
+  });
+
+  it('keeps the warehouse warning with the successful scan and plays the success feedback', async () => {
+    jest.mocked(fetchSaleDispatchVoucher).mockResolvedValueOnce(voucher(200));
+    await scan(no);
+    const toast = jest.mocked(useToast().showToast);
+    toast.mockClear();
+    mockLegacyMatch(20, true);
+    await scan(`Model A/20/${traceNo}`);
+
+    expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(1);
+    expect(toast.mock.calls).toEqual([[`已扫：Model A，剩余 180\n${warning}`, 'success']]);
+    expect(feedbackSuccess).toHaveBeenCalledTimes(1);
+  });
+
+  it('carries the warehouse warning through split confirmation and successful recording', async () => {
+    const partialOrder = voucher(200);
+    partialOrder.lines.push({
+      ...partialOrder.lines[0], inventoryCode: 'B', inventoryName: 'Model B', specification: 'Model B', quantity: 100,
+    });
+    jest.mocked(fetchSaleDispatchVoucher).mockResolvedValue(partialOrder);
+    await scan(no);
+    mockLegacyMatch(2500, true);
+    await scan(`Model A/2500/${traceNo}`);
+
+    const modal = root.root.findByType(AppModalCard);
+    expect(modal.props.subtitle).toContain(warning);
+    expect(feedbackUnpackRequired).toHaveBeenCalledTimes(1);
+    jest.mocked(database.saveUnpackOperation).mockResolvedValueOnce({
+      pairId: 'pair', shippedRecord: { new_quantity: '200' }, remainingRecord: { new_quantity: '2300' },
+    } as Awaited<ReturnType<typeof database.saveUnpackOperation>>);
+    await act(async () => { await modal.props.footer.props.onPrimaryPress(); });
+
+    expect(database.saveUnpackOperation).toHaveBeenCalledTimes(1);
+    expect(useToast().showToast).toHaveBeenCalledWith(`拆包完成：出库 200，剩余 2300\n${warning}`, 'success');
+    expect(useToast().showToast).toHaveBeenLastCalledWith(`标签任务已提交同步助手\n${warning}`, 'success');
+    expect(feedbackUnpackComplete).toHaveBeenCalledTimes(1);
+  });
 });
 
 it('counts an available 20-unit remainder first and splits only 180 from a fresh package for a 200-unit order', async () => {

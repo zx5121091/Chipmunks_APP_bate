@@ -12,7 +12,9 @@ from PIL import Image, ImageDraw
 from scripts import label_templates
 from scripts import label_sync_server as server
 from scripts.label_templates import linearin
-from scripts.label_templates.common import build_reprint_qr_image, get_native_arial_font
+from scripts.label_templates.common import (
+    NATIVE_LABEL_FONT_SIZE_PIXELS, build_reprint_qr_image, get_native_arial_font,
+)
 
 
 SUPPLIER = '上海先积集成电路有限公司'
@@ -179,6 +181,17 @@ class LinearinLabelTest(unittest.TestCase):
                 continue
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, name + '文字超出模板宽度'):
                 capture_label(make_record(**{key: 'W' * 90}))
+
+    def test_long_model_has_identical_fitted_raster_in_unpack_and_reprint(self):
+        model = 'W' * 22
+        record = make_record(model=model)
+        unpack, captured = capture_label(record, real_raster=True)
+        reprint, _ = capture_label(record, captured['payload'], real_raster=True)
+        self.assertEqual(unpack, reprint)
+        [item] = [item for item in captured['text'] if item[2] == model]
+        self.assertLess(item[4], NATIVE_LABEL_FONT_SIZE_PIXELS)
+        self.assertLessEqual(ink_bounds(item)[2], 536)
+        self.assertEqual(captured['payload'].split('\r')[0], 'P/N:' + model)
 
     def test_larger_pb_and_gp_and_two_line_rohs_are_centered_using_real_ink(self):
         _commands, captured = capture_label(make_record())

@@ -13,8 +13,8 @@ export const buildPackageKey = (
   labels: Record<string, string>,
 ): string | undefined => {
   if (!rule.packagingFields?.length || packageFieldValue(fields.traceNo)) return;
-  // A label missing its configured package number keeps the unnumbered workflow.
-  if (rule.packagingFields.includes('sourceNo') && !packageFieldValue(fields.sourceNo)) return;
+  // Shared fields identify a product or lot, not one physical pack.
+  if (!rule.packagingFields.includes('sourceNo') || !packageFieldValue(fields.sourceNo)) return;
 
   const parts: PackageIdentity[1] = [...rule.packagingFields].sort().map(field => {
     const value = packageFieldValue(fields[field]);
@@ -25,6 +25,20 @@ export const buildPackageKey = (
 };
 
 export const readPackageIdentity = (key: string): PackageIdentity => JSON.parse(key) as PackageIdentity;
+
+/** The persisted first element identifies the parser, not the physical pack. */
+export const getPackageMatchKey = (key: string): string => {
+  if (!key.startsWith('[')) return key;
+  try {
+    const parts = readPackageIdentity(key)[1];
+    return Array.isArray(parts) ? JSON.stringify(parts) : key;
+  } catch {
+    return key;
+  }
+};
+
+export const packageKeysMatch = (left?: string | null, right?: string | null): boolean =>
+  !!left && !!right && getPackageMatchKey(left) === getPackageMatchKey(right);
 
 export const getSplitPackageKey = (key: string, sourceNo: string, quantity?: number): string => {
   const [ruleId, fields] = readPackageIdentity(key);

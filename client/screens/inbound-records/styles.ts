@@ -276,6 +276,9 @@ export const createStyles = (theme: Theme) =>
       fontWeight: '900',
       color: theme.textPrimary,
     },
+    detailGroupModelSpacing: {
+      marginTop: 2,
+    },
     detailGroupMeta: {
       ...Typography.tiny,
       color: theme.textSecondary,

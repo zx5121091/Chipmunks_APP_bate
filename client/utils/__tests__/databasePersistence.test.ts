@@ -340,6 +340,9 @@ it('keeps an opt-in box identity through backup, racing scans, two splits and th
   const boxColumn = sheet.headers.indexOf('箱号');
   expect(sheet.rows.map(row => row[boxColumn])).toEqual(['0005-1', '0005-2']);
   await expect(duplicate(original)).rejects.toThrow('已拆包');
+  const equivalentRule = { ...rule, id: 'COMBO-RULE-ALIAS' };
+  const equivalentKey = buildPackageKey(equivalentRule, database.parseWithRule(original.raw_content, rule).standardFields, database.FIELD_LABELS);
+  await expect(duplicate({ ...original, package_key: equivalentKey })).rejects.toThrow('已拆包');
   expect(await duplicate(makeScan('COMBO-SHIPPED', '0005-1', 2000))).toMatchObject({ canRescan: false, material: { id: original.id } });
 
   const remaining = makeScan('COMBO-REMAINING', '0005-2', 3000);
@@ -832,7 +835,7 @@ it('saves outer-box receipts, inner-box dispatch and counts without local batch-
     check_date: '2026-09-17', erp_quantity: 900, traceNo: 'COUNTED-INNER' }]);
   expect(sqlite.prepare("SELECT batch, productionDate, actual_quantity FROM [盘点记录] WHERE id = 'PARTIAL-COUNT'").get())
     .toMatchObject({ batch: 'SAME-BATCH', productionDate: '2629', actual_quantity: 450 });
-  await database.deleteInboundDocument(inbound.inbound_no, warehouse.id);
+  await database.deleteInboundDocument(inbound.inbound_no, warehouse.id, inbound.erp_account_key);
   expect(await database.getMaterial(outgoing.id)).not.toBeNull();
   await database.deleteInventoryCheckDocument('PARTIAL', warehouse.id);
   await database.deleteMaterial(outgoing.id);
@@ -1330,9 +1333,13 @@ it('accepts a legitimate next customer return after all prior receipt quantity w
   await database.saveSalesReturnWithOrder({ material: firstReturn, requiredQuantity: 100 });
   const resale = { ...source, id: 'CYCLE-RESALE-B', order_no: 'CYCLE-RESALE-B', customer_name: '客户 B' };
   await database.addMaterialWithOrder(resale, resale.customer_name, warehouse);
+  await expect(database.saveSalesReturnWithOrder({
+    material: { ...source, id: 'CYCLE-RETURN-OLD-A', order_no: 'CYCLE-RETURN-OLD-A', traceNo: source.traceNo.toLowerCase() },
+    requiredQuantity: 100,
+  })).rejects.toThrow('对应客户 客户 B');
   const secondReturn = { ...resale, id: 'CYCLE-RETURN-B', order_no: 'CYCLE-RETURN-B' };
   expect(await database.saveSalesReturnWithOrder({ material: secondReturn, requiredQuantity: 100 }))
-    .toMatchObject({ source_kind: 'trace_matched', customer_name: '客户 B' });
+    .toMatchObject({ source_kind: 'trace_matched', customer_name: '客户 B', source_material_ids: [resale.id] });
   expect((await database.getReturnedTraceAllowance(source.traceNo, source.inventory_code, warehouse.id)).quantity).toBe(100);
   await expect(database.deleteMaterial(resale.id)).rejects.toThrow('已关联销售退货');
 });
@@ -1484,6 +1491,26 @@ it.each(['source', 'resale'] as const)('protects %s links even when the return l
   expect((await database.getMaterial(target.id))?.inventory_code).toBe(code);
 });
 
+
+it('keeps equal inbound numbers at the same warehouse separate by account', async () => {
+  const first = { ...receipt, id: 'IN-SCOPE-A', inbound_no: 'IN-SHARED-SCOPE', traceNo: 'IN-TRACE-A',
+    erp_account_key: 'shanghai-chipmunk', inventory_code: 'IC.A' };
+  const second = { ...first, id: 'IN-SCOPE-B', traceNo: 'IN-TRACE-B',
+    erp_account_key: 'wuxi-duneng', inventory_code: 'IC.B' };
+  await database.addInboundRecordsBatch([first], { completionStatus: 'complete', expectedSavedIds: [] });
+  await database.addInboundRecordsBatch([second], { completionStatus: 'partial', expectedSavedIds: [] });
+  const summaries = (await database.getInboundDocumentSummaries()).filter(item => item.inbound_no === first.inbound_no);
+  expect(summaries.map(item => item.erp_account_key).sort()).toEqual(['shanghai-chipmunk', 'wuxi-duneng']);
+  await database.updateInboundDocumentSyncStatus(first.inbound_no, first.warehouse_id, 'success',
+    'account-a.xlsx', undefined, first.erp_account_key);
+  expect(await database.getInboundRecordsByNo(first.inbound_no, first.warehouse_id, first.erp_account_key))
+    .toEqual([expect.objectContaining({ id: first.id, sync_status: 'success' })]);
+  expect(await database.getInboundRecordsByNo(second.inbound_no, second.warehouse_id, second.erp_account_key))
+    .toEqual([expect.objectContaining({ id: second.id, sync_status: 'pending' })]);
+  await database.deleteInboundDocument(first.inbound_no, first.warehouse_id, first.erp_account_key);
+  expect(await database.getInboundRecordsByNo(second.inbound_no, second.warehouse_id))
+    .toEqual([expect.objectContaining({ id: second.id })]);
+});
 
 it('persists partial receipts across restart, appends once and locks a fully completed document', async () => {
   const first = { ...receipt, id: 'PARTIAL-FIRST', inbound_no: 'PARTIAL-RESUME', quantity: 60, traceNo: 'PARTIAL-T1' };

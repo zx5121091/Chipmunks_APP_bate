@@ -7,6 +7,7 @@ configuration file; saving replaces the complete file atomically.
 import gc
 import json
 import os
+import secrets
 import tempfile
 import threading
 from dataclasses import dataclass, field
@@ -118,6 +119,13 @@ def save_pairing_settings(path, enabled, key):
         if temporary_path and os.path.exists(temporary_path):
             os.unlink(temporary_path)
     return saved_key
+
+
+def initialize_pairing_settings(path, *, legacy_installation=False):
+    """Generate a key for a new installation before its HTTP service starts."""
+    if PAIRING_ENV in os.environ or os.path.lexists(path):
+        return
+    save_pairing_settings(path, not legacy_installation, '' if legacy_installation else secrets.token_urlsafe(24))
 
 
 class PairingSettingsView:

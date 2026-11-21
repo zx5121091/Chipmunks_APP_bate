@@ -40,6 +40,32 @@ describe('single material stock requests', () => {
     expect((await fetchCurrentStockByInventoryCode(ERP_ACCOUNTS[0], 'IC.BAD')).rows).toEqual([]);
     expect(request).toHaveBeenCalledTimes(3);
   });
+
+  it('fetches all pages and retains warehouse rows whose requested code was omitted', async () => {
+    const account = ERP_ACCOUNTS[0];
+    request
+      .mockResolvedValueOnce({ success: true, accountKey: account.key, data: {
+        TotalCount: 2, Rows: [{ InventoryCode: 'IC.PAGED', WarehouseCode: '001', Quantity: 10 }],
+      } })
+      .mockResolvedValueOnce({ success: true, accountKey: account.key, data: {
+        TotalCount: 2, Rows: [{ WarehouseCode: '101', Quantity: 20 }],
+      } });
+    const result = await fetchCurrentStockByInventoryCode(account, 'IC.PAGED');
+    expect(result.rows.map(row => [row.inventoryCode, row.warehouseCode, row.quantity])).toEqual([
+      ['IC.PAGED', '001', 10], ['IC.PAGED', '101', 20],
+    ]);
+    expect(request.mock.calls[1][1]?.body).toMatchObject({ param: { PageIndex: '2' } });
+  });
+
+  it('rejects an account mismatch on a later page', async () => {
+    request
+      .mockResolvedValueOnce({ success: true, data: {
+        TotalCount: 2, Rows: [{ InventoryCode: 'IC.MISMATCH', WarehouseCode: '001', Quantity: 10 }],
+      } })
+      .mockResolvedValueOnce({ success: true, accountKey: ERP_ACCOUNTS[1].key, data: [] });
+    await expect(fetchCurrentStockByInventoryCode(ERP_ACCOUNTS[0], 'IC.MISMATCH'))
+      .rejects.toThrow('账套与当前账套不一致');
+  });
 });
 
 describe('current stock response parsing', () => {

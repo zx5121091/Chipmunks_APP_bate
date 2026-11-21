@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.label_templates import belling, build_native_label, get_native_label_template
+from scripts.label_templates.common import get_native_text_width
 
 
 SAMPLE_QR = 'BL0942||SSOP-10L||3000||2642||D85637ABPP||FPD85004SLC||HY111426R00218'
@@ -46,6 +47,18 @@ class BellingLabelTest(unittest.TestCase):
                     'BL0942', 'SSOP-10L', quantity, '2642', 'D85637ABPP', 'FPD85004SLC', trace,
                 ])
                 self.assertIn(trace, [item[2] for item in items])
+
+    def test_long_model_fits_and_renders_identically_in_both_print_modes(self):
+        model = 'W' * 19
+        record = dict(SAMPLE_RECORD, model=model)
+        unpack, payload, items = self.capture_render(record)
+        reprint, reprinted_payload, _ = self.capture_render(record, payload)
+        self.assertEqual(unpack, reprint)
+        [item] = [item for item in items if item[2] == model]
+        x, _, _, bold, size = item
+        self.assertLess(size, 26)
+        self.assertLessEqual(x + get_native_text_width(model, size, bold=bold), 577)
+        self.assertEqual(reprinted_payload.split('||')[0], model)
 
     def test_week_date_changes_with_the_qr_week_and_supports_iso_year_boundaries(self):
         for week, expected in [('2645', '11-02-2026'), ('2601', '12-29-2025'), ('2653', '12-28-2026')]:

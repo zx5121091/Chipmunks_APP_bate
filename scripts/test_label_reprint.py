@@ -13,7 +13,8 @@ from wsgiref.util import setup_testing_defaults
 from scripts import label_sync_server as server
 from scripts import label_templates
 from scripts.label_templates import apm, belling, boya, dongwei, linearin, renmao, rongpai, union, wch
-from scripts.label_templates.common import build_reprint_qr_image, get_native_arial_font, normalize_tspl_value
+from scripts.label_templates.common import build_reprint_qr_image, get_native_arial_font, normalize_print_value
+from scripts.test_label_code128 import decode_manual_content
 
 
 SOURCE_QR = 'CH334U,31317.TB,---,QSOP28,313174G25,250,20260923,China,W52609160004006-1'
@@ -104,6 +105,23 @@ class EphemeralReprintTest(unittest.TestCase):
         self.assertTrue(result['success'])
         self.assertFalse(result['duplicate'])
         self.assertEqual(send.call_count, 2)
+
+    def test_full_session_rolls_over_without_allowing_old_retries_to_spool(self):
+        one = make_payload()
+        two = dict(one, print_job_id='REPRINT-2')
+        with patch.object(server, 'MAX_EPHEMERAL_REPRINT_JOBS', 1), \
+                patch.object(server, 'LABEL_REPRINT_SESSION_ID', one['reprint_session_id']), \
+                patch.object(server, 'build_native_label', return_value=b'PRINT 1,2'), \
+                patch.object(server, 'send_raw_tspl_to_printer', return_value=42) as send:
+            self.assertTrue(server.submit_native_label_reprint(one)['success'])
+            rejected = server.submit_native_label_reprint(two)
+            self.assertEqual(rejected['code'], 'SESSION_ROLLED')
+            self.assertFalse(rejected['resultUnknown'])
+            self.assertEqual(server.submit_native_label_reprint(one)['code'], 'SESSION_CHANGED')
+            two['reprint_session_id'] = server.LABEL_REPRINT_SESSION_ID
+            self.assertTrue(server.submit_native_label_reprint(two)['success'])
+            self.assertTrue(server.submit_native_label_reprint(two)['duplicate'])
+            self.assertEqual(send.call_count, 2)
 
     def test_missing_template_rejects_instead_of_saving_or_skipping(self):
         with patch.object(server, 'send_raw_tspl_to_printer') as send, patch.object(server, 'log') as log:
@@ -222,6 +240,7 @@ class EphemeralReprintTest(unittest.TestCase):
         environ.update({
             'REQUEST_METHOD': 'POST', 'PATH_INFO': '/',
             'CONTENT_TYPE': 'application/json', 'CONTENT_LENGTH': str(len(body)),
+            'HTTP_ORIGIN': 'http://localhost:8081',
             'wsgi.input': io.BytesIO(body),
         })
         captured = {}
@@ -232,7 +251,7 @@ class EphemeralReprintTest(unittest.TestCase):
         with patch.object(app.log, 'access'), patch.object(server, 'build_native_label', return_value=b'PRINT 1,2'), patch.object(server, 'send_raw_tspl_to_printer', return_value=42) as send, patch.object(server, 'log', side_effect=AssertionError('persistent log')):
             result = json.loads(b''.join(app(environ, start_response)))
         self.assertEqual(captured['status'], '200 OK')
-        self.assertEqual(captured['headers']['Access-Control-Allow-Origin'], '*')
+        self.assertEqual(captured['headers']['Access-Control-Allow-Origin'], 'http://localhost:8081')
         self.assertTrue(result['success'], result)
         send.assert_called_once()
 
@@ -251,7 +270,8 @@ class OriginalPayloadTemplateTest(unittest.TestCase):
                     regular = label_templates.build_native_label(record, template).decode('ascii')
                 regular_box_barcode = next(line for line in regular.splitlines()
                                            if line.startswith('BARCODE 350,346,'))
-                self.assertIn(',2,2,"BOX-20261021-01"', regular_box_barcode)
+                self.assertIn(',2,2,"', regular_box_barcode)
+                self.assertEqual(decode_manual_content(regular_box_barcode.split('"')[-2])[0], record['source_no'])
 
                 original = '/'.join((record['model'], record['batch'], record['package'],
                                      record['version'], record['quantity'],
@@ -260,7 +280,7 @@ class OriginalPayloadTemplateTest(unittest.TestCase):
                     reprint = label_templates.build_native_label(record, template, source_qr=original).decode('ascii')
                 reprint_box_barcode = next(line for line in reprint.splitlines()
                                            if line.startswith('BARCODE 350,346,'))
-                self.assertIn(',2,2,"', reprint_box_barcode)
+                self.assertEqual(reprint_box_barcode, regular_box_barcode)
 
     def test_line_breaks_cannot_turn_qr_content_into_print_commands(self):
         raw = 'SYNTH/100\r\nPRINT 1,99\r\nCLS\nBOX'
@@ -340,9 +360,9 @@ class OriginalPayloadTemplateTest(unittest.TestCase):
 
     def test_source_override_is_explicit_and_cannot_change_existing_unpack_call(self):
         record = make_payload(source_qr='ignored by old printing')['record']
-        with patch.object(wch, 'build_native_text_bitmap', return_value=b'BITMAP\r\n'):
+        with patch.object(wch, 'build_reprint_qr_image', wraps=build_reprint_qr_image) as qr_layer:
             commands = label_templates.build_native_label(record, label_templates.NATIVE_LABEL_TEMPLATE_WCH)
-        self.assertIn(SOURCE_QR.encode(), commands)
+        self.assertEqual(qr_layer.call_args.args[0], SOURCE_QR)
         self.assertNotIn(b'ignored by old printing', commands)
 
     def test_long_fields_and_long_qr_are_rejected_without_truncating(self):
@@ -354,23 +374,22 @@ class OriginalPayloadTemplateTest(unittest.TestCase):
                 with self.subTest(template=template['key']), self.assertRaises(ValueError):
                     label_templates.build_native_label(record, template, source_qr=raw)
 
-    def test_actual_arial_width_is_checked_even_within_old_character_limits(self):
+    def test_actual_arial_width_is_checked_at_the_minimum_font_size(self):
         for template, field, value in (
-            (label_templates.NATIVE_LABEL_TEMPLATE_GEEHY, 'model', 'W' * 12),
+            (label_templates.NATIVE_LABEL_TEMPLATE_GEEHY, 'model', 'W' * 22),
             (label_templates.NATIVE_LABEL_TEMPLATE_GEEHY, 'batch', 'W' * 18),
-            (label_templates.NATIVE_LABEL_TEMPLATE_BOYA, 'model', 'W' * 22),
-            (label_templates.NATIVE_LABEL_TEMPLATE_BOYA, 'batch', 'W' * 18),
+            (label_templates.NATIVE_LABEL_TEMPLATE_BOYA, 'model', 'W' * 29),
+            (label_templates.NATIVE_LABEL_TEMPLATE_BOYA, 'batch', 'W' * 22),
         ):
             with self.subTest(template=template['key'], field=field), self.assertRaisesRegex(ValueError, '文字超出模板宽度：需要.*毫米，可用.*毫米'):
                 label_templates.build_native_label(make_payload(**{field: value})['record'], template, source_qr='valid-original-QR')
 
-    def test_apm_never_shrinks_a_barcode_to_hide_field_overflow(self):
-        record = make_payload(batch='i' * 18)['record']
-        with patch.object(apm, 'build_native_text_bitmap', return_value=b'BITMAP\r\n'):
-            with self.assertRaisesRegex(ValueError, '批次条码宽度466点，模板可用316点'):
-                label_templates.build_native_label(record, label_templates.NATIVE_LABEL_TEMPLATE_GEEHY, source_qr='valid-original-QR')
-            old_commands = label_templates.build_native_label(record, label_templates.NATIVE_LABEL_TEMPLATE_GEEHY)
-        self.assertIn(b'BARCODE 30,190,"128",32,0,0,2,2,"' + b'i' * 18 + b'"', old_commands)
+    def test_apm_rejects_batch_overflow_at_the_smallest_bar_width(self):
+        record = make_payload(batch='i' * 25)['record']
+        for source_qr in (None, 'valid-original-QR'):
+            with self.subTest(reprint=source_qr is not None):
+                with self.assertRaisesRegex(ValueError, '批次条码宽度310点，模板可用300点'):
+                    label_templates.build_native_label(record, label_templates.NATIVE_LABEL_TEMPLATE_GEEHY, source_qr=source_qr)
 
     def test_apm_mixed_digit_trace_and_batch_keep_preset_two_dot_modules(self):
         record = make_payload(batch='AB1234567890', trace_no='AB1234567890-2')['record']
@@ -644,7 +663,7 @@ class ReprintLengthFixTest(unittest.TestCase):
     def test_unsafe_and_overlarge_fields_identify_the_field_without_echoing_its_value(self):
         for value in ('UNSAFE"VALUE', 'UNSAFE\nVALUE', 'UNSAFE\x00VALUE', 'UNSAFE非ASCII', 'x' * 1001):
             with self.subTest(kind=len(value)), self.assertRaises(ValueError) as raised:
-                normalize_tspl_value(value, 18, strict=True, field_name='封装')
+                normalize_print_value(value, field_name='封装')
             self.assertIn('封装', str(raised.exception))
             self.assertNotIn(value, str(raised.exception))
 
@@ -661,23 +680,27 @@ class ReprintLengthFixTest(unittest.TestCase):
             self.assertRegex(message, '文字超出模板宽度：需要[0-9.]+毫米，可用[0-9.]+毫米')
             self.assertNotIn(record['model'], message)
 
-    def test_only_reprint_removes_legacy_character_limits(self):
+    def test_print_field_validation_preserves_characters_and_spaces(self):
         text = 'abcdefghijklmnopqrstuvwxyz'
-        self.assertEqual(normalize_tspl_value(text, 18), text[:18])
-        self.assertEqual(normalize_tspl_value(text, 18, strict=True), text)
-        self.assertEqual(normalize_tspl_value(' A  B ', 18), 'A B')
-        self.assertEqual(normalize_tspl_value(' A  B ', 18, strict=True), ' A  B ')
+        self.assertEqual(normalize_print_value(text), text)
+        self.assertEqual(normalize_print_value(' A  B '), ' A  B ')
 
     def test_one_bit_ink_width_overflow_is_not_hidden_by_arial_advance_metrics(self):
         value = 'W' * 12
         font = get_native_arial_font()
         self.assertLessEqual(font.getlength(value), 265)
         self.assertGreater(font.getmask(value, mode='1').getbbox()[2], 265)
-        with self.assertRaisesRegex(ValueError, '箱号文字超出模板宽度'):
+        with patch.object(apm, 'build_native_text_bitmap', wraps=apm.build_native_text_bitmap) as bitmap:
             label_templates.build_native_label(
                 make_payload(source_no=value)['record'],
                 label_templates.NATIVE_LABEL_TEMPLATE_LEADCORE, source_qr='SYNTH/250',
             )
+        box_text = next(item for item in bitmap.call_args.args[0] if item[2] == value)
+        msl3 = next(item for item in bitmap.call_args.args[0] if item[2] == 'MSL3')
+        fitted_font = get_native_arial_font(size_pixels=box_text[4])
+        self.assertLess(fitted_font.size, font.size)
+        self.assertLess(box_text[0], 455)
+        self.assertLessEqual(box_text[0] + fitted_font.getmask(value, mode='1').getbbox()[2], msl3[0] - 10)
 
 
 class SpoolUncertaintyTest(unittest.TestCase):

@@ -5,6 +5,7 @@ from .common import (
     assert_native_text_width,
     build_native_text_bitmap,
     build_reprint_qr_image,
+    fit_native_text_size,
     get_excel_cell_text,
     get_native_image_mask,
     get_native_qr_payload,
@@ -123,10 +124,14 @@ def build_native_dongwei_label(record, _template=None, copies=NATIVE_LABEL_COPIE
             continue
         y = _FIRST_ROW_Y + index * _ROW_STEP
         value = values[key] or '-'
-        # Leave the Green marking beside the model, and reserve the QR column.
-        right_edge = 464 if key == 'model' else 548
-        assert_native_text_width(value, right_edge - _VALUE_X, field_name=name)
-        text_items.extend(((_LABEL_X, y, caption, False), (_VALUE_X, y, value, False)))
+        text_items.append((_LABEL_X, y, caption, False))
+        if key == 'model':
+            # Leave a gap before the Green marking.
+            size = fit_native_text_size(value, 464 - _VALUE_X, field_name=name)
+            text_items.append((_VALUE_X, y, value, False, size))
+        else:
+            assert_native_text_width(value, 548 - _VALUE_X, field_name=name)
+            text_items.append((_VALUE_X, y, value, False))
     text_items.append((480, _FIRST_ROW_Y, 'Green', False))
 
     # Render both new unpack codes and exact reprints as a measured QR matrix,

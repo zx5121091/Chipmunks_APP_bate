@@ -10,9 +10,11 @@ from .common import (
     NATIVE_LABEL_WIDTH_DOTS,
     build_native_text_bitmap,
     build_reprint_qr_image,
+    fit_native_text_size,
     get_excel_cell_text,
     get_native_arial_font,
     get_native_qr_payload,
+    get_native_text_width,
 )
 
 
@@ -124,9 +126,7 @@ def _header_image():
 
 
 def _check_width(text, size, width, field_name):
-    font = get_native_arial_font(bold=True, size_pixels=size)
-    ink = font.getmask(text, mode='1').getbbox()
-    if max(font.getlength(text), ink[2] if ink else 0) > width:
+    if get_native_text_width(text, size, bold=True) > width:
         raise ValueError(f'贝岭标签{field_name}文字超出模板宽度，请核对该字段内容和解析规则')
 
 
@@ -147,8 +147,13 @@ def build_native_belling_label(record, _template=None, copies=NATIVE_LABEL_COPIE
     text_items = []
     for index, (caption, value, field_name) in enumerate(rows):
         y = 76 + 38 * index
-        _check_width(value, 26, 410 if index != 3 else 276, field_name)
-        text_items.extend(((26, y, caption, True, 26), (167, y, value, True, 26)))
+        size = 26
+        width = 410 if index != 3 else 276
+        if field_name == '型号':
+            size = fit_native_text_size(value, width, size_pixels=size, field_name=field_name, bold=True)
+        else:
+            _check_width(value, size, width, field_name)
+        text_items.extend(((26, y, caption, True, 26), (167, y, value, True, size)))
 
     trace = values['trace_no']
     _check_width(trace, 18, 327, '追溯码')

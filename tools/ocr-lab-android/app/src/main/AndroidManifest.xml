@@ -1,11 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.CAMERA" />
-    <!-- Dependencies may declare telemetry permissions; this experiment is offline. -->
-    <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" tools:node="remove" />
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
-    <application android:allowBackup="false" android:label="标签OCR试验"
+    <application android:allowBackup="false" android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules" android:label="标签云识别试验"
         android:icon="@drawable/lab_icon" android:theme="@style/AppTheme"
         android:supportsRtl="true" android:usesCleartextTraffic="false">
         <activity android:name=".MainActivity" android:exported="true"
@@ -16,6 +15,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <activity android:name=".CaptureActivity" android:exported="false" />
+        <activity android:name=".CaptureActivity" android:exported="false"
+            android:windowSoftInputMode="adjustNothing" />
+        <activity android:name=".CloudSettingsActivity" android:exported="false"
+            android:windowSoftInputMode="adjustNothing" />
+        <activity android:name=".TemplateActivity" android:exported="false"
+            android:windowSoftInputMode="adjustNothing" />
+        <activity android:name=".AnnotationActivity" android:exported="false"
+            android:windowSoftInputMode="adjustNothing" />
     </application>
 </manifest>

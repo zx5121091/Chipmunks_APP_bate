@@ -2,13 +2,14 @@
 
 from decimal import Decimal, InvalidOperation
 
-from .code128 import build_reprint_barcode_command
+from .code128 import build_fitted_reprint_barcode_command
 from .common import (
     NATIVE_LABEL_COPIES,
     NATIVE_LABEL_DPI,
     NATIVE_LABEL_FONT_SIZE_PIXELS,
     build_native_text_bitmap,
     build_reprint_qr_image,
+    fit_native_text_size,
     get_excel_cell_text,
     get_native_arial_font,
     get_native_image_mask,
@@ -92,13 +93,6 @@ def _field_values(record, source_qr=None):
     return original
 
 
-def _check_text(value, width, field_name, bold=False, size=NATIVE_LABEL_FONT_SIZE_PIXELS):
-    font = get_native_arial_font(bold=bold, size_pixels=size)
-    ink = font.getmask(value, mode='1').getbbox()
-    if max(font.getlength(value), ink[2] if ink else 0) > width:
-        raise ValueError(f'荣湃标签{field_name}文字超出模板宽度，请核对该字段内容和解析规则')
-
-
 def build_native_rongpai_label(record, _template=None, copies=NATIVE_LABEL_COPIES, source_qr=None):
     values = _field_values(record, source_qr)
     payload = ';'.join(
@@ -107,13 +101,17 @@ def build_native_rongpai_label(record, _template=None, copies=NATIVE_LABEL_COPIE
     ) + ';'
     payload = get_native_qr_payload(payload, source_qr)
 
-    _check_text(values['model'], 516, '型号', bold=True, size=_TITLE_FONT)
-    text_items = [(24, 18, values['model'], True, _TITLE_FONT)]
+    title_size = fit_native_text_size(
+        values['model'], 540 - 24, size_pixels=_TITLE_FONT,
+        min_size_pixels=NATIVE_LABEL_FONT_SIZE_PIXELS, field_name='型号', bold=True,
+    )
+    text_items = [(24, 18, values['model'], True, title_size)]
     barcode_commands = []
     for index, (key, caption, bold, size) in enumerate(_VISIBLE_ROWS):
         y = 60 + index * 64
         value = values[key] or '-'
-        _check_text(value, 540 - 180, _FIELD_NAMES[key], bold, size)
+        field_name = _FIELD_NAMES[key]
+        size = fit_native_text_size(value, 540 - 180, size_pixels=size, field_name=field_name, bold=bold)
         text_items.extend(((24, y, caption, False), (180, y, value, bold, size)))
         if values[key]:
             # Attach the barcode to its own text. The remaining row space belongs
@@ -122,15 +120,13 @@ def build_native_rongpai_label(record, _template=None, copies=NATIVE_LABEL_COPIE
                 get_native_arial_font().getbbox(caption, anchor='lt')[3],
                 get_native_arial_font(bold=bold, size_pixels=size).getbbox(value, anchor='lt')[3],
             )
-            # Keep the same readable two-dot module width for unpack and reprint.
-            # The measured Code128 B/C encoding rejects overflow without truncation.
-            barcode_commands.append(build_reprint_barcode_command(
-                values[key], 24, y + text_height + 4, 24, 2, 540, _FIELD_NAMES[key],
+            barcode_commands.append(build_fitted_reprint_barcode_command(
+                values[key], 24, y + text_height + 4, 24, 540, field_name,
             ))
 
     msl = 'MSL: ' + (values['version'] or '-')
-    _check_text(msl, 240, '版本号', bold=True)
-    text_items.extend(((632, 86, 'RoHS', False), (552, 120, msl, True),
+    msl_size = fit_native_text_size(msl, 240, field_name='版本号', bold=True)
+    text_items.extend(((632, 86, 'RoHS', False), (552, 120, msl, True, msl_size),
                        (610, 360, '2Pai Semi', True, _LARGE_FONT)))
     qr = build_reprint_qr_image(payload, 164, (552, 152, 792, 344), 594, 166, center_x=672)
     images = (

@@ -24,6 +24,7 @@ jest.mock('@/utils/logger', () => ({ logger: { error: jest.fn() } }));
 jest.mock('@/utils/database', () => ({
   addRuleFolder: jest.fn(), renameRuleFolder: jest.fn(), deleteRuleFolder: jest.fn(),
   moveRulesToFolder: jest.fn(), setRuleFoldersDisplayOrder: jest.fn(),
+  normalizeQRCodeRuleName: (name: string) => name.normalize('NFKC').trim().toLowerCase(),
 }));
 
 const folders: database.QRCodeRuleFolder[] = [
@@ -43,6 +44,7 @@ const originalScreen = Dimensions.get('screen');
 const card = () => root.root.findByType(AppModalCard);
 const actions = () => root.root.findByType(AppModalActions);
 const list = () => root.root.findByType(FlatList);
+const folderOrder = () => list().props.data.map((folder: database.QRCodeRuleFolder) => folder.id);
 const byLabel = (label: string) => root.root.findAllByType(AppPressable).find(node => node.props.accessibilityLabel === label)!;
 const press = async (label: string) => {
   const button = byLabel(label);
@@ -93,11 +95,26 @@ it('creates and renames a folder in the same modal, keeping short forms content 
   expect(database.addRuleFolder).toHaveBeenCalledWith('东微新标签');
   expect(onChanged).toHaveBeenCalledTimes(1);
   expect(card().props.title).toBe('管理解析规则');
-  await press('重命名文件夹东微');
+  expect(byLabel('重命名文件夹东微')).toBeUndefined();
+  expect(byLabel('解散文件夹东微')).toBeUndefined();
+  expect(byLabel('上移文件夹东微')).toBeUndefined();
+  expect(byLabel('下移文件夹东微')).toBeUndefined();
+  await act(async () => { list().props.onScroll({ nativeEvent: { contentOffset: { y: 96 } } }); });
+  await press('管理文件夹东微');
+  expect(card().props.title).toBe('东微');
+  expect(root.root.findAllByType(Modal)).toHaveLength(1);
+  await tool('重命名');
+  expect(card().props).toMatchObject({ title: '重命名文件夹', size: 'auto' });
   expect(root.root.findByType(TextInput).props.value).toBe('东微');
+  await act(async () => { root.root.findByType(TextInput).props.onChangeText(' '); });
+  expect(actions().props.primaryDisabled).toBe(true);
+  await act(async () => { root.root.findByType(TextInput).props.onChangeText(' 极海 '); });
+  expect(actions().props.primaryDisabled).toBe(true);
+  expect(database.renameRuleFolder).not.toHaveBeenCalled();
   await act(async () => { root.root.findByType(TextInput).props.onChangeText('东微常用'); });
   await primary();
   expect(database.renameRuleFolder).toHaveBeenCalledWith('east', '东微常用');
+  expect(list().props.contentOffset).toEqual({ x: 0, y: 96 });
 });
 
 it('keeps the entered name after a duplicate-name failure and supports retry', async () => {
@@ -154,26 +171,113 @@ it('disables a stale batch selection once the rule belongs to a folder', async (
 
 it('requires explicit confirmation before dissolving and never deletes rules through the UI', async () => {
   await render();
-  await press('解散文件夹东微');
+  await press('管理文件夹东微');
+  expect(database.deleteRuleFolder).not.toHaveBeenCalled();
+  await tool('解散文件夹');
   expect(card().props.title).toBe('解散文件夹');
+  expect(root.root.findAllByType(Text).some(node => {
+    const content = Array.isArray(node.props.children) ? node.props.children.join('') : String(node.props.children);
+    return content.includes('东微') && content.includes('2 条规则') && content.includes('未分组');
+  })).toBe(true);
   expect(database.deleteRuleFolder).not.toHaveBeenCalled();
   await act(async () => { actions().props.onSecondaryPress(); });
+  expect(card().props.title).toBe('东微');
+  await act(async () => { root.root.findByType(Modal).props.onRequestClose(); });
   expect(card().props.title).toBe('管理解析规则');
-  await press('解散文件夹东微');
+  await press('管理文件夹东微');
+  await tool('解散文件夹');
   expect(actions().props.primaryVariant).toBe('danger');
   await primary();
   expect(database.deleteRuleFolder).toHaveBeenCalledWith('east');
   expect(onChanged).toHaveBeenCalledTimes(1);
 });
 
-it('orders folders explicitly and enters the existing current-scope rule sorting only on request', async () => {
-  await render();
+it('previews folder moves and saves the final order once, separately from sorting rules', async () => {
+  const otherFolder = { ...folders[0], id: 'other', name: '其他', displayOrder: 3 };
+  await render({ folders: [...folders, otherFolder] });
+  await press('排序文件夹');
+  expect(card().props.title).toBe('排序文件夹');
+  expect(root.root.findAllByType(Modal)).toHaveLength(1);
+  expect(actions().props).toMatchObject({ primaryLabel: '保存', primaryDisabled: true });
+  expect(folderOrder()).toEqual(['east', 'sea', 'other']);
   expect(byLabel('上移文件夹东微').props.disabled).toBe(true);
+  expect(byLabel('下移文件夹其他').props.disabled).toBe(true);
   await press('下移文件夹东微');
-  expect(database.setRuleFoldersDisplayOrder).toHaveBeenCalledWith(['sea', 'east']);
+  await press('上移文件夹其他');
+  expect(folderOrder()).toEqual(['sea', 'other', 'east']);
+  expect(database.setRuleFoldersDisplayOrder).not.toHaveBeenCalled();
+  expect(onChanged).not.toHaveBeenCalled();
+  onChanged.mockImplementationOnce(async () => {
+    const props = root.root.findByType(RuleFolderManager).props;
+    const reordered = [folders[1], otherFolder, folders[0]].map((folder, index) => ({ ...folder, displayOrder: index + 1 }));
+    root.update(<RuleFolderManager {...props} folders={reordered} />);
+  });
+  const save = actions().props.onPrimaryPress;
+  await act(async () => { save(); save(); });
+  expect(database.setRuleFoldersDisplayOrder).toHaveBeenCalledTimes(1);
+  expect(database.setRuleFoldersDisplayOrder).toHaveBeenCalledWith(['sea', 'other', 'east']);
+  expect(onChanged).toHaveBeenCalledTimes(1);
+  expect(card().props.title).toBe('管理解析规则');
+  expect(folderOrder()).toEqual(['sea', 'other', 'east']);
+  expect(onSortRules).not.toHaveBeenCalled();
+  expect(onClose).not.toHaveBeenCalled();
   await tool('调整当前规则顺序');
   expect(onClose).toHaveBeenCalledTimes(1);
   expect(onSortRules).toHaveBeenCalledTimes(1);
+});
+
+it.each(['取消', '返回'])('discards a folder order draft with %s', async exit => {
+  await render();
+  await press('排序文件夹');
+  await press('下移文件夹东微');
+  expect(folderOrder()).toEqual(['sea', 'east']);
+  await act(async () => {
+    if (exit === '取消') actions().props.onSecondaryPress();
+    else root.root.findByType(Modal).props.onRequestClose();
+  });
+  expect(card().props.title).toBe('管理解析规则');
+  expect(folderOrder()).toEqual(['east', 'sea']);
+  expect(database.setRuleFoldersDisplayOrder).not.toHaveBeenCalled();
+  await press('排序文件夹');
+  expect(actions().props.primaryDisabled).toBe(true);
+  expect(folderOrder()).toEqual(['east', 'sea']);
+});
+
+it('keeps the draft after a write failure so the folder order can be saved again', async () => {
+  jest.mocked(database.setRuleFoldersDisplayOrder).mockRejectedValueOnce(new Error('暂时无法保存文件夹顺序'));
+  await render();
+  await press('排序文件夹');
+  await press('下移文件夹东微');
+  await primary();
+  expect(card().props.title).toBe('排序文件夹');
+  expect(folderOrder()).toEqual(['sea', 'east']);
+  expect(root.root.findAllByType(Text).some(node => node.props.children === '暂时无法保存文件夹顺序')).toBe(true);
+  expect(onChanged).not.toHaveBeenCalled();
+  await primary();
+  expect(database.setRuleFoldersDisplayOrder).toHaveBeenLastCalledWith(['sea', 'east']);
+  expect(onChanged).toHaveBeenCalledTimes(1);
+  expect(card().props.title).toBe('管理解析规则');
+});
+
+it('blocks saving a draft if the available folders changed while sorting', async () => {
+  await render();
+  await press('排序文件夹');
+  await press('下移文件夹东微');
+  const props = root.root.findByType(RuleFolderManager).props;
+  const nextFolders = [...folders, { ...folders[0], id: 'other', name: '其他', displayOrder: 3 }];
+  await act(async () => { root.update(<RuleFolderManager {...props} folders={nextFolders} />); });
+  expect(actions().props.primaryDisabled).toBe(true);
+  await act(async () => { actions().props.onPrimaryPress(); });
+  expect(database.setRuleFoldersDisplayOrder).not.toHaveBeenCalled();
+  await act(async () => { actions().props.onSecondaryPress(); });
+  await press('排序文件夹');
+  expect(folderOrder()).toEqual(['east', 'sea', 'other']);
+});
+
+it('shows the folder menu but no sorting entry when there is only one folder', async () => {
+  await render({ folders: folders.slice(0, 1) });
+  expect(byLabel('管理文件夹东微')).toBeDefined();
+  expect(byLabel('排序文件夹')).toBeUndefined();
 });
 
 it('blocks duplicate submit and dismissal while saving and waits for the parent refresh', async () => {
@@ -232,6 +336,10 @@ it.each([320, 360, 600, 768, 1024])('bounds long lists, retains the last selecta
   const longStyle = StyleSheet.flatten(root.root.findByType('ModalSurface' as React.ElementType).props.style);
   expect(shortHeight).toBeLessThan(longStyle.height);
   expect(longStyle.height).toBeLessThanOrEqual(longStyle.maxHeight);
+  await press('排序文件夹');
+  assertListOwner();
+  expect(folderOrder().at(-1)).toBe('folder-29');
+  await act(async () => { actions().props.onSecondaryPress(); });
   await tool('批量移动规则');
   assertListOwner();
   const last = list().props.renderItem({ item: manyRules[59], index: 59, separators: {} });

@@ -648,7 +648,7 @@ export default function LabelReprintScreen() {
       </View>
       {showInternalForm ? <InternalLabelForm styles={styles} overlayPadding={taskOverlayPadding} modalHeight={modalHeightLimit}
         onClose={closeInternalForm} onPrint={printInternalLabels} /> : null}
-      {<Modal transparent visible={Boolean(correctionTask) && (true)} animationType="fade" onRequestClose={closeQuantityCorrection}>{correctionTask ? <>
+      {<Modal transparent visible={Boolean(correctionTask)} animationType="fade" onRequestClose={closeQuantityCorrection}>{correctionTask ? <>
           <AppModalViewport style={[styles.modalOverlay, taskOverlayPadding]}>
               <AppModalCard title="修改标签数量" subtitle="确认后打印两张相同标签"
                 size="auto" style={{ maxHeight: modalHeightLimit }}
@@ -681,12 +681,12 @@ export default function LabelReprintScreen() {
                   </> : null}
                   <Text style={styles.modalHint}>可大于原数量；只修改标签，不改变库存和订单记录。</Text>
                   {correctionTask.internalPackageId ? <Text style={styles.modalHint}>数量有变更时包号保持不变，换贴后请在打印任务中确认启用新标签。</Text>
-                    : correctionTask.traceNo ? <Text style={styles.modalHint}>追溯码按当前标签递增，重复扫描同一张旧标签会生成相同的新码。</Text> : null}
+                    : correctionTask.traceNo ? <Text style={styles.modalHint}>原标签未拆包且数量改变时，追溯码按末尾序号递增。同一原标签会生成相同的新码。</Text> : null}
                 </View>
               </AppModalCard>
           </AppModalViewport>
         </> : null}</Modal>}
-      {<Modal transparent visible={Boolean(showTasks && !notice) && (true)} animationType="fade" onRequestClose={closeTasks}>{showTasks && !notice ? <>
+      {<Modal transparent visible={Boolean(showTasks && !notice)} animationType="fade" onRequestClose={closeTasks}>{showTasks && !notice ? <>
           <View testID="label-reprint-task-overlay" style={[styles.modalOverlay, taskOverlayPadding]}>
             <View style={styles.modalViewport} testID="label-reprint-task-viewport"
               onLayout={({ nativeEvent }) => {

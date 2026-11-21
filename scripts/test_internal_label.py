@@ -203,12 +203,18 @@ class InternalLabelTest(unittest.TestCase):
             ('TPA3116D2DADR HTSSOP-32 4.5V-26V', 2),
             ('川土微,CA-IS2062VW,集成隔离电源,CAN隔离器,独立逻辑电源,封装:SOIC16-WB', 3),
         )
-        for specification, minimum_lines in samples:
+        for index, (specification, minimum_lines) in enumerate(samples):
             with self.subTest(specification=specification):
                 record = dict(make_record(), specification=specification)
-                with patch.object(internal, 'build_native_text_bitmap', wraps=internal.build_native_text_bitmap) as bitmap:
-                    commands = internal.build_native_internal_label(record)
-
+                with patch.object(internal, 'build_native_text_bitmap', wraps=internal.build_native_text_bitmap) as bitmap, \
+                        patch.object(server, 'send_raw_tspl_to_printer', return_value=42) as send:
+                    split = server.submit_durable_native_labels([record], f'INTERNAL-SPLIT-{index}', unpack=True)
+                    reprint = server.submit_native_label_reprint(make_request(record, f'INTERNAL-REPRINT-{index}'))
+                self.assertEqual(split['printed_count'], 1)
+                self.assertTrue(reprint['success'])
+                self.assertEqual(send.call_count, 2)
+                commands = send.call_args_list[0].args[1]
+                self.assertEqual(commands, send.call_args_list[1].args[1])
                 text_items, [(_, (qr_x, _))] = bitmap.call_args.args
                 spec_index = next(index for index, item in enumerate(text_items) if item[2] == '规格型号：')
                 quantity_index = next(index for index, item in enumerate(text_items) if item[2] == '数量：')

@@ -112,9 +112,9 @@ afterEach(async () => {
   await act(async () => { root.unmount(); });
   jest.useRealTimers();
 });
-it('keeps the 150ms complete-label fast path', async () => {
+it('waits for the shared quiet period when Enter is absent', async () => {
   await act(async () => { input().props.onChangeText('MODEL/10/FAST'); });
-  await act(async () => { await jest.advanceTimersByTimeAsync(149); });
+  await act(async () => { await jest.advanceTimersByTimeAsync(499); });
   expect(fetchCurrentStockByInventoryCode).not.toHaveBeenCalled();
   await act(async () => { await jest.advanceTimersByTimeAsync(1); });
   expect(detectRule).toHaveBeenCalledWith('MODEL/10/FAST', []);
@@ -138,7 +138,7 @@ it('does not let a late Enter cancel the next pending scan', async () => {
   expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledTimes(1);
   await act(async () => { input().props.onChangeText('SECOND/10/Y'); input().props.onSubmitEditing({ nativeEvent: { text: 'FIRST/10/X' } }); });
   expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledTimes(1);
-  await act(async () => { await jest.advanceTimersByTimeAsync(150); });
+  await act(async () => { await jest.advanceTimersByTimeAsync(500); });
   expect(detectRule).toHaveBeenLastCalledWith('SECOND/10/Y', []);
   expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledTimes(2);
 });
@@ -154,7 +154,7 @@ it('does not replace a shared model prefix with the previous label native Enter'
   await act(async () => { input().props.onChangeText('MODEL/10/OLD'); input().props.onSubmitEditing({ nativeEvent: { text: 'MODEL/10/OLD' } }); });
   await act(async () => { input().props.onChangeText('MODEL/10/'); input().props.onSubmitEditing({ nativeEvent: { text: 'MODEL/10/OLD' } }); });
   expect(input().props.value).toBe('MODEL/10/');
-  await act(async () => { input().props.onChangeText('MODEL/10/NEW'); await jest.advanceTimersByTimeAsync(150); });
+  await act(async () => { input().props.onChangeText('MODEL/10/NEW'); await jest.advanceTimersByTimeAsync(500); });
   expect(detectRule).toHaveBeenLastCalledWith('MODEL/10/NEW', []);
   expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledTimes(2);
 });
@@ -320,7 +320,8 @@ it('rejects mismatched ERP account results without polluting either account snap
   expect(visibleScreen()).toContain('ERP返回的账套与当前账套不一致');
   expect(visibleScreen()).not.toContain('WRONG-ACCOUNT规格');
   await reenterStockQuery();
-  expect(visibleScreen()).toContain('SAVED-SHANGHAI规格');
+  expect(visibleScreen()).toContain('ERP返回的账套与当前账套不一致');
+  expect(visibleScreen()).not.toContain('SAVED-SHANGHAI规格');
   await selectAccount('无锡笃能');
   expect(visibleScreen()).toContain('等待查询');
   expect(visibleScreen()).not.toContain('WRONG-ACCOUNT规格');
@@ -367,10 +368,22 @@ it('shows a new query error without presenting an old result as the latest query
   expect(visibleScreen()).not.toContain('PREVIOUS-SUCCESS规格');
 
   await reenterStockQuery();
-  expect(visibleScreen()).toContain('PREVIOUS-SUCCESS规格');
-  expect(visibleScreen()).toContain('上次查询');
-  expect(visibleScreen()).not.toContain('当前查询失败');
+  expect(visibleScreen()).not.toContain('PREVIOUS-SUCCESS规格');
+  expect(visibleScreen()).toContain('当前查询失败');
   expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledTimes(2);
+});
+
+it('accepts the next hardware scan before the previous ERP query finishes', async () => {
+  const old = deferred<CurrentStockQueryResult>();
+  jest.mocked(fetchCurrentStockByInventoryCode)
+    .mockReturnValueOnce(old.promise)
+    .mockResolvedValueOnce(stockResult('LATEST-STOCK'));
+  await scan('OLDER/10/SCAN');
+  await scan('LATEST/10/SCAN');
+  await act(async () => { old.resolve(stockResult('OUTDATED-STOCK')); });
+  expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledTimes(2);
+  expect(visibleScreen()).toContain('LATEST-STOCK规格');
+  expect(visibleScreen()).not.toContain('OUTDATED-STOCK规格');
 });
 
 it('ignores an earlier route response after switching account and completing a new query', async () => {

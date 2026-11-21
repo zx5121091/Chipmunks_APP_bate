@@ -8,9 +8,13 @@ import { Base64 } from 'js-base64';
 import { STORAGE_KEYS, ExportType, SyncConfig } from '@/constants/config';
 import { getISODateTime, getTodayLocal } from './time';
 import { parseQuantity } from './quantity';
+import { getTraceIdentity } from './scannerInput';
 import { normalizeOrderBatch } from './orderMaterialGroups';
 import { buildSalesReturnNotes } from './salesReturn';
-import { buildPackageKey, buildSplitBoxLabel, getSplitPackageKey, packageFieldValue, readPackageIdentity } from './packageRecognition';
+import {
+  buildPackageKey, buildSplitBoxLabel, getPackageMatchKey, getSplitPackageKey,
+  packageFieldValue, packageKeysMatch, readPackageIdentity,
+} from './packageRecognition';
 import { assertValidRuleTerminator, stripRuleTerminator } from './ruleTerminator';
 import {
   type ConditionOperator, type RuleConditionMode, type RuleConditionGroup,
@@ -49,7 +53,6 @@ import {
   DATABASE_RESTORE_JOURNAL_KEY,
 } from './databaseRestoreJournal';
 import {
-  buildInboundModelKey,
   buildInboundModelVersionKey,
   deduplicateInboundRowsById,
   normalizeInboundModel,
@@ -181,9 +184,12 @@ const isWebPlatform = Platform.OS === 'web';
 
 // 旧库的 UNIQUE(model, version) 对大小写、空白敏感；历史 JOIN 必须一组只产生一行。
 // 有冲突的缺码记录保留空值，由业务入口要求核对，不能任意选择一个存货编码。
-// Web 预览适配器不执行 JOIN，继续使用其原有的简单表表达式。
+// Web 预览适配器以相同的版本键和冲突规则投影历史绑定。
 // Keep the legacy first version in the binding row. Only additional versions live in
 // the child table, so existing databases need no destructive conversion.
+const packageIdentitySql = (column: string) =>
+  `CASE WHEN json_valid(${column}) THEN COALESCE(json_extract(${column}, '$[1]'), ${column}) ELSE ${column} END`;
+
 const INVENTORY_BINDING_LOOKUP_SOURCE = `(
   SELECT scan_model, version, inventory_code, supplier FROM inventory_bindings
   UNION ALL
@@ -443,6 +449,7 @@ export interface MaterialRemarkDTO {
 export type RecentDocumentType = 'outbound' | 'inbound' | 'inventory';
 
 export interface RecentDocumentSummary {
+  erp_account_key?: string;
   type: RecentDocumentType;
   document_no: string;
   warehouse_id?: string;
@@ -534,6 +541,7 @@ export interface InboundRecord {
 export type DocumentSyncStatus = 'pending' | 'success' | 'failed';
 
 export interface InboundDocumentSummary {
+  erp_account_key?: string;
   erp_account_keys?: string;
   completion_status?: InboundCompletionStatus;
   inbound_no: string;
@@ -1394,7 +1402,7 @@ const normalizeTraceNo = (value: unknown): string | null => {
     return null;
   }
 
-  const trimmed = value.trim();
+  const trimmed = getTraceIdentity(value);
   return trimmed.length > 0 ? trimmed : null;
 };
 
@@ -1435,7 +1443,7 @@ const assertInboundTraceNosNotAlreadySaved = async (
     }
 
     const existing = await database.getFirstAsync<{ id: string }>(
-      'SELECT id FROM inbound_records WHERE traceNo = ? LIMIT 1',
+      'SELECT id FROM inbound_records WHERE UPPER(TRIM(traceNo)) = ? LIMIT 1',
       [traceNo]
     );
     if (existing && existing.id !== record.id?.trim()) {
@@ -1487,13 +1495,13 @@ const assertUnpackTraceNoAvailable = async (
   newTraceNo: string,
   materialId: string
 ) => {
-  const trimmedNewTraceNo = newTraceNo.trim();
+  const trimmedNewTraceNo = getTraceIdentity(newTraceNo);
   if (!trimmedNewTraceNo) {
     return;
   }
 
   const existingMaterial = await database.getFirstAsync<{ id: string }>(
-    'SELECT id FROM materials WHERE traceNo = ? AND id != ? LIMIT 1',
+    'SELECT id FROM materials WHERE UPPER(TRIM(traceNo)) = ? AND id != ? LIMIT 1',
     [trimmedNewTraceNo, materialId]
   );
   if (existingMaterial) {
@@ -1501,13 +1509,13 @@ const assertUnpackTraceNoAvailable = async (
   }
 
   const existingUnpack = await database.getFirstAsync<{ pair_id: string }>(
-    'SELECT pair_id FROM unpack_records WHERE new_traceNo = ? LIMIT 1',
+    'SELECT pair_id FROM unpack_records WHERE UPPER(TRIM(new_traceNo)) = ? LIMIT 1',
     [trimmedNewTraceNo]
   );
   if (existingUnpack) {
     throw new Error(`新追踪码已存在拆包记录：${trimmedNewTraceNo}`);
   }
-  if (await database.getFirstAsync('SELECT id FROM sales_return_records WHERE TRIM(traceNo) = ? LIMIT 1',
+  if (await database.getFirstAsync('SELECT id FROM sales_return_records WHERE UPPER(TRIM(traceNo)) = ? LIMIT 1',
     [trimmedNewTraceNo])) {
     throw new Error(`新追踪码已存在销售退货记录：${trimmedNewTraceNo}`);
   }
@@ -1536,7 +1544,7 @@ const canUseRemainingUnpackTraceNo = async (
   currentOrderNo: string,
   warehouseId?: string
 ): Promise<boolean> => {
-  const trimmedTraceNo = traceNo.trim();
+  const trimmedTraceNo = getTraceIdentity(traceNo);
   const trimmedWarehouseId = warehouseId?.trim();
   if (!trimmedTraceNo || !trimmedWarehouseId) {
     return false;
@@ -1545,7 +1553,7 @@ const canUseRemainingUnpackTraceNo = async (
   const matchingMaterials = await database.getAllAsync<MaterialRecordRow>(
     `SELECT *
      FROM materials
-     WHERE traceNo = ? AND warehouse_id = ?
+     WHERE UPPER(TRIM(traceNo)) = ? AND warehouse_id = ?
      ORDER BY scanned_at DESC, id DESC`,
     [trimmedTraceNo, trimmedWarehouseId]
   );
@@ -1575,8 +1583,8 @@ const canUseRemainingUnpackTraceNo = async (
      WHERE label_type = ?
        AND warehouse_id = ?
        AND (
-         TRIM(traceNo) = ?
-         OR (TRIM(new_traceNo) = ? AND TRIM(new_traceNo) = TRIM(traceNo))
+         UPPER(TRIM(traceNo)) = ?
+         OR (UPPER(TRIM(new_traceNo)) = ? AND UPPER(TRIM(new_traceNo)) = UPPER(TRIM(traceNo)))
        )
      LIMIT 1`,
     ['remaining', trimmedWarehouseId, trimmedTraceNo, trimmedTraceNo]
@@ -1588,7 +1596,7 @@ const canUseRemainingUnpackTraceNo = async (
        FROM unpack_records
        WHERE label_type = ?
          AND warehouse_id = ?
-         AND TRIM(new_traceNo) = ?
+         AND UPPER(TRIM(new_traceNo)) = ?
        LIMIT 1`,
       ['shipped', trimmedWarehouseId, trimmedTraceNo]
     );
@@ -1611,7 +1619,7 @@ const canUseRemainingUnpackTraceNo = async (
        FROM unpack_records
        WHERE label_type = ?
          AND warehouse_id = ?
-         AND TRIM(traceNo) = ?
+         AND UPPER(TRIM(traceNo)) = ?
          AND pair_id != ?
          AND new_traceNo IS NOT NULL
          AND TRIM(new_traceNo) != ''
@@ -1674,7 +1682,13 @@ const getDb = (): SQLite.SQLiteDatabase => {
 
 // 创建 mock 数据库（用于 Web 预览）
 // 使用内存存储模拟数据库功能，尽可能模拟 SQLite 行为
-type MockRow = Record<string, unknown>;
+const mockHistoryBinding = Symbol('historyBinding');
+const mockShipmentRowId = Symbol('shipmentRowId');
+type MockHistoryBinding = { inventory_code: string | null; supplier: string | null };
+type MockRow = Record<string, unknown> & {
+  [mockHistoryBinding]?: MockHistoryBinding;
+  [mockShipmentRowId]?: number | null;
+};
 const mockTables: Record<string, MockRow[]> = {
   warehouses: [],
   orders: [],
@@ -1693,6 +1707,60 @@ const mockTables: Record<string, MockRow[]> = {
   sales_return_records: [],
   sales_return_allocations: [],
   system_config: [],
+};
+
+const orderMockShipmentRows = (rows: MockRow[], sql: string, tableName: string): MockRow[] => {
+  const order = sql.match(/\bORDER BY\s+(?:(?:u\.)?(unpacked_at) DESC,\s*)?(?:[mu]\.)?rowid DESC\b/i);
+  if (!order) return rows;
+  // Filtering keeps insertion order, which is sufficient to reproduce rowid order.
+  const ordered = [...rows].reverse();
+  if (order[1]) ordered.sort((left, right) =>
+    String(right.unpacked_at ?? '').localeCompare(String(left.unpacked_at ?? '')));
+  if (!/\bm\.rowid AS shipment_rowid\b/i.test(sql)) return ordered;
+  const materialRowIds = new Map(mockTables.materials.map(({ id }, index) => [id, index + 1]));
+  return ordered.map(row => Object.defineProperty({ ...row }, mockShipmentRowId, {
+    value: materialRowIds.get(tableName === 'unpack_records' ? row.original_material_id : row.id) ?? null,
+  }));
+};
+
+const projectMockHistoryBindings = (rows: MockRow[], sql: string): MockRow[] => {
+  if (!/LEFT JOIN inventory_bindings ib\b/i.test(sql) || rows.length === 0) return rows;
+
+  const aliases = new Map<unknown, string[]>();
+  for (const version of mockTables.inventory_binding_versions) {
+    if (typeof version.version !== 'string') continue;
+    const versions = aliases.get(version.binding_id) ?? [];
+    versions.push(version.version);
+    aliases.set(version.binding_id, versions);
+  }
+
+  const groups = new Map<string, { codes: string[]; suppliers: string[] }>();
+  for (const binding of mockTables.inventory_bindings) {
+    const model = String(binding.scan_model ?? '');
+    for (const version of [String(binding.version ?? ''), ...(aliases.get(binding.id) ?? [])]) {
+      const key = getHistoryBindingKey(model, version);
+      const group = groups.get(key) ?? { codes: [], suppliers: [] };
+      const code = trimHistoryBindingText(String(binding.inventory_code ?? ''));
+      const supplier = trimHistoryBindingText(String(binding.supplier ?? ''));
+      if (code) group.codes.push(code);
+      if (supplier) group.suppliers.push(supplier);
+      groups.set(key, group);
+    }
+  }
+  const soleValue = (values: string[]): string | null =>
+    values.length && new Set(values.map(value => getHistoryBindingKey(value))).size === 1
+      ? [...values].sort()[0] : null;
+  const resolved = new Map<string, MockHistoryBinding>();
+  for (const [key, { codes, suppliers }] of groups) {
+    resolved.set(key, { inventory_code: soleValue(codes), supplier: soleValue(suppliers) });
+  }
+  return rows.map(row => {
+    const key = getHistoryBindingKey(String(row.model ?? row.scan_model ?? ''), String(row.version ?? ''));
+    return Object.defineProperties({ ...row }, {
+      [mockHistoryBinding]: { value: resolved.get(key) },
+      [mockShipmentRowId]: { value: row[mockShipmentRowId] },
+    });
+  });
 };
 
 // 调试函数：打印所有表的状态
@@ -1814,6 +1882,23 @@ const getMockColumnName = (expression: string): string | null => {
 
 const getMockExpressionValue = (row: MockRow, expression: string): unknown => {
   const expr = stripWrappingParentheses(expression);
+  if (/^m\.rowid$/i.test(expr)) return row[mockShipmentRowId] ?? null;
+  const binding = row[mockHistoryBinding];
+  const joinedCode = expr.match(/^COALESCE\(NULLIF\(TRIM\((?:\w+\.)?inventory_code\),\s*''\),\s*ib\.inventory_code(,\s*'')?\)$/i);
+  if (joinedCode) {
+    return trimHistoryBindingText(String(row.inventory_code ?? '')) || binding?.inventory_code || (joinedCode[1] ? '' : null);
+  }
+  if (/^NULLIF\(TRIM\(ib\.supplier\),\s*''\)$/i.test(expr)) return binding?.supplier ?? null;
+  if (/^CASE WHEN json_valid\(/i.test(expr)) {
+    const column = expr.match(/^CASE WHEN json_valid\(([\w.]+)\)/i)?.[1];
+    const value = column ? getMockExpressionValue(row, column) : null;
+    return typeof value === 'string' ? getPackageMatchKey(value) : value;
+  }
+  const upper = expr.match(/^UPPER\((.+)\)$/i);
+  if (upper) {
+    const inner = getMockExpressionValue(row, upper[1]);
+    return inner == null ? null : String(inner).replace(/[a-z]/g, character => character.toUpperCase());
+  }
   const quotedMatch = expr.match(/^'([^']*)'$|^"([^"]*)"$/);
   if (quotedMatch) {
     return quotedMatch[1] ?? quotedMatch[2] ?? '';
@@ -2088,7 +2173,12 @@ const getMockMaxValue = (rows: MockRow[], columnName: string): string => {
 const getMockModelCount = (rows: MockRow[]): number => {
   return new Set(
     rows
-      .map((row) => buildInboundModelKey(String(row.scan_model ?? '')))
+      .map((row) => {
+        const code = String(row.inventory_code ?? '').trim().toLowerCase();
+        const model = String(row.scan_model ?? '').trim().toUpperCase();
+        return code ? JSON.stringify(['code', code]) :
+          model ? JSON.stringify(['model', model, String(row.version ?? '').trim().toUpperCase()]) : '';
+      })
       .filter(Boolean)
   ).size;
 };
@@ -2109,7 +2199,7 @@ const getMockInboundDocumentSummaries = (rows: MockRow[]): InboundDocumentSummar
   const groups = new Map<string, MockRow[]>();
 
   rows.forEach((row) => {
-    const key = `${row.warehouse_id || ''}::${row.inbound_no || ''}`;
+    const key = JSON.stringify([row.warehouse_id, row.inbound_no, String(row.erp_account_key || '').trim()]);
     const group = groups.get(key) || [];
     group.push(row);
     groups.set(key, group);
@@ -2120,6 +2210,7 @@ const getMockInboundDocumentSummaries = (rows: MockRow[]): InboundDocumentSummar
       const first = groupRows[0] || {};
       return {
         inbound_no: String(first.inbound_no || ''),
+        erp_account_key: String(first.erp_account_key || '').trim() || undefined,
         erp_account_keys: [...new Set(groupRows.map(row => String(row.erp_account_key || '').trim()).filter(Boolean))].join(','),
         warehouse_id: String(first.warehouse_id || ''),
         warehouse_name: getMockMaxValue(groupRows, 'warehouse_name'),
@@ -2454,6 +2545,7 @@ const createMockDatabase = (): SQLite.SQLiteDatabase => {
           }
 
           // 处理 LIMIT
+          filteredResults = orderMockShipmentRows(filteredResults, sql, tableName);
           const limitMatch = sql.match(/LIMIT (\d+)/);
           if (limitMatch) {
             const limit = parseInt(limitMatch[1], 10);
@@ -2461,6 +2553,7 @@ const createMockDatabase = (): SQLite.SQLiteDatabase => {
             logger.log(`[MockDB] LIMIT: ${limit}`);
           }
 
+          filteredResults = projectMockHistoryBindings(filteredResults, sql);
           const groupByClause = extractGroupByClause(sql);
           if (groupByClause) {
             const mappedGroups = groupMockRows(filteredResults, groupByClause).map((groupRows) =>
@@ -2538,6 +2631,7 @@ const createMockDatabase = (): SQLite.SQLiteDatabase => {
               logger.log(`[MockDB] No WHERE clause detected or no params provided`);
             }
 
+            filteredResults = projectMockHistoryBindings(orderMockShipmentRows(filteredResults, sql, tableName), sql);
             const groupByClause = extractGroupByClause(sql);
             if (groupByClause) {
               const firstGroup = groupMockRows(filteredResults, groupByClause)[0];
@@ -3325,6 +3419,7 @@ const performDatabaseInitialization = async (
       await db.execAsync(`ALTER TABLE ${table} ADD COLUMN package_key TEXT`);
     }
     await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_${table}_package_key ON ${table} (package_key)`);
+    await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_${table}_package_identity ON ${table} (${packageIdentitySql('package_key')})`);
   }
   const unpackPackageColumns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(unpack_records)');
   for (const column of ['parent_package_key', 'root_package_key', 'new_sourceNo', 'package_supplier', 'source_qr', 'inventory_name', 'specification']) {
@@ -3338,6 +3433,8 @@ const performDatabaseInitialization = async (
   await db.execAsync(`
     CREATE INDEX IF NOT EXISTS idx_unpack_parent_package ON unpack_records (parent_package_key);
     CREATE INDEX IF NOT EXISTS idx_unpack_root_package ON unpack_records (root_package_key);
+    CREATE INDEX IF NOT EXISTS idx_unpack_root_identity ON unpack_records (${packageIdentitySql('root_package_key')});
+    CREATE INDEX IF NOT EXISTS idx_unpack_parent_identity ON unpack_records (${packageIdentitySql('parent_package_key')});
     CREATE INDEX IF NOT EXISTS idx_materials_legacy_package ON materials (rule_id, sourceNo) WHERE package_key IS NULL;
     CREATE INDEX IF NOT EXISTS idx_inbound_legacy_package ON inbound_records (rule_id, sourceNo) WHERE package_key IS NULL;
   `);
@@ -3413,6 +3510,18 @@ const performDatabaseInitialization = async (
       ON sales_return_records (traceNo, inventory_code, warehouse_id);
       CREATE INDEX IF NOT EXISTS idx_sales_return_trim_trace
       ON sales_return_records (TRIM(traceNo));
+      CREATE INDEX IF NOT EXISTS idx_materials_trace_identity
+      ON materials (UPPER(TRIM(traceNo)), warehouse_id);
+      CREATE INDEX IF NOT EXISTS idx_inbound_trace_identity
+      ON inbound_records (UPPER(TRIM(traceNo)));
+      CREATE INDEX IF NOT EXISTS idx_unpack_trace_identity
+      ON unpack_records (UPPER(TRIM(traceNo)));
+      CREATE INDEX IF NOT EXISTS idx_unpack_new_trace_identity
+      ON unpack_records (UPPER(TRIM(new_traceNo)));
+      CREATE INDEX IF NOT EXISTS idx_sales_return_trace_identity
+      ON sales_return_records (UPPER(TRIM(traceNo)));
+      CREATE INDEX IF NOT EXISTS idx_sales_return_untraced_batch
+      ON sales_return_records (TRIM(batch)) WHERE COALESCE(TRIM(traceNo), '') = '' AND package_key IS NULL;
       CREATE INDEX IF NOT EXISTS idx_sales_return_allocation_return
       ON sales_return_allocations (return_id);
       CREATE INDEX IF NOT EXISTS idx_sales_return_allocation_material
@@ -3748,6 +3857,7 @@ export const getRecentDocumentSummaries = async (
           document_no,
           warehouse_id,
           warehouse_name,
+          erp_account_key,
           subject,
           created_at
         FROM (
@@ -3756,6 +3866,7 @@ export const getRecentDocumentSummaries = async (
             order_no AS document_no,
             warehouse_id,
             MAX(warehouse_name) AS warehouse_name,
+            '' AS erp_account_key,
             MAX(customer_name) AS subject,
             MAX(created_at) AS created_at
           FROM orders
@@ -3769,11 +3880,12 @@ export const getRecentDocumentSummaries = async (
             inbound_no AS document_no,
             warehouse_id,
             MAX(warehouse_name) AS warehouse_name,
+            COALESCE(TRIM(erp_account_key), '') AS erp_account_key,
             '' AS subject,
             MAX(created_at) AS created_at
           FROM inbound_records
           WHERE TRIM(inbound_no) != ''
-          GROUP BY inbound_no, warehouse_id
+          GROUP BY inbound_no, warehouse_id, COALESCE(TRIM(erp_account_key), '')
 
           UNION ALL
 
@@ -3782,6 +3894,7 @@ export const getRecentDocumentSummaries = async (
             check_no AS document_no,
             warehouse_id,
             MAX(warehouse_name) AS warehouse_name,
+            '' AS erp_account_key,
             '' AS subject,
             MAX(created_at) AS created_at
           FROM inventory_check_records
@@ -3802,6 +3915,7 @@ export const getRecentDocumentSummaries = async (
       document_no: String(row.document_no || ''),
       warehouse_id: row.warehouse_id || undefined,
       warehouse_name: row.warehouse_name || undefined,
+      ...(row.erp_account_key ? { erp_account_key: row.erp_account_key } : {}),
       subject: row.subject || undefined,
       created_at: String(row.created_at || ''),
     }));
@@ -4255,7 +4369,7 @@ const checkSalesReturnSourceWithDatabase = async (
   database: SQLite.SQLiteDatabase,
   params: { traceNo?: string; packageKey?: string; batch?: string; inventoryCode: string; customerName: string; accountKey?: string }
 ): Promise<SalesReturnSourceResult & { sourceMaterialIds: string[] }> => {
-  const traceNo = normalizeComparableText(params.traceNo);
+  const traceNo = getTraceIdentity(params.traceNo);
   const batch = normalizeComparableText(params.batch);
   const code = normalizeComparableText(params.inventoryCode).toUpperCase();
   const codeMatches = (row: { inventory_code?: string }) =>
@@ -4264,12 +4378,13 @@ const checkSalesReturnSourceWithDatabase = async (
   if (params.packageKey) {
     const key = params.packageKey;
     await assertPackageIsNotSplitWithDatabase(database, key);
+    const identity = getPackageMatchKey(key);
     // A direct shipment of a split label can only happen after its original
     // shipped label, once the package has been accepted back as a return.
     const direct = await database.getFirstAsync<MaterialRecord>(
-      "SELECT * FROM materials WHERE package_key = ? AND operation_type = 'outbound' ORDER BY rowid DESC LIMIT 1", [key]);
+      `SELECT * FROM materials WHERE (${packageIdentitySql('package_key')}) = ? AND operation_type = 'outbound' ORDER BY rowid DESC LIMIT 1`, [identity]);
     const label = direct ? null : await database.getFirstAsync<UnpackRecord>(
-      "SELECT * FROM unpack_records WHERE package_key = ? AND label_type = 'shipped' LIMIT 1", [key]);
+      `SELECT * FROM unpack_records WHERE (${packageIdentitySql('package_key')}) = ? AND label_type = 'shipped' LIMIT 1`, [identity]);
     const last = direct || (label && {
       id: label.original_material_id, customer_name: label.customer_name, inventory_code: label.inventory_code,
     }) || (isInternalLabelPackageKey(key) ? undefined : await findLegacyPackage<MaterialRecordRow>(database, 'materials', key));
@@ -4278,22 +4393,31 @@ const checkSalesReturnSourceWithDatabase = async (
       throw new Error('此包装的历史存货编码与当前退货不符或缺失，本次未录入');
     }
   } else if (traceNo) {
-    const direct = await database.getAllAsync<MaterialRecord>(
-      `SELECT m.*, COALESCE(NULLIF(TRIM(m.inventory_code), ''), ib.inventory_code) AS inventory_code
+    type ShipmentSource = { id: string; customer_name?: string; inventory_code?: string;
+      shipment_at?: string; shipment_rowid?: number };
+    const direct = await database.getAllAsync<ShipmentSource>(
+      `SELECT m.id, m.customer_name, m.scanned_at AS shipment_at, m.rowid AS shipment_rowid,
+        COALESCE(NULLIF(TRIM(m.inventory_code), ''), ib.inventory_code) AS inventory_code
        FROM materials m LEFT JOIN ${INVENTORY_BINDING_HISTORY_SOURCE} ib
        ON TRIM(ib.scan_model) COLLATE NOCASE = TRIM(m.model) COLLATE NOCASE
        AND COALESCE(TRIM(ib.version), '') COLLATE NOCASE = COALESCE(TRIM(m.version), '') COLLATE NOCASE
-       WHERE m.operation_type = 'outbound' AND TRIM(m.traceNo) = ?`, [traceNo]);
-    const labels = await database.getAllAsync<UnpackRecord>(
-      `SELECT u.*, COALESCE(NULLIF(TRIM(u.inventory_code), ''), ib.inventory_code) AS inventory_code
-       FROM unpack_records u LEFT JOIN ${INVENTORY_BINDING_HISTORY_SOURCE} ib
+       WHERE m.operation_type = 'outbound' AND UPPER(TRIM(m.traceNo)) = ?
+       ORDER BY m.rowid DESC LIMIT 1`, [traceNo]);
+    const labels = await database.getAllAsync<ShipmentSource>(
+      `SELECT u.original_material_id AS id, u.customer_name, u.unpacked_at AS shipment_at,
+        m.rowid AS shipment_rowid,
+        COALESCE(NULLIF(TRIM(u.inventory_code), ''), ib.inventory_code) AS inventory_code
+       FROM unpack_records u LEFT JOIN materials m ON m.id = u.original_material_id
+       LEFT JOIN ${INVENTORY_BINDING_HISTORY_SOURCE} ib
        ON TRIM(ib.scan_model) COLLATE NOCASE = TRIM(u.model) COLLATE NOCASE
        AND COALESCE(TRIM(ib.version), '') COLLATE NOCASE = COALESCE(TRIM(u.version), '') COLLATE NOCASE
-       WHERE u.label_type = 'shipped' AND (TRIM(u.traceNo) = ? OR TRIM(u.new_traceNo) = ?)`, [traceNo, traceNo]);
-    history = [...direct, ...labels.map(row => ({
-      id: row.original_material_id, customer_name: row.customer_name,
-      inventory_code: row.inventory_code,
-    }))];
+       WHERE u.label_type = 'shipped' AND (UPPER(TRIM(u.traceNo)) = ? OR UPPER(TRIM(u.new_traceNo)) = ?)
+       ORDER BY u.unpacked_at DESC, u.rowid DESC LIMIT 1`, [traceNo, traceNo]);
+    const timeKey = (row: ShipmentSource) => (row.shipment_at ?? '').replace(/\//g, '-').replace('T', ' ');
+    history = [...direct, ...labels]
+      .sort((left, right) => timeKey(right).localeCompare(timeKey(left)) ||
+        (right.shipment_rowid ?? 0) - (left.shipment_rowid ?? 0))
+      .slice(0, 1);
     if (history.some(row => !row.inventory_code?.trim())) {
       throw new Error(`追溯码 ${traceNo} 历史存货信息不完整，请先核对型号绑定，本次未录入`);
     }
@@ -4312,7 +4436,10 @@ const checkSalesReturnSourceWithDatabase = async (
     kind: 'batch', customers, sourceMaterialIds,
     message: batch ? `无追溯码，按批次 ${batch} 登记；批次不限制客户` : '无追溯码及批次，历史来源未知',
   };
-  if (!history.length || !customers.length) return {
+  if (history.length && !customers.length) {
+    throw new Error('查到了历史发货但缺少客户归属，请核对原出库单后再验收退货');
+  }
+  if (!history.length) return {
     kind: 'trace_unknown', customers, sourceMaterialIds,
     message: `未查到可核验的历史发货客户，按客户 ${params.customerName.trim()} 退货登记；历史来源未知`,
   };
@@ -4334,17 +4461,31 @@ const getReturnSourcesWithDatabase = async (
   batch?: string,
   packageKey?: string,
 ): Promise<SalesReturnStoredRow[]> => {
-  const trace = traceNo.trim();
+  const trace = getTraceIdentity(traceNo);
   let records: SalesReturnStoredRow[];
   if (trace || packageKey) {
+    const identity = packageKey ? getPackageMatchKey(packageKey) : '';
+    const directMatch = `(${packageIdentitySql('package_key')}) = ?`;
+    if (!isWebPlatform) {
+      const direct = packageKey ? `(${packageIdentitySql('r.package_key')}) = ?` : 'UPPER(TRIM(r.traceNo)) = ?';
+      const remainder = packageKey ? `(${packageIdentitySql('u.package_key')}) = ?` :
+        '(UPPER(TRIM(u.traceNo)) = ? OR UPPER(TRIM(u.new_traceNo)) = ?)';
+      return database.getAllAsync<SalesReturnStoredRow>(
+        `SELECT r.* FROM sales_return_records r WHERE ${direct}
+         OR r.id IN (
+           SELECT a.return_id FROM unpack_records u
+           JOIN sales_return_allocations a ON a.material_id = u.original_material_id
+           WHERE u.label_type = 'remaining' AND ${remainder}
+         )`, packageKey ? [identity, identity] : [trace, trace, trace]);
+    }
     records = await database.getAllAsync<SalesReturnStoredRow>(
-      packageKey ? 'SELECT * FROM sales_return_records WHERE package_key = ?'
-        : 'SELECT * FROM sales_return_records WHERE TRIM(traceNo) = ?', [packageKey || trace]);
+      packageKey ? `SELECT * FROM sales_return_records WHERE ${directMatch}`
+        : 'SELECT * FROM sales_return_records WHERE UPPER(TRIM(traceNo)) = ?', [identity || trace]);
     // 拆包剩余新码沿用它的退货来源额度，扣减仍落在原实收记录上。
     const remainingLabels = await database.getAllAsync<UnpackRecord>(
       `SELECT * FROM unpack_records WHERE label_type = 'remaining'
-       AND ${packageKey ? 'package_key = ?' : '(TRIM(traceNo) = ? OR TRIM(new_traceNo) = ?)'}`,
-      packageKey ? [packageKey] : [trace, trace]);
+       AND ${packageKey ? directMatch : '(UPPER(TRIM(traceNo)) = ? OR UPPER(TRIM(new_traceNo)) = ?)'}`,
+      packageKey ? [identity] : [trace, trace]);
     const parentIds = Array.from(new Set(remainingLabels.map(row => row.original_material_id)));
     if (parentIds.length) {
       const origins = await database.getAllAsync<{ return_id: string }>(
@@ -4393,10 +4534,10 @@ export const getReturnedTraceAllowance = async (
 ): Promise<{ quantity: number; hasHistory: boolean }> => runDatabaseReadWithRetry('getReturnedTraceAllowance', async () => {
   const credits = await getReturnCreditsWithDatabase(getDb(), traceNo, inventoryCode, warehouseId);
   const sale = traceNo.trim() ? await getDb().getFirstAsync<{ id: string }>(
-    'SELECT id FROM materials WHERE TRIM(traceNo) = ? LIMIT 1', [traceNo.trim()]) : null;
+    'SELECT id FROM materials WHERE UPPER(TRIM(traceNo)) = ? LIMIT 1', [getTraceIdentity(traceNo)]) : null;
   const label = traceNo.trim() ? await getDb().getFirstAsync<{ id: string }>(
-    'SELECT id FROM unpack_records WHERE TRIM(traceNo) = ? OR TRIM(new_traceNo) = ? LIMIT 1',
-    [traceNo.trim(), traceNo.trim()]) : null;
+    'SELECT id FROM unpack_records WHERE UPPER(TRIM(traceNo)) = ? OR UPPER(TRIM(new_traceNo)) = ? LIMIT 1',
+    [getTraceIdentity(traceNo), getTraceIdentity(traceNo)]) : null;
   return { quantity: credits.reduce((sum, item) => sum + item.available, 0),
     hasHistory: credits.length > 0 || !!sale || !!label };
 });
@@ -4410,6 +4551,7 @@ const allocateSalesReturnWithDatabase = async (
   // Both scope checks run inside this write transaction. Read the source once,
   // then apply each scope without repeating trace/remaining-label lookups.
   const sources = await getReturnSourcesWithDatabase(database, material.traceNo || '', material.batch, material.package_key);
+  if (sources.length === 0) return;
   const warehouseScope = isInternalLabelPackageKey(material.package_key) ? undefined : material.warehouse_id;
   const credits = await getReturnCreditsWithDatabase(database, material.traceNo || '',
     material.inventory_code || '', warehouseScope, material.batch, sources);
@@ -4485,10 +4627,10 @@ export const saveSalesReturnWithOrder = async (params: {
       [material.order_no.trim(), material.warehouse_id!.trim()]);
     const traceNo = material.traceNo?.trim() || '';
     const packageKey = material.package_key;
-    if (packageKey && prior.some(row => row.package_key === packageKey)) {
+    if (packageKey && prior.some(row => packageKeysMatch(row.package_key, packageKey))) {
       throw new Error('此包装已在本退货单登记，本次未录入');
     }
-    if (traceNo && prior.some(row => row.traceNo?.trim() === traceNo)) {
+    if (traceNo && prior.some(row => getTraceIdentity(row.traceNo) === getTraceIdentity(traceNo))) {
       throw new Error(`追溯码 ${traceNo} 已在本退货单登记，本次未录入`);
     }
     const received = prior.filter(row => row.inventory_code.trim().toUpperCase() === material.inventory_code!.trim().toUpperCase())
@@ -5046,7 +5188,7 @@ export const getMaterialsByOrder = async (
       return [];
     }
 
-    // Web's preview adapter keeps its existing JOIN handling. On native SQLite,
+    // Web's preview adapter projects matching bindings. On native SQLite,
     // already-coded scans need only the indexed order read, with no binding JOIN.
     let sql = isWebPlatform ? `SELECT
       m.*,
@@ -5119,7 +5261,8 @@ export const getMaterialsByOrder = async (
 export const matchesLegacyPackage = (key: string, rule: QRCodeRule, content?: string): boolean => {
   if (!content) return false;
   try {
-    return buildPackageKey(rule, parseWithRule(content, rule).standardFields, FIELD_LABELS) === key;
+    return inspectQRCodeRule(content, rule).matched &&
+      packageKeysMatch(buildPackageKey(rule, parseWithRule(content, rule).standardFields, FIELD_LABELS), key);
   } catch {
     return false; // 只使用仍能从原码完整还原的包装身份。
   }
@@ -5132,12 +5275,15 @@ const findLegacyPackage = async <T extends { raw_content?: string }>(
   warehouseId?: string,
 ): Promise<T | undefined> => {
   const [ruleId, fields] = readPackageIdentity(key);
-  const params: SQLite.SQLiteBindValue[] = [ruleId];
-  let sql = `SELECT * FROM ${table} WHERE rule_id = ? AND package_key IS NULL`;
+  const params: SQLite.SQLiteBindValue[] = [];
+  let sql = `SELECT * FROM ${table} WHERE package_key IS NULL`;
   const box = fields.find(([field]) => field === 'sourceNo')?.[1];
   if (box) {
     sql += ' AND sourceNo = ?';
     params.push(box);
+  } else {
+    sql += ' AND rule_id = ?';
+    params.push(ruleId);
   }
   if (table === 'materials') {
     sql += " AND operation_type = 'outbound'";
@@ -5160,7 +5306,8 @@ class SplitPackageError extends Error {
 
 const assertPackageIsNotSplitWithDatabase = async (database: SQLite.SQLiteDatabase, key: string): Promise<void> => {
   const split = await database.getFirstAsync<{ id: string }>(
-    'SELECT id FROM unpack_records WHERE parent_package_key = ? LIMIT 1', [key]);
+    `SELECT id FROM unpack_records WHERE (${packageIdentitySql('parent_package_key')}) = ? LIMIT 1`,
+    [getPackageMatchKey(key)]);
   if (split) throw new SplitPackageError();
 };
 
@@ -5407,10 +5554,11 @@ const findUsedOutboundPackage = async (
   warehouseId?: string,
 ): Promise<MaterialRecordRow | undefined> => {
   const internal = isInternalLabelPackageKey(key);
+  const identity = getPackageMatchKey(key);
   if (internal) warehouseId = undefined;
   // 已拆包装的原码不能在其他仓库重新使用。普通出库记录沿用原有仓库范围。
   const split = await database.getFirstAsync<UnpackRecord>(
-    "SELECT * FROM unpack_records WHERE package_key = ? AND label_type = 'shipped' LIMIT 1", [key]);
+    `SELECT * FROM unpack_records WHERE (${packageIdentitySql('package_key')}) = ? AND label_type = 'shipped' LIMIT 1`, [identity]);
   if (split) {
     const material = await database.getFirstAsync<MaterialRecordRow>(
       'SELECT * FROM materials WHERE id = ?', [split.original_material_id]);
@@ -5419,16 +5567,16 @@ const findUsedOutboundPackage = async (
     throw new SplitPackageError('此包装已出库，请核对标签');
   }
   const direct = await database.getFirstAsync<MaterialRecordRow>(
-    `SELECT * FROM materials WHERE package_key = ?${warehouseId ? " AND (warehouse_id = ? OR warehouse_id IS NULL OR warehouse_id = '')" : ''} LIMIT 1`,
-    warehouseId ? [key, warehouseId] : [key]);
+    `SELECT * FROM materials WHERE (${packageIdentitySql('package_key')}) = ?${warehouseId ? " AND (warehouse_id = ? OR warehouse_id IS NULL OR warehouse_id = '')" : ''} LIMIT 1`,
+    warehouseId ? [identity, warehouseId] : [identity]);
   return direct || (internal ? undefined : await findLegacyPackage<MaterialRecordRow>(database, 'materials', key, warehouseId));
 };
 
 const hasOutboundPackageInOrder = async (
   database: SQLite.SQLiteDatabase, key: string, orderNo: string, warehouseId?: string,
 ): Promise<boolean> => !!await database.getFirstAsync(
-  `SELECT id FROM materials WHERE package_key = ? AND order_no = ?${warehouseId ? ' AND warehouse_id = ?' : ''} LIMIT 1`,
-  warehouseId ? [key, orderNo, warehouseId] : [key, orderNo]);
+  `SELECT id FROM materials WHERE (${packageIdentitySql('package_key')}) = ? AND order_no = ?${warehouseId ? ' AND warehouse_id = ?' : ''} LIMIT 1`,
+  warehouseId ? [getPackageMatchKey(key), orderNo, warehouseId] : [getPackageMatchKey(key), orderNo]);
 
 const hasPackageReturnAllowance = async (
   database: SQLite.SQLiteDatabase,
@@ -5443,7 +5591,7 @@ const hasPackageReturnAllowance = async (
 };
 
 const findInboundPackage = async (database: SQLite.SQLiteDatabase, key: string): Promise<boolean> =>
-  !!(await database.getFirstAsync('SELECT id FROM inbound_records WHERE package_key = ? LIMIT 1', [key]) ||
+  !!(await database.getFirstAsync(`SELECT id FROM inbound_records WHERE (${packageIdentitySql('package_key')}) = ? LIMIT 1`, [getPackageMatchKey(key)]) ||
     await findLegacyPackage(database, 'inbound_records', key));
 
 export const checkInboundPackageExists = (key: string): Promise<boolean> => findInboundPackage(getDb(), key);
@@ -5458,7 +5606,7 @@ export const checkMaterialExists = async (
   _quantity?: string,
   warehouseId?: string,
   packageKey?: string,
-): Promise<{ material: MaterialRecord | null; isUnpacked: boolean; canRescan: boolean }> => {
+): Promise<{ material: MaterialRecord | null; isUnpacked: boolean; canRescan: boolean; warning?: string }> => {
   try {
     const database = getDb();
 
@@ -5486,7 +5634,7 @@ export const checkMaterialExists = async (
       traceNo && typeof traceNo === 'string' && traceNo.trim() !== ''
         ? {
             field: 'traceNo' as const,
-            value: traceNo.trim(),
+            value: getTraceIdentity(traceNo),
             label: 'traceNo',
           }
           : null;
@@ -5510,7 +5658,7 @@ export const checkMaterialExists = async (
         ? warehouseId.trim()
         : null;
 
-    let sql = `SELECT * FROM materials WHERE order_no = ? AND ${duplicateIdentifier.field} = ?`;
+    let sql = `SELECT * FROM materials WHERE order_no = ? AND UPPER(TRIM(${duplicateIdentifier.field})) = ?`;
     const sqlParams: SQLite.SQLiteBindValue[] = [trimmedOrderNo, duplicateIdentifier.value];
     if (trimmedWarehouseId) {
       sql += " AND (warehouse_id = ? OR warehouse_id IS NULL OR warehouse_id = '')";
@@ -5532,7 +5680,7 @@ export const checkMaterialExists = async (
       return { material, isUnpacked: !!material.isUnpacked, canRescan: false };
     }
 
-    let otherOrderSql = `SELECT * FROM materials WHERE order_no != ? AND ${duplicateIdentifier.field} = ?`;
+    let otherOrderSql = `SELECT * FROM materials WHERE order_no != ? AND UPPER(TRIM(${duplicateIdentifier.field})) = ?`;
     const otherOrderParams: SQLite.SQLiteBindValue[] = [trimmedOrderNo, duplicateIdentifier.value];
     if (trimmedWarehouseId) {
       otherOrderSql += " AND (warehouse_id = ? OR warehouse_id IS NULL OR warehouse_id = '')";
@@ -5558,18 +5706,18 @@ export const checkMaterialExists = async (
       );
       const returned = await getReturnCreditsWithDatabase(database, duplicateIdentifier.value,
         material.inventory_code || '', trimmedWarehouseId);
-      return {
-        material,
-        isUnpacked: !!material.isUnpacked,
-        canRescan: canUseRemainingTraceNo || returned.some(item => item.available > 0),
-      };
+      const canRescan = canUseRemainingTraceNo || returned.some(item => item.available > 0);
+      const warning = !material.warehouse_id?.trim()
+        ? '历史出库记录缺少仓库，请核对'
+        : undefined;
+      return { material, isUnpacked: !!material.isUnpacked, canRescan, warning };
     }
 
     let unpackTraceSql = `
       SELECT m.*
       FROM unpack_records u
       JOIN materials m ON m.id = u.original_material_id
-      WHERE (TRIM(u.traceNo) = ? OR TRIM(u.new_traceNo) = ?)`;
+      WHERE (UPPER(TRIM(u.traceNo)) = ? OR UPPER(TRIM(u.new_traceNo)) = ?)`;
     const unpackTraceParams: SQLite.SQLiteBindValue[] = [duplicateIdentifier.value, duplicateIdentifier.value];
     if (trimmedWarehouseId) {
       unpackTraceSql += " AND (u.warehouse_id = ? OR u.warehouse_id IS NULL OR u.warehouse_id = '')";
@@ -6428,17 +6576,17 @@ const allocateBoxSplitLabels = async (
   remainingQuantity: number,
 ) => {
   const key = material.package_key!;
-  const [ruleId, identityFields] = readPackageIdentity(key);
+  const [, identityFields] = readPackageIdentity(key);
   if (!identityFields.some(([field]) => field === 'sourceNo')) {
     throw new Error('此包装的识别条件未勾选箱号，无法生成可区分的拆包标签');
   }
   const parent = await database.getFirstAsync<UnpackRecord>(
-    'SELECT * FROM unpack_records WHERE package_key = ? LIMIT 1', [key]);
+    `SELECT * FROM unpack_records WHERE (${packageIdentitySql('package_key')}) = ? LIMIT 1`, [getPackageMatchKey(key)]);
   const rootKey = parent?.root_package_key || getSplitPackageKey(key, material.sourceNo);
   const [, rootFields] = readPackageIdentity(rootKey);
   const rootBox = rootFields.find(([field]) => field === 'sourceNo')![1];
   const priorLabels = await database.getAllAsync<Pick<UnpackRecord, 'new_sourceNo'>>(
-    'SELECT new_sourceNo FROM unpack_records WHERE root_package_key = ?', [rootKey]);
+    `SELECT new_sourceNo FROM unpack_records WHERE (${packageIdentitySql('root_package_key')}) = ?`, [getPackageMatchKey(rootKey)]);
   const prefix = `${rootBox}-`;
   let index = priorLabels.reduce((max, label) => {
     const suffix = label.new_sourceNo?.slice(prefix.length);
@@ -6456,16 +6604,16 @@ const allocateBoxSplitLabels = async (
     };
     const qr = buildSplitBoxLabel(supplier, expectedFields);
     const rule = await detectRule(qr, rules);
-    if (!rule || rule.id !== ruleId) {
+    if (!rule) {
       throw new Error('拆包后的二维码无法匹配原规则，请检查分隔符、字段顺序或识别条件');
     }
     const parsed = parseWithRule(qr, rule).standardFields;
     if (Object.entries(expectedFields).some(([field, value]) => (parsed[field] || '') !== value) ||
-      buildPackageKey(rule, parsed, FIELD_LABELS) !== packageKey) {
+      !packageKeysMatch(buildPackageKey(rule, parsed, FIELD_LABELS), packageKey)) {
       throw new Error('拆包标签与原规则字段不一致，请核对包装识别配置');
     }
     if (await findUsedOutboundPackage(database, packageKey, material.warehouse_id) ||
-        await database.getFirstAsync('SELECT id FROM unpack_records WHERE package_key = ? LIMIT 1', [packageKey])) {
+        await database.getFirstAsync(`SELECT id FROM unpack_records WHERE (${packageIdentitySql('package_key')}) = ? LIMIT 1`, [getPackageMatchKey(packageKey)])) {
       throw new Error(`拆包箱号 ${sourceNo} 已有记录，无法生成重复标签`);
     }
     return { new_sourceNo: sourceNo, package_key: packageKey };
@@ -7083,7 +7231,7 @@ export const getUnpackHistoryByTraceNo = async (traceNo: string): Promise<Unpack
           COALESCE(TRIM(u.version), '') COLLATE NOCASE
       WHERE (u.traceNo = ? OR u.new_traceNo = ?) AND u.label_type = 'shipped'
       ORDER BY u.unpacked_at DESC`,
-      [traceNo.trim(), traceNo.trim()]
+      [getTraceIdentity(traceNo), getTraceIdentity(traceNo)]
     );
     return results;
   } catch (error) {
@@ -7142,8 +7290,20 @@ export const getNextUnpackIndex = async (traceNo: string): Promise<number> => {
     return 1;
   } catch (error) {
     logger.error('[getNextUnpackIndex] 获取拆包序号失败:', error);
-    return 1;
+    throw new Error('无法确定拆包序号，请重试');
   }
+};
+
+export const isTraceNoShippedAsUnpackSource = async (traceNo: string): Promise<boolean> => {
+  if (!traceNo || typeof traceNo !== 'string' || !traceNo.trim()) return false;
+  if (!db) await initDatabase();
+  const row = await runDatabaseReadWithRetry('isTraceNoShippedAsUnpackSource', () =>
+    getDb().getFirstAsync<{ id: string }>(
+      `SELECT id FROM unpack_records WHERE UPPER(TRIM(traceNo)) = ? AND label_type = 'shipped' LIMIT 1`,
+      [traceNo.trim().toUpperCase()]
+    )
+  );
+  return !!row;
 };
 
 // ========== 仓库相关函数 ==========
@@ -8307,7 +8467,10 @@ export const getInboundDocumentSummaries = async (
         MAX(created_at) AS created_at,
         CASE WHEN SUM(CASE WHEN completion_status = 'partial' THEN 1 ELSE 0 END) > 0 THEN 'partial' ELSE 'complete' END AS completion_status,
         COUNT(*) AS record_count,
-        COUNT(DISTINCT UPPER(TRIM(scan_model))) AS model_count,
+        COUNT(DISTINCT CASE
+          WHEN TRIM(COALESCE(inventory_code, '')) != '' THEN json_array('code', LOWER(TRIM(inventory_code)))
+          WHEN TRIM(COALESCE(scan_model, '')) != '' THEN json_array('model', UPPER(TRIM(scan_model)), UPPER(TRIM(COALESCE(version, ''))))
+        END) AS model_count,
         SUM(CAST(quantity AS INTEGER)) AS total_quantity,
         CASE
           WHEN SUM(CASE WHEN sync_status = 'success' THEN 1 ELSE 0 END) = COUNT(*) THEN 'success'
@@ -8326,7 +8489,7 @@ export const getInboundDocumentSummaries = async (
     }
 
     sql += `
-      GROUP BY inbound_no, warehouse_id
+      GROUP BY inbound_no, warehouse_id, COALESCE(TRIM(erp_account_key), '')
       ORDER BY MAX(created_at) DESC, inbound_no DESC`;
 
     const rows = await runDatabaseReadWithRetry('getInboundDocumentSummaries', () =>
@@ -8335,6 +8498,7 @@ export const getInboundDocumentSummaries = async (
 
     return rows.map((row) => ({
       inbound_no: row.inbound_no,
+      erp_account_key: row.erp_account_keys || undefined,
       erp_account_keys: row.erp_account_keys || undefined,
       warehouse_id: row.warehouse_id,
       warehouse_name: row.warehouse_name,
@@ -8357,7 +8521,8 @@ export const getInboundDocumentSummaries = async (
 
 export const getInboundRecordsByNo = async (
   inboundNo: string,
-  warehouseId?: string
+  warehouseId?: string,
+  accountKey?: string
 ): Promise<InboundRecord[]> => {
   try {
     const trimmedInboundNo = inboundNo.trim();
@@ -8402,6 +8567,10 @@ export const getInboundRecordsByNo = async (
       params.push(warehouseId);
     }
 
+    if (accountKey !== undefined) {
+      sql += " AND COALESCE(TRIM(i.erp_account_key), '') = ?";
+      params.push(accountKey.trim());
+    }
     sql += ' ORDER BY i.created_at DESC, i.id DESC';
 
     const rows = await runDatabaseReadWithRetry('getInboundRecordsByNo', () =>
@@ -8426,14 +8595,14 @@ export const checkInboundTraceNoExists = async (
   excludedRecordIds: string[] = []
 ): Promise<boolean> => {
   try {
-    const trimmedTraceNo = traceNo.trim();
+    const trimmedTraceNo = getTraceIdentity(traceNo);
     if (!trimmedTraceNo) {
       return false;
     }
 
     const database = getDb();
     const normalizedExcludedIds = excludedRecordIds.map((id) => id.trim()).filter(Boolean);
-    let sql = 'SELECT 1 FROM inbound_records WHERE traceNo = ?';
+    let sql = 'SELECT 1 FROM inbound_records WHERE UPPER(TRIM(traceNo)) = ?';
     const params: SQLite.SQLiteBindValue[] = [trimmedTraceNo];
 
     if (normalizedExcludedIds.length > 0) {
@@ -8600,8 +8769,8 @@ export const addInboundRecordsBatch = async (
         if (records.some(record => record.inbound_no !== scope.inbound_no || record.warehouse_id !== scope.warehouse_id ||
           record.erp_account_key !== scope.erp_account_key)) throw new Error('入库批次不能混合不同单据或账套');
         const saved = await transactionDatabase.getAllAsync<{ id: string; completion_status?: string }>(
-          'SELECT id, completion_status FROM inbound_records WHERE inbound_no = ? AND warehouse_id = ?',
-          [scope.inbound_no, scope.warehouse_id],
+          "SELECT id, completion_status FROM inbound_records WHERE inbound_no = ? AND warehouse_id = ? AND COALESCE(TRIM(erp_account_key), '') = ?",
+          [scope.inbound_no, scope.warehouse_id, scope.erp_account_key?.trim() || ''],
         );
         if (saved.some(record => record.completion_status !== 'partial')) throw new Error('本单已入库完成，不能继续扫码');
         if (JSON.stringify(saved.map(record => record.id).sort()) !== JSON.stringify([...options.expectedSavedIds].sort())) {
@@ -8615,8 +8784,8 @@ export const addInboundRecordsBatch = async (
       }
       if (options) {
         await transactionDatabase.runAsync(
-          "UPDATE inbound_records SET completion_status = ?, sync_status = 'pending' WHERE inbound_no = ? AND warehouse_id = ?",
-          [options.completionStatus, scope.inbound_no, scope.warehouse_id],
+          "UPDATE inbound_records SET completion_status = ?, sync_status = 'pending' WHERE inbound_no = ? AND warehouse_id = ? AND COALESCE(TRIM(erp_account_key), '') = ?",
+          [options.completionStatus, scope.inbound_no, scope.warehouse_id, scope.erp_account_key?.trim() || ''],
         );
       }
     });
@@ -8632,7 +8801,8 @@ export const updateInboundDocumentSyncStatus = async (
   warehouseId: string,
   status: DocumentSyncStatus,
   fileName?: string,
-  message?: string
+  message?: string,
+  accountKey = ''
 ): Promise<void> => {
   const trimmedInboundNo = inboundNo.trim();
   const trimmedWarehouseId = warehouseId.trim();
@@ -8649,7 +8819,7 @@ export const updateInboundDocumentSyncStatus = async (
              sync_file_name = ?,
              synced_at = ?,
              sync_message = ?
-         WHERE inbound_no = ? AND warehouse_id = ?`,
+         WHERE inbound_no = ? AND warehouse_id = ? AND COALESCE(TRIM(erp_account_key), '') = ?`,
         [
           status,
           status === 'success' ? fileName || null : null,
@@ -8657,6 +8827,7 @@ export const updateInboundDocumentSyncStatus = async (
           status === 'failed' ? message || null : null,
           trimmedInboundNo,
           trimmedWarehouseId,
+          accountKey.trim(),
         ]
       );
     });
@@ -8689,7 +8860,8 @@ export const deleteInboundRecord = async (id: string): Promise<void> => {
 
 export const deleteInboundDocument = async (
   inboundNo: string,
-  warehouseId: string
+  warehouseId: string,
+  accountKey = ''
 ): Promise<void> => {
   try {
     const trimmedInboundNo = inboundNo.trim();
@@ -8704,8 +8876,8 @@ export const deleteInboundDocument = async (
 
     await runExclusiveWriteTransaction(database, 'deleteInboundDocument', async (transactionDatabase) => {
       await transactionDatabase.runAsync(
-        'DELETE FROM inbound_records WHERE inbound_no = ? AND warehouse_id = ?',
-        [trimmedInboundNo, trimmedWarehouseId]
+        "DELETE FROM inbound_records WHERE inbound_no = ? AND warehouse_id = ? AND COALESCE(TRIM(erp_account_key), '') = ?",
+        [trimmedInboundNo, trimmedWarehouseId, accountKey.trim()]
       );
     });
   } catch (error) {
@@ -8856,7 +9028,10 @@ export const getInventoryCheckDocumentSummaries = async (
         MAX(check_date) AS check_date,
         MAX(created_at) AS created_at,
         COUNT(*) AS record_count,
-        COUNT(DISTINCT TRIM(scan_model) || '|' || COALESCE(TRIM(version), '')) AS model_count,
+        COUNT(DISTINCT CASE
+          WHEN TRIM(COALESCE(inventory_code, '')) != '' THEN json_array('code', LOWER(TRIM(inventory_code)))
+          WHEN TRIM(COALESCE(scan_model, '')) != '' THEN json_array('model', UPPER(TRIM(scan_model)), UPPER(TRIM(COALESCE(version, ''))))
+        END) AS model_count,
         SUM(COALESCE(actual_quantity, quantity, 0)) AS total_quantity,
         SUM(CASE WHEN check_type = 'whole' THEN 1 ELSE 0 END) AS whole_count,
         SUM(CASE WHEN check_type = 'partial' THEN 1 ELSE 0 END) AS partial_count,
@@ -9121,8 +9296,8 @@ const insertInventoryCheckRecord = async (
     }
     await assertPackageIsNotSplitWithDatabase(database, record.package_key);
     const duplicate = await database.getFirstAsync(
-      'SELECT id FROM inventory_check_records WHERE package_key = ? AND check_no = ? AND warehouse_id = ? LIMIT 1',
-      [record.package_key, record.check_no, record.warehouse_id]);
+      `SELECT id FROM inventory_check_records WHERE (${packageIdentitySql('package_key')}) = ? AND check_no = ? AND warehouse_id = ? LIMIT 1`,
+      [getPackageMatchKey(record.package_key), record.check_no, record.warehouse_id]);
     if (duplicate) throw new Error('本盘点单已扫过此包装');
   }
   await database.runAsync(
@@ -10160,7 +10335,7 @@ export const inspectQRCodeRule = (content: string, rule: QRCodeRule) => {
   const errors: string[] = [];
   if (!content.trim()) errors.push('样本内容为空');
   if (!rule.separator) errors.push('分隔符未设置');
-  if ((rule.separator === '/' || rule.separator === '//') && /^(?:https?|s?ftp):\/\//i.test(content.trimStart())) {
+  if (/^(?:https?|s?ftp):\/\//i.test(content.trimStart())) {
     errors.push('网址不作为物料二维码解析');
   }
   if (rule.fieldOrder.length < 2) errors.push('至少需要配置2段字段');

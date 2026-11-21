@@ -5,118 +5,148 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
+import android.view.GestureDetector;
 import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
 import android.view.View;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Set;
 
+/** Photo preview; annotation gestures are enabled only in the dedicated teaching screen. */
 final class LabelImageView extends View {
-    interface SelectionListener { void onSelect(OcrBlock block); }
-
+    interface OnLineTapListener { void onLineTap(TextLine line); }
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-    private final RectF imageFrame = new RectF();
-    private final SelectionListener listener;
-    private Bitmap bitmap;
-    private List<OcrBlock> blocks = Collections.emptyList();
-    private Set<String> selected = Collections.emptySet();
-    private Set<String> assigned = Collections.emptySet();
-    private OcrBlock tapped;
+    private final Paint border = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF bounds = new RectF();
+    private final GestureDetector gestures;
+    private final ScaleGestureDetector scaling;
+    private Bitmap image;
+    private boolean annotationMode;
+    private List<TextLine> lines = Collections.emptyList();
+    private List<TextLine> assigned = Collections.emptyList();
+    private TextLine selected;
+    private OnLineTapListener listener;
+    private float zoom = 1f, panX, panY;
+    private AnnotationGeometry.Placement placement = new AnnotationGeometry.Placement(0, 0, 0, 0, 0, 0);
 
-    LabelImageView(Context context, SelectionListener listener) {
+    LabelImageView(Context context) {
         super(context);
-        this.listener = listener;
-        setBackground(LabUi.background(context, 0xFFDFE8F1, LabUi.BORDER));
-        setContentDescription("标签照片。轻点照片上的文字以选中或取消。");
+        setContentDescription("本次识别的标签照片");
+        border.setStrokeWidth(LabUi.dp(context, 2));
+        scaling = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            @Override public boolean onScale(ScaleGestureDetector detector) {
+                float previous = zoom;
+                zoom = Math.max(1f, Math.min(4f, zoom * detector.getScaleFactor()));
+                float factor = zoom / previous;
+                panX = (panX + getWidth() / 2f - detector.getFocusX()) * factor
+                        - getWidth() / 2f + detector.getFocusX();
+                panY = (panY + getHeight() / 2f - detector.getFocusY()) * factor
+                        - getHeight() / 2f + detector.getFocusY();
+                updateBounds(); invalidate(); return true;
+            }
+        });
+        gestures = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
+            @Override public boolean onDown(MotionEvent event) { return true; }
+            @Override public boolean onSingleTapConfirmed(MotionEvent event) {
+                TextLine line = findLine(event.getX(), event.getY());
+                if (line != null && listener != null) listener.onLineTap(line);
+                performClick();
+                return true;
+            }
+            @Override public boolean onDoubleTap(MotionEvent event) {
+                zoom = zoom > 1.05f ? 1f : 2.5f;
+                panX = panY = 0;
+                updateBounds(); invalidate(); return true;
+            }
+            @Override public boolean onScroll(MotionEvent first, MotionEvent current, float dx, float dy) {
+                if (scaling.isInProgress() || zoom <= 1f) return false;
+                panX -= dx; panY -= dy;
+                updateBounds(); invalidate(); return true;
+            }
+        });
     }
 
-    void display(Bitmap image, List<OcrBlock> result, Set<String> selection, Set<String> assignedFields) {
-        boolean imageChanged = bitmap != image;
-        bitmap = image;
-        blocks = result;
-        selected = selection;
-        assigned = assignedFields;
-        if (imageChanged) requestLayout();
+    void display(Bitmap bitmap) {
+        image = bitmap; selected = null; zoom = 1f; panX = panY = 0;
+        requestLayout();
         invalidate();
     }
 
+    void enableAnnotations(OnLineTapListener handler) {
+        annotationMode = true; listener = handler;
+        setContentDescription("标签样图，可双指放大或双击放大与还原，放大后拖动，点击文字指定字段");
+        requestLayout();
+    }
+
+    void showAnnotations(List<TextLine> candidates, List<TextLine> bindings) {
+        lines = Collections.unmodifiableList(new ArrayList<>(candidates));
+        assigned = Collections.unmodifiableList(new ArrayList<>(bindings));
+        selected = null; invalidate();
+    }
+
+    void selectAnnotation(TextLine line) { selected = line; invalidate(); }
+
     @Override protected void onMeasure(int widthSpec, int heightSpec) {
         int width = MeasureSpec.getSize(widthSpec);
-        int availableHeight = Math.round(getResources().getDisplayMetrics().heightPixels * 0.44f);
-        int desiredHeight = bitmap == null ? LabUi.dp(getContext(), 100) :
-            Math.round((float) width * bitmap.getHeight() / bitmap.getWidth());
-        setMeasuredDimension(width, Math.min(desiredHeight, Math.max(LabUi.dp(getContext(), 120), availableHeight)));
+        int wanted = image == null ? 0 : Math.round((float) width * image.getHeight() / image.getWidth());
+        int height = annotationMode && image != null ? LabUi.dp(getContext(), 360)
+                : Math.min(wanted, LabUi.dp(getContext(), 280));
+        setMeasuredDimension(resolveSize(width, widthSpec), resolveSize(height, heightSpec));
+    }
+
+    private void updateBounds() {
+        if (image == null || image.isRecycled()) { bounds.setEmpty(); return; }
+        placement = AnnotationGeometry.place(image.getWidth(), image.getHeight(), getWidth(), getHeight(), zoom, panX, panY);
+        panX = placement.panX; panY = placement.panY;
+        bounds.set(placement.left, placement.top, placement.right, placement.bottom);
     }
 
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        if (bitmap == null) return;
-        float scale = Math.min((float) getWidth() / bitmap.getWidth(), (float) getHeight() / bitmap.getHeight());
-        float left = (getWidth() - bitmap.getWidth() * scale) / 2;
-        float top = (getHeight() - bitmap.getHeight() * scale) / 2;
-        imageFrame.set(left, top, left + bitmap.getWidth() * scale, top + bitmap.getHeight() * scale);
-        paint.setStyle(Paint.Style.FILL);
-        paint.setColor(0xFFFFFFFF);
-        canvas.drawBitmap(bitmap, null, imageFrame, paint);
-        if (selected.isEmpty() && assigned.isEmpty()) return;
-
-        canvas.save();
-        canvas.translate(left, top);
-        canvas.scale(scale, scale);
-        canvas.clipRect(0, 0, bitmap.getWidth(), bitmap.getHeight());
-        for (OcrBlock block : blocks) {
-            boolean active = selected.contains(block.id);
-            if (!active && !assigned.contains(block.id)) continue;
-            paint.setStyle(Paint.Style.FILL);
-            paint.setColor(active ? 0x664979EE : 0x334979EE);
-            canvas.drawRect(block.bounds, paint);
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth((active ? 2.5f : 1.3f) / scale);
-            paint.setColor(active ? 0xFF164ABA : 0xFF3673C4);
-            canvas.drawRect(block.bounds, paint);
+        if (image == null || image.isRecycled() || getWidth() == 0 || getHeight() == 0) return;
+        updateBounds();
+        canvas.save(); canvas.clipRect(0, 0, getWidth(), getHeight());
+        canvas.drawBitmap(image, null, bounds, paint);
+        if (annotationMode) {
+            for (TextLine line : assigned) drawHighlight(canvas, line, 0x252964AA, 0xFF2964AA);
+            if (selected != null) drawHighlight(canvas, selected, 0x33D58619, 0xFFD58619);
         }
         canvas.restore();
     }
 
-    @Override public boolean onTouchEvent(MotionEvent event) {
-        if (bitmap == null) return false;
-        switch (event.getActionMasked()) {
-            case MotionEvent.ACTION_DOWN:
-                tapped = hit(event.getX(), event.getY());
-                return tapped != null;
-            case MotionEvent.ACTION_UP:
-                OcrBlock hit = hit(event.getX(), event.getY());
-                if (hit != null && hit == tapped) performClick();
-                tapped = null;
-                return true;
-            case MotionEvent.ACTION_CANCEL:
-                tapped = null;
-                return true;
-            default:
-                return true;
-        }
+    private RectF lineBounds(TextLine line) {
+        return new RectF(bounds.left + bounds.width() * line.left / 1000f,
+                bounds.top + bounds.height() * line.top / 1000f,
+                bounds.left + bounds.width() * line.right / 1000f,
+                bounds.top + bounds.height() * line.bottom / 1000f);
     }
 
-    @Override public boolean performClick() {
-        super.performClick();
-        if (tapped != null) listener.onSelect(tapped);
+    private void drawHighlight(Canvas canvas, TextLine line, int fill, int stroke) {
+        RectF rectangle = lineBounds(line);
+        border.setStyle(Paint.Style.FILL); border.setColor(fill); canvas.drawRect(rectangle, border);
+        border.setStyle(Paint.Style.STROKE); border.setColor(stroke); canvas.drawRect(rectangle, border);
+    }
+
+    private TextLine findLine(float x, float y) {
+        updateBounds();
+        return AnnotationGeometry.hit(placement, lines, x, y, LabUi.dp(getContext(), 6));
+    }
+
+    @Override public boolean onTouchEvent(MotionEvent event) {
+        if (!annotationMode || image == null) return super.onTouchEvent(event);
+        int action = event.getActionMasked();
+        if (getParent() != null && (zoom > 1.01f || event.getPointerCount() > 1)) {
+            getParent().requestDisallowInterceptTouchEvent(true);
+        }
+        scaling.onTouchEvent(event);
+        gestures.onTouchEvent(event);
+        if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) && getParent() != null) {
+            getParent().requestDisallowInterceptTouchEvent(false);
+        }
         return true;
     }
 
-    private OcrBlock hit(float x, float y) {
-        if (!imageFrame.contains(x, y)) return null;
-        float originalX = (x - imageFrame.left) * bitmap.getWidth() / imageFrame.width();
-        float originalY = (y - imageFrame.top) * bitmap.getHeight() / imageFrame.height();
-        OcrBlock match = null;
-        float smallestArea = Float.MAX_VALUE;
-        for (OcrBlock block : blocks) {
-            float area = block.bounds.width() * block.bounds.height();
-            if (area < smallestArea && block.bounds.contains(originalX, originalY)) {
-                match = block;
-                smallestArea = area;
-            }
-        }
-        return match;
-    }
+    @Override public boolean performClick() { super.performClick(); return true; }
 }

@@ -179,13 +179,13 @@ export default function PurchaseReceiveScreen() {
       }
 
       setPartialVoucherCodes(new Set(documents.filter(document =>
-        document.warehouse_name.trim() === account.expectedWarehouseName && document.completion_status === 'partial'
+        (document.erp_account_key ? document.erp_account_key === account.key : document.warehouse_name.trim() === account.expectedWarehouseName) && document.completion_status === 'partial'
       ).map(document => normalizeVoucherCode(document.inbound_no))));
       setCompletedVoucherCodes(
         new Set(
           documents
             .filter(
-              (document) => document.warehouse_name.trim() === account.expectedWarehouseName && document.completion_status !== 'partial'
+              (document) => (document.erp_account_key ? document.erp_account_key === account.key : document.warehouse_name.trim() === account.expectedWarehouseName) && document.completion_status !== 'partial'
             )
             .map((document) => normalizeVoucherCode(document.inbound_no))
             .filter(Boolean)

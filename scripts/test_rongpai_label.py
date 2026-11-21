@@ -8,7 +8,9 @@ from PIL import Image
 
 from scripts import label_templates
 from scripts.label_templates import rongpai
-from scripts.label_templates.common import build_reprint_qr_image
+from scripts.label_templates.common import (
+    NATIVE_LABEL_FONT_SIZE_PIXELS, build_reprint_qr_image, get_native_text_width,
+)
 from scripts.label_templates.code128 import get_reprint_barcode_width
 from scripts.test_label_code128 import decode_manual_content
 
@@ -31,11 +33,13 @@ def make_record(**changes):
     return record
 
 
-def capture_label(record, source_qr=None):
+def capture_label(record, source_qr=None, real_raster=False):
     captured = {}
 
     def capture_bitmap(text_items, image_items=(), **options):
         captured.update(text=list(text_items), images=list(image_items), options=options)
+        if real_raster:
+            return label_templates.build_native_text_bitmap(text_items, image_items, **options)
         return b'BITMAP-CAPTURE\r\n'
 
     def capture_qr(payload, *args, **kwargs):
@@ -139,6 +143,59 @@ class RongpaiLabelTest(unittest.TestCase):
         self.assertNotIn('01-A0162', printed)
         self.assertNotIn('3001-250721001', printed)
         self.assertFalse(any('QC' in item or 'PASS' in item for item in printed))
+
+    def test_long_model_fits_in_both_printed_locations_without_changing_barcode(self):
+        model = 'W' * 20
+        record = make_record(model=model)
+        unpack, unpacked = capture_label(record)
+        reprint, reprinted = capture_label(record, unpacked['payload'])
+        self.assertEqual(unpack, reprint)
+        self.assertEqual(unpacked['text'], reprinted['text'])
+        model_items = [item for item in unpacked['text'] if item[2] == model]
+        self.assertEqual(len(model_items), 2)
+        for item, nominal_size in zip(model_items, (rongpai._TITLE_FONT, NATIVE_LABEL_FONT_SIZE_PIXELS)):
+            x, _, _, bold, size = item
+            self.assertLess(size, nominal_size)
+            self.assertLessEqual(x + get_native_text_width(model, size, bold=bold), 540)
+        barcodes = re.findall(rb'BARCODE \d+,\d+,"128M",\d+,0,0,2,2,"([^"]*)"', unpack)
+        self.assertEqual(decode_manual_content(barcodes[0].decode('ascii'))[0], model)
+        self.assertEqual(reprinted['payload'].split(';')[0], model)
+
+    def test_long_fields_fit_at_their_original_origins_in_split_and_reprint(self):
+        record = make_record(model='W' * 21, batch='W' * 17, production_date='A' * 21,
+                             trace_no='I' * 21, version='W' * 9)
+        source = ';'.join(record[key] if key else ('A' if index == 5 else '1')
+                          for index, key in enumerate(QR_FIELDS)) + ';'
+        unpack, unpacked = capture_label(record, real_raster=True)
+        reprint, reprinted = capture_label(record, source, real_raster=True)
+        self.assertEqual(unpack, reprint)
+        self.assertEqual((unpacked['payload'], reprinted['payload']), (source, source))
+
+        raster = raster_from_commands(unpack)
+        bars = re.findall(rb'BARCODE (\d+),(\d+),"128M",(\d+),0,0,(\d+),(\d+),"([^"]*)"', unpack)
+        values = [record[key] for key in ('model', 'batch', 'production_date', 'quantity', 'trace_no')]
+        self.assertEqual([decode_manual_content(content.decode('ascii'))[0] for *_, content in bars], values)
+        self.assertEqual([(int(x), int(narrow), int(wide)) for x, _, _, narrow, wide, _ in bars],
+                         [(24, 1, 1), (24, 2, 2), (24, 1, 1), (24, 2, 2), (24, 1, 1)])
+        for (x, y, height, narrow, _wide, _content), value in zip(bars, values):
+            x, y, height, narrow = map(int, (x, y, height, narrow))
+            quiet = 10 * narrow
+            right = x + get_reprint_barcode_width(value, narrow)
+            self.assertIsNone(raster.crop((x - quiet, y, right + quiet, y + height)).getbbox())
+        for value, x, right in ((record['batch'], 180, 540), ('MSL: ' + record['version'], 552, 792)):
+            [item] = [item for item in unpacked['text'] if item[0] == x and item[2] == value]
+            self.assertLess(item[4], NATIVE_LABEL_FONT_SIZE_PIXELS)
+            self.assertLessEqual(x + get_native_text_width(value, item[4], bold=True), right)
+
+    def test_even_one_dot_barcode_overflow_is_reported_in_both_modes(self):
+        trace = 'I' * 44
+        record = make_record(trace_no=trace)
+        source = SAMPLE_QR.replace('2507260140109', trace)
+        for original in (None, source):
+            with self.subTest(reprint=original is not None), self.assertRaisesRegex(
+                ValueError, '追溯码条码宽度519点，模板可用516点',
+            ):
+                capture_label(record, original)
 
     def test_five_code128_fields_round_trip_and_keep_two_dot_modules(self):
         commands, _captured = capture_label(make_record())

@@ -58,8 +58,8 @@ type InboundDetailGroup = {
   totalQuantity: number;
 };
 
-const getDocumentKey = (item: Pick<InboundDocumentSummary, 'warehouse_id' | 'inbound_no'>) =>
-  `${item.warehouse_id}::${item.inbound_no}`;
+const getDocumentKey = (item: Pick<InboundDocumentSummary, 'warehouse_id' | 'inbound_no' | 'erp_account_key'>) =>
+  `${item.warehouse_id}::${item.inbound_no}${item.erp_account_key ? `::${item.erp_account_key}` : ''}`;
 
 const formatQuantity = (value?: number | string | null) => Number(value || 0).toLocaleString('zh-CN');
 
@@ -249,7 +249,7 @@ export default function InboundRecordsScreen() {
     detailRequestsRef.current.set(key, session);
     setLoadingKeys((prev) => new Set(prev).add(key));
     try {
-      const records = await getInboundRecordsByNo(item.inbound_no, item.warehouse_id);
+      const records = await getInboundRecordsByNo(item.inbound_no, item.warehouse_id, item.erp_account_key ?? '');
       if (!ownsPage()) return;
       setDetailsByKey((prev) => ({ ...prev, [key]: records }));
     } catch {
@@ -268,7 +268,7 @@ export default function InboundRecordsScreen() {
   }, [capturePageOwner, detailsByKey, setExpandedKeys, showNotice]);
 
   const { clearTarget, visibleDocuments } = useDocumentTarget({
-    documents, ready: documentsLoaded, getKey: getDocumentKey,
+    documents, ready: documentsLoaded, getKey: getDocumentKey, accountScoped: true,
     isActive: () => pageActiveRef.current,
     openDocument: item => {
       if (!expandedKeysRef.current.has(getDocumentKey(item))) void toggleDocument(item);
@@ -326,7 +326,7 @@ export default function InboundRecordsScreen() {
       return true;
     }
 
-    const records = await getInboundRecordsByNo(document.inbound_no, document.warehouse_id);
+    const records = await getInboundRecordsByNo(document.inbound_no, document.warehouse_id, document.erp_account_key ?? '');
     if (!isCurrent()) return false;
     setDetailsByKey((prev) => ({ ...prev, [documentKey]: records }));
     return true;
@@ -341,7 +341,7 @@ export default function InboundRecordsScreen() {
       () => {
         void (async () => {
           try {
-            await deleteInboundDocument(item.inbound_no, item.warehouse_id);
+            await deleteInboundDocument(item.inbound_no, item.warehouse_id, item.erp_account_key ?? '');
             if (!ownsPage() || !await reloadAfterDelete(key, item) || !ownsPage()) return;
             showNotice('入库单已删除', 'success');
             void feedbackDeleted();
@@ -371,7 +371,7 @@ export default function InboundRecordsScreen() {
               await updateInboundDocumentSyncStatus(
                 document.inbound_no,
                 document.warehouse_id,
-                'pending'
+                'pending', undefined, undefined, document.erp_account_key ?? ''
               );
             } catch {
               // 明细已删除时，同步状态刷新失败不应反向提示删除失败。
@@ -422,14 +422,17 @@ export default function InboundRecordsScreen() {
           return;
         }
 
-        const records = await getInboundRecordsByNo(item.inbound_no, item.warehouse_id);
+        const records = await getInboundRecordsByNo(item.inbound_no, item.warehouse_id, item.erp_account_key ?? '');
         if (!ownsPage()) return;
         if (records.length === 0) {
           showNotice('该入库单没有可同步明细', 'warning');
           return;
         }
 
-        const fileName = buildInboundExportFileNameFromNo(item.warehouse_name, item.inbound_no);
+        const sharedFileName = documents.some(document => document.warehouse_id === item.warehouse_id &&
+          document.inbound_no === item.inbound_no && document.erp_account_key !== item.erp_account_key);
+        const fileName = buildInboundExportFileNameFromNo(item.warehouse_name, item.inbound_no,
+          sharedFileName ? item.erp_account_key || '历史账套' : undefined);
         const exportRecords: InboundExportRecord[] = records.map((record) => ({ ...record }));
         const result = await syncExcelToComputer(
           buildInboundSheets(exportRecords),
@@ -448,7 +451,8 @@ export default function InboundRecordsScreen() {
             item.warehouse_id,
             result.success ? 'success' : 'failed',
             result.fileName || fileName,
-            result.message
+            result.message,
+            item.erp_account_key ?? ''
           );
         } catch {
           // 同步结果已经产生，状态写入失败只影响列表标识，不影响文件同步结果。
@@ -471,7 +475,8 @@ export default function InboundRecordsScreen() {
             item.warehouse_id,
             'failed',
             undefined,
-            error instanceof Error ? error.message : String(error)
+            error instanceof Error ? error.message : String(error),
+            item.erp_account_key ?? ''
           );
         } catch {
           // A status-write failure must not swallow the sync error or prevent a retry.
@@ -485,7 +490,7 @@ export default function InboundRecordsScreen() {
         if (pageActiveRef.current) setSyncingKeys(new Set(syncingKeysRef.current));
       }
     })();
-  }, [capturePageOwner, refreshDocumentSummaries, selectedWarehouseId, showNotice]);
+  }, [capturePageOwner, documents, refreshDocumentSummaries, selectedWarehouseId, showNotice]);
 
   const getDetailGroups = useCallback((records: InboundRecord[]): InboundDetailGroup[] => {
     const groupMap = new Map<string, InboundDetailGroup>();
@@ -613,7 +618,7 @@ export default function InboundRecordsScreen() {
             <Text style={styles.detailGroupTitle}>
               存货编码：{group.inventoryCode || '-'}
             </Text>
-            <Text style={styles.detailGroupMeta}>
+            <Text style={[styles.detailGroupTitle, styles.detailGroupModelSpacing]}>
               型号：{group.model}
             </Text>
             <Text style={styles.detailGroupMeta}>

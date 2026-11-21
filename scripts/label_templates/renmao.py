@@ -2,12 +2,13 @@
 
 from decimal import Decimal, InvalidOperation
 
-from .code128 import build_reprint_barcode_command
+from .code128 import build_fitted_reprint_barcode_command
 from .common import (
     NATIVE_LABEL_COPIES,
     NATIVE_LABEL_FONT_SIZE_PIXELS,
     build_native_text_bitmap,
     build_reprint_qr_image,
+    fit_native_text_size,
     get_excel_cell_text,
     get_native_arial_font,
     get_native_image_mask,
@@ -88,13 +89,6 @@ def _field_values(record, source_qr=None):
     return original
 
 
-def _check_text(text, width, field_name):
-    font = get_native_arial_font(bold=True)
-    ink = font.getmask(text, mode='1').getbbox()
-    if max(font.getlength(text), ink[2] if ink else 0) > width:
-        raise ValueError(f'仁懋标签{field_name}文字超出模板宽度，请核对该字段内容和解析规则')
-
-
 def build_native_renmao_label(record, _template=None, copies=NATIVE_LABEL_COPIES, source_qr=None):
     values = _field_values(record, source_qr)
     payload = get_native_qr_payload('B ' + ' '.join(values[key] for key in _QR_FIELDS), source_qr)
@@ -104,14 +98,16 @@ def build_native_renmao_label(record, _template=None, copies=NATIVE_LABEL_COPIES
     for key, caption, x, y, right_edge in _VISIBLE_ROWS:
         value_x = x + round(font.getlength(caption)) + 6
         displayed_value = values[key] + (' PCS' if key == 'quantity' else '')
-        _check_text(displayed_value, right_edge - value_x, _FIELD_NAMES[key])
-        text_items.extend(((x, y, caption, True), (value_x, y, displayed_value, True)))
+        field_name = _FIELD_NAMES[key]
+        size = fit_native_text_size(displayed_value, right_edge - value_x, field_name=field_name, bold=True)
+        text_items.extend(((x, y, caption, True), (value_x, y, displayed_value, True, size)))
+        value_font = get_native_arial_font(bold=True, size_pixels=size)
         text_height = max(
             font.getbbox(caption, anchor='lt')[3],
-            font.getbbox(displayed_value, anchor='lt')[3],
+            value_font.getbbox(displayed_value, anchor='lt')[3],
         )
-        barcode_commands.append(build_reprint_barcode_command(
-            values[key], x, y + text_height + 4, 32, 2, right_edge, _FIELD_NAMES[key],
+        barcode_commands.append(build_fitted_reprint_barcode_command(
+            values[key], x, y + text_height + 4, 32, right_edge, field_name,
         ))
 
     qr = build_reprint_qr_image(payload, 144, (446, 202, 644, 394), 466, 222)

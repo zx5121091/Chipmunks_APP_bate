@@ -92,6 +92,50 @@ class RenmaoLabelTest(unittest.TestCase):
             with self.subTest(supplier=supplier):
                 self.assertIsNone(label_templates.get_native_label_template(make_record(supplier=supplier)))
 
+    def test_long_model_fits_without_changing_its_barcode_in_either_print_mode(self):
+        model = 'W' * 15
+        record = make_record(model=model)
+        unpack, captured = capture_label(record, real_raster=True)
+        reprint, _ = capture_label(record, captured['payload'], real_raster=True)
+        self.assertEqual(unpack, reprint)
+        [item] = [item for item in captured['text'] if item[2] == model]
+        self.assertLess(item[4], NATIVE_LABEL_FONT_SIZE_PIXELS)
+        self.assertLessEqual(ink_bounds(item)[2], 430)
+        self.assertEqual(barcode_rows(unpack)[1][0], model)
+        self.assertEqual(captured['payload'].split(' ')[2], model)
+
+    def test_long_fields_fit_at_their_original_origins_in_split_and_reprint(self):
+        record = make_record(version='W' * 14, model='I' * 16, package='A' * 16, batch='W' * 12)
+        source = 'B ' + ' '.join(record[key] for key in QR_FIELDS)
+        unpack, unpacked = capture_label(record, real_raster=True)
+        reprint, reprinted = capture_label(record, source, real_raster=True)
+        self.assertEqual(unpack, reprint)
+        self.assertEqual((unpacked['payload'], reprinted['payload']), (source, source))
+
+        bars = barcode_rows(unpack)
+        self.assertEqual([value for value, *_rest in bars], [record[key] for key in BARCODE_FIELDS])
+        self.assertEqual([(bounds[0], narrow, wide) for _, bounds, narrow, wide in bars],
+                         [(24, 2, 2), (24, 1, 1), (24, 1, 1), (454, 1, 1), (454, 2, 2)])
+        marker = b'BITMAP 0,0,100,400,0,'
+        offset = unpack.index(marker) + len(marker)
+        raster = Image.frombytes('1', (800, 400), bytes(byte ^ 255 for byte in unpack[offset:offset + 40000]))
+        for _value, (x, y, right, bottom), module, _wide in bars:
+            quiet = 10 * module
+            self.assertIsNone(raster.crop((x - quiet, y, right + quiet, bottom)).getbbox())
+        for key, right_edge in (('version', 430), ('batch', 776)):
+            [item] = [item for item in unpacked['text'] if item[2] == record[key]]
+            self.assertLess(item[4], NATIVE_LABEL_FONT_SIZE_PIXELS)
+            self.assertLessEqual(ink_bounds(item)[2], right_edge)
+
+    def test_even_one_dot_barcode_overflow_is_reported_in_both_modes(self):
+        record = make_record(model='I' * 34)
+        source = 'B ' + ' '.join(record[key] for key in QR_FIELDS)
+        for original in (None, source):
+            with self.subTest(reprint=original is not None), self.assertRaisesRegex(
+                ValueError, '型号条码宽度409点，模板可用406点',
+            ):
+                capture_label(record, original)
+
     def test_existing_excel_columns_keep_version_date_and_zero_padded_box(self):
         workbook = Workbook()
         workbook.active.append(['供应商', '版本号', '型号', '封装', '批次', '标签数量', '生产日期', '箱号', '追溯码'])

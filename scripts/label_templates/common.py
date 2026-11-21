@@ -15,8 +15,6 @@ NATIVE_LABEL_DPI = 203
 NATIVE_LABEL_WIDTH_DOTS = 800
 NATIVE_LABEL_HEIGHT_DOTS = 400
 NATIVE_LABEL_FONT_SIZE_PIXELS = round(8 * NATIVE_LABEL_DPI / 72)
-NATIVE_LABEL_QR_MODEL = 'M2'
-NATIVE_LABEL_QR_MASK = 'S7'
 
 NATIVE_LABEL_FIELD_HEADERS = {
     'model': '型号',
@@ -108,42 +106,29 @@ def get_native_label_records(workbook):
     return records
 
 
-def normalize_tspl_value(value, max_length, strict=False, field_name='标签字段'):
-    """限制为安全 ASCII，避免字段内容破坏 TSPL 指令或超出标签范围。"""
-    if strict:
-        original_text = '' if value is None else str(value)
-        if len(original_text) > 1000:
-            raise ValueError(f'{field_name}内容超过1000字符，无法完整打印')
-        if any(ord(character) < 32 or ord(character) > 126 or character == '"' for character in original_text):
-            raise ValueError(f'{field_name}含无法安全完整打印的字符')
-        # Character counts belonged to the old truncating export path. A
-        # reprint keeps every original character and measures actual geometry.
-        return original_text or '-'
-    text = ' '.join(str(value or '').replace('\r', ' ').replace('\n', ' ').split())
-    text = ''.join(character for character in text if ord(character) >= 32)
-    text = text.replace('"', "'")
-    ascii_text = text.encode('ascii', 'replace').decode('ascii')
-    return ascii_text[:max_length] or '-'
+def normalize_print_value(value, field_name='标签字段'):
+    """Validate ASCII print fields while preserving their original characters."""
+    text = '' if value is None else str(value)
+    if len(text) > 1000:
+        raise ValueError(f'{field_name}内容超过1000字符，无法完整打印')
+    if any(ord(character) < 32 or ord(character) > 126 or character == '"' for character in text):
+        raise ValueError(f'{field_name}含无法安全完整打印的字符')
+    return text or '-'
 
 
 def get_native_qr_payload(default_payload, source_qr=None, max_bytes=None):
-    """Keep the original reprint payload, including CR/LF encoded in its bitmap.
-
-    Native unpack commands use default_payload with source_qr=None. Reprint
-    payloads are matrix data; they are never inserted into TSPL command strings.
-    """
-    if source_qr is None:
-        return default_payload
-    if not isinstance(source_qr, str) or not source_qr:
+    """Choose the payload and apply the same byte and capacity rules to either source."""
+    payload = default_payload if source_qr is None else source_qr
+    if not isinstance(payload, str) or not payload:
         raise ValueError('标签补打缺少原始二维码')
-    if any((ord(char) < 32 and char not in '\r\n') or ord(char) > 126 or char == '"' for char in source_qr):
+    if any((ord(char) < 32 and char not in '\r\n') or ord(char) > 126 or char == '"' for char in payload):
         raise ValueError('原始二维码含无法安全打印的字符，请核对解析规则')
-    if max_bytes is not None and len(source_qr) > max_bytes:
+    if max_bytes is not None and len(payload) > max_bytes:
         raise ValueError(
-            f'原始二维码内容过长：当前{len(source_qr)}个字符，'
+            f'原始二维码内容过长：当前{len(payload)}个字符，'
             f'本模板最多支持{max_bytes}个字符，无法完整打印'
         )
-    return source_qr
+    return payload
 
 
 @dataclass(frozen=True)
@@ -177,7 +162,6 @@ def build_reprint_qr_image(
 
     Preferred coordinates refer to the black symbol. Returned x/y include its
     blank border; bounds and quiet_right/bottom use exclusive right/bottom edges.
-    The legacy native QRCODE paths never call this helper.
     """
     payload = get_native_qr_payload('', payload)
     try:
@@ -271,19 +255,42 @@ def build_reprint_qr_image(
     )
 
 
-def assert_native_text_width(text, available_width, size_pixels=NATIVE_LABEL_FONT_SIZE_PIXELS, field_name='标签文字'):
-    font = get_native_arial_font(size_pixels=size_pixels)
+def get_native_text_width(text, size_pixels=NATIVE_LABEL_FONT_SIZE_PIXELS, *, bold=False):
+    font = get_native_arial_font(bold=bold, size_pixels=size_pixels)
     # Pillow's one-bit ink metrics can be wider than its advance metrics.
     # Measure the same mask mode used by the printer bitmap, including overhang.
     ink_bounds = font.getmask(text, mode='1').getbbox()
-    actual_width = max(font.getlength(text), ink_bounds[2] if ink_bounds else 0)
+    return max(font.getlength(text), ink_bounds[2] if ink_bounds else 0)
+
+
+def _raise_native_text_width_error(actual_width, available_width, field_name):
+    actual_mm = actual_width * 25.4 / NATIVE_LABEL_DPI
+    available_mm = available_width * 25.4 / NATIVE_LABEL_DPI
+    raise ValueError(
+        f'{field_name}文字超出模板宽度：需要{actual_mm:.1f}毫米，'
+        f'可用{available_mm:.1f}毫米；请核对该字段内容和解析规则'
+    )
+
+
+def assert_native_text_width(text, available_width, size_pixels=NATIVE_LABEL_FONT_SIZE_PIXELS, field_name='标签文字'):
+    actual_width = get_native_text_width(text, size_pixels)
     if actual_width > available_width:
-        actual_mm = actual_width * 25.4 / NATIVE_LABEL_DPI
-        available_mm = available_width * 25.4 / NATIVE_LABEL_DPI
-        raise ValueError(
-            f'{field_name}文字超出模板宽度：需要{actual_mm:.1f}毫米，'
-            f'可用{available_mm:.1f}毫米；请核对该字段内容和解析规则'
-        )
+        _raise_native_text_width_error(actual_width, available_width, field_name)
+
+
+def fit_native_text_size(
+    text, available_width, *, size_pixels=NATIVE_LABEL_FONT_SIZE_PIXELS,
+    min_size_pixels=18, field_name='标签文字', bold=False,
+):
+    """Keep the largest readable Arial size that fits the actual print region."""
+    for size in range(size_pixels, min_size_pixels, -1):
+        width = get_native_text_width(text, size, bold=bold)
+        if width <= available_width:
+            return size
+    width = get_native_text_width(text, min_size_pixels, bold=bold)
+    if width > available_width:
+        _raise_native_text_width_error(width, available_width, field_name)
+    return min_size_pixels
 
 
 def get_native_arial_font(bold=False, size_pixels=NATIVE_LABEL_FONT_SIZE_PIXELS):

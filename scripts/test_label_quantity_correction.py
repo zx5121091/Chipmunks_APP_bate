@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from scripts import label_sync_server as server
 from scripts import label_templates
-from scripts.label_templates import apm, boya, dongwei, linearin, renmao, rongpai, union, wch
+from scripts.label_templates import apm, belling, boya, dongwei, linearin, renmao, rongpai, union, wch
 from scripts.test_label_code128 import decode_manual_content
 
 
@@ -32,6 +32,7 @@ def fixture(key):
         'linearin': '上海先积集成电路有限公司',
         'rongpai': '荣湃半导体(上海)有限公司',
         'renmao': '广东仁懋电子有限公司',
+        'belling': '上海贝岭股份有限公司',
     }
     record = dict(
         supplier=suppliers[key], model='APM32F103RBT6', batch='NYORY',
@@ -81,6 +82,10 @@ def fixture(key):
                       batch='ZYA.C', quantity='5000', production_date='20261022',
                       source_no='0005', trace_no='')
         raw = 'B 810411G01000101 MOT3114G PDFN5*6 ZYA.C 5000 20261022 0005'
+    elif key == 'belling':
+        record.update(model='BL0942', package='SSOP-10L', quantity='3000', production_date='2642',
+                      batch='D85637ABPP', source_no='FPD85004SLC', trace_no='HY111426R00218')
+        raw = 'BL0942||SSOP-10L||3000||2642||D85637ABPP||FPD85004SLC||HY111426R00218'
     else:
         record.update(model='Pai8485E-W1R', batch='A552588.1', production_date='2528HE',
                       trace_no='2507260140109-1', version='LEVEL2',
@@ -124,9 +129,56 @@ def corrected_record(key, quantity, suffix=2):
 
 
 MODULES = {'geehy': apm, 'leadcore': apm, 'boya': boya, 'union': union,
-           'wch': wch, 'dongwei': dongwei, 'linearin': linearin, 'rongpai': rongpai, 'renmao': renmao}
+           'wch': wch, 'dongwei': dongwei, 'linearin': linearin, 'rongpai': rongpai,
+           'renmao': renmao, 'belling': belling}
 BARCODE_COUNTS = {'geehy': 8, 'leadcore': 8, 'boya': 0, 'union': 7,
                   'wch': 0, 'dongwei': 0, 'linearin': 0, 'rongpai': 5, 'renmao': 5}
+
+
+class SupplierPrintParityTest(unittest.TestCase):
+    def test_each_supplier_renders_split_and_reprint_identically_for_same_label(self):
+        self.assertEqual(set(MODULES), {
+            template['key'] for template in label_templates.NATIVE_LABEL_TEMPLATE_BY_SUPPLIER.values()
+        })
+        for key, module in MODULES.items():
+            record = fixture(key)
+            expected_qr = record.pop('source_qr')
+            if key == 'boya':
+                expected_qr = 'BY25Q128ESSIG(R)/SOP8-208MIL/1500/AP5G751/2620/TP260619006-00100'
+            with self.subTest(template=key), patch.object(
+                module, 'build_reprint_qr_image', wraps=module.build_reprint_qr_image
+            ) as qr:
+                template = label_templates.get_native_label_template(record)
+                split = label_templates.build_native_label(record, template)
+                reprint = label_templates.build_native_label(record, template, source_qr=expected_qr)
+                self.assertEqual([call.args[0] for call in qr.call_args_list], [expected_qr, expected_qr])
+                self.assertEqual(split, reprint)
+                self.assertTrue(split.endswith(b'PRINT 1,2\r\n'))
+
+    def test_six_field_dongwei_label_matches_reprint(self):
+        record = fixture('dongwei')
+        del record['source_qr']
+        record.update(qr_field_count=6, source_no='')
+        expected_qr = 'SFS10R09UNNF;1009UN;PDFN3.3*3.3;70I0BH6770001;1500;G36PE01N'
+        template = label_templates.get_native_label_template(record)
+        with patch.object(dongwei, 'build_reprint_qr_image', wraps=dongwei.build_reprint_qr_image) as qr:
+            split = label_templates.build_native_label(record, template)
+            reprint = label_templates.build_native_label(record, template, source_qr=expected_qr)
+        self.assertEqual([call.args[0] for call in qr.call_args_list], [expected_qr, expected_qr])
+        self.assertEqual(split, reprint)
+
+    def test_internal_specification_renders_identically_for_split_and_reprint(self):
+        record = {
+            'source_qr': f'HLS~#~RES.TEST~#~30~#~{"A" * 32}~#~1',
+            'inventory_code': 'RES.TEST', 'inventory_name': '贴片电阻',
+            'specification': '精密薄膜电阻，12KΩ，±1%，封装 0402，耐高温版本，长规格型号测试',
+            'quantity': 30,
+        }
+        template = label_templates.get_native_label_template(record)
+        self.assertEqual(
+            label_templates.build_native_label(record, template),
+            label_templates.build_native_label(record, template, source_qr=record['source_qr']),
+        )
 
 
 class CorrectedReprintCompatibilityTest(unittest.TestCase):

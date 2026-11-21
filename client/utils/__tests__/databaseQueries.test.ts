@@ -33,7 +33,7 @@ it('preserves binding lookups and warehouse-scoped SQL aggregates in the web dat
       });
     }
     expect(await database.getInboundDocumentSummaries('W1')).toEqual([
-      expect.objectContaining({ warehouse_id: 'W1', record_count: 2, model_count: 1, total_quantity: 300 }),
+      expect.objectContaining({ warehouse_id: 'W1', record_count: 2, model_count: 2, total_quantity: 300 }),
     ]);
     expect(await database.getInboundDocumentSummaries('W2')).toEqual([
       expect.objectContaining({ warehouse_id: 'W2', record_count: 1, model_count: 1, total_quantity: 900 }),
@@ -169,6 +169,68 @@ it('matches a complete batch number in the web preview and scopes it by warehous
     ]);
     expect(await search('web-batch-12', 'WEB-BATCH-B')).toEqual([]);
     expect(await search('web-batch-1')).toEqual([]);
+  } finally {
+    if (platform) Object.defineProperty(Platform, 'OS', platform);
+  }
+});
+
+it('resolves historical web records against secondary versions without replacing captured inventory codes', async () => {
+  const platform = Object.getOwnPropertyDescriptor(Platform, 'OS');
+  Object.defineProperty(Platform, 'OS', { configurable: true, value: 'web' });
+  try {
+    const database: typeof import('../database') = require('../database');
+    await database.initDatabase();
+    await database.addInventoryBinding({
+      scan_model: 'WEB VERSIONED', versions: ['V1', 'V2'], inventory_code: 'IC.VERSIONED',
+    });
+    const warehouse = { id: 'WEB-VERSION-W', name: 'Web warehouse' };
+    const orderNo = 'WEB-VERSION-ORDER';
+    for (const [id, inventoryCode] of [['WEB-VERSION-LEGACY', undefined], ['WEB-VERSION-CAPTURED', 'IC.CAPTURED']] as const) {
+      await database.addMaterialWithOrder({
+        id, order_no: orderNo, customer_name: '', model: 'web versioned', batch: 'B', quantity: 10,
+        package: '', version: ' v2 ', productionDate: '', traceNo: id, sourceNo: '', raw_content: id,
+        warehouse_id: warehouse.id, warehouse_name: warehouse.name, operation_type: 'outbound',
+        scanned_at: new Date().toISOString(), inventory_code: inventoryCode,
+      }, '', warehouse);
+    }
+    const records = await database.getMaterialsByOrder(orderNo, warehouse.id);
+    expect(records.map(({ id, inventory_code }) => [id, inventory_code])).toEqual(expect.arrayContaining([
+      ['WEB-VERSION-LEGACY', 'IC.VERSIONED'],
+      ['WEB-VERSION-CAPTURED', 'IC.CAPTURED'],
+    ]));
+    expect(records).toHaveLength(2);
+  } finally {
+    if (platform) Object.defineProperty(Platform, 'OS', platform);
+  }
+});
+
+it('checks the latest shipment when a returned trace was sent to a different customer in Web preview', async () => {
+  const platform = Object.getOwnPropertyDescriptor(Platform, 'OS');
+  Object.defineProperty(Platform, 'OS', { configurable: true, value: 'web' });
+  try {
+    const database: typeof import('../database') = require('../database');
+    await database.initDatabase();
+    const warehouse = { id: 'WEB-RETURN-W', name: 'Return warehouse' };
+    const source = {
+      id: 'WEB-RETURN-SOURCE', order_no: 'WEB-RETURN-SOURCE', customer_name: '客户 A',
+      model: 'WEB RETURN MODEL', inventory_code: 'IC.WEB.RETURN', batch: 'WEB RETURN LOT',
+      quantity: 100, traceNo: 'WEB-RETURN-CYCLE-TRACE', warehouse_id: warehouse.id,
+      warehouse_name: warehouse.name, operation_type: 'outbound' as const,
+      raw_content: 'WEB RETURN MODEL/WEB RETURN LOT/100/WEB-RETURN-CYCLE-TRACE',
+    };
+    await database.addMaterialWithOrder(source, source.customer_name, warehouse);
+    await database.saveSalesReturnWithOrder({
+      material: { ...source, id: 'WEB-RETURN', order_no: 'WEB-RETURN' },
+      requiredQuantity: 100,
+    });
+    await database.addMaterialWithOrder({
+      ...source, id: 'WEB-RESALE', order_no: 'WEB-RESALE', customer_name: '客户 B',
+    }, '客户 B', warehouse);
+    const lookup = { traceNo: source.traceNo.toLowerCase(), inventoryCode: source.inventory_code };
+    await expect(database.checkSalesReturnSource({ ...lookup, customerName: '客户 A' }))
+      .rejects.toThrow('对应客户 客户 B');
+    await expect(database.checkSalesReturnSource({ ...lookup, customerName: '客户 B' }))
+      .resolves.toMatchObject({ kind: 'trace_matched' });
   } finally {
     if (platform) Object.defineProperty(Platform, 'OS', platform);
   }

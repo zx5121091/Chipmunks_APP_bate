@@ -162,9 +162,12 @@ it('reads return sources only once during a normal traced outbound commit', asyn
     raw_content: sample.raw, inventory_code: 'C0', warehouse_id: 'W1', warehouse_name: 'Fixture warehouse',
   });
   const sourceReads = mockReads.filter(read => read.sql.includes('FROM [销售退货记录]') || read.sql.includes('FROM [拆包记录]'));
-  expect(sourceReads).toHaveLength(2);
-  expect(sourceReads.filter(read => read.sql.includes('FROM [销售退货记录]'))).toHaveLength(1);
-  expect(sourceReads.filter(read => read.sql.includes('FROM [拆包记录]'))).toHaveLength(1);
+  expect(sourceReads).toHaveLength(1);
+  const [{ sql, params }] = sourceReads;
+  expect(sql).toContain('FROM [销售退货记录]');
+  expect(sql).toContain('FROM [拆包记录]');
+  expect(sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params).map(row => row.detail).join('\n'))
+    .not.toMatch(/SCAN (?:r|u)\b/);
 });
 
 it('uses indexed trace lookups for legacy padded return and unpack identifiers', () => {

@@ -5,10 +5,17 @@ android {
     compileSdk 36
     defaultConfig {
         applicationId 'com.chipmunks.ocrlab'
-        minSdk 23
+        minSdk 26
         targetSdk 36
-        versionCode 3
-        versionName '0.1.2-test'
+        versionCode 15
+        versionName '0.6.6-cloud-autofocus-test'
+        def cloudBase = providers.gradleProperty('labBaseUrl').getOrElse('https://dashscope.aliyuncs.com/compatible-mode/v1')
+        if (!(cloudBase ==~ /https:\/\/(ws-[a-z0-9-]+\.cn-beijing\.maas\.aliyuncs\.com|dashscope\.aliyuncs\.com)\/compatible-mode\/v1/)) {
+            throw new GradleException('Only the official Beijing HTTPS base URL is supported.')
+        }
+        buildConfigField 'String', 'DEFAULT_CLOUD_BASE_URL', '"' + cloudBase + '"'
+        buildConfigField 'String', 'DEFAULT_CLOUD_MODEL', '"qwen3.8-flash"'
+        ndk { abiFilters 'arm64-v8a' }
     }
     signingConfigs {
         labTest {
@@ -26,6 +33,7 @@ android {
         sourceCompatibility JavaVersion.VERSION_1_8
         targetCompatibility JavaVersion.VERSION_1_8
     }
+    buildFeatures { buildConfig = true }
 }
 
 dependencies {
@@ -37,8 +45,7 @@ dependencies {
     implementation 'androidx.camera:camera-view:1.6.0'
     // CameraX exposes ListenableFuture. Match the Guava already selected at runtime.
     implementation 'com.google.guava:guava:33.3.1-android'
-    // Bundled model: no Play Services model download and no photo upload.
-    implementation 'com.google.mlkit:text-recognition-chinese:16.0.1'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20240303'
 }

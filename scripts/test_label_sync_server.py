@@ -6,10 +6,14 @@ import unittest
 from unittest.mock import patch
 
 from openpyxl import Workbook
+from PIL import Image
 
 from scripts import label_sync_server
 from scripts import label_templates
 from scripts.label_templates import apm, boya, union, unpack_time
+from scripts.label_templates.code128 import get_reprint_barcode_width
+from scripts.label_templates.common import get_native_text_width
+from scripts.test_label_code128 import decode_manual_content
 
 
 class SyncVersionTest(unittest.TestCase):
@@ -126,29 +130,29 @@ class NativeLabelWithoutTraceTest(unittest.TestCase):
             apm,
             'build_native_text_bitmap',
             side_effect=capture_text_bitmap,
-        ):
+        ), patch.object(apm, 'build_reprint_qr_image', wraps=apm.build_reprint_qr_image) as qr:
             commands = apm.build_native_apm_label(
                 record,
                 label_templates.NATIVE_LABEL_TEMPLATE_LEADCORE,
             )
 
         self.assertEqual(record['trace_no'], '')
-        self.assertIn(
-            (label_templates.NATIVE_LABEL_RIGHT_VALUE_X, 242, '-', False),
-            captured_text_items,
-        )
-        self.assertNotIn(b'BARCODE 350,268', commands)
-        self.assertIn(b'"A/LOT-1/SOT223/PN-1/960/20260411//BOX-1"', commands)
+        self.assertIn((445, 250, '-', False), captured_text_items)
+        self.assertNotRegex(commands, rb'BARCODE \d+,276,')
+        self.assertNotIn(b'QRCODE ', commands)
+        self.assertEqual(qr.call_args.args[0], 'A/LOT-1/SOT223/PN-1/960/20260411//BOX-1')
 
         record['trace_no'] = 'TRACE-1'
-        with patch.object(apm, 'build_native_text_bitmap', return_value=b'BITMAP\r\n'):
+        with patch.object(apm, 'build_native_text_bitmap', return_value=b'BITMAP\r\n'), patch.object(
+            apm, 'build_reprint_qr_image', wraps=apm.build_reprint_qr_image,
+        ) as qr:
             commands = apm.build_native_apm_label(
                 record,
                 label_templates.NATIVE_LABEL_TEMPLATE_LEADCORE,
             )
 
-        self.assertIn(b'BARCODE 350,268', commands)
-        self.assertIn(b'"A/LOT-1/SOT223/PN-1/960/20260411/TRACE-1/BOX-1"', commands)
+        self.assertRegex(commands, rb'BARCODE \d+,276,')
+        self.assertEqual(qr.call_args.args[0], 'A/LOT-1/SOT223/PN-1/960/20260411/TRACE-1/BOX-1')
 
     def test_boya_supplier_uses_its_own_layout(self):
         workbook = Workbook()
@@ -182,7 +186,7 @@ class NativeLabelWithoutTraceTest(unittest.TestCase):
             boya,
             'build_native_text_bitmap',
             side_effect=capture_text_bitmap,
-        ):
+        ), patch.object(boya, 'build_reprint_qr_image', wraps=boya.build_reprint_qr_image) as qr:
             commands = label_sync_server.build_native_label(record, template)
 
         self.assertEqual(template, label_templates.NATIVE_LABEL_TEMPLATE_BOYA)
@@ -215,18 +219,15 @@ class NativeLabelWithoutTraceTest(unittest.TestCase):
             captured['text_items'],
         )
         self.assertIn((210, 330, 'BOX-1', False), captured['text_items'])
-        self.assertIn((701, 122, 'RoHS', True), captured['text_items'])
+        self.assertIn((701, 102, 'RoHS', True), captured['text_items'])
         self.assertNotIn('PASS', {item[2] for item in captured['text_items']})
         self.assertNotIn('QC03', {item[2] for item in captured['text_items']})
-        self.assertEqual(len(captured['image_items']), 1)
-        self.assertEqual(captured['ellipse_items'], (((694, 92, 770, 168), 3),))
+        self.assertEqual(len(captured['image_items']), 2)
+        self.assertEqual(captured['ellipse_items'], (((694, 72, 770, 148), 3),))
         self.assertEqual(captured['line_items'], ())
         self.assertNotIn(b'BARCODE ', commands)
-        self.assertIn(b'QRCODE 610,190,L,6', commands)
-        self.assertIn(
-            b'"BY25Q128ESSIG(R)/SOP8L(208mil)/1255/AP5P001/2617/BOX-1"',
-            commands,
-        )
+        self.assertNotIn(b'QRCODE ', commands)
+        self.assertEqual(qr.call_args.args[0], 'BY25Q128ESSIG(R)/SOP8L(208mil)/1255/AP5P001/2617/BOX-1')
         self.assertIn(b'PRINT 1,2', commands)
 
     def test_union_supplier_keeps_printed_fields_and_qr_in_sync(self):
@@ -252,7 +253,9 @@ class NativeLabelWithoutTraceTest(unittest.TestCase):
 
         with patch.object(union, 'build_native_text_bitmap', side_effect=capture_bitmap), patch.object(
             union, 'get_native_image_mask', wraps=union.get_native_image_mask,
-        ) as image_mask:
+        ) as image_mask, patch.object(
+            union, 'build_reprint_qr_image', wraps=union.build_reprint_qr_image,
+        ) as qr_layer:
             commands = label_sync_server.build_native_label(record, template)
 
         self.assertEqual(template, label_templates.NATIVE_LABEL_TEMPLATE_UNION)
@@ -260,35 +263,34 @@ class NativeLabelWithoutTraceTest(unittest.TestCase):
         for value in ('UMISO7723AHS8', '200', '621TCP0683.06', 'CP0683.06', 'OY', 'ISO7723AHS8', '2627'):
             self.assertIn(value, displayed)
         self.assertIn((450, 100, 'DATE CODE:', False), captured['text_items'])
-        self.assertIn((600, 100, 'OY', False), captured['text_items'])
+        self.assertIn((600, 100, 'OY', False, 23), captured['text_items'])
         self.assertIn((450, 164, 'MARK:', False), captured['text_items'])
-        self.assertIn((540, 164, 'ISO7723AHS8', False), captured['text_items'])
-        self.assertEqual(len(captured['image_items']), 4)
+        self.assertIn((540, 164, 'ISO7723AHS8', False, 23), captured['text_items'])
+        self.assertEqual(len(captured['image_items']), 5)
         self.assertEqual(
             [call.args[0] for call in image_mask.call_args_list],
             ['union-logo.png', 'pb-logo.png', 'esd-warning.png', 'keep-dry.png'],
         )
-        self.assertEqual([item[1] for item in captured['image_items'][2:]], [(365, 10), (422, 7)])
+        self.assertEqual([item[1] for item in captured['image_items'][2:4]], [(365, 10), (422, 7)])
         self.assertEqual(len(captured['line_items']), 2)
         self.assertNotIn('ESD', displayed)
         self.assertIn((494, 20, 'RoHS', True), captured['text_items'])
         self.assertIn((587, 20, 'HF', True), captured['text_items'])
         self.assertNotIn('QA PASS', displayed)
         self.assertIn(b'SIZE 100 mm,50 mm', commands)
-        self.assertIn(b'QRCODE 620,235,L,4', commands)
-        self.assertIn(b'BARCODE 20,131,"128",22,0,0,2,2,"UMISO7723AHS8"', commands)
-        self.assertIn(b'BARCODE 450,259,"128",22,0,0,2,2,"2627"', commands)
-        self.assertIn(
-            b'"UMISO7723AHS8;200;621TCP0683.06;CP0683.06;OY;ISO7723AHS8;2627"',
-            commands,
-        )
+        self.assertNotIn(b'QRCODE ', commands)
+        self.assertIn(b'BARCODE 20,131,"128M",22,0,0,2,2,"!104UMISO7723AHS8"', commands)
+        self.assertIn(b'BARCODE 450,259,"128M",22,0,0,2,2,"!1052627"', commands)
+        self.assertEqual(qr_layer.call_args.args[0], 'UMISO7723AHS8;200;621TCP0683.06;CP0683.06;OY;ISO7723AHS8;2627')
         self.assertTrue(commands.endswith(b'PRINT 1,2\r\n'))
 
         record['source_no'] = 'BOX-2'
-        with patch.object(union, 'build_native_text_bitmap', side_effect=capture_bitmap):
-            updated = label_sync_server.build_native_label(record, template)
+        with patch.object(union, 'build_native_text_bitmap', side_effect=capture_bitmap), patch.object(
+            union, 'build_reprint_qr_image', wraps=union.build_reprint_qr_image,
+        ) as qr_layer:
+            label_sync_server.build_native_label(record, template)
         self.assertIn('BOX-2', {item[2] for item in captured['text_items']})
-        self.assertIn(b';BOX-2;ISO7723AHS8;2627"', updated)
+        self.assertTrue(qr_layer.call_args.args[0].endswith(';BOX-2;ISO7723AHS8;2627'))
 
     def test_union_label_rejects_invalid_qr_delimiters(self):
         record = {
@@ -299,27 +301,93 @@ class NativeLabelWithoutTraceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '二维码分隔符'):
             union.build_native_union_label(record)
 
-    def test_union_label_shrinks_long_qr_to_keep_it_on_paper(self):
+    def test_union_label_keeps_long_qr_in_the_allocated_region(self):
         record = {
             'model': 'UMISO7723AHS8', 'quantity': '200',
             'trace_no': '621TCP0683.06EXTRA', 'batch': 'CP0683.06XX',
             'source_no': 'BOX-123456789', 'version': 'ISO7723AHS8',
             'production_date': '2627',
         }
-        with patch.object(union, 'build_native_text_bitmap', return_value=b'BITMAP\r\n'):
-            commands = union.build_native_union_label(record)
-        self.assertIn(b'QRCODE 620,235,L,3', commands)
+        captured = []
+        raster_qr = union.build_reprint_qr_image
+
+        def capture_qr(*args, **kwargs):
+            captured.append(raster_qr(*args, **kwargs))
+            return captured[-1]
+
+        with patch.object(union, 'build_reprint_qr_image', side_effect=capture_qr) as qr_layer:
+            union.build_native_union_label(record)
+        [qr] = captured
+        self.assertEqual(
+            qr_layer.call_args.args[0],
+            'UMISO7723AHS8;200;621TCP0683.06EXTRA;CP0683.06XX;BOX-123456789;ISO7723AHS8;2627',
+        )
+        self.assertGreaterEqual(qr.x, 614)
+        self.assertGreaterEqual(qr.y, 221)
+        self.assertLessEqual(qr.quiet_right, 800)
+        self.assertLessEqual(qr.quiet_bottom, 400)
+        self.assertGreaterEqual(qr.cell_dots, 3)
 
     def test_union_label_keeps_long_barcode_clear_of_qr(self):
         record = {
             'model': 'UMISO7723AHS8', 'quantity': '200',
             'trace_no': '621TCP0683.06', 'batch': 'CP0683.06',
             'source_no': 'OY', 'version': 'ISO7723AHS8',
-            'production_date': '26/09/2',
         }
-        with patch.object(union, 'build_native_text_bitmap', return_value=b'BITMAP\r\n'):
-            commands = union.build_native_union_label(record)
-        self.assertIn(b'BARCODE 450,259,"128",22,0,0,1,1,"26/09/2"', commands)
+        prefix = 'UMISO7723AHS8;200;621TCP0683.06;CP0683.06;OY;ISO7723AHS8;'
+        for date, module_dots in (('2627', 2), ('26/09/2', 1), ('2026-11-20', 1), ('I' * 11, 1)):
+            with self.subTest(date=date):
+                record['production_date'] = date
+                with patch.object(union, 'build_native_text_bitmap', wraps=union.build_native_text_bitmap) as bitmap:
+                    commands = union.build_native_union_label(record)
+                    self.assertEqual(commands, union.build_native_union_label(record, source_qr=prefix + date))
+
+                marker = b'BITMAP 0,0,100,400,0,'
+                offset = commands.index(marker) + len(marker)
+                raster_bytes = commands[offset:offset + 40000]
+                raster = Image.frombytes('1', (800, 400), bytes(byte ^ 255 for byte in raster_bytes))
+                command_marker = f'BARCODE 450,259,"128M",22,0,0,{module_dots},{module_dots},"'.encode('ascii')
+                tail = commands[offset + 40000:]
+                self.assertIn(command_marker, tail)
+                encoded = tail.split(command_marker, 1)[1].split(b'"', 1)[0].decode('ascii')
+                self.assertEqual(decode_manual_content(encoded)[0], date)
+                bar_end = 450 + get_reprint_barcode_width(date, module_dots)
+                self.assertLessEqual(bar_end, 614)
+                self.assertIsNone(raster.crop((bar_end, 259, bar_end + 10 * module_dots, 281)).getbbox())
+
+                text_items = bitmap.call_args.args[0]
+                caption_x, text_y, caption, _ = next(item for item in text_items if item[2] == 'DATE:')
+                date_x, _, _, _, size = next(item for item in text_items if item[2] == date)
+                self.assertGreaterEqual(date_x - (caption_x + get_native_text_width(caption)), 4)
+                self.assertLessEqual(date_x + get_native_text_width(date, size), 614)
+                if date == '2026-11-20':
+                    self.assertLess(date_x, 530)
+                    self.assertGreaterEqual(size, 18)
+                    self.assertIsNotNone(raster.crop((date_x, text_y, 614, 259)).getbbox())
+                else:
+                    self.assertEqual(date_x, 530)
+
+        record['production_date'] = 'I' * 12
+        for source_qr in (None, prefix + record['production_date']):
+            with self.subTest(reprint=source_qr is not None):
+                with self.assertRaisesRegex(ValueError, '生产日期条码宽度167点，模板可用164点'):
+                    union.build_native_union_label(record, source_qr=source_qr)
+
+    def test_union_long_model_fits_with_full_value_in_both_routes(self):
+        record = {'model': 'W' * 18, 'quantity': '200'}
+        payload = record['model'] + ';200;-;-;-;-;-'
+        with patch.object(union, 'build_native_text_bitmap', wraps=union.build_native_text_bitmap) as bitmap:
+            split_commands = union.build_native_union_label(record)
+            reprint_commands = union.build_native_union_label(record, source_qr=payload)
+        self.assertEqual(split_commands, reprint_commands)
+        model_item = next(item for item in bitmap.call_args.args[0] if item[2] == record['model'])
+        self.assertLess(model_item[4], 23)
+        self.assertIn(('!104' + record['model']).encode('ascii'), split_commands)
+        record['model'] = 'W' * 50
+        for source_qr in (None, record['model'] + ';200;-;-;-;-;-'):
+            with self.subTest(reprint=source_qr is not None):
+                with self.assertRaisesRegex(ValueError, '型号文字超出模板宽度'):
+                    union.build_native_union_label(record, source_qr=source_qr)
 
 
 class UnpackTimeLabelTest(unittest.TestCase):

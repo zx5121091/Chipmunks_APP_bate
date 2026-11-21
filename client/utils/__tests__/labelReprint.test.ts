@@ -22,6 +22,7 @@ jest.mock('../database', () => ({
   detectRule: jest.fn(), generateId: jest.fn(), getActiveRules: jest.fn(), getAllInventoryBindings: jest.fn(), parseWithRule: jest.fn(),
   checkInternalLabelPrint: jest.fn(), storeInternalLabelPrintTask: jest.fn(),
   getInventorySupplierById: jest.fn(), getInventoryBindingByCode: jest.fn(),
+  isTraceNoShippedAsUnpackSource: jest.fn().mockResolvedValue(false),
   getQRCodeRuleValueSpans: (...args: Parameters<typeof import('../database')['getQRCodeRuleValueSpans']>) =>
     jest.requireActual<typeof import('../database')>('../database').getQRCodeRuleValueSpans(...args),
   inspectQRCodeRule: (...args: Parameters<typeof import('../database')['inspectQRCodeRule']>) =>
@@ -100,6 +101,15 @@ describe('label reprint reads and original content', () => {
     expect(Object.isFrozen(task.record)).toBe(true);
     expect(detectRule).toHaveBeenCalledWith(raw);
     expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it.each(['珠海极海半导体有限公司', '珠海领芯科技有限公司'])('passes the matched inventory code to the %s P/N fallback', async company => {
+    jest.mocked(getAllInventoryBindings).mockResolvedValueOnce([
+      { ...binding('', company), inventory_code: 'IC.DEFAULT' },
+      { ...binding('V1', company), versions: ['V1', '31317.TB'], inventory_code: 'IC.EXACT' },
+    ]);
+    const task = await prepareLabelReprint(raw);
+    expect(task.record).toMatchObject({ inventory_code: 'IC.EXACT', source_qr: raw });
   });
 
   it('creates a new task for each deliberate scan even when contents are identical', async () => {
@@ -366,6 +376,15 @@ describe('quantity correction before memory-only submission', () => {
     await expect(applyLabelQuantityCorrection(original, 123)).rejects.toThrow('字段核对不一致');
   });
 
+  it('blocks quantity change when the trace number was already shipped as an unpack source', async () => {
+    const original = await prepareLabelReprint(raw);
+    jest.mocked(require('../database').isTraceNoShippedAsUnpackSource).mockResolvedValueOnce(true);
+    await expect(applyLabelQuantityCorrection(original, 123)).rejects.toMatchObject({
+      title: '此标签已拆包发货',
+    });
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
   it('does not edit submitted, attempted or already corrected tasks a second time', async () => {
     const original = await prepareLabelReprint(raw);
     const edited = await applyLabelQuantityCorrection(original, 123);
@@ -593,6 +612,19 @@ describe('memory-only reprint transport', () => {
     expect(retried).toMatchObject({id:task.id,status:'submitted',attemptCount:2});
     expect(retried.lastMessage).toContain('同一任务');
     expect(JSON.parse(mockFetch.mock.calls[3][1].body)).toMatchObject({print_job_id:task.id,retry_confirmed:true,record:task.record});
+  });
+
+  it('retries a definitive session rollover rejection with the new session and the same task ID', async () => {
+    const task = await prepareLabelReprint(raw);
+    mockFetch.mockResolvedValueOnce(response(health())).mockResolvedValueOnce(response({
+      success: false, code: 'SESSION_ROLLED', retryAllowed: true, resultUnknown: false,
+    }));
+    const rejected = await submitLabelReprint(task);
+    expect(rejected).toMatchObject({ id: task.id, errorCode: 'SESSION_ROLLED', resultUnknown: false });
+    expect(rejected.reprintSessionId).toBeUndefined();
+    mockFetch.mockResolvedValueOnce(response(health('replacement'))).mockResolvedValueOnce(response(success(task)));
+    const retried = await submitLabelReprint(rejected);
+    expect(retried).toMatchObject({ id: task.id, status: 'submitted', reprintSessionId: 'replacement' });
   });
 
   it('distinguishes preflight disconnection from an unknown physical printing result', async () => {

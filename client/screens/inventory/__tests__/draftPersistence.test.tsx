@@ -91,6 +91,13 @@ const scan = async (code = 'MODEL/10/TRACE') => {
 };
 const records = () => root.root.findByType(FlatList).props.data;
 const modalCard = (title: string) => root.root.findAllByType(AppModalCard).find(card => card.props.title === title);
+const expectModelCount = (count: number) => {
+  const label = `${count} 个型号`;
+  expect(root.root.findAllByType(Text).some(text => text.props.children === label)).toBe(true);
+  expect(root.root.findByType('Summary' as never).props.items).toContainEqual(
+    expect.objectContaining({ label: '本次盘点', value: label }),
+  );
+};
 
 beforeEach(async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -137,6 +144,25 @@ const expectNavigationBlocked = async () => {
   expect(mockToast).toHaveBeenCalledWith('正在完成盘点，请稍候', 'warning');
 };
 
+it.each([
+  ['share a stock code', 'INV-A', 1],
+  ['use different stock codes', 'INV-B', 2],
+  ['have no stock code in a legacy draft', undefined, 2],
+] as const)('counts a restored model by how its versions %s', async (_description, secondCode, expectedCount) => {
+  const firstCode = secondCode === undefined ? undefined : 'INV-A';
+  const packages = [
+    { model: 'MODEL-A', version: 'V1', batch: 'LOT-1', inventoryCode: firstCode },
+    { model: 'MODEL-A', version: 'V1', batch: 'LOT-2', inventoryCode: firstCode },
+    { model: 'MODEL-A', version: 'V2', batch: 'LOT-3', inventoryCode: secondCode },
+  ];
+  await AsyncStorage.setItem(DRAFT_KEY, JSON.stringify({ [SCOPE]: packages.map((item, index) => ({
+    ...item, id: `draft-${index}`, traceCode: `trace-${index}`, quantity: 10, scanTime: '2026-11-19',
+  })) }));
+  await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
+  expect(records()).toHaveLength(2);
+  expectModelCount(expectedCount);
+});
+
 it('counts equal-quantity internal packs separately, groups by stock code and rejects a repeat scan', async () => {
   const specification = '川土微,CA-IS2062VW,集成隔离电源,CAN隔离器,独立逻辑电源,封装:SOIC16-WB';
   const codes = ['RES.A', 'RES.A', 'RES.B'].map((inventoryCode, index) => buildInternalLabel({
@@ -160,6 +186,7 @@ it('counts equal-quantity internal packs separately, groups by stock code and re
       expect.objectContaining({ inventoryCode: 'RES.B', model: '隔离芯片', internalSpecification: specification }),
     ]) }),
   ]));
+  expectModelCount(2);
   const group = records()[0];
   const card = root.root.findByType(FlatList).props.renderItem({ item: group });
   expect(card.props.titleNumberOfLines).toBe(2);

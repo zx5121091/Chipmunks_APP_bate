@@ -102,7 +102,30 @@ def build_reprint_barcode_command(
     right boundary of the bars, in printer dots. The surrounding template
     remains responsible for clear quiet zones and vertical clearance.
     """
-    code_type, content, modules = _get_reprint_barcode_encoding(value, field_name)
+    encoding = _get_reprint_barcode_encoding(value, field_name)
+    return _format_barcode_command(encoding, x, y, height, module_dots, right_edge, field_name)
+
+
+def build_fitted_reprint_barcode_command(
+    value, x, y, height, right_edge, field_name='标签字段', *, narrow_right_edge=None,
+):
+    """Keep the start fixed and choose the widest whole-dot module that fits.
+
+    Each right edge excludes the template's reserved quiet zone. An optional
+    narrow edge allows the template to reserve fewer dots at one dot per module.
+    """
+    encoding = _get_reprint_barcode_encoding(value, field_name)
+    _, _, modules = encoding
+    narrow_edge = right_edge if narrow_right_edge is None else narrow_right_edge
+    if any(type(edge) is not int for edge in (x, right_edge, narrow_edge)) or min(right_edge, narrow_edge) < x:
+        raise ValueError(f'{field_name}条码打印参数无效')
+    if modules * 2 <= right_edge - x:
+        return _format_barcode_command(encoding, x, y, height, 2, right_edge, field_name)
+    return _format_barcode_command(encoding, x, y, height, 1, narrow_edge, field_name)
+
+
+def _format_barcode_command(encoding, x, y, height, module_dots, right_edge, field_name):
+    code_type, content, modules = encoding
     if any(type(number) is not int for number in (x, y, height, module_dots, right_edge)):
         raise ValueError(f'{field_name}条码打印参数无效')
     if x < 0 or y < 0 or height <= 0 or not 1 <= module_dots <= 10 or right_edge < x:

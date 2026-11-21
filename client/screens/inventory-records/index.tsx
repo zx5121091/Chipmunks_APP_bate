@@ -616,7 +616,7 @@ export default function InventoryRecordsScreen() {
             <Text style={styles.detailGroupTitle}>
               存货编码：{group.inventoryCode || '-'}
             </Text>
-            <Text style={styles.detailGroupMeta}>
+            <Text style={[styles.detailGroupTitle, styles.detailGroupModelSpacing]}>
               型号：{group.model}
             </Text>
             <Text style={styles.detailGroupMeta}>

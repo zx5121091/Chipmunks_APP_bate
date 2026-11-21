@@ -24,13 +24,14 @@ import { detectRule, getActiveRules, getInventoryCodeByModel, initDatabase, pars
 import { assertInternalLabelStockMatches, isInternalLabelInput } from '@/utils/internalLabelCode';
 import { feedbackNotBound, feedbackQueryFailed, feedbackQuerySuccess } from '@/utils/feedback';
 import { isQRCode, shouldWaitForQRCodeContinuation } from '@/utils/qrcodeParser';
-import { cancelScanSubmit, RECENT_SCAN_DUPLICATE_WINDOW_MS, resolvePendingScannerSubmit, scheduleScanSubmitWithCompletionCheck, sanitizeStructuredScannerInput } from '@/utils/scannerInput';
+import { cancelScanSubmit, MATERIAL_SCAN_QUIET_MS, RECENT_SCAN_DUPLICATE_WINDOW_MS, resolvePendingScannerSubmit, scheduleScanSubmitWithCompletionCheck, sanitizeStructuredScannerInput } from '@/utils/scannerInput';
 import { logger } from '@/utils/logger';
 import {
   getStockQuerySelectedAccount,
-  getStockQuerySnapshot,
+  clearStockQueryOutcome,
+  getStockQueryOutcome,
   rememberStockQueryAccount,
-  saveStockQuerySnapshot,
+  saveStockQueryOutcome,
 } from '@/utils/stockQuerySession';
 import { formatDateTime } from '@/utils/time';
 import { formatUserFacingErrorMessage } from '@/utils/userFacingError';
@@ -48,8 +49,11 @@ const ACCOUNT_LABELS: Record<ErpAccountConfig['key'], string> = {
 
 const getAccountLabel = (account: ErpAccountConfig) => ACCOUNT_LABELS[account.key] || account.name;
 
-const formatQuantity = (value: number | null) =>
-  value === null ? '-' : value.toLocaleString(undefined, { maximumFractionDigits: 4 });
+const formatQuantity = (value: number | null) => {
+  if (value === null) return '-';
+  if (value > 0 && value < 0.00005) return '<0.0001';
+  return value.toLocaleString(undefined, { maximumFractionDigits: 4 });
+};
 
 const STOCK_QUERY_AUTO_SUBMIT_DEBOUNCE_MS = 150;
 const EMPTY_STOCK_ROWS: CurrentStockRow[] = [];
@@ -93,8 +97,8 @@ export default function StockQueryScreen() {
   const selectedAccountRef = useRef(selectedAccount);
   const [inputValue, setInputValue] = useState('');
   const [querying, setQuerying] = useState(false);
-  const [lastQuery, setLastQuery] = useState(() => getStockQuerySnapshot(selectedAccount.key));
-  const [errorMessage, setErrorMessage] = useState('');
+  const [lastQuery, setLastQuery] = useState(() => getStockQueryOutcome(selectedAccount.key)?.result ?? null);
+  const [errorMessage, setErrorMessage] = useState(() => getStockQueryOutcome(selectedAccount.key)?.error ?? '');
   const stockRows = useMemo(() => {
     const rows = lastQuery?.rows ?? EMPTY_STOCK_ROWS;
     return rows.filter(row => row.quantity !== null && Number.isFinite(row.quantity) && row.quantity > 0);
@@ -140,8 +144,9 @@ export default function StockQueryScreen() {
       rulesPreparationRef.current = null;
       queryingRef.current = false;
       setQuerying(false);
-      setLastQuery(getStockQuerySnapshot(selectedAccountRef.current.key));
-      setErrorMessage('');
+      const outcome = getStockQueryOutcome(selectedAccountRef.current.key);
+      setLastQuery(outcome?.result ?? null);
+      setErrorMessage(outcome?.error ?? '');
       focusScannerInput(120);
       void prepareActiveRules().catch((error) => {
         if (screenActiveRef.current && focusSessionRef.current === session) {
@@ -198,7 +203,7 @@ export default function StockQueryScreen() {
       cancelScanSubmit(autoSubmitTimerRef);
 
       const rawContent = sanitizeStructuredScannerInput(nextInput ?? liveInputRef.current);
-      if (!screenActiveRef.current || !rawContent || queryingRef.current) {
+      if (!screenActiveRef.current || !rawContent) {
         return;
       }
       lastConsumedInputRef.current = { text: rawContent, at: Date.now() };
@@ -212,6 +217,11 @@ export default function StockQueryScreen() {
       const requestId = ++requestIdRef.current;
       const isCurrent = () => screenActiveRef.current && requestIdRef.current === requestId
         && selectedAccountRef.current.key === account.key;
+      const presentError = (error: string) => {
+        saveStockQueryOutcome(account.key, { error });
+        setErrorMessage(error);
+        setLastQuery(null);
+      };
 
       try {
         const internalInput = isInternalLabelInput(rawContent);
@@ -221,6 +231,7 @@ export default function StockQueryScreen() {
         setQuerying(true);
         setErrorMessage('');
         setLastQuery(null);
+        clearStockQueryOutcome(account.key);
         if (!isErpAccountAvailable(account)) {
           throw new Error(`${getAccountLabel(account)}账套暂未开放，暂不能查询库存`);
         }
@@ -237,7 +248,7 @@ export default function StockQueryScreen() {
         if (!isCurrent()) return;
 
         if (!inventoryCode) {
-          setErrorMessage(
+          presentError(
             `未找到物料绑定：${model}${parsed.version ? ` / ${parsed.version}` : ''}`
           );
           void feedbackNotBound();
@@ -257,14 +268,13 @@ export default function StockQueryScreen() {
           queriedAt: new Date().toISOString(),
           rows: result.rows,
         };
-        saveStockQuerySnapshot(account.key, snapshot);
+        saveStockQueryOutcome(account.key, { result: snapshot });
         setLastQuery(snapshot);
         void feedbackQuerySuccess();
       } catch (error) {
         if (!isCurrent()) return;
         logger.error('[库存查询] 查询失败:', error);
-        setErrorMessage(formatUserFacingErrorMessage(error, '库存查询失败，请稍后重试'));
-        setLastQuery(null);
+        presentError(formatUserFacingErrorMessage(error, '库存查询失败，请稍后重试'));
         void feedbackQueryFailed();
       } finally {
         if (isCurrent()) {
@@ -279,7 +289,7 @@ export default function StockQueryScreen() {
 
   const handleInputChange = useCallback((text: string) => {
     cancelScanSubmit(autoSubmitTimerRef);
-    if (!screenActiveRef.current || queryingRef.current) return;
+    if (!screenActiveRef.current) return;
     const revision = ++inputRevisionRef.current;
     if (pendingNativeSubmitTextRef.current !== text) pendingNativeSubmitTextRef.current = null;
     liveInputRef.current = text;
@@ -287,11 +297,13 @@ export default function StockQueryScreen() {
     if (!sanitizeStructuredScannerInput(text)) return;
 
     const requestId = requestIdRef.current;
-    const isCurrent = () => screenActiveRef.current && !queryingRef.current
+    const isCurrent = () => screenActiveRef.current
       && requestIdRef.current === requestId && inputRevisionRef.current === revision
       && liveInputRef.current === text;
     scheduleScanSubmitWithCompletionCheck(autoSubmitTimerRef, {
       delay: STOCK_QUERY_AUTO_SUBMIT_DEBOUNCE_MS,
+      minimumQuietMs: MATERIAL_SCAN_QUIET_MS,
+      isConfirmed: () => pendingNativeSubmitTextRef.current === text,
       isCurrent,
       shouldWaitForMore: async () => {
         if (pendingNativeSubmitTextRef.current === text) return false;
@@ -341,8 +353,9 @@ export default function StockQueryScreen() {
             rememberStockQueryAccount(account.key);
             setSelectedAccount(account);
             setInputValue('');
-            setLastQuery(available ? getStockQuerySnapshot(account.key) : null);
-            setErrorMessage(available ? '' : `${getAccountLabel(account)}账套暂未开放，暂不能查询库存`);
+            const outcome = available ? getStockQueryOutcome(account.key) : undefined;
+            setLastQuery(outcome?.result ?? null);
+            setErrorMessage(available ? outcome?.error ?? '' : `${getAccountLabel(account)}账套暂未开放，暂不能查询库存`);
             focusScannerInput(120);
           }}
         >
@@ -364,10 +377,10 @@ export default function StockQueryScreen() {
       <View style={styles.stockCard}>
         <View style={styles.stockCardHeader}>
           <View style={styles.stockTitleBlock}>
-            <Text style={styles.stockWarehouseName} numberOfLines={1}>
+            <Text style={styles.stockWarehouseName}>
               {item.warehouseName || '未命名仓库'}
             </Text>
-            <Text style={styles.stockWarehouseCode} numberOfLines={1}>
+            <Text style={styles.stockWarehouseCode}>
               {item.warehouseCode || '-'}
             </Text>
           </View>
@@ -383,7 +396,7 @@ export default function StockQueryScreen() {
 
   const stockKeyExtractor = useCallback(
     (item: CurrentStockRow, index: number) =>
-      `${item.inventoryCode}-${item.warehouseCode || item.warehouseName || index}`,
+      `${item.inventoryCode}-${item.warehouseCode || item.warehouseName}-${index}`,
     []
   );
 
@@ -408,6 +421,7 @@ export default function StockQueryScreen() {
           inputRef={inputRef}
           active={inputValue.length > 0 || querying}
           processing={querying}
+          acceptInputWhileProcessing
           statusLabel={
             querying
               ? '正在查询ERP库存'
@@ -447,13 +461,13 @@ export default function StockQueryScreen() {
               <View style={styles.queryMain}>
                 <View style={styles.queryFieldRow}>
                   <Text style={styles.queryLabel}>规格型号</Text>
-                  <Text style={styles.queryValue} numberOfLines={2}>
+                  <Text style={styles.queryValue}>
                     {lastQuery.specification}
                   </Text>
                 </View>
                 <View style={styles.queryFieldRow}>
                   <Text style={styles.queryLabel}>存货编码</Text>
-                  <Text style={styles.queryValue} numberOfLines={1}>
+                  <Text style={styles.queryValue}>
                     {lastQuery.inventoryCode}
                   </Text>
                 </View>

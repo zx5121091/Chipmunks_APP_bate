@@ -8,8 +8,10 @@ export type StockQuerySnapshot = {
   rows: CurrentStockRow[];
 };
 
-// One display snapshot per account, kept only for the lifetime of the app process.
-const snapshots = new Map<ErpAccountKey, StockQuerySnapshot>();
+type StockQueryOutcome = { result: StockQuerySnapshot; error?: never } | { result?: never; error: string };
+
+// One outcome per account, kept only for the lifetime of the app process.
+const outcomes = new Map<ErpAccountKey, StockQueryOutcome>();
 let selectedAccountKey: ErpAccountKey | undefined;
 
 export const getStockQuerySelectedAccount = () => selectedAccountKey;
@@ -18,14 +20,15 @@ export const rememberStockQueryAccount = (accountKey: ErpAccountKey) => {
   selectedAccountKey = accountKey;
 };
 
-export const getStockQuerySnapshot = (accountKey: ErpAccountKey) =>
-  snapshots.get(accountKey) ?? null;
+export const getStockQueryOutcome = (accountKey: ErpAccountKey) => outcomes.get(accountKey);
 
-export const saveStockQuerySnapshot = (accountKey: ErpAccountKey, snapshot: StockQuerySnapshot) => {
-  snapshots.set(accountKey, snapshot);
+export const saveStockQueryOutcome = (accountKey: ErpAccountKey, outcome: StockQueryOutcome) => {
+  outcomes.set(accountKey, outcome);
 };
+
+export const clearStockQueryOutcome = (accountKey: ErpAccountKey) => outcomes.delete(accountKey);
 
 export const clearStockQuerySession = () => {
   selectedAccountKey = undefined;
-  snapshots.clear();
+  outcomes.clear();
 };

@@ -7,6 +7,7 @@ import {
   generateId,
   getActiveRules,
   getAllInventoryBindings,
+  isTraceNoShippedAsUnpackSource,
   parseWithRule,
   requireActiveInternalLabel,
   stageInternalLabelCorrection,
@@ -220,6 +221,9 @@ export const prepareLabelReprint = async (raw: string): Promise<LabelReprintTask
   }
   const bindings = await getAllInventoryBindings();
   const supplier = resolveLabelReprintSupplier(model, bindings);
+  const inventoryCode = resolveInboundInventoryCodeFromBindings(bindings, model, fields.version) || undefined;
+  // The Geehy and Leadcore templates use the same P/N fallback for both operations.
+  const usesInventoryPartNumber = supplier === '珠海极海半导体有限公司' || supplier === '珠海领芯科技有限公司';
   const dongweiFieldCount = supplier === DONGWEI_SUPPLIER ? getDongweiRuleFieldCount(rule) : undefined;
   if (supplier === DONGWEI_SUPPLIER && dongweiFieldCount === undefined) {
     throw new LabelReprintValidationError(
@@ -245,6 +249,7 @@ export const prepareLabelReprint = async (raw: string): Promise<LabelReprintTask
     source_no: fields.sourceNo || '',
     supplier,
     package: fields.package || '',
+    ...(usesInventoryPartNumber && inventoryCode ? { inventory_code: inventoryCode } : {}),
     // Reprinting preserves the actual scanned QR, including its separator/endings.
     source_qr: raw,
     ...(dongweiFieldCount === undefined ? {} : { qr_field_count: dongweiFieldCount }),
@@ -267,7 +272,7 @@ export const prepareLabelReprint = async (raw: string): Promise<LabelReprintTask
     lastMessage: '',
     attemptCount: 0,
     record,
-    inventoryCode: resolveInboundInventoryCodeFromBindings(bindings, model, record.version) || undefined,
+    inventoryCode,
     quantityEditContext: {
       rule: JSON.parse(JSON.stringify(rule)) as QRCodeRule,
       fields: Object.freeze({ ...fields }),
@@ -305,6 +310,19 @@ export const applyLabelQuantityCorrection = async (
     throw new LabelReprintValidationError('请重新扫码', '这张标签已处理过，请重新扫码后修改数量。');
   }
   if (newQuantity === original.quantity) return original;
+  // A supplier label whose trace number was already split as the shipped pack
+  // has had its remainder assigned a new suffix by the unpack workflow. Issuing
+  // a further correction from the original label would generate the same suffix
+  // again and collide with the unpack record. The operator must scan the
+  // remaining label produced by the unpack instead.
+  if (!original.internalPackageId && original.traceNo && newQuantity !== original.quantity) {
+    if (await isTraceNoShippedAsUnpackSource(original.traceNo)) {
+      throw new LabelReprintValidationError(
+        '此标签已拆包发货',
+        '此原标签已拆包发货，修改余料数量请扫拆包生成的剩余标签。'
+      );
+    }
+  }
   if (original.internalPackageId) {
     return stageInternalLabelCorrection(original.sourceQr, newQuantity, label => ({
       ...createInternalLabelReprintTask(label, 'correction'),
@@ -584,6 +602,7 @@ const performSubmission = async (
         ? error.message : '标签补打提交失败，请检查同步助手后重试。', 'SUBMISSION_FAILED');
     return {
       ...task,
+      ...(failure.code === 'SESSION_ROLLED' ? { reprintSessionId: undefined } : {}),
       status: 'failed',
       updatedAt: new Date().toISOString(),
       lastError: failure.message,

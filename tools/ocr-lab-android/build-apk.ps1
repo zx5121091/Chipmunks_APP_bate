@@ -1,3 +1,6 @@
+﻿[CmdletBinding()]
+param([string]$CloudBaseUrl)
+
 $ErrorActionPreference = 'Stop'
 $labRoot = $PSScriptRoot
 $labKeys = Join-Path $labRoot '.keys'
@@ -17,6 +20,25 @@ $previousAndroidHome = $env:ANDROID_HOME
 try {
     $env:ANDROID_HOME = $labSdk
     New-Item -ItemType Directory -Path $labKeys,$labOutput -Force | Out-Null
+    # local.properties is generated local state. Escape the Windows drive colon
+    # for Java properties and Android lint, while keeping path separators portable.
+    $labSdkProperty = $labSdk.Replace('\', '/').Replace(':', '\:')
+    [IO.File]::WriteAllText((Join-Path $labRoot 'local.properties'),
+        "sdk.dir=$labSdkProperty`n", (New-Object Text.UTF8Encoding($false)))
+    # Only the non-secret service URL is included in BuildConfig. API keys are
+    # entered on the device and encrypted by Android Keystore at runtime.
+    if (-not $CloudBaseUrl) {
+        $labCloudConfig = Join-Path $env:LOCALAPPDATA 'ChipmunksLabelLab\cloud-config.json'
+        if (Test-Path -LiteralPath $labCloudConfig -PathType Leaf) {
+            $labCloudSettings = Get-Content -LiteralPath $labCloudConfig -Raw | ConvertFrom-Json
+            $CloudBaseUrl = [string]$labCloudSettings.base_url
+        }
+    }
+    if (-not $CloudBaseUrl) { $CloudBaseUrl = 'https://dashscope.aliyuncs.com/compatible-mode/v1' }
+    $CloudBaseUrl = $CloudBaseUrl.TrimEnd('/')
+    if ($CloudBaseUrl -cnotmatch '^https://(ws-[a-z0-9-]+\.cn-beijing\.maas\.aliyuncs\.com|dashscope\.aliyuncs\.com)/compatible-mode/v1$') {
+        throw 'Only the official Beijing HTTPS base URL is supported.'
+    }
     if (-not (Test-Path -LiteralPath $labKey -PathType Leaf)) {
         & $labKeytool -genkeypair -noprompt -storetype JKS -keystore $labKey -alias ocr-lab-test `
             -storepass ocr-lab-only -keypass ocr-lab-only -dname 'CN=Chipmunks OCR Lab Test' `
@@ -25,17 +47,19 @@ try {
     }
     Push-Location -LiteralPath $labRoot
     try {
-        & .\gradlew.bat --no-daemon --max-workers=2 :app:assembleDebug
-        if ($LASTEXITCODE -ne 0) { throw 'OCR lab APK build failed.' }
+        & .\gradlew.bat --no-daemon --max-workers=2 "-PlabBaseUrl=$CloudBaseUrl" :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+        if ($LASTEXITCODE -ne 0) { throw 'Label cloud lab APK build or tests failed.' }
     } finally { Pop-Location }
 
     $labBuilt = Join-Path $labRoot 'app\build\outputs\apk\debug\app-debug.apk'
     & $labSigner verify --print-certs $labBuilt
-    if ($LASTEXITCODE -ne 0) { throw 'OCR lab APK signature verification failed.' }
-    $labDelivery = Join-Path $labOutput 'Chipmunks-OCR-Lab.apk'
+    if ($LASTEXITCODE -ne 0) { throw 'Label cloud lab APK signature verification failed.' }
+    & python -X utf8 (Join-Path $labRoot 'check-cloud-apk.py') $labBuilt
+    if ($LASTEXITCODE -ne 0) { throw 'Cloud APK packaging validation failed.' }
+    $labDelivery = Join-Path $labOutput 'Chipmunks-Label-Cloud-Lab.apk'
     Copy-Item -LiteralPath $labBuilt -Destination $labDelivery -Force
     Get-FileHash -LiteralPath $labDelivery -Algorithm SHA256
-    Write-Host "OCR lab APK: $labDelivery"
+    Write-Host "Label cloud lab APK: $labDelivery"
 } finally {
     $env:ANDROID_HOME = $previousAndroidHome
 }

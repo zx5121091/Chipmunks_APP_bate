@@ -7,6 +7,7 @@ import unittest
 
 from scripts.label_templates.code128 import (
     _encode_code128_bc,
+    build_fitted_reprint_barcode_command,
     build_reprint_barcode_command,
     get_reprint_barcode_width,
 )
@@ -100,6 +101,19 @@ class Code128ReprintCommandTest(unittest.TestCase):
         self.assertEqual(content, '!105001234567890')
         self.assertEqual((len(words) + 1) * 11 + 13, 101)
         self.assertEqual(decode_manual_content(content), (value, words))
+
+    def test_fit_keeps_origin_and_payload_when_crossing_exact_bar_width_limit(self):
+        value = 'AB1234567890-1'
+        for right_edge, module_dots in ((342, 2), (341, 1)):
+            with self.subTest(module_dots=module_dots):
+                command = build_fitted_reprint_barcode_command(value, 30, 100, 32, right_edge, '追溯码')
+                self.assertTrue(command.startswith('BARCODE 30,100,'))
+                self.assertIn(f',{module_dots},{module_dots},', command)
+                self.assertEqual(decode_manual_content(self.content(command))[0], value)
+        narrow = build_fitted_reprint_barcode_command(value, 30, 100, 32, 185, '追溯码', narrow_right_edge=186)
+        self.assertIn(',1,1,', narrow)
+        with self.assertRaisesRegex(ValueError, '追溯码条码宽度156点，模板可用155点'):
+            build_fitted_reprint_barcode_command(value, 30, 100, 32, 185, '追溯码')
 
     def test_layout_measurement_uses_the_same_complete_encoding_as_the_command(self):
         for value in ('AB1234567890123-1', 'AB1234567890123-10',

@@ -1,4 +1,4 @@
-import { buildPackageKey, buildSplitBoxLabel, getSplitPackageKey } from '../packageRecognition';
+import { buildPackageKey, buildSplitBoxLabel, getSplitPackageKey, packageKeysMatch } from '../packageRecognition';
 
 const fields = {
   model: 'MOT3114G', version: '810411G01000101', package: 'PDFN5*6',
@@ -27,4 +27,14 @@ describe('supported box-split label layouts', () => {
     expect(getSplitPackageKey(original, '0005-1', 2000)).toBe(child);
     expect(getSplitPackageKey(original, '0005')).not.toContain('quantity');
   });
+});
+
+it('matches equivalent rules by the chosen physical fields and lets unnumbered labels through', () => {
+  const rule = { id: 'first', packagingFields: ['model', 'sourceNo', 'batch'] };
+  const first = buildPackageKey(rule, fields, {});
+  const alias = { ...rule, id: 'second' };
+  expect(packageKeysMatch(first, buildPackageKey(alias, fields, {}))).toBe(true);
+  expect(packageKeysMatch(first, buildPackageKey(alias, { ...fields, sourceNo: '0005-2' }, {}))).toBe(false);
+  expect(buildPackageKey(alias, { ...fields, sourceNo: '' }, {})).toBeUndefined();
+  expect(buildPackageKey({ ...rule, packagingFields: ['model', 'batch'] }, fields, {})).toBeUndefined();
 });

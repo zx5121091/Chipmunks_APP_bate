@@ -14,6 +14,7 @@ from scripts.label_templates import apm, boya, dongwei, union, wch
 from scripts.label_templates.common import (
     NATIVE_LABEL_FONT_SIZE_PIXELS,
     build_reprint_qr_image,
+    get_native_text_width,
 )
 
 
@@ -208,6 +209,21 @@ class DongweiLabelTest(unittest.TestCase):
         for item in captured['text']:
             size = item[4] if len(item) > 4 else NATIVE_LABEL_FONT_SIZE_PIXELS
             self.assertEqual(size, round(8 * 203 / 72))
+
+    def test_long_model_fits_before_green_in_six_and_seven_field_labels(self):
+        model = 'W' * 15
+        for field_count in (6, 7):
+            with self.subTest(field_count=field_count):
+                record = make_record(model=model, qr_field_count=field_count,
+                                     source_no='' if field_count == 6 else '1-4')
+                _, unpacked = capture_label(record)
+                _, reprinted = capture_label(record, unpacked['payload'])
+                self.assertEqual(unpacked['text'], reprinted['text'])
+                [item] = [item for item in unpacked['text'] if item[2] == model]
+                x, _, _, bold, size = item
+                self.assertLess(size, NATIVE_LABEL_FONT_SIZE_PIXELS)
+                self.assertLessEqual(x + get_native_text_width(model, size, bold=bold), 464)
+                self.assertEqual(reprinted['payload'].split(';')[0], model)
 
     def test_monochrome_logo_retains_aspect_ratio_and_stays_inside_label(self):
         _commands, captured = capture_label(make_record())
