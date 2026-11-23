@@ -1,8 +1,8 @@
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
+import { useScannerSession } from '@/hooks/useScannerSession';
 import { AppModal as Modal } from '@/components/AppModal';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Keyboard, ScrollView, Text, View, useWindowDimensions,
-  type NativeSyntheticEvent, type TextInputSubmitEditingEventData } from 'react-native';
+import { Keyboard, ScrollView, Text, View, useWindowDimensions } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect } from 'expo-router';
 import { Feather } from '@expo/vector-icons';
@@ -23,10 +23,6 @@ import {
   LabelReprintValidationError, parseLabelCorrectionQuantity, prepareLabelReprint,
   submitLabelReprint, type LabelReprintTask,
 } from '@/utils/labelReprint';
-import {
-  cancelScanSubmit, resolvePendingScannerSubmit, resolveScannerChangeAfterSubmit,
-  resolveScannerTextAfterConsumedPrefix, scheduleScanSubmit,
-} from '@/utils/scannerInput';
 import { InternalLabelForm } from './InternalLabelForm';
 import { createStyles } from './styles';
 
@@ -73,19 +69,14 @@ export default function LabelReprintScreen() {
   ));
   const taskModalHeight = Math.min(modalHeightLimit, taskViewportHeight || windowHeight);
   const scannerRef = useRef<WarehouseScanInputHandle>(null);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeRef = useRef(false);
   const sessionRef = useRef(0);
-  const inputRef = useRef('');
-  const pendingNativeSubmitTextRef = useRef<string | null>(null);
-  const consumedNativePrefixRef = useRef('');
   const pendingScansRef = useRef<string[]>([]);
   const busyRef = useRef(false);
   const modalOpenRef = useRef(false);
   const quantityModeRef = useRef(false);
   const correctionScanPendingRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
-  const [inputValue, setInputValue] = useState('');
   const [processing, setProcessing] = useState(false);
   // Supplier reprints are visit-local. Internal label jobs are restored on focus.
   const [tasks, setTasks] = useState<LabelReprintTask[]>([]);
@@ -114,14 +105,26 @@ export default function LabelReprintScreen() {
     if (activeRef.current && !modalOpenRef.current) scannerRef.current?.focus(delay);
   }, []);
 
+  const {
+    inputValue, handleInputChange, handleSubmitEditing, resetScannerInput, submitScannerInput,
+  } = useScannerSession({
+    inputRef: scannerRef,
+    getSession: () => activeRef.current ? sessionRef.current : null,
+    canAccept: () => activeRef.current && !modalOpenRef.current && !correctionScanPendingRef.current,
+    getTiming: (text) => text.trim() ? { delay: AUTO_SUBMIT_DELAY_MS } : null,
+    onScan: (raw) => {
+      pendingScansRef.current.push(raw);
+      // The correction mode captures exactly one label, including when native
+      // input delivers the end of this scan together with a second label.
+      if (quantityModeRef.current) correctionScanPendingRef.current = true;
+      setQueueVersion((value) => value + 1);
+      focusScanner();
+    },
+  });
+
   const clearScannerInput = useCallback(() => {
-    cancelScanSubmit(timerRef);
-    scannerRef.current?.clear({ discardPendingSubmits: true });
-    pendingNativeSubmitTextRef.current = null;
-    consumedNativePrefixRef.current = '';
-    inputRef.current = '';
-    setInputValue('');
-  }, []);
+    resetScannerInput({ clearNative: true });
+  }, [resetScannerInput]);
 
   useFocusEffect(useCallback(() => {
     const session = ++sessionRef.current;
@@ -267,67 +270,6 @@ export default function LabelReprintScreen() {
 
   // Accept hardware scans while one task submits, and process them in order.
   useEffect(() => { void processNextScan(); }, [processNextScan, queueVersion, processing, showTasks, showInternalForm, notice, correctionTask]);
-
-  const acceptScan = useCallback((raw = inputRef.current, preserveNativeInput = false) => {
-    if (!activeRef.current || modalOpenRef.current || correctionScanPendingRef.current) return;
-    if (!raw.trim()) return;
-    // Consume synchronously: Enter and the stability timer cannot accept this input twice.
-    cancelScanSubmit(timerRef);
-    inputRef.current = '';
-    pendingNativeSubmitTextRef.current = null;
-    setInputValue('');
-    if (!preserveNativeInput) {
-      consumedNativePrefixRef.current = '';
-      scannerRef.current?.clear();
-    }
-    pendingScansRef.current.push(raw);
-    // The correction mode captures exactly one label. Later scans must never
-    // escape this dialog and become ordinary print requests after it closes.
-    if (quantityModeRef.current) correctionScanPendingRef.current = true;
-    setQueueVersion((value) => value + 1);
-    focusScanner();
-  }, [focusScanner]);
-
-  const handleInputChange = useCallback((incoming: string) => {
-    if (!activeRef.current || modalOpenRef.current || correctionScanPendingRef.current) return;
-    const native = resolveScannerTextAfterConsumedPrefix(consumedNativePrefixRef.current, incoming, inputRef.current);
-    if (native.ignore) return;
-    consumedNativePrefixRef.current = native.prefix;
-    const change = resolveScannerChangeAfterSubmit(pendingNativeSubmitTextRef.current, native.text);
-    if (change.ignore) return;
-    if (change.completedText) {
-      acceptScan(change.completedText, true);
-      if (correctionScanPendingRef.current) return;
-      if (native.text.startsWith(change.completedText)) consumedNativePrefixRef.current += change.completedText;
-    }
-    pendingNativeSubmitTextRef.current = change.confirmed ? change.text : null;
-    inputRef.current = change.text;
-    setInputValue(change.text);
-    if (!change.text.trim()) { cancelScanSubmit(timerRef); return; }
-    if (change.confirmed) { acceptScan(); return; }
-    scheduleScanSubmit(timerRef, acceptScan, AUTO_SUBMIT_DELAY_MS);
-  }, [acceptScan]);
-
-  const handleSubmitEditing = useCallback((event?: NativeSyntheticEvent<TextInputSubmitEditingEventData>) => {
-    if (!activeRef.current || modalOpenRef.current || correctionScanPendingRef.current) return;
-    const nativeText = event?.nativeEvent.text;
-    const native = typeof nativeText === 'string'
-      ? resolveScannerTextAfterConsumedPrefix(consumedNativePrefixRef.current, nativeText, inputRef.current)
-      : undefined;
-    if (native?.ignore) return;
-    const pending = resolvePendingScannerSubmit(inputRef.current, native?.text);
-    if (!pending) return;
-    if (pending.advanced || pendingNativeSubmitTextRef.current === pending.text) {
-      // The full native snapshot can arrive before its final change event. Let
-      // the two callbacks merge before clearing the input or starting a print.
-      pendingNativeSubmitTextRef.current = pending.text;
-      inputRef.current = pending.text;
-      setInputValue(pending.text);
-      scheduleScanSubmit(timerRef, acceptScan, AUTO_SUBMIT_DELAY_MS);
-      return;
-    }
-    acceptScan(pending.text);
-  }, [acceptScan]);
 
   const toggleQuantityMode = useCallback(() => {
     if (!activeRef.current || busyRef.current || modalOpenRef.current || pendingScansRef.current.length > 0) return;
@@ -630,7 +572,7 @@ export default function LabelReprintScreen() {
             acceptInputWhileProcessing={!quantityMode} editable={reprintScannerEnabled}
             autoFocus={reprintScannerEnabled} actionDisabled={!reprintScannerEnabled}
             actionLabel={quantityMode ? '扫描标签' : '补打标签'} actionIcon="maximize"
-            onActionPress={() => acceptScan()} onSubmitEditing={handleSubmitEditing} />
+            onActionPress={() => submitScannerInput()} onSubmitEditing={handleSubmitEditing} />
           <Text style={[styles.hint, quantityMode && styles.modeHint]}>{quantityMode
             ? '扫码后输入正确数量。普通标签仅本次补打有效，内部标签换贴后确认启用。'
             : '扫码后自动补打两张相同标签'}</Text>

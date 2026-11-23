@@ -3,7 +3,7 @@ jest.mock('expo-constants', () => ({ default: { expoConfig: { android: { version
 
 import { requireOptionalNativeModule } from 'expo';
 import { Base64 } from 'js-base64';
-import { artifactFromDownload, probeApkUpdateArtifact, readInstalledApkVersionCode } from '../apkUpdateArtifact';
+import { artifactFromDownload, probeApkUpdateArtifact, wasCacheApkInstalled } from '../apkUpdateArtifact';
 
 const primary = 'https://owner:private-pass@primary.invalid/AppUpdate/app-release.apk';
 const fallback = 'https://owner:private-pass@relay.invalid/AppUpdate/app-release.apk';
@@ -152,32 +152,25 @@ describe('bounded read-only artifact probing', () => {
   });
 });
 
-describe('APK-installed version source', () => {
+describe('confirmation of the installed APK', () => {
   const native = requireOptionalNativeModule as jest.Mock;
+  const uri = 'file:///cache/apk-update-cache/installer-1700000000000-1-1.apk';
 
-  it('reads embedded native JSON instead of the OTA-selected expo config', () => {
-    native.mockReturnValue({ manifest: JSON.stringify({ android: { versionCode: 200 } }), expoConfig: { android: { versionCode: 9999 } } });
-    expect(readInstalledApkVersionCode()).toBe(200);
-    expect(native).toHaveBeenCalledWith('ExponentConstants');
+  it('passes the owned URL to the optional Android module and requires explicit confirmation', async () => {
+    const confirmInstallation = jest.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    native.mockReturnValue({ wasCacheApkInstalled: confirmInstallation });
+    await expect(wasCacheApkInstalled(uri)).resolves.toBe(true);
+    expect(native).toHaveBeenCalledWith('WarehouseApkInstall');
+    expect(confirmInstallation).toHaveBeenCalledWith(uri);
+    await expect(wasCacheApkInstalled(uri)).resolves.toBe(false);
   });
 
-  it('accepts an object returned by the native module', () => {
-    native.mockReturnValue({ manifest: { android: { versionCode: 201 } } });
-    expect(readInstalledApkVersionCode()).toBe(201);
-  });
-
-  it.each([
-    null, {}, { manifest: '{}' }, { manifest: 'not JSON' }, { manifest: '[]' },
-    { manifest: { android: { versionCode: '200' } } }, { manifest: { android: { versionCode: 0 } } },
-    { manifest: { android: { versionCode: 1.5 } } }, { manifest: { android: { versionCode: Number.POSITIVE_INFINITY } } },
-    { expoConfig: { android: { versionCode: 9999 } } },
-  ])('returns unknown when native version is unavailable or invalid: %p', module => {
-    native.mockReturnValue(module);
-    expect(readInstalledApkVersionCode()).toBeUndefined();
-  });
-
-  it('returns unknown when the optional native bridge throws', () => {
+  it('keeps the file when the module is absent or cannot confirm installation', async () => {
+    native.mockReturnValueOnce(null);
+    await expect(wasCacheApkInstalled(uri)).resolves.toBe(false);
     native.mockImplementationOnce(() => { throw new Error('native module unavailable'); });
-    expect(readInstalledApkVersionCode()).toBeUndefined();
+    await expect(wasCacheApkInstalled(uri)).resolves.toBe(false);
+    native.mockReturnValueOnce({ wasCacheApkInstalled: jest.fn().mockRejectedValue(new Error('read failed')) });
+    await expect(wasCacheApkInstalled(uri)).resolves.toBe(false);
   });
 });

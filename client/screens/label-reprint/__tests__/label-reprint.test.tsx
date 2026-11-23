@@ -364,6 +364,26 @@ describe('label reprint page visit', () => {
     expect(submitLabelReprint).toHaveBeenCalledTimes(1);
   });
 
+  it('captures only the first label in correction mode when the native change contains two labels', async () => {
+    const first = 'HLS~#~IC.00000226.00~#~10~#~EXAMPLEPKG001~#~1';
+    const second = 'HLS~#~IC.00000226.00~#~15~#~EXAMPLEPKG002~#~1';
+    await act(async () => { buttons('修改数量')[0].props.onPress(); });
+    await act(async () => { scanner().props.onChangeText(first.slice(0, -2)); });
+    await act(async () => { scanner().props.onSubmitEditing({ nativeEvent: { text: first } }); });
+    await act(async () => { scanner().props.onChangeText(first + second); });
+
+    expect(prepareLabelReprint).toHaveBeenCalledTimes(1);
+    expect(prepareLabelReprint).toHaveBeenCalledWith(first);
+    await act(async () => { buttons('取消')[0].props.onPress(); });
+    await act(async () => { await jest.advanceTimersByTimeAsync(500); });
+    expect(prepareLabelReprint).toHaveBeenCalledTimes(1);
+    expect(submitLabelReprint).not.toHaveBeenCalled();
+
+    await scan('NEXT-ORDINARY-LABEL');
+    expect(prepareLabelReprint).toHaveBeenLastCalledWith('NEXT-ORDINARY-LABEL');
+    expect(submitLabelReprint).toHaveBeenCalledTimes(1);
+  });
+
   it('retries the already corrected task without applying the trace increment again', async () => {
     jest.mocked(submitLabelReprint).mockImplementationOnce(async (prepared) => ({
       ...prepared, status: 'failed', lastError: '同步助手未连接', retryAllowed: true,

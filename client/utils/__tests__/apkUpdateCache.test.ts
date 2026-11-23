@@ -48,8 +48,10 @@ function fixture() {
       files.delete(uri);
     }),
   };
-  const make = () => createApkUpdateCache({ fileSystem: fs, cacheDirectory: 'file:///cache/' });
-  return { files, state, fs, make, cache: make() };
+  const installed = new Set<string>();
+  const verifyInstalled = jest.fn(async (uri: string) => installed.has(uri) && files.has(uri));
+  const make = () => createApkUpdateCache({ fileSystem: fs, cacheDirectory: 'file:///cache/', verifyInstalled });
+  return { files, installed, state, fs, make, cache: make() };
 }
 
 it('uses an app-private subdirectory and returns the downloader base URI', async () => {
@@ -87,9 +89,24 @@ it('keeps a completed file reusable through repeated canceled installation attem
   files.set(first, data);
   await cache.rememberDownloadedApk(target, first);
   for (let attempt = 0; attempt < 4; attempt++) expect(await cache.readCachedApk(target)).toMatchObject({ uri: first });
-  await cache.clearInstalledApkCache(target.androidPackage, 200);
+  await cache.clearInstalledApkCache(target.androidPackage);
   expect(await cache.readCachedApk(target)).toMatchObject({ uri: first });
   expect(files.has(first)).toBe(true);
+});
+
+it('cleans the exact successful download and lets the same remote artifact be downloaded again', async () => {
+  const { cache, make, files, installed } = fixture();
+  files.set(first, data);
+  await cache.rememberDownloadedApk(target, first);
+  installed.add(first);
+  expect(await make().clearInstalledApkCache(target.androidPackage)).toBe(true);
+  expect(await cache.readCachedApk(target)).toBeNull();
+  expect(files.has(first)).toBe(false);
+
+  files.set(second, data);
+  await cache.rememberDownloadedApk(target, second);
+  expect(await cache.clearInstalledApkCache(target.androidPackage)).toBe(false);
+  expect(await cache.readCachedApk(target)).toMatchObject({ uri: second });
 });
 
 it.each([
@@ -145,50 +162,54 @@ it.each(['write', 'rename'])('retains the downloaded file after a metadata %s fa
   expect([...files.keys()].filter(uri => uri.endsWith('.tmp'))).toEqual([]);
 });
 
-it('does not claim reusable persistence when the server artifact identity is unavailable', async () => {
-  const { cache, make, files } = fixture();
+it('reclaims an installed file even when the server artifact identity was unavailable', async () => {
+  const { cache, make, files, installed } = fixture();
   files.set(first, data);
   expect(await cache.rememberDownloadedApk({ ...target, artifactId: undefined }, first)).toMatchObject({ persisted: false });
   expect(await make().readCachedApk(target)).toBeNull();
   expect(files.get(first)).toBe(data);
-  await cache.clearInstalledApkCache(target.androidPackage, 201);
+  installed.add(first);
+  await cache.clearInstalledApkCache(target.androidPackage);
   expect(files.has(first)).toBe(false);
 });
 
-it('persists retirement across several replacements and cleans only confirmed installed versions', async () => {
-  const { cache, make, files } = fixture();
+it('persists retirement across replacements and cleans only the files confirmed installed, at the same version', async () => {
+  const { cache, make, files, installed } = fixture();
   files.set(first, data);
   files.set(second, data);
   files.set(third, data);
-  const newer = { ...target, versionCode: 202, artifactId: 'etag:b' };
-  const newest = { ...target, versionCode: 203, artifactId: 'etag:c' };
+  const newer = { ...target, artifactId: 'etag:b' };
+  const newest = { ...target, artifactId: 'etag:c' };
   await cache.rememberDownloadedApk(target, first);
   await cache.rememberDownloadedApk(newer, second);
   await cache.rememberDownloadedApk(newest, third);
   expect(files.get(first)).toBe(data);
-  await make().clearInstalledApkCache(target.androidPackage, 202);
-  expect(files.has(first)).toBe(false);
+  installed.add(second);
+  await make().clearInstalledApkCache(target.androidPackage);
+  expect(files.get(first)).toBe(data);
   expect(files.has(second)).toBe(false);
   expect(files.get(third)).toBe(data);
   expect(await make().readCachedApk(newest)).toMatchObject({ uri: third });
-  await make().clearInstalledApkCache(target.androidPackage, 203);
+  installed.add(third);
+  expect(await make().clearInstalledApkCache(target.androidPackage)).toBe(true);
   expect(files.has(third)).toBe(false);
   expect(await make().readCachedApk(newest)).toBeNull();
 });
 
-it('does not clean a different application or a newer version, and retries failed cleanup later', async () => {
-  const { cache, make, files, state } = fixture();
+it('keeps unverified APKs and other applications, and retries a confirmed file that could not be deleted', async () => {
+  const { cache, make, files, state, installed } = fixture();
   files.set(first, data);
   await cache.rememberDownloadedApk(target, first);
-  await cache.clearInstalledApkCache('com.example.other', 999);
-  await cache.clearInstalledApkCache(target.androidPackage, 200);
+  expect(await cache.clearInstalledApkCache(target.androidPackage)).toBe(false);
+  installed.add(first);
+  await cache.clearInstalledApkCache('com.example.other');
   expect(files.get(first)).toBe(data);
   state.undeletableApk = true;
-  await cache.clearInstalledApkCache(target.androidPackage, 201);
+  expect(await cache.clearInstalledApkCache(target.androidPackage)).toBe(true);
   expect(files.get(first)).toBe(data);
   expect(await cache.readCachedApk(target)).toBeNull();
   state.undeletableApk = false;
-  await make().clearInstalledApkCache(target.androidPackage, 201);
+  await make().clearInstalledApkCache(target.androidPackage);
   expect(files.has(first)).toBe(false);
 });
 
@@ -230,20 +251,21 @@ it('discards poisoned metadata without reading or deleting a path outside its pr
   index.current.fileName = '../../documents/SQLite/warehouse.db';
   files.set(record, JSON.stringify(index));
   expect(await cache.readCachedApk(target)).toBeNull();
-  await cache.clearInstalledApkCache(target.androidPackage, 999);
+  await cache.clearInstalledApkCache(target.androidPackage);
   expect(files.get(businessDb)).toBe('core business data');
   expect(fs.getInfoAsync).not.toHaveBeenCalledWith(businessDb, expect.anything());
   expect(fs.deleteAsync).not.toHaveBeenCalledWith(businessDb, expect.anything());
 });
 
 it('cleans only indexed owned APKs, leaving unrelated cached files and unknown files intact', async () => {
-  const { cache, files } = fixture();
+  const { cache, files, installed } = fixture();
   files.set(first, data);
   files.set(second, 'unknown orphan');
   files.set(`${root}notes.txt`, 'user text');
   files.set('file:///cache/warehouse.db', 'business data');
   await cache.rememberDownloadedApk(target, first);
-  await cache.clearInstalledApkCache(target.androidPackage, 201);
+  installed.add(first);
+  await cache.clearInstalledApkCache(target.androidPackage);
   expect(files.has(first)).toBe(false);
   expect(files.get(second)).toBe('unknown orphan');
   expect(files.get(`${root}notes.txt`)).toBe('user text');

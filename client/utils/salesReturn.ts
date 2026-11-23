@@ -3,6 +3,13 @@ import type { SaleDispatchLine } from './erpSaleDispatch';
 export type SaleDispatchDirection = 'outbound' | 'sales_return' | 'invalid';
 export type SalesReturnVerificationKind = 'trace_matched' | 'trace_unknown' | 'batch';
 
+export class SalesReturnScanRejectionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SalesReturnScanRejectionError';
+  }
+}
+
 /** ERP 明细的正负方向必须一致；拒绝空单、零数量及无法精确累计的数量。 */
 export function getSaleDispatchDirection(lines: readonly SaleDispatchLine[]): SaleDispatchDirection {
   if (lines.length === 0) return 'invalid';

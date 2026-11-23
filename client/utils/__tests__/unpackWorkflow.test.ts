@@ -10,7 +10,6 @@ jest.mock('@react-native-async-storage/async-storage', () => ({
   default: { getItem: jest.fn().mockResolvedValue(null) },
 }));
 jest.mock('../database', () => ({
-  getNextUnpackIndex: jest.fn(),
   getSupplierForInventoryBinding: jest.fn(),
   requireActiveInternalLabel: jest.fn(),
 }));

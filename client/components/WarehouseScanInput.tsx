@@ -1,12 +1,13 @@
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { useOverlayActivity } from '@/hooks/useOverlayActivity';
-import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, type ComponentProps, type Ref } from 'react';
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ComponentProps, type Ref } from 'react';
 import { useIsFocused } from 'expo-router/react-navigation';
 import { ActivityIndicator, AppState, Platform, StyleSheet, TextInput, View, type NativeSyntheticEvent, type TextInputSubmitEditingEventData, type TextInputProps, type ViewProps } from 'react-native';
 import { Feather } from '@expo/vector-icons';
 import { BorderRadius, BorderWidth, Spacing, Typography } from '@/constants/theme';
 import { useTheme } from '@/hooks/useTheme';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
+import { WARNING_FEEDBACK_DURATION_MS } from '@/utils/feedbackTiming';
 
 type FeatherIconName = ComponentProps<typeof Feather>['name'];
 const ANDROID_FOCUS_RETRY_MS = 160;
@@ -14,6 +15,7 @@ const ANDROID_FOCUS_RETRY_MS = 160;
 export interface WarehouseScanInputHandle {
   focus: (delay?: number) => void;
   clear: (options?: { discardPendingSubmits?: boolean }) => void;
+  showRejection: () => void;
 }
 
 export interface WarehouseScanInputProps extends TextInputProps {
@@ -25,6 +27,8 @@ export interface WarehouseScanInputProps extends TextInputProps {
   /** For a scanner owned by a native Modal. Enable autoFocus after that Modal's onShow. */
   focusInModal?: boolean;
   statusLabel?: string;
+  /** Reset visual feedback when the active document, warehouse, or account changes. */
+  rejectionScope?: string;
   containerProps?: ViewProps;
   actionIcon?: FeatherIconName;
   actionLabel: string;
@@ -41,6 +45,7 @@ export function WarehouseScanInput({
   acceptInputWhileProcessing = false,
   focusInModal = false,
   statusLabel,
+  rejectionScope,
   containerProps,
   actionIcon = 'maximize',
   actionLabel,
@@ -65,7 +70,12 @@ export function WarehouseScanInput({
   const disabled = actionDisabled || processing;
   const scannerRef = useRef<TextInput>(null);
   const focusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const rejectionTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isFocused = useIsFocused();
+  const [rejection, setRejection] = useState<{ scope?: string } | null>(null);
+  if (rejection && (!isFocused || rejection.scope !== rejectionScope)) {
+    setRejection(null);
+  }
   const overlayActive = useOverlayActivity();
   const canEdit = (editable ?? true) && (!processing || acceptInputWhileProcessing);
   const canFocus = isFocused && autoFocus && canEdit && (focusInModal || !overlayActive);
@@ -96,6 +106,24 @@ export function WarehouseScanInput({
     if (focusTimer.current !== null) clearTimeout(focusTimer.current);
     focusTimer.current = null;
   }, []);
+  const cancelRejectionTimer = useCallback(() => {
+    if (rejectionTimer.current !== null) clearTimeout(rejectionTimer.current);
+    rejectionTimer.current = null;
+  }, []);
+  const clearRejection = useCallback(() => {
+    cancelRejectionTimer();
+    setRejection(null);
+  }, [cancelRejectionTimer]);
+  const showRejection = useCallback(() => {
+    if (!isFocused || (AppState.currentState && AppState.currentState !== 'active')) return;
+    cancelRejectionTimer();
+    setRejection({ scope: rejectionScope });
+    rejectionTimer.current = setTimeout(clearRejection, WARNING_FEEDBACK_DURATION_MS);
+  }, [cancelRejectionTimer, clearRejection, isFocused, rejectionScope]);
+
+  // Discard the previous scope's timeout on blur, scope change, or unmount.
+  useLayoutEffect(() => cancelRejectionTimer, [cancelRejectionTimer, isFocused, rejectionScope]);
+
   const canRequestFocus = useCallback(() => (
     canFocusRef.current && windowFocusedRef.current &&
     (!AppState.currentState || AppState.currentState === 'active')
@@ -125,20 +153,23 @@ export function WarehouseScanInput({
 
   useImperativeHandle(inputRef, () => ({
     focus: focusScanner,
+    showRejection,
     clear: (options) => {
       const text = deliveringSubmitRef.current ?? latestTextRef.current;
       const exactIndex = earlySubmitsRef.current.findIndex(item => item.text === text);
       const index = exactIndex >= 0 ? exactIndex : earlySubmitsRef.current.findIndex(item =>
         !!text && item.text.startsWith(text));
       consumedTextRef.current = index >= 0 ? earlySubmitsRef.current[index].text : text;
-      if (options?.discardPendingSubmits) earlySubmitsRef.current = [];
-      else if (index >= 0) earlySubmitsRef.current.splice(0, index + 1);
+      if (options?.discardPendingSubmits) {
+        earlySubmitsRef.current = [];
+        clearRejection();
+      } else if (index >= 0) earlySubmitsRef.current.splice(0, index + 1);
       else if (!text) earlySubmitsRef.current = [];
       latestTextRef.current = '';
       consumedChangeCountRef.current = latestChangeCountRef.current;
       scannerRef.current?.clear();
     },
-  }), [focusScanner]);
+  }), [clearRejection, focusScanner, showRejection]);
 
   useLayoutEffect(() => {
     canFocusRef.current = canFocus;
@@ -164,7 +195,10 @@ export function WarehouseScanInput({
         // 上一轮退到后台的窗口失焦不能一直阻止恢复；如仍被遮挡，后续 blur 会取消请求。
         if (resumed) windowFocusedRef.current = true;
         focusScanner();
-      } else cancelFocus();
+      } else {
+        cancelFocus();
+        clearRejection();
+      }
     });
     // Android Activity window events do not describe the window of a native Modal.
     const tracksActivityWindow = Platform.OS === 'android' && !focusInModal;
@@ -182,7 +216,7 @@ export function WarehouseScanInput({
       windowBlur?.remove();
       windowFocus?.remove();
     };
-  }, [cancelFocus, focusInModal, focusScanner]);
+  }, [cancelFocus, clearRejection, focusInModal, focusScanner]);
 
   return (
     <View
@@ -194,6 +228,7 @@ export function WarehouseScanInput({
           borderColor: active ? theme.primary : theme.border,
         },
         containerProps?.style,
+        rejection && { borderColor: theme.error },
       ]}
     >
       <TextInput
@@ -300,6 +335,13 @@ export function WarehouseScanInput({
           <Feather name={actionIcon} size={19} color={theme.buttonPrimaryText} />
         )}
       </TouchableOpacity>
+      {rejection && (
+        <View
+          pointerEvents="none"
+          accessible={false}
+          style={[styles.rejectionBorder, { borderColor: theme.error }]}
+        />
+      )}
     </View>
   );
 }
@@ -318,6 +360,15 @@ const createStyles = () => StyleSheet.create({
     borderRadius: BorderRadius.lg,
     borderWidth: BorderWidth.normal,
     flexShrink: 0,
+  },
+  rejectionBorder: {
+    position: 'absolute',
+    top: -BorderWidth.normal,
+    right: -BorderWidth.normal,
+    bottom: -BorderWidth.normal,
+    left: -BorderWidth.normal,
+    borderRadius: BorderRadius.lg,
+    borderWidth: Math.max(2, BorderWidth.thick),
   },
   input: {
     flex: 1,

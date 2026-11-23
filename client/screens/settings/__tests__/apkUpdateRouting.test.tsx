@@ -9,7 +9,7 @@ import { AnimatedButton } from '@/components/AnimatedButton';
 import { APK_UPDATE_ROUTES } from '@/utils/apkUpdateRoutes';
 import { ApkDownloadError, downloadApkFromRoutes } from '@/utils/apkUpdateDownload';
 import { clearInstalledApkCache, getApkCacheDownloadUri, readCachedApk, rememberDownloadedApk, type ApkCacheTarget } from '@/utils/apkUpdateCache';
-import { artifactFromDownload, probeApkUpdateArtifact, readInstalledApkVersionCode } from '@/utils/apkUpdateArtifact';
+import { artifactFromDownload, probeApkUpdateArtifact } from '@/utils/apkUpdateArtifact';
 import { AppModalActions } from '@/components/AppModalActions';
 import { createRealtimeDatabaseBackupToNas } from '@/utils/nasBackup';
 import { syncNativeNasBackupConfiguration } from '@/utils/nativeNasBackupConfig';
@@ -54,7 +54,7 @@ jest.mock('@/utils/apkUpdateCache', () => ({
   getApkCacheDownloadUri: jest.fn(), readCachedApk: jest.fn(), rememberDownloadedApk: jest.fn(), clearInstalledApkCache: jest.fn(),
 }));
 jest.mock('@/utils/apkUpdateArtifact', () => ({
-  probeApkUpdateArtifact: jest.fn(), artifactFromDownload: jest.fn(), readInstalledApkVersionCode: jest.fn(),
+  probeApkUpdateArtifact: jest.fn(), artifactFromDownload: jest.fn(),
 }));
 jest.mock('@/screens/app-updates', () => ({ OtaUpdatePanel: () => null }));
 jest.mock('@/constants/version', () => ({ ...jest.requireActual('@/constants/version'), APP_VERSION: 'V1.00', ANDROID_VERSION_CODE: 100, SELF_UPDATE_ENABLED: true }));
@@ -95,8 +95,7 @@ beforeEach(async () => {
   jest.spyOn(update, 'saveUpdateServer');
   cachedApk = null;
   jest.mocked(getApkCacheDownloadUri).mockResolvedValue(apkDownloadUri);
-  jest.mocked(readInstalledApkVersionCode).mockReturnValue(100);
-  jest.mocked(clearInstalledApkCache).mockResolvedValue(undefined);
+  jest.mocked(clearInstalledApkCache).mockResolvedValue(false);
   jest.mocked(probeApkUpdateArtifact).mockResolvedValue(artifact);
   jest.mocked(artifactFromDownload).mockImplementation(headers => {
     const etag = headers && Object.entries(headers).find(([name]) => name.toLowerCase() === 'etag')?.[1];
@@ -277,6 +276,25 @@ it('reuses the completed APK after Android installation is cancelled but backs u
   await expectBackupDestinationUnchanged();
 });
 
+it.each([
+  ['an installer result without a confirmed install', false, '继续安装'],
+  ['a confirmed install', true, '下载更新'],
+] as const)('uses the reconciled APK status after %s', async (_name, confirmed, expectedLabel) => {
+  jest.mocked(IntentLauncher.startActivityAsync).mockImplementationOnce(async () => {
+    jest.mocked(clearInstalledApkCache).mockImplementationOnce(async () => {
+      if (confirmed) cachedApk = null;
+      return confirmed;
+    });
+    return { resultCode: -1 };
+  });
+  await mount();
+  await check();
+  await act(async () => { await downloadHandler()(); });
+  expect(downloadLabel()).toBe(expectedLabel);
+  expect(jest.mocked(clearInstalledApkCache).mock.invocationCallOrder.at(-1))
+    .toBeGreaterThan(jest.mocked(IntentLauncher.startActivityAsync).mock.invocationCallOrder[0]);
+});
+
 it('restores Continue installing from persistent cache after the settings screen is remounted', async () => {
   await mount();
   await check();
@@ -288,6 +306,52 @@ it('restores Continue installing from persistent cache after the settings screen
   expect(downloadLabel()).toBe('继续安装');
   await act(async () => { await downloadHandler()(); });
   expect(downloadApkFromRoutes).toHaveBeenCalledTimes(1);
+  expect(createRealtimeDatabaseBackupToNas).toHaveBeenCalledTimes(2);
+});
+
+it('downloads the same NAS artifact again after the installed APK cache is removed on reopening settings', async () => {
+  await mount();
+  await check();
+  await act(async () => { await downloadHandler()(); });
+  expect(cachedApk).toMatchObject({ uri: apkUri });
+  expect(downloadLabel()).toBe('继续安装');
+
+  await act(async () => { root!.unmount(); });
+  root = undefined;
+  // The cache service confirmed the installed artifact on the new process.
+  jest.mocked(clearInstalledApkCache).mockImplementationOnce(async () => {
+    cachedApk = null;
+    return true;
+  });
+  await mount();
+  await check();
+  expect(clearInstalledApkCache).toHaveBeenLastCalledWith(manifest.androidPackage);
+  expect(jest.mocked(clearInstalledApkCache).mock.invocationCallOrder.at(-1))
+    .toBeLessThan(jest.mocked(readCachedApk).mock.invocationCallOrder.at(-1)!);
+  expect(dialog().props.info).toMatchObject({ version: '1.01' });
+  expect(downloadLabel()).toBe('下载更新');
+  await act(async () => { await downloadHandler()(); });
+  expect(downloadApkFromRoutes).toHaveBeenCalledTimes(2);
+  expect(createRealtimeDatabaseBackupToNas).toHaveBeenCalledTimes(2);
+  expect(IntentLauncher.startActivityAsync).toHaveBeenCalledTimes(2);
+});
+
+it('checks installed cache again before acting on a previously displayed Continue Install button', async () => {
+  await mount();
+  await check();
+  await act(async () => { await downloadHandler()(); });
+  expect(downloadLabel()).toBe('继续安装');
+
+  const nextReconciliation = jest.mocked(clearInstalledApkCache).mock.calls.length;
+  jest.mocked(clearInstalledApkCache).mockImplementationOnce(async () => {
+    cachedApk = null;
+    return true;
+  });
+  await act(async () => { await downloadHandler()(); });
+  expect(clearInstalledApkCache).toHaveBeenLastCalledWith(manifest.androidPackage);
+  expect(jest.mocked(clearInstalledApkCache).mock.invocationCallOrder[nextReconciliation])
+    .toBeLessThan(jest.mocked(readCachedApk).mock.invocationCallOrder.at(-1)!);
+  expect(downloadApkFromRoutes).toHaveBeenCalledTimes(2);
   expect(createRealtimeDatabaseBackupToNas).toHaveBeenCalledTimes(2);
 });
 
@@ -318,12 +382,16 @@ it('ignores stale Continue presses while a fresh update check is still running',
   await act(async () => { finishManifest(response()); await checking; });
 });
 
-it('does not infer successful native installation from an OTA version or absent native version evidence', async () => {
-  jest.mocked(readInstalledApkVersionCode).mockReturnValue(undefined);
+it('keeps the verified cached APK available if installation status reconciliation fails', async () => {
   await mount();
   await check();
-  expect(clearInstalledApkCache).not.toHaveBeenCalled();
+  await act(async () => { await downloadHandler()(); });
+  await act(async () => { dialog().props.onClose(); });
+  jest.mocked(clearInstalledApkCache).mockRejectedValueOnce(new Error('native status unavailable'));
+  await check();
   expect(dialog().props.info).toMatchObject({ version: '1.01' });
+  expect(downloadLabel()).toBe('继续安装');
+  expect(downloadApkFromRoutes).toHaveBeenCalledTimes(1);
 });
 
 it('keeps completed cache after the installer fails to launch and retries installation without downloading', async () => {

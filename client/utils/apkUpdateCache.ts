@@ -1,4 +1,5 @@
 import * as FileSystem from 'expo-file-system/legacy';
+import { wasCacheApkInstalled } from '@/utils/apkUpdateArtifact';
 
 export type ApkCacheTarget = {
   androidPackage: string;
@@ -30,6 +31,7 @@ type CacheOptions = {
   fileSystem?: ApkCacheFileSystem;
   cacheDirectory?: string | null;
   documentDirectory?: string | null;
+  verifyInstalled?: (uri: string) => Promise<boolean>;
 };
 
 const OWN_APK_NAME = /^installer-\d+-\d+-\d+\.apk$/;
@@ -86,6 +88,7 @@ function localPath(uri: string): string {
  */
 export function createApkUpdateCache(options: CacheOptions = {}) {
   const fs = options.fileSystem ?? FileSystem;
+  const verifyInstalled = options.verifyInstalled ?? wasCacheApkInstalled;
   let pending: Promise<unknown> = Promise.resolve();
   const serial = <T>(operation: () => Promise<T>): Promise<T> => {
     const result = pending.then(operation, operation);
@@ -179,6 +182,13 @@ export function createApkUpdateCache(options: CacheOptions = {}) {
         await save(index);
         return null;
       }
+      // The index may have outlived deletion or a prior unsuccessful metadata write.
+      if (await verifyInstalled(uri)) {
+        if (await safeDelete(uri)) index.current = null;
+        else retire(index);
+        await save(index);
+        return null;
+      }
       return { uri, size: entry.size, md5: entry.md5 };
     }),
     rememberDownloadedApk: (input: ApkCacheTarget, uri: string): Promise<RememberedApk> => serial(async () => {
@@ -200,18 +210,29 @@ export function createApkUpdateCache(options: CacheOptions = {}) {
       const persisted = await save(index);
       return { uri, size: info.size, md5: info.md5.toLowerCase(), persisted: !!target.artifactId && persisted };
     }),
-    /** Pass the actual native installed build, never a version supplied by OTA JavaScript. */
-    clearInstalledApkCache: (androidPackage: string, nativeVersionCode: number): Promise<void> => serial(async () => {
-      if (!isPackage(androidPackage) || !isCode(nativeVersionCode)) return;
+    /** Reclaim only owned files confirmed against the installed APK. */
+    clearInstalledApkCache: (androidPackage: string): Promise<boolean> => serial(async () => {
+      if (!isPackage(androidPackage)) return false;
       const index = await load();
-      if (index.current?.androidPackage === androidPackage && index.current.versionCode <= nativeVersionCode) retire(index);
       const retained: RetiredApk[] = [];
       for (const item of index.retired) {
-        if (item.androidPackage !== androidPackage || item.versionCode > nativeVersionCode
-          || !await safeDelete(`${root()}${item.fileName}`)) retained.push(item);
+        const uri = `${root()}${item.fileName}`;
+        if (item.androidPackage !== androidPackage || !await verifyInstalled(uri) || !await safeDelete(uri)) {
+          retained.push(item);
+        }
       }
+      const retiredChanged = retained.length !== index.retired.length;
       index.retired = retained;
-      await save(index);
+
+      const current = index.current;
+      const currentUri = current?.androidPackage === androidPackage ? `${root()}${current.fileName}` : null;
+      const currentInstalled = currentUri !== null && await verifyInstalled(currentUri);
+      if (currentInstalled && currentUri !== null) {
+        if (await safeDelete(currentUri)) index.current = null;
+        else retire(index);
+      }
+      if (retiredChanged || currentInstalled) await save(index);
+      return currentInstalled;
     }),
   };
 }

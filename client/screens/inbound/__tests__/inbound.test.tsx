@@ -9,6 +9,7 @@ import * as database from '@/utils/database';
 import * as erp from '@/utils/erpPurchaseReceive';
 import { ERP_ACCOUNTS } from '@/utils/erpAccounts';
 import { WarehouseScanInput } from '@/components/WarehouseScanInput';
+import { WarehouseConnectionStatus } from '@/components/WarehouseConnectionStatus';
 import { UiPageHeader, UiToolbarButton } from '@/components/UiRedesign';
 import { feedbackSuccess, feedbackInboundComplete, feedbackError, feedbackWarning, feedbackClear, feedbackClearFailed, feedbackNotBound, feedbackQueryFailed, feedbackQuerySuccess } from '@/utils/feedback';
 import { fetchCurrentStockByInventoryCode } from '@/utils/erpCurrentStock';
@@ -60,7 +61,17 @@ jest.mock('@/components/AggregatedRecordItem', () => ({ AggregatedRecordItem: 'R
 jest.mock('@/components/UiRedesign', () => ({
   UiPageHeader: 'Header', UiWorkflowSummary: 'Summary', UiSafeBottomBar: 'Bar', UiToolbarButton: 'Button',
 }));
-jest.mock('@/components/WarehouseScanInput', () => ({ WarehouseScanInput: 'ScanInput' }));
+jest.mock('@/components/WarehouseConnectionStatus', () => ({ WarehouseConnectionStatus: 'ConnectionStatus' }));
+const mockShowScanRejection = jest.fn();
+jest.mock('@/components/WarehouseScanInput', () => {
+  const React = require('react') as typeof import('react');
+  return { WarehouseScanInput: (props: import('@/components/WarehouseScanInput').WarehouseScanInputProps) => {
+    React.useImperativeHandle(props.inputRef, () => ({
+      focus: () => undefined, clear: () => undefined, showRejection: mockShowScanRejection,
+    }));
+    return React.createElement('ScanInput', props);
+  } };
+});
 jest.mock('@/components/CustomAlert', () => {
   const alert = { showAlert: jest.fn(), showConfirm: jest.fn(), AlertComponent: null };
   return { useCustomAlert: () => alert };
@@ -127,6 +138,7 @@ const voucher = (quantity = 300, code = no) => erp.mapPurchaseReceiveVoucher(acc
 });
 let root: TestRenderer.ReactTestRenderer | undefined;
 const scanner = () => root!.root.findByType(WarehouseScanInput);
+const erpConnectionStatus = () => root!.root.findByType(WarehouseConnectionStatus).props.erpStatus;
 const complete = () => root!.root.findAllByType(UiToolbarButton).find(button => button.props.icon === 'check-circle')!;
 async function tick(ms = 200) {
   await act(async () => { await jest.advanceTimersByTimeAsync(ms); });
@@ -305,6 +317,23 @@ describe.each([
     await scan('Unknown/100');
     expect(feedbackError).toHaveBeenCalledTimes(1);
   });
+});
+
+it.each(['不在ERP采购入库单', '超出本单数量', '已扫过此追溯码'])('highlights a rejected inbound scan for %s', async message => {
+  await mount();
+  const duplicate = message === '已扫过此追溯码';
+  jest.mocked(database.parseWithRule).mockReturnValue({
+    standardFields: { model: 'Model A', quantity: message === '超出本单数量' ? '301' : '100', traceNo: 'TRACE-1' },
+    customFields: {},
+  });
+  if (message === '不在ERP采购入库单') {
+    jest.mocked(database.getInventoryCodeByModel).mockResolvedValueOnce('OTHER-INVENTORY');
+  }
+  if (duplicate) await scan('Model A/FIRST/100');
+  await scan('Model A/REJECTED/100');
+  expect(mockShowScanRejection).toHaveBeenCalledTimes(1);
+  expect(useToast().showToast).toHaveBeenCalledWith(expect.stringContaining(message), expect.any(String));
+  expect(feedbackSuccess).toHaveBeenCalledTimes(duplicate ? 1 : 0);
 });
 
 it('shows a read-only diagnostic for a true rule conflict without saving inbound data', async () => {
@@ -953,6 +982,25 @@ it('preserves corrupt drafts and requires recovery', async () => {
   expect(await AsyncStorage.getItem(draftKey)).toBe('{invalid');
 });
 
+it('distinguishes an inbound cached voucher from a successful live refresh', async () => {
+  jest.mocked(erp.loadCachedPurchaseReceiveVoucher).mockResolvedValueOnce({
+    data: voucher(), cachedAt: new Date().toISOString(),
+  });
+  await mount();
+  expect(erp.fetchPurchaseReceiveVoucher).not.toHaveBeenCalled();
+  expect(erpConnectionStatus()).toBe('cached');
+  expect(scanner().props.editable).toBe(true);
+
+  let completeRefresh!: (result: erp.PurchaseReceiveVoucher) => void;
+  jest.mocked(erp.fetchPurchaseReceiveVoucher).mockImplementationOnce(() => new Promise(resolve => {
+    completeRefresh = resolve;
+  }));
+  await refresh();
+  expect(erpConnectionStatus()).toBe('checking');
+  await act(async () => { completeRefresh(voucher()); });
+  expect(erpConnectionStatus()).toBe('verified');
+});
+
 it('revokes ERP verification on failure instead of allowing local-only completion', async () => {
   jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(100));
   await mount();
@@ -960,10 +1008,12 @@ it('revokes ERP verification on failure instead of allowing local-only completio
   const submit = complete().props.onPress;
   jest.mocked(erp.fetchPurchaseReceiveVoucher).mockRejectedValueOnce(new Error('ERP unavailable'));
   await refresh();
+  expect(erpConnectionStatus()).toBe('failed');
   expect(complete().props.disabled).toBe(true);
   await act(async () => { await submit(); });
   expect(database.addInboundRecordsBatch).not.toHaveBeenCalled();
   await refresh();
+  expect(erpConnectionStatus()).toBe('verified');
   expect(complete().props.disabled).toBe(false);
 });
 
@@ -989,29 +1039,114 @@ it('waits for durable storage and rejects completion/clear during queued scannin
   expect(complete().props.disabled).toBe(false);
 });
 
-it('stops a failed draft write and clears queued submissions so refresh can recover', async () => {
+it('retains failed and queued inbound scans until an explicit retry saves them in order', async () => {
+  const saved = 'Model A/SAVED/100';
+  const first = 'Model A/FIRST/100';
+  const second = 'Model A/SECOND/100';
+  const third = 'Model A/THIRD/100';
+  const late = 'Model A/LATE/100';
+  jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(500));
   await mount();
+  await scan(saved);
+  const savedDraft = await AsyncStorage.getItem(draftKey);
   let rejectWrite!: (error: Error) => void;
   jest.mocked(AsyncStorage.multiSet).mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectWrite = reject; }));
-  await scan();
-  await scan();
-  await scan();
+  await scan(first);
+  await scan(second);
+  await scan(third);
   await act(async () => { rejectWrite(new Error('disk full')); });
   await tick();
-  expect(feedbackSuccess).not.toHaveBeenCalled();
-  expect(scanner().props.editable).toBe(false);
-  await refresh();
+
+  expect(scanner().props.placeholder).toBe('待保存 3 条，点右侧重试');
   expect(scanner().props.editable).toBe(true);
-  await scan();
+  expect(scanner().props.actionLabel).toBe('重试保存扫码');
+  await scan(late);
+  expect(scanner().props.placeholder).toBe('待保存 4 条，点右侧重试');
+  expect(database.detectRule).toHaveBeenCalledTimes(2);
   expect(feedbackSuccess).toHaveBeenCalledTimes(1);
+  expect(await AsyncStorage.getItem(draftKey)).toBe(savedDraft);
+
+  const header = root!.root.findByType(UiPageHeader);
+  const clear = root!.root.findAllByType(UiToolbarButton).find(button => button.props.icon === 'trash-2')!;
+  expect(header.props.rightDisabled).toBe(true);
+  expect(clear.props.disabled).toBe(true);
+  expect(complete().props.disabled).toBe(true);
+  await refresh();
+  await act(async () => { header.props.onBack(); });
+  expect(erp.fetchPurchaseReceiveVoucher).toHaveBeenCalledTimes(1);
+  expect(useSafeRouter().back).not.toHaveBeenCalled();
+
+  jest.mocked(AsyncStorage.multiSet).mockRejectedValueOnce(new Error('disk still full'));
+  await act(async () => { scanner().props.onActionPress(); });
+  await tick();
+  expect(scanner().props.placeholder).toBe('待保存 4 条，点右侧重试');
+  expect(database.detectRule).toHaveBeenCalledTimes(2);
+  expect(feedbackSuccess).toHaveBeenCalledTimes(1);
+  expect(await AsyncStorage.getItem(draftKey)).toBe(savedDraft);
+
+  await act(async () => { scanner().props.onActionPress(); });
+  await tick();
+  expect(jest.mocked(database.detectRule).mock.calls.map(([code]) => code)).toEqual([saved, first, second, third, late]);
+  const writes = jest.mocked(AsyncStorage.multiSet).mock.calls;
+  expect(writes[2]).toEqual(writes[1]);
+  expect(writes[3]).toEqual(writes[1]);
+  const draft = JSON.parse((await AsyncStorage.getItem(draftKey))!) as { id: string; rawContent: string; quantity: number }[];
+  expect(draft.map(record => record.rawContent)).toEqual([late, third, second, first, saved]);
+  expect(new Set(draft.map(record => record.id)).size).toBe(5);
+  expect(draft.reduce((sum, record) => sum + record.quantity, 0)).toBe(500);
+  expect(feedbackSuccess).toHaveBeenCalledTimes(5);
+  expect(scanner().props.actionLabel).toBe('提交入库扫码内容');
+  expect(complete().props.disabled).toBe(false);
+  expect(database.addInboundRecordsBatch).not.toHaveBeenCalled();
+});
+
+it('does not count a partial draft write on refocus and retries the same record', async () => {
+  await mount();
+  jest.mocked(AsyncStorage.multiSet).mockImplementationOnce(async entries => {
+    for (const [key, value] of entries) {
+      if (key === draftKey) await AsyncStorage.setItem(key, value);
+    }
+    throw new Error('draft metadata write failed');
+  });
+  await scan();
+  const partialDraft = await AsyncStorage.getItem(draftKey);
+  expect(partialDraft).not.toBeNull();
+  expect(complete()).toBeUndefined();
+
+  await act(async () => {
+    mockInboundScreenFocused = false;
+    root!.update(<InboundScreen />);
+  });
+  await act(async () => {
+    mockInboundScreenFocused = true;
+    root!.update(<InboundScreen />);
+  });
+  await tick();
+  expect(scanner().props.actionLabel).toBe('重试保存扫码');
+  expect(complete()).toBeUndefined();
+  expect(feedbackSuccess).not.toHaveBeenCalled();
+
+  await act(async () => { scanner().props.onActionPress(); });
+  await tick();
+  expect(await AsyncStorage.getItem(draftKey)).toBe(partialDraft);
+  expect(database.generateId).toHaveBeenCalledTimes(1);
+  expect(feedbackSuccess).toHaveBeenCalledTimes(1);
+  expect(complete().props.disabled).toBe(false);
 });
 
 it('revalidates quantities with the selected account and blocks stale completion', async () => {
   jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(100));
   await mount();
   await scan();
-  jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(200));
-  await act(async () => { await complete().props.onPress(); });
+  let completeVerification!: (result: erp.PurchaseReceiveVoucher) => void;
+  jest.mocked(erp.fetchPurchaseReceiveVoucher).mockImplementationOnce(() => new Promise(resolve => {
+    completeVerification = resolve;
+  }));
+  let submit!: Promise<void>;
+  await act(async () => { submit = complete().props.onPress(); });
+  expect(erpConnectionStatus()).toBe('checking');
+  await act(async () => { completeVerification(voucher(200)); await submit; });
+  expect(erpConnectionStatus()).toBe('verified');
   expect(database.addInboundRecordsBatch).not.toHaveBeenCalled();
   expect(erp.fetchPurchaseReceiveVoucher).toHaveBeenLastCalledWith(account, no, { bypassCache: true });
   expect(complete().props.disabled).toBe(false);

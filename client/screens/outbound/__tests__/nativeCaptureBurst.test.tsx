@@ -1,11 +1,14 @@
 import TestRenderer, { act } from 'react-test-renderer';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { AppState, FlatList, TextInput } from 'react-native';
+import { AppState, FlatList, StyleSheet, TextInput, View } from 'react-native';
 import PDAScanScreen from '../index';
+import { WarehouseScanInput } from '@/components/WarehouseScanInput';
+import { Colors } from '@/constants/theme';
 import * as database from '@/utils/database';
 import { fetchSaleDispatchVoucher, mapSaleDispatchVoucher } from '@/utils/erpSaleDispatch';
 import { getErpAccountByOutboundOrderNo } from '@/utils/erpAccounts';
-import { feedbackError, feedbackNotBound, feedbackSuccess } from '@/utils/feedback';
+import { feedbackDuplicate, feedbackError, feedbackNotBound, feedbackSuccess } from '@/utils/feedback';
+import { WARNING_FEEDBACK_DURATION_MS } from '@/utils/feedbackTiming';
 import { GEEHY_SCAN_SAMPLES } from '@/utils/testFixtures/geehyScans';
 
 const mockRouter = { back: jest.fn(), push: jest.fn() };
@@ -67,7 +70,7 @@ jest.mock('@/utils/unpackPrintTasks', () => ({
   loadUnpackPrintTasks: jest.fn(async () => []), submitUnpackPrintTask: jest.fn(), isUnpackPrintTaskInFlight: jest.fn(() => false),
 }));
 jest.mock('@/utils/unpackWorkflow', () => ({
-  buildNextUnpackTraceNo: jest.fn(async () => ''), syncUnpackRecordsToComputer: jest.fn(), getUnpackSyncFailureMessage: jest.fn(),
+  getUnpackSyncFailureMessage: jest.fn(),
 }));
 jest.mock('@/utils/erpSaleDispatch', () => ({ ...jest.requireActual('@/utils/erpSaleDispatch'), fetchSaleDispatchVoucher: jest.fn() }));
 jest.mock('@/utils/database', () => {
@@ -149,6 +152,28 @@ afterEach(async () => {
   AppState.currentState = originalAppState;
   jest.clearAllTimers();
   jest.useRealTimers();
+});
+
+it('keeps the rejection border visible while the next valid native scan is saved', async () => {
+  const border = () => StyleSheet.flatten(root.root.findByType(WarehouseScanInput).findAllByType(View)[0].props.style);
+  const { borderWidth } = border();
+  const [rejected, accepted] = GEEHY_SCAN_SAMPLES;
+  jest.mocked(database.checkMaterialExists).mockResolvedValueOnce({
+    material: { id: 'existing-record' } as database.MaterialRecord, isUnpacked: false, canRescan: false,
+  });
+  await act(async () => { change(rejected.raw); submit(rejected.raw); });
+  await tick();
+  expect(feedbackDuplicate).toHaveBeenCalledTimes(1);
+  expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
+  expect(border()).toMatchObject({ borderColor: Colors.light.error, borderWidth });
+
+  await act(async () => { change(accepted.raw); submit(accepted.raw); });
+  await tick();
+  expect(feedbackSuccess).toHaveBeenCalledTimes(1);
+  expect(database.addMaterialWithOrder).toHaveBeenCalledWith(expect.objectContaining({ traceNo: accepted.traceNo }), expect.anything(), expect.anything());
+  expect(border().borderColor).toBe(Colors.light.error);
+  await tick(WARNING_FEEDBACK_DURATION_MS);
+  expect(border()).toMatchObject({ borderColor: Colors.light.border, borderWidth });
 });
 
 it.each(['submit-first', 'partial-then-submit', 'normal-enter'] as const)(

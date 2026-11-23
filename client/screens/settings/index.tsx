@@ -66,7 +66,7 @@ import { ApkDownloadError, downloadApkFromRoutes } from '@/utils/apkUpdateDownlo
 import {
   clearInstalledApkCache, getApkCacheDownloadUri, readCachedApk, rememberDownloadedApk, type ApkCacheTarget,
 } from '@/utils/apkUpdateCache';
-import { artifactFromDownload, probeApkUpdateArtifact, readInstalledApkVersionCode } from '@/utils/apkUpdateArtifact';
+import { artifactFromDownload, probeApkUpdateArtifact } from '@/utils/apkUpdateArtifact';
 import * as IntentLauncher from 'expo-intent-launcher';
 import { useToast } from '@/utils/toast';
 import {
@@ -553,6 +553,11 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
 
   // ==================== 在线更新功能 ====================
 
+  const reconcileInstalledApk = () => clearInstalledApkCache(ANDROID_PACKAGE).catch(() => {
+    logger.warn('[update] 已安装APK缓存清理暂未完成');
+    return false;
+  });
+
   // 检查更新
   const checkForUpdate = async () => {
     if (checkingUpdateRef.current || downloadingRef.current) return;
@@ -560,16 +565,7 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
     setCheckingUpdate(true);
     setDownloadProgress(0);
     try {
-      // An installer result (including cancel) cannot prove installation. Only
-      // the version embedded in the running native APK may retire cached files.
-      if (Platform.OS === 'android') {
-        const installedCode = readInstalledApkVersionCode();
-        if (installedCode !== undefined) {
-          await clearInstalledApkCache(ANDROID_PACKAGE, installedCode).catch(() => {
-            logger.warn('[update] 已安装APK缓存清理暂未完成');
-          });
-        }
-      }
+      if (Platform.OS === 'android') await reconcileInstalledApk();
       // Keep the persistent NAS backup destination unchanged; APK routing is read-only.
       const baseUrl = (await getUpdateServer()).trim().replace(/\/+$/, '');
       const { data, manifestBaseUrl } = await fetchApkUpdateManifest(baseUrl, { androidPackage: ANDROID_PACKAGE });
@@ -650,6 +646,7 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
 
     let openingInstaller = false;
     try {
+      await reconcileInstalledApk();
       const artifact = await probeApkUpdateArtifact(updateInfo.downloadUrls);
       const cacheTarget: ApkCacheTarget = {
         androidPackage: updateInfo.cacheTarget.androidPackage,
@@ -708,8 +705,8 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
         type: 'application/vnd.android.package-archive',
         flags: 1,
       });
-      // Returning here also includes cancelling/backgrounding the installer.
-      // Retain the APK and show Continue Install; do not announce installation.
+      // 返回也可能是取消安装，清理以 Android 实际安装的文件为准。
+      if (await reconcileInstalledApk()) setCachedApkReady(false);
     } catch (error) {
       if (error instanceof ApkDownloadError) {
         alert.showError(error.message);

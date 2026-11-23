@@ -1,17 +1,135 @@
 import TestRenderer, { act } from 'react-test-renderer';
-import { ActivityIndicator, AppState, TextInput, TouchableOpacity, type AppStateStatus } from 'react-native';
+import { ActivityIndicator, AppState, StyleSheet, TextInput, TouchableOpacity, View, type AppStateStatus } from 'react-native';
 import { useIsFocused } from 'expo-router/react-navigation';
 import { WarehouseScanInput, type WarehouseScanInputHandle, type WarehouseScanInputProps } from '../WarehouseScanInput';
 import { useOverlayPresence } from '@/hooks/useOverlayActivity';
 import { GEEHY_SCAN_SAMPLES } from '@/utils/testFixtures/geehyScans';
+import { getFeedbackDuration } from '@/utils/feedbackTiming';
 
 jest.mock('expo-router/react-navigation', () => ({ useIsFocused: jest.fn() }));
-jest.mock('@/hooks/useTheme', () => ({ useTheme: () => ({ theme: {} }) }));
+const mockTheme = { border: '#64748b', primary: '#1d4ed8', error: '#b91c1c' };
+jest.mock('@/hooks/useTheme', () => ({ useTheme: () => ({ theme: mockTheme }) }));
 jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon' }));
 jest.mock('react-native', () => Object.create(jest.requireActual('react-native'), {
   TextInput: { value: 'Input' },
   Platform: { value: { ...jest.requireActual('react-native').Platform, OS: 'android' } },
 }));
+
+it('draws a thicker non-interactive rejection outline for the warning duration without resizing the scanner', async () => {
+  jest.useFakeTimers();
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  jest.mocked(useIsFocused).mockReturnValue(true);
+  const originalState = AppState.currentState;
+  AppState.currentState = 'active';
+  const inputRef = { current: null as WarehouseScanInputHandle | null };
+  const submit = jest.fn();
+  const clear = jest.fn();
+  let root: TestRenderer.ReactTestRenderer | undefined;
+  const tick = (ms: number) => act(async () => { jest.advanceTimersByTime(ms); });
+
+  try {
+    await act(async () => {
+      root = TestRenderer.create(<WarehouseScanInput inputRef={inputRef} active autoFocus={false}
+        actionLabel="Scan" onActionPress={jest.fn()} containerProps={{ testID: 'scan-border' }}
+        onSubmitEditing={submit} />,
+      { createNodeMock: node => node.type === TextInput ? { clear, isFocused: () => false } : null });
+    });
+    const border = () => StyleSheet.flatten(root!.root.findAllByType(View)
+      .find(view => view.props.testID === 'scan-border')!.props.style);
+    const outline = () => root!.root.findAllByType(View)
+      .find(view => view.props.pointerEvents === 'none' && view.props.accessible === false);
+    const duration = getFeedbackDuration('warning', {})!;
+    const { borderWidth } = border();
+    expect(border().borderColor).toBe(mockTheme.primary);
+    expect(outline()).toBeUndefined();
+
+    await act(async () => { inputRef.current!.showRejection(); });
+    expect(border()).toMatchObject({ borderColor: mockTheme.error, borderWidth });
+    expect(StyleSheet.flatten(outline()!.props.style)).toMatchObject({
+      borderColor: mockTheme.error, position: 'absolute',
+    });
+    expect(StyleSheet.flatten(outline()!.props.style).borderWidth).toBeGreaterThan(borderWidth);
+    await tick(1600);
+    await act(async () => {
+      inputRef.current!.clear();
+      root!.root.findByType(TextInput).props.onSubmitEditing({ nativeEvent: { text: 'MODEL/200' } });
+    });
+    expect(clear).toHaveBeenCalledTimes(1);
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(root!.root.findByType(TextInput).props.editable).toBe(true);
+    expect(border().borderColor).toBe(mockTheme.error);
+    expect(outline()).toBeDefined();
+
+    await act(async () => { inputRef.current!.showRejection(); });
+    await tick(duration - 1);
+    expect(border().borderColor).toBe(mockTheme.error);
+    expect(outline()).toBeDefined();
+    await tick(1);
+    expect(border().borderColor).toBe(mockTheme.primary);
+    expect(outline()).toBeUndefined();
+  } finally {
+    if (root) await act(async () => root!.unmount());
+    AppState.currentState = originalState;
+    jest.useRealTimers();
+  }
+});
+
+it('clears the rejection border on scan scope reset, navigation blur and unmount', async () => {
+  jest.useFakeTimers();
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  jest.mocked(useIsFocused).mockReturnValue(true);
+  const originalState = AppState.currentState;
+  AppState.currentState = 'active';
+  const inputRef = { current: null as WarehouseScanInputHandle | null };
+  const onActionPress = jest.fn();
+  const scheduleTimer = jest.spyOn(globalThis, 'setTimeout');
+  const cancelTimer = jest.spyOn(globalThis, 'clearTimeout');
+  let root: TestRenderer.ReactTestRenderer | undefined;
+  const render = (scope: string) => act(async () => {
+    const element = <WarehouseScanInput inputRef={inputRef} rejectionScope={scope} autoFocus={false}
+      actionLabel="Scan" onActionPress={onActionPress} containerProps={{ testID: 'scan-border' }} />;
+    if (root) root.update(element);
+    else root = TestRenderer.create(element);
+  });
+  const reject = () => act(async () => { inputRef.current!.showRejection(); });
+  const borderColor = () => StyleSheet.flatten(root!.root.findAllByType(View)
+    .find(view => view.props.testID === 'scan-border')!.props.style).borderColor;
+
+  try {
+    await render('account-1/order-1');
+    await reject();
+    expect(borderColor()).toBe(mockTheme.error);
+    await act(async () => { inputRef.current!.clear({ discardPendingSubmits: true }); });
+    expect(borderColor()).toBe(mockTheme.border);
+
+    await reject();
+    await render('account-1/order-2');
+    expect(borderColor()).toBe(mockTheme.border);
+
+    await reject();
+    jest.mocked(useIsFocused).mockReturnValue(false);
+    await render('account-1/order-2');
+    expect(borderColor()).toBe(mockTheme.border);
+    jest.mocked(useIsFocused).mockReturnValue(true);
+    await render('account-1/order-2');
+    expect(borderColor()).toBe(mockTheme.border);
+
+    await reject();
+    const rejectionTimer = scheduleTimer.mock.calls.findLastIndex(([, delay]) => delay === getFeedbackDuration('warning', {}));
+    expect(rejectionTimer).toBeGreaterThanOrEqual(0);
+    const handle = scheduleTimer.mock.results[rejectionTimer].value;
+    expect(cancelTimer).not.toHaveBeenCalledWith(handle);
+    await act(async () => root!.unmount());
+    root = undefined;
+    expect(cancelTimer).toHaveBeenCalledWith(handle);
+  } finally {
+    if (root) await act(async () => root!.unmount());
+    scheduleTimer.mockRestore();
+    cancelTimer.mockRestore();
+    AppState.currentState = originalState;
+    jest.useRealTimers();
+  }
+});
 
 it('discards buffered native boundaries on an explicit account or session reset', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });

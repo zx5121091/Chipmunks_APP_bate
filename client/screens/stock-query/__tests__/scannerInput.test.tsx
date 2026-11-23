@@ -224,25 +224,37 @@ it('retries a failed focus preparation when the user scans', async () => {
 });
 
 it('restores the last selected account and its result after leaving, with independent snapshots for both accounts', async () => {
+  const firstResponse = deferred<CurrentStockQueryResult>();
   jest.mocked(fetchCurrentStockByInventoryCode)
-    .mockResolvedValueOnce(stockResult('SHANGHAI-RESULT'))
+    .mockImplementationOnce(() => firstResponse.promise)
     .mockResolvedValueOnce(stockResult('WUXI-RESULT', 'wuxi-duneng'));
+  jest.setSystemTime(new Date(2026, 10, 22, 13, 21, 40));
   await scan('SHANGHAI/10/SCAN');
+  expect(visibleScreen()).not.toContain('查询完成于');
+  jest.setSystemTime(new Date(2026, 10, 22, 13, 21, 45));
+  await act(async () => { firstResponse.resolve(stockResult('SHANGHAI-RESULT')); });
   expect(visibleScreen()).toContain('SHANGHAI-RESULT规格');
-  expect(visibleScreen()).toContain('上次查询');
+  expect(visibleScreen()).toContain('查询完成于 2026-11-22 13:21:45');
+  expect(visibleScreen()).toContain('查询时可能有约 30 秒缓存延迟');
 
   await selectAccount('无锡笃能');
   expect(visibleScreen()).not.toContain('SHANGHAI-RESULT规格');
+  expect(visibleScreen()).not.toContain('查询完成于');
+  jest.setSystemTime(new Date(2026, 10, 22, 13, 22, 12));
   await scan('WUXI/10/SCAN');
   expect(visibleScreen()).toContain('WUXI-RESULT规格');
+  expect(visibleScreen()).toContain('查询完成于 2026-11-22 13:22:12');
   expect(fetchCurrentStockByInventoryCode).toHaveBeenNthCalledWith(1, expect.objectContaining({ key: 'shanghai-chipmunk' }), 'INV');
   expect(fetchCurrentStockByInventoryCode).toHaveBeenNthCalledWith(2, expect.objectContaining({ key: 'wuxi-duneng' }), 'INV');
 
+  jest.setSystemTime(new Date(2026, 10, 22, 14, 5, 0));
   await reenterStockQuery();
   expect(visibleScreen()).toContain('WUXI-RESULT规格');
+  expect(visibleScreen()).toContain('查询完成于 2026-11-22 13:22:12');
   expect(visibleScreen()).not.toContain('SHANGHAI-RESULT规格');
   await selectAccount('上海花栗鼠');
   expect(visibleScreen()).toContain('SHANGHAI-RESULT规格');
+  expect(visibleScreen()).toContain('查询完成于 2026-11-22 13:21:45');
   expect(visibleScreen()).not.toContain('WUXI-RESULT规格');
   expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledTimes(2);
 });

@@ -6,7 +6,7 @@ import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalActions } from '@/components/AppModalActions';
 import { MotionSurface } from '@/components/AppMotion';
 import { feedbackSuccess, feedbackConfirm } from '@/utils/feedback';
-import { addInventoryCheckRecordsBatch, detectRule, generateCheckNo, getActiveRules, getInternalLabelSpecifications, getInventoryBindingByCode, getInventoryCodeByModel, getInventorySupplierById, requireActiveInternalLabel, updateInventoryCheckDocumentSyncStatus, type QRCodeRule } from '@/utils/database';
+import { addInventoryCheckRecordsBatch, detectRule, generateCheckNo, generateId, getActiveRules, getInternalLabelSpecifications, getInventoryBindingByCode, getInventoryCodeByModel, getInventorySupplierById, requireActiveInternalLabel, updateInventoryCheckDocumentSyncStatus, type QRCodeRule } from '@/utils/database';
 import { buildInternalLabel, internalLabelPackageKey, parseInternalLabel } from '@/utils/internalLabelCode';
 import { shouldWaitForQRCodeContinuation } from '@/utils/qrcodeParser';
 import { reconcileInventoryRecords } from '@/utils/inventoryReconciliation';
@@ -16,6 +16,7 @@ import { STORAGE_KEYS } from '@/constants/config';
 const mockToast = jest.fn();
 const mockAlert = { visible: false, showConfirm: jest.fn() };
 const mockScannerFocus = jest.fn();
+const mockShowScanRejection = jest.fn();
 const mockRouter = { back: jest.fn() };
 let mockFocusCallback: () => (() => void) | void;
 let mockFocusCleanup: (() => void) | void;
@@ -44,7 +45,9 @@ jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
 jest.mock('@/components/WarehouseScanInput', () => {
   const React = require('react') as typeof import('react');
   return { WarehouseScanInput: (props: import('@/components/WarehouseScanInput').WarehouseScanInputProps) => {
-    React.useImperativeHandle(props.inputRef, () => ({ focus: mockScannerFocus, clear: () => undefined }));
+    React.useImperativeHandle(props.inputRef, () => ({
+      focus: mockScannerFocus, clear: () => undefined, showRejection: mockShowScanRejection,
+    }));
     return React.createElement('ScanInput', props);
   } };
 });
@@ -66,7 +69,7 @@ jest.mock('@/utils/feedback', () => ({
 jest.mock('@/utils/database', () => ({
   getActiveRules: jest.fn(async () => [{}]), detectRule: jest.fn(async () => ({ id: 'R', name: '规则' })),
   parseWithRule: (code: string) => ({ standardFields: { model: 'MODEL', quantity: '10', traceNo: code }, customFields: {} }),
-  getInventoryCodeByModel: jest.fn(async () => 'INV'), generateId: () => 'record-1',
+  getInventoryCodeByModel: jest.fn(async () => 'INV'), generateId: jest.fn(() => 'record-1'),
   getInventorySupplierById: jest.fn(), getInventoryBindingByCode: jest.fn(),
   requireActiveInternalLabel: jest.fn(),
   getInternalLabelSpecifications: jest.fn(async () => new Map()),
@@ -85,9 +88,10 @@ const deferred = <T,>() => {
   return { promise, resolve };
 };
 let root: TestRenderer.ReactTestRenderer;
+const scanner = () => root.root.findByType('ScanInput' as never).props;
 const scan = async (code = 'MODEL/10/TRACE') => {
-  await act(async () => { root.root.findByType('ScanInput' as never).props.onChangeText(code); });
-  await act(async () => { root.root.findByType('ScanInput' as never).props.onSubmitEditing(); });
+  await act(async () => { scanner().onChangeText(code); });
+  await act(async () => { scanner().onSubmitEditing(); });
 };
 const records = () => root.root.findByType(FlatList).props.data;
 const modalCard = (title: string) => root.root.findAllByType(AppModalCard).find(card => card.props.title === title);
@@ -194,6 +198,7 @@ it('counts equal-quantity internal packs separately, groups by stock code and re
   expect(detail.props.children[0].props.children).toEqual(['规格型号: ', specification]);
   expect(detail.props.children[0].props.numberOfLines).toBeUndefined();
   expect(mockToast).toHaveBeenCalledWith('本盘点单已扫过此包装', 'warning');
+  expect(mockShowScanRejection).toHaveBeenCalledTimes(1);
   expect(getInventoryCodeByModel).not.toHaveBeenCalled();
   expect(getInventorySupplierById).not.toHaveBeenCalled();
   expect(getInventoryBindingByCode).not.toHaveBeenCalled();
@@ -402,17 +407,90 @@ afterEach(async () => {
 
 it('does not acknowledge or add a scan whose durable draft write failed; retry saves one record', async () => {
   await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
-  jest.spyOn(AsyncStorage, 'setItem').mockRejectedValueOnce(new Error('disk full'));
+  const write = jest.spyOn(AsyncStorage, 'setItem').mockRejectedValueOnce(new Error('disk full'))
+    .mockRejectedValueOnce(new Error('disk still full'));
   await scan();
   expect(records()).toEqual([]);
   expect(feedbackSuccess).not.toHaveBeenCalled();
   expect(mockToast).toHaveBeenCalledWith(expect.stringContaining('本次扫码未计入'), 'error');
   expect(await AsyncStorage.getItem(DRAFT_KEY)).toBeNull();
-  await act(async () => { await jest.advanceTimersByTimeAsync(1); });
-  await scan();
+  expect(scanner().actionLabel).toBe('重试保存扫码');
+  expect(scanner().placeholder).toBe('待保存 1 条，点右侧重试');
+  expect(mockPreventRemove).toBe(true);
+  await act(async () => {
+    expect(mockHardwareBack()).toBe(true);
+    root.root.findByType('Header' as never).props.onBack();
+    mockBlockedRouteRemove();
+  });
+  expect(mockRouter.back).not.toHaveBeenCalled();
+  expect(mockToast).toHaveBeenCalledWith('请先重试保存待处理扫码', 'warning');
+
+  await act(async () => { scanner().onActionPress(); scanner().onActionPress(); });
+  expect(write).toHaveBeenCalledTimes(2);
+  expect(scanner().actionLabel).toBe('重试保存扫码');
+  expect(records()).toEqual([]);
+  expect(feedbackSuccess).not.toHaveBeenCalled();
+
+  await act(async () => { scanner().onActionPress(); });
   expect(records()).toHaveLength(1);
   expect(feedbackSuccess).toHaveBeenCalledTimes(1);
+  expect(getInventoryCodeByModel).toHaveBeenCalledTimes(1);
+  expect(write.mock.calls[2]).toEqual(write.mock.calls[0]);
+  expect(JSON.parse((await AsyncStorage.getItem(DRAFT_KEY))!)[SCOPE]).toEqual([
+    expect.objectContaining({ id: 'record-1', traceCode: 'MODEL/10/TRACE' }),
+  ]);
+  expect(scanner().actionLabel).toBe('提交盘点扫码内容');
+  expect(mockPreventRemove).toBe(false);
+});
+
+it('keeps accepting scans into the paused queue and saves them in order after retry', async () => {
+  await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
+  const firstWrite = deferred<void>();
+  const traces = ['MODEL/10/FIRST', 'MODEL/10/SECOND', 'MODEL/10/THIRD'];
+  jest.mocked(generateId).mockReturnValueOnce('first').mockReturnValueOnce('second').mockReturnValueOnce('third');
+  const write = jest.spyOn(AsyncStorage, 'setItem').mockImplementationOnce(async () => {
+    await firstWrite.promise;
+    throw new Error('disk full');
+  });
+  await scan(traces[0]);
+  await scan(traces[1]);
+  await act(async () => { firstWrite.resolve(); await jest.advanceTimersByTimeAsync(1); });
+  expect(scanner().placeholder).toBe('待保存 2 条，点右侧重试');
+  expect(scanner().editable).toBe(true);
+  await scan(traces[2]);
+  expect(scanner().placeholder).toBe('待保存 3 条，点右侧重试');
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(feedbackSuccess).not.toHaveBeenCalled();
+
+  await act(async () => { scanner().onActionPress(); await jest.advanceTimersByTimeAsync(10); });
+  expect(write.mock.calls.map(([, value]) => JSON.parse(value)[SCOPE][0].traceCode)).toEqual([
+    traces[0], ...traces,
+  ]);
+  expect(JSON.parse((await AsyncStorage.getItem(DRAFT_KEY))!)[SCOPE]).toHaveLength(3);
+  expect(feedbackSuccess).toHaveBeenCalledTimes(3);
+  expect(scanner().actionLabel).toBe('提交盘点扫码内容');
+});
+
+it('confirms an ambiguous draft write after focus restoration without a second record', async () => {
+  await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
+  const write = deferred<void>();
+  const realSet = AsyncStorage.setItem;
+  jest.spyOn(AsyncStorage, 'setItem').mockImplementationOnce(async (key, value) => {
+    await realSet(key, value);
+    await write.promise;
+    throw new Error('write completed but acknowledgment was lost');
+  });
+  await scan();
+  await act(async () => { mockFocusCleanup?.(); mockFocusCleanup = mockFocusCallback(); });
+  await act(async () => { write.resolve(); });
+  expect(records()).toEqual([]);
+  expect(feedbackSuccess).not.toHaveBeenCalled();
+  expect(scanner().actionLabel).toBe('重试保存扫码');
+
+  await act(async () => { scanner().onActionPress(); });
+  expect(records()).toHaveLength(1);
   expect(JSON.parse((await AsyncStorage.getItem(DRAFT_KEY))!)[SCOPE]).toHaveLength(1);
+  expect(feedbackSuccess).toHaveBeenCalledTimes(1);
 });
 
 it('waits for the durable write before showing success and restores that scan after remount', async () => {

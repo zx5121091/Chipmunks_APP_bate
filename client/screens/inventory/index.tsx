@@ -2,7 +2,7 @@ import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { AppModal as Modal } from '@/components/AppModal';
 import React, { useState, useCallback, useEffect, useRef, useMemo } from 'react';
-import { View, Text, TextInput, Platform, FlatList, type NativeSyntheticEvent, type TextInputSubmitEditingEventData } from 'react-native';
+import { View, Text, TextInput, Platform, FlatList } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import { usePreventRemove } from 'expo-router/react-navigation';
 import { Feather } from '@expo/vector-icons';
@@ -26,6 +26,7 @@ import { useCustomAlert } from '@/components/CustomAlert';
 import { createStyles } from './styles';
 import { useSafeRouter } from '@/hooks/useSafeRouter';
 import { useHardwareBack } from '@/hooks/useHardwareBack';
+import { useScannerSession } from '@/hooks/useScannerSession';
 import { logger } from '@/utils/logger';
 import {
   Warehouse,
@@ -75,15 +76,7 @@ import {
   InventoryExportMode,
   InventoryExportRecord,
 } from '@/utils/inventoryExport';
-import {
-  cancelScanSubmit,
-  MATERIAL_SCAN_QUIET_MS,
-  scheduleScanSubmitWithCompletionCheck,
-  resolvePendingScannerSubmit,
-  RECENT_SCAN_DUPLICATE_WINDOW_MS,
-  hasMatchingTraceNo,
-  sanitizeStructuredScannerInput,
-} from '@/utils/scannerInput';
+import { hasMatchingTraceNo, sanitizeStructuredScannerInput } from '@/utils/scannerInput';
 import {
   ERP_ACCOUNTS,
   isErpAccountAvailable,
@@ -118,6 +111,9 @@ interface ScanRecord {
   // 占位字段解析值（仅用于兼容和排查，不展示、不导出）
   customFields?: Record<string, string>;
 }
+
+type InventoryScanInput = { code: string; previousNativeText: string | null };
+type InventoryScanDraft = { record: ScanRecord; successMessage: string };
 
 type InventoryAggregatedRecord = {
   key: string;
@@ -203,14 +199,8 @@ export default function InventoryScreen() {
 
   // 输入
   const inputRef = useRef<WarehouseScanInputHandle>(null);
-  const [inputValue, setInputValue] = useState('');
-  const liveInputValueRef = useRef('');
-  const inputRevisionRef = useRef(0);
-  const pendingNativeSubmitTextRef = useRef<string | null>(null);
-  const lastConsumedInputRef = useRef<{ text: string; at: number } | null>(null);
   const activeRulesRef = useRef<Awaited<ReturnType<typeof getActiveRules>> | null>(null);
   const processingRef = useRef(false);
-  const autoSubmitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const postProcessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const screenActiveRef = useRef(true);
   const inventorySessionRef = useRef(0);
@@ -218,8 +208,11 @@ export default function InventoryScreen() {
   const [draftReady, setDraftReady] = useState(false);
   const scannerFocusBlockedRef = useRef(false);
   // 扫码队列 - 暂存处理中的新扫码
-  const scanQueueRef = useRef<{ code: string; previousNativeText: string | null }[]>([]);
-  const processScanRef = useRef<(code: string, previousNativeText?: string | null) => void>(() => undefined);
+  const scanQueueRef = useRef<InventoryScanInput[]>([]);
+  const processScanRef = useRef<(scan: InventoryScanInput | InventoryScanDraft) => void>(() => undefined);
+  const pendingScanDraftRef = useRef<InventoryScanDraft | null>(null);
+  const scanDraftWriteRef = useRef<Promise<void> | null>(null);
+  const [pausedScanCount, setPausedScanCount] = useState(0);
 
   // 盘点仓库由账套固定映射，不允许再手动组合账套与仓库。
   const [currentWarehouse, setCurrentWarehouse] = useState<Warehouse>(() =>
@@ -231,6 +224,8 @@ export default function InventoryScreen() {
   // 扫描记录
   const [scanRecords, setScanRecords] = useState<ScanRecord[]>([]);
   const scanRecordsRef = useRef<ScanRecord[]>([]);
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
+  const expandedGroupsRef = useRef<Set<string>>(new Set());
   const replaceScanRecords = useCallback((records: ScanRecord[]) => {
     scanRecordsRef.current = records;
     setScanRecords(records);
@@ -316,8 +311,14 @@ export default function InventoryScreen() {
           return;
         }
 
-        const records = await getDraftRecords(warehouse, account.key);
+        const draftRecords = await getDraftRecords(warehouse, account.key);
         if (!screenActiveRef.current || session !== inventorySessionRef.current) return;
+        const pendingRecordId = pendingScanDraftRef.current?.record.id;
+        // A rejected storage call may already have written its data. Publish the
+        // pending scan only after the retry confirms the write.
+        const records = pendingRecordId
+          ? draftRecords.filter(record => record.id !== pendingRecordId)
+          : draftRecords;
         replaceScanRecords(records);
 
         if (records.length > 0) {
@@ -363,6 +364,29 @@ export default function InventoryScreen() {
     },
     [enqueueDraftMutation, readCheckDraftStore, writeCheckDraftStore]
   );
+
+  const saveScannedDraft = useCallback(async (draft: InventoryScanDraft, isCurrent: () => boolean) => {
+    const nextRecords = [draft.record, ...scanRecordsRef.current];
+    const write = saveCheckRecords(nextRecords, currentWarehouse, selectedAccount.key).then(saved => {
+      pendingScanDraftRef.current = saved ? null : draft;
+      if (!isCurrent()) return;
+      setPausedScanCount(saved ? 0 : scanQueueRef.current.length + 1);
+      if (!saved) {
+        showToast('盘点暂存失败，本次扫码未计入，请重试保存', 'error');
+        feedbackError();
+        return;
+      }
+      replaceScanRecords(nextRecords);
+      showToast(draft.successMessage, 'success');
+      feedbackSuccess();
+    });
+    scanDraftWriteRef.current = write;
+    try {
+      await write;
+    } finally {
+      if (scanDraftWriteRef.current === write) scanDraftWriteRef.current = null;
+    }
+  }, [currentWarehouse, replaceScanRecords, saveCheckRecords, selectedAccount.key, showToast]);
 
   // 清空指定账套和仓库的盘点草稿。
   const clearCheckRecords = useCallback(
@@ -439,30 +463,61 @@ export default function InventoryScreen() {
     operation.finish();
   }, []);
 
+  const {
+    inputValue, liveInputValueRef, submitTimerRef, handleInputChange, handleSubmitEditing, resetScannerInput,
+  } = useScannerSession({
+    inputRef,
+    nativeMode: 'recent',
+    getSession: () => screenActiveRef.current ? inventorySessionRef.current : null,
+    canAccept: () => draftReadyRef.current && !quantityModalVisibleRef.current && !saveConfirmRef.current &&
+      !saveInProgressRef.current && !accountSwitchInProgressRef.current,
+    resolveCode: (raw, previousNativeText) =>
+      recoverConfirmedScannerContent(raw, previousNativeText, activeRulesRef.current ?? []),
+    getTiming: (text) => ({
+      delay: 150,
+      shouldWaitForMore: async (isCurrent) => {
+        const rules = activeRulesRef.current ?? await getActiveRules();
+        if (!isCurrent()) return false;
+        activeRulesRef.current = rules;
+        return shouldWaitForQRCodeContinuation(sanitizeStructuredScannerInput(text), rules);
+      },
+    }),
+    onScan: (code, previousNativeText) => acceptInventoryScan(code, previousNativeText),
+  });
+
+  const blockWhileScanPaused = useCallback(() => {
+    if (pendingScanDraftRef.current) {
+      showToast('请先重试保存待处理扫码', 'warning');
+      return true;
+    }
+    return false;
+  }, [showToast]);
+
   const blockBackDuringWork = useCallback(() => {
+    if (blockWhileScanPaused()) return true;
     if (!saveInProgressRef.current && !processingRef.current && scanQueueRef.current.length === 0 && !liveInputValueRef.current.trim()) return false;
     showToast(saveInProgressRef.current ? '正在完成盘点，请稍候' : '正在处理扫码，请稍候再返回', 'warning');
     return true;
-  }, [showToast]);
+  }, [blockWhileScanPaused, liveInputValueRef, showToast]);
 
   // Hardware back can arrive before the saving state commits; the ref closes that gap.
   useHardwareBack(blockBackDuringWork);
   // Cover scan parsing, queued scans, persistence and final reconciliation on every exit path.
-  usePreventRemove(saving || scanBusy || Boolean(inputValue.trim()), blockBackDuringWork);
+  usePreventRemove(saving || scanBusy || pausedScanCount > 0 || Boolean(inputValue.trim()), blockBackDuringWork);
 
   const focusScannerInput = useCallback((delay = 0) => {
     if (screenActiveRef.current && !scannerFocusBlockedRef.current) inputRef.current?.focus(delay);
   }, []);
 
   const resumeQueuedScans = useCallback(() => {
-    if (!screenActiveRef.current || processingRef.current || quantityModalVisibleRef.current || saveConfirmRef.current ||
+    if (!screenActiveRef.current || processingRef.current || pendingScanDraftRef.current || quantityModalVisibleRef.current || saveConfirmRef.current ||
       saveInProgressRef.current || accountSwitchInProgressRef.current) {
       return;
     }
 
     const nextCode = scanQueueRef.current.shift();
     if (nextCode) {
-      processScanRef.current(nextCode.code, nextCode.previousNativeText);
+      processScanRef.current(nextCode);
       return;
     }
 
@@ -471,9 +526,6 @@ export default function InventoryScreen() {
 
   useEffect(
     () => () => {
-      if (autoSubmitTimerRef.current) {
-        clearTimeout(autoSubmitTimerRef.current);
-      }
       if (postProcessTimerRef.current) {
         clearTimeout(postProcessTimerRef.current);
       }
@@ -486,10 +538,6 @@ export default function InventoryScreen() {
     scannerFocusBlockedRef.current = scannerFocusBlocked;
     if (!scannerFocusBlocked) focusScannerInput(80);
   }, [focusScannerInput, alert.visible, quantityModalVisible, saveConfirmVisible, saving, switchingAccount]);
-
-  // 展开状态管理（用 ref 同步，避免 renderAggregatedRecord 频繁重建）
-  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
-  const expandedGroupsRef = useRef<Set<string>>(new Set());
 
   // 切换展开/折叠
   const toggleExpand = useCallback((key: string) => {
@@ -513,7 +561,8 @@ export default function InventoryScreen() {
         () => {
           if (saveInProgressRef.current || accountSwitchInProgressRef.current ||
             selectedAccountRef.current.key !== selectedAccount.key) return;
-          if (processingRef.current || scanQueueRef.current.length > 0 || autoSubmitTimerRef.current) {
+          if (blockWhileScanPaused()) return;
+          if (processingRef.current || scanQueueRef.current.length > 0 || submitTimerRef.current) {
             showToast('请等待当前扫码处理完成后再删除记录', 'warning');
             return;
           }
@@ -543,7 +592,7 @@ export default function InventoryScreen() {
         true
       );
     },
-    [alert, beginSaveOperation, currentWarehouse, finishSaveOperation, replaceScanRecords, saveCheckRecords, selectedAccount.key, showToast]
+    [alert, beginSaveOperation, blockWhileScanPaused, currentWarehouse, finishSaveOperation, replaceScanRecords, saveCheckRecords, selectedAccount.key, showToast, submitTimerRef]
   );
 
   // 自动清理震动和提示音
@@ -558,12 +607,13 @@ export default function InventoryScreen() {
       draftReadyRef.current = false;
       setDraftReady(false);
       processingRef.current = false;
-      setScanBusy(scanQueueRef.current.length > 0);
+      setScanBusy(!pendingScanDraftRef.current && scanQueueRef.current.length > 0);
       let isActive = true;
       const init = async () => {
         try {
           // 上一次进入可能正在提交；等其落盘后再恢复，不能把旧内存当成新草稿。
           await saveOperationRef.current?.settled;
+          await scanDraftWriteRef.current;
           if (!isActive || session !== inventorySessionRef.current) return;
           setSaving(false);
           setReconciliationProgress('');
@@ -575,7 +625,11 @@ export default function InventoryScreen() {
           if (isActive && session === inventorySessionRef.current) {
             draftReadyRef.current = true;
             setDraftReady(true);
-            focusScannerInput(100);
+            const pendingCount = pendingScanDraftRef.current ? scanQueueRef.current.length + 1 : 0;
+            setPausedScanCount(pendingCount);
+            setScanBusy(pendingCount === 0 && scanQueueRef.current.length > 0);
+            if (pendingCount === 0 && scanQueueRef.current.length > 0) resumeQueuedScans();
+            else focusScannerInput(100);
           }
         } catch (error) {
           logger.error('[扫码盘点] 初始化失败:', error);
@@ -593,20 +647,16 @@ export default function InventoryScreen() {
         inventorySessionRef.current += 1;
         draftReadyRef.current = false;
         screenActiveRef.current = false;
-        scanQueueRef.current = [];
-        liveInputValueRef.current = '';
-        inputRevisionRef.current += 1;
-        pendingNativeSubmitTextRef.current = null;
-        setInputValue('');
+        if (!pendingScanDraftRef.current && !scanDraftWriteRef.current) scanQueueRef.current = [];
+        resetScannerInput();
         saveConfirmRef.current = false;
         setSaveConfirmVisible(false);
-        cancelScanSubmit(autoSubmitTimerRef);
         if (postProcessTimerRef.current) {
           clearTimeout(postProcessTimerRef.current);
           postProcessTimerRef.current = null;
         }
       };
-    }, [focusScannerInput, loadCheckRecords, showToast])
+    }, [focusScannerInput, loadCheckRecords, resetScannerInput, resumeQueuedScans, showToast])
   );
 
   const handleAccountChange = useCallback(
@@ -620,7 +670,8 @@ export default function InventoryScreen() {
         return;
       }
 
-      if (processingRef.current || scanQueueRef.current.length > 0 || autoSubmitTimerRef.current) {
+      if (blockWhileScanPaused()) return;
+      if (processingRef.current || scanQueueRef.current.length > 0 || submitTimerRef.current) {
         showToast('请等待当前扫码处理完成后再切换账套', 'warning');
         return;
       }
@@ -655,10 +706,7 @@ export default function InventoryScreen() {
         quantityModalVisibleRef.current = false;
         setQuantityModalVisible(false);
         scanQueueRef.current = [];
-        liveInputValueRef.current = '';
-        inputRevisionRef.current += 1;
-        pendingNativeSubmitTextRef.current = null;
-        setInputValue('');
+        resetScannerInput();
 
         if (!isErpAccountAvailable(nextAccount)) {
           showToast(`${nextAccount.name}账套暂未开放`, 'warning');
@@ -677,30 +725,39 @@ export default function InventoryScreen() {
       }
     },
     [
+      blockWhileScanPaused,
       currentWarehouse,
       replaceScanRecords,
+      resetScannerInput,
       getDraftRecords,
       saveCheckRecords,
       selectedAccount.key,
       showToast,
+      submitTimerRef,
     ]
   );
 
   // 处理扫描（带参数版本）
   const processScan = useCallback(
-    async (code: string, previousNativeText: string | null = null) => {
-      if (!code || !draftReadyRef.current || processingRef.current || saveInProgressRef.current || saveConfirmRef.current) return;
+    async (scan: InventoryScanInput | InventoryScanDraft) => {
+      if (!draftReadyRef.current || processingRef.current || saveInProgressRef.current || saveConfirmRef.current) return;
 
       processingRef.current = true;
       setScanBusy(true);
       const session = inventorySessionRef.current;
       const isCurrent = () => screenActiveRef.current && session === inventorySessionRef.current;
 
+      let code = 'code' in scan ? scan.code : scan.record.traceCode;
       try {
+        if ('record' in scan) {
+          await saveScannedDraft(scan, isCurrent);
+          return;
+        }
+
         const rules = activeRulesRef.current ?? await getActiveRules();
         if (!isCurrent()) return;
         activeRulesRef.current = rules;
-        code = recoverConfirmedScannerContent(code, previousNativeText, rules);
+        code = recoverConfirmedScannerContent(code, scan.previousNativeText, rules);
         if (!isQRCode(code, rules)) return;
         if (accountSwitchInProgressRef.current || switchingAccount) {
           showToast('正在切换账套，请稍候', 'warning');
@@ -767,6 +824,7 @@ export default function InventoryScreen() {
         if (hasMatchingTraceNo(scanRecordsRef.current, traceNo) ||
             (packageKey && scanRecordsRef.current.some(record => packageKeysMatch(record.package_key, packageKey) ||
               (rule && !record.package_key && record.ruleId === rule.id && matchesLegacyPackage(packageKey, rule, record.traceCode))))) {
+          inputRef.current?.showRejection();
           showToast(packageKey ? '本盘点单已扫过此包装' : '已扫过此追溯码', 'warning');
           feedbackDuplicate();
           return;
@@ -796,15 +854,9 @@ export default function InventoryScreen() {
           customFields: customFields || {},
         };
 
-        const nextRecords = [newRecord, ...scanRecordsRef.current];
-        if (!(await saveCheckRecords(nextRecords, currentWarehouse, selectedAccount.key))) {
-          throw new Error('盘点暂存保存失败，本次扫码未计入，请检查后重新扫描');
-        }
-        if (!isCurrent()) return;
-        replaceScanRecords(nextRecords);
         const displayModel = internal ? newRecord.internalSpecification || internal.inventoryCode : model;
-        showToast(internal && displayModel.length > 22 ? '已扫码' : `已扫码：${displayModel}`, 'success');
-        feedbackSuccess();
+        const successMessage = internal && displayModel.length > 22 ? '已扫码' : `已扫码：${displayModel}`;
+        await saveScannedDraft({ record: newRecord, successMessage }, isCurrent);
       } catch (e) {
         if (!isCurrent()) return;
         logger.error('[盘点] 处理失败', { codeLength: code.length });
@@ -813,7 +865,7 @@ export default function InventoryScreen() {
       } finally {
         if (isCurrent()) {
           processingRef.current = false;
-          setScanBusy(scanQueueRef.current.length > 0);
+          setScanBusy(!pendingScanDraftRef.current && scanQueueRef.current.length > 0);
           // 当前会话处理完成后再接收下一条；旧页面不得解除新页面的扫码锁。
           if (postProcessTimerRef.current) {
             clearTimeout(postProcessTimerRef.current);
@@ -827,9 +879,7 @@ export default function InventoryScreen() {
     },
     [
       resumeQueuedScans,
-      currentWarehouse,
-      replaceScanRecords,
-      saveCheckRecords,
+      saveScannedDraft,
       selectedAccount,
       selectedAccountAvailable,
       showToast,
@@ -840,90 +890,25 @@ export default function InventoryScreen() {
     processScanRef.current = processScan;
   }, [processScan]);
 
-  const flushScannerInput = useCallback(() => {
-    if (!draftReadyRef.current || quantityModalVisibleRef.current || saveConfirmRef.current || saveInProgressRef.current ||
-      accountSwitchInProgressRef.current) return;
-    const rawCode = sanitizeStructuredScannerInput(liveInputValueRef.current);
-    const previousNativeText = lastConsumedInputRef.current?.text ?? null;
-    const code = recoverConfirmedScannerContent(rawCode, previousNativeText, activeRulesRef.current ?? []);
-    liveInputValueRef.current = '';
-    inputRevisionRef.current += 1;
-    pendingNativeSubmitTextRef.current = null;
-    setInputValue('');
-    inputRef.current?.clear();
-    if (!code) return;
-    lastConsumedInputRef.current = { text: rawCode, at: Date.now() };
-    if (processingRef.current) {
+  const acceptInventoryScan = (code: string, previousNativeText: string | null) => {
+    if (processingRef.current || pendingScanDraftRef.current || scanQueueRef.current.length > 0) {
       if (scanQueueRef.current.length >= 100) {
         showToast('已有 100 条扫码待处理，本次未接收，请等待后重扫', 'error');
         feedbackError();
         return;
       }
       scanQueueRef.current.push({ code, previousNativeText });
+      if (pendingScanDraftRef.current) setPausedScanCount(scanQueueRef.current.length + 1);
       return;
     }
-    processScan(code, previousNativeText);
-  }, [processScan, showToast]);
-
-  // 字段齐全不代表末段收完；回车保持快速提交，无回车时等待静默收尾。
-  const handleInputChange = useCallback((text: string, nativeSnapshotOnly = false) => {
-    if (!draftReadyRef.current || quantityModalVisibleRef.current || saveConfirmRef.current || saveInProgressRef.current ||
-      accountSwitchInProgressRef.current) return;
-    cancelScanSubmit(autoSubmitTimerRef);
-    const revision = ++inputRevisionRef.current;
-    if (pendingNativeSubmitTextRef.current !== text) pendingNativeSubmitTextRef.current = null;
-    liveInputValueRef.current = text;
-    setInputValue(text);
-    if (!text) return;
-    if (!nativeSnapshotOnly && pendingNativeSubmitTextRef.current === text) {
-      flushScannerInput();
-      return;
-    }
-
-    const session = inventorySessionRef.current;
-    const isCurrent = () => screenActiveRef.current && session === inventorySessionRef.current
-      && draftReadyRef.current && !quantityModalVisibleRef.current && !saveConfirmRef.current
-      && !saveInProgressRef.current && !accountSwitchInProgressRef.current
-      && inputRevisionRef.current === revision && liveInputValueRef.current === text;
-    scheduleScanSubmitWithCompletionCheck(autoSubmitTimerRef, {
-      delay: 150,
-      minimumQuietMs: MATERIAL_SCAN_QUIET_MS,
-      isConfirmed: () => pendingNativeSubmitTextRef.current === text,
-      isCurrent,
-      shouldWaitForMore: async () => {
-        if (pendingNativeSubmitTextRef.current === text) return false;
-        const rules = activeRulesRef.current ?? await getActiveRules();
-        if (!isCurrent()) return false;
-        activeRulesRef.current = rules;
-        return shouldWaitForQRCodeContinuation(sanitizeStructuredScannerInput(text), rules);
-      },
-      submit: flushScannerInput,
-    });
-  }, [flushScannerInput]);
-
-  // 原生回车可能先于最后一次 onChangeText；迟到回车不能消费另一笔扫码。
-  const handleSubmitEditing = useCallback((event?: NativeSyntheticEvent<TextInputSubmitEditingEventData>) => {
-    const nativeText = sanitizeStructuredScannerInput(event?.nativeEvent.text ?? '');
-    const previous = lastConsumedInputRef.current;
-    // Two labels of the same model share a prefix. A late Enter for the first
-    // must not replace the partially received second label with the first one.
-    if (previous && nativeText === previous.text && nativeText !== liveInputValueRef.current
-      && Date.now() - previous.at < RECENT_SCAN_DUPLICATE_WINDOW_MS) return;
-    const pending = resolvePendingScannerSubmit(liveInputValueRef.current, event?.nativeEvent.text);
-    if (!pending) return;
-    if (pending.advanced || pendingNativeSubmitTextRef.current === pending.text) {
-      pendingNativeSubmitTextRef.current = pending.text;
-      handleInputChange(pending.text, true);
-      return;
-    }
-    cancelScanSubmit(autoSubmitTimerRef);
-    flushScannerInput();
-  }, [flushScannerInput, handleInputChange]);
+    processScan({ code, previousNativeText });
+  };
 
   // 打开数量修改弹窗
   const openQuantityModal = useCallback((record: ScanRecord) => {
     if (!draftReadyRef.current || saveInProgressRef.current || accountSwitchInProgressRef.current) return;
-    if (processingRef.current || scanQueueRef.current.length > 0 || autoSubmitTimerRef.current) {
+    if (blockWhileScanPaused()) return;
+    if (processingRef.current || scanQueueRef.current.length > 0 || submitTimerRef.current) {
       showToast('请等待当前扫码处理完成后再修改数量', 'warning');
       return;
     }
@@ -932,7 +917,7 @@ export default function InventoryScreen() {
     setEditingRecord(record);
     setQuantityInput(record.actualQuantity?.toString() || record.quantity.toString());
     setQuantityModalVisible(true);
-  }, [showToast]);
+  }, [blockWhileScanPaused, showToast, submitTimerRef]);
 
   // 确认修改数量（支持回车和按钮）
   const handleConfirmQuantity = async () => {
@@ -1024,8 +1009,9 @@ export default function InventoryScreen() {
       showToast('账套已切换，请重新确认完成盘点', 'warning');
       return;
     }
+    if (blockWhileScanPaused()) return;
     if (processingRef.current || scanQueueRef.current.length > 0 ||
-      autoSubmitTimerRef.current || quantityModalVisibleRef.current) {
+      submitTimerRef.current || quantityModalVisibleRef.current) {
       showToast('请等待扫码和数量调整完成后再完成盘点', 'warning');
       return;
     }
@@ -1196,6 +1182,7 @@ export default function InventoryScreen() {
     if (saveInProgressRef.current || saving || switchingAccount) {
       return;
     }
+    if (blockWhileScanPaused()) return;
     if (scanRecords.length === 0) {
       showToast('暂无扫描记录', 'warning');
       feedbackWarning();
@@ -1207,7 +1194,7 @@ export default function InventoryScreen() {
       return;
     }
 
-    if (processingRef.current || scanQueueRef.current.length || autoSubmitTimerRef.current || quantityModalVisibleRef.current) {
+    if (processingRef.current || scanQueueRef.current.length || submitTimerRef.current || quantityModalVisibleRef.current) {
       showToast('请等待扫码处理完成后再完成盘点', 'warning');
       return;
     }
@@ -1222,14 +1209,15 @@ export default function InventoryScreen() {
 
   // 清空记录
   const handleClearRecords = () => {
-    if (scanRecords.length === 0 || switchingAccount || saveInProgressRef.current) return;
+    if (scanRecords.length === 0 || switchingAccount || saveInProgressRef.current || blockWhileScanPaused()) return;
     alert.showConfirm(
       '清空盘点记录',
       `将清空 ${selectedAccount.name} 的 ${scanRecords.length} 条盘点暂存，确定继续吗？`,
       () => {
         if (saveInProgressRef.current || accountSwitchInProgressRef.current ||
           selectedAccountRef.current.key !== selectedAccount.key) return;
-        if (processingRef.current || scanQueueRef.current.length > 0 || autoSubmitTimerRef.current) {
+        if (blockWhileScanPaused()) return;
+        if (processingRef.current || scanQueueRef.current.length > 0 || submitTimerRef.current) {
           showToast('正在处理扫码，请稍后清空', 'warning');
           return;
         }
@@ -1266,7 +1254,9 @@ export default function InventoryScreen() {
         ? 'adjust'
         : 'review';
   const currentInventoryPlaceholder =
-    saving
+    pausedScanCount > 0
+      ? `待保存 ${pausedScanCount} 条，点右侧重试`
+      : saving
       ? reconciliationProgress || '正在准备库存核对…'
       : switchingAccount
       ? '正在切换账套…'
@@ -1548,9 +1538,12 @@ export default function InventoryScreen() {
         {/* 扫码输入 */}
         <WarehouseScanInput
           inputRef={inputRef}
+          rejectionScope={`${selectedAccount.key}:${currentWarehouse.id}`}
           active={inputValue.length > 0}
           statusLabel={
-            saving
+            pausedScanCount > 0
+              ? currentInventoryPlaceholder
+              : saving
               ? reconciliationProgress || '正在核对ERP库存'
               : switchingAccount
               ? '正在切换账套'
@@ -1571,10 +1564,16 @@ export default function InventoryScreen() {
           autoCapitalize="none"
           autoFocus={!quantityModalVisible && !saveConfirmVisible && !alert.visible}
           showSoftInputOnFocus={false}
-          actionLabel="提交盘点扫码内容"
-          actionDisabled={!draftReady || !selectedAccountAvailable || saving || switchingAccount}
-          actionLoading={saving || switchingAccount}
+          actionIcon={pausedScanCount > 0 ? 'rotate-cw' : undefined}
+          actionLabel={pausedScanCount > 0 ? '重试保存扫码' : '提交盘点扫码内容'}
+          actionDisabled={!draftReady || !selectedAccountAvailable || saving || switchingAccount || (pausedScanCount > 0 && scanBusy)}
+          actionLoading={saving || switchingAccount || (pausedScanCount > 0 && scanBusy)}
           onActionPress={() => {
+            const pendingDraft = pendingScanDraftRef.current;
+            if (pendingDraft) {
+              void processScan(pendingDraft);
+              return;
+            }
             if (inputValue.trim()) {
               handleSubmitEditing();
               return;

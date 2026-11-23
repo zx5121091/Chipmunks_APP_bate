@@ -977,18 +977,78 @@ it('commits unpack data and its durable print task together, retains status acro
   expect(await database.getUnpackPrintTask(split.pairId)).toBeNull();
 });
 
+it('allocates trace pairs from the locked snapshot and reuses the committed pair on retry', async () => {
+  const first = { ...material, id: 'ALLOC-FIRST', order_no: 'IO-ALLOC-FIRST', traceNo: 'Alloc_%\\Pack -4' };
+  const second = { ...material, id: 'ALLOC-SECOND', order_no: 'IO-ALLOC-SECOND', traceNo: 'Alloc_%\\Pack -5' };
+  const historical = { ...material, id: 'ALLOC-HISTORY', order_no: 'IO-ALLOC-HISTORY', traceNo: 'OTHER-TRACE' };
+  await database.addMaterialWithOrder(historical, undefined, warehouse);
+  // A write committed just before confirmation acquires the write transaction must count.
+  mockBeforeExclusiveTransaction = () => {
+    sqlite.prepare('UPDATE [出库明细] SET traceNo = ? WHERE id = ?').run(' alloc_%\\pack -9 ', historical.id);
+  };
+  const split = (scan: typeof first) => database.saveUnpackOperation({
+    operationId: `pair:${scan.id}`, material: scan, createMaterial: { material: scan, warehouse },
+    shippedQuantity: 1500, remainingQuantity: 1000,
+  });
+  const [firstPair, secondPair] = await Promise.all([split(first), split(second)]);
+  expect(firstPair.shippedRecord).toMatchObject({ traceNo: first.traceNo, new_traceNo: 'Alloc_%\\Pack -10' });
+  expect(firstPair.remainingRecord).toMatchObject({ traceNo: 'Alloc_%\\Pack -11', new_traceNo: 'Alloc_%\\Pack -11' });
+  expect(secondPair.shippedRecord.new_traceNo).toBe('Alloc_%\\Pack -12');
+  expect(secondPair.remainingRecord.new_traceNo).toBe('Alloc_%\\Pack -13');
+  expect(await split(first)).toEqual(firstPair);
+  expect(await database.getUnpackPrintTask(firstPair.pairId)).toMatchObject({
+    shipped_traceNo: firstPair.shippedRecord.new_traceNo,
+    remainder_traceNo: firstPair.remainingRecord.new_traceNo,
+  });
+});
+
+it('rolls back a failed sequence lookup, retries a busy database and generates only a shipped trace for a full split', async () => {
+  const scan = { ...material, id: 'TRACE-LOOKUP-RETRY', order_no: 'IO-TRACE-RETRY', traceNo: 'TRACE-RETRY-7' };
+  const params = { operationId: 'TRACE-RETRY-PAIR', material: scan, createMaterial: { material: scan, warehouse },
+    shippedQuantity: scan.quantity, remainingQuantity: 0 };
+  const getAll = mockAdapter.getAllAsync;
+  const lookup = jest.spyOn(mockAdapter, 'getAllAsync');
+  const failLookupOnce = (error: Error) => {
+    lookup.mockImplementation(async (sql, bindings) => {
+      if (sql.includes('SELECT traceNo FROM [出库明细] WHERE UPPER(TRIM(traceNo)) >= ?')) {
+        lookup.mockImplementation(getAll);
+        throw error;
+      }
+      return getAll(sql, bindings);
+    });
+  };
+  try {
+    failLookupOnce(new Error('Simulated sequence read failure'));
+    await expect(database.saveUnpackOperation(params)).rejects.toThrow('无法确定拆包序号，请重试');
+    expect(await database.getMaterial(scan.id)).toBeNull();
+    expect(await database.getUnpackHistoryByMaterialId(scan.id)).toEqual([]);
+    expect(await database.getUnpackPrintTask(params.operationId)).toBeNull();
+
+    failLookupOnce(new Error('database is locked'));
+    const split = await database.saveUnpackOperation(params);
+    expect(split.shippedRecord.new_traceNo).toBe('TRACE-RETRY-8');
+    expect(split.remainingRecord).toMatchObject({ new_traceNo: '', new_quantity: '0' });
+  } finally {
+    lookup.mockRestore();
+  }
+});
+
 it('rolls back the material and both unpack labels if durable print task creation fails', async () => {
   const outgoing = { ...material, id: 'OUTBOX-ROLLBACK', order_no: 'IO-OUTBOX-ROLLBACK', traceNo: 'ROLLBACK-T' };
+  const params = {
+    operationId: 'OUTBOX-ROLLBACK-PAIR', material: outgoing, createMaterial: { material: outgoing, warehouse },
+    shippedQuantity: 1500, remainingQuantity: 1000,
+  };
   mockOutboxWriteFailure = true;
   try {
-    await expect(database.saveUnpackOperation({
-      material: outgoing, createMaterial: { material: outgoing, warehouse },
-      shippedQuantity: 1500, remainingQuantity: 1000, newTraceNo: 'ROLLBACK-T-1',
-    })).rejects.toThrow('Simulated outbox write failure');
+    await expect(database.saveUnpackOperation(params)).rejects.toThrow('Simulated outbox write failure');
   } finally { mockOutboxWriteFailure = false; }
   expect(await database.getMaterial(outgoing.id)).toBeNull();
   expect(await database.getUnpackHistoryByMaterialId(outgoing.id)).toEqual([]);
   expect(await database.getUnpackPrintTasks(outgoing.order_no, warehouse.id)).toEqual([]);
+  const retried = await database.saveUnpackOperation(params);
+  expect(retried.shippedRecord.new_traceNo).toBe('ROLLBACK-T-1');
+  expect(retried.remainingRecord.new_traceNo).toBe('ROLLBACK-T-2');
 });
 
 it('marks historical pairs as unverified without automatically claiming them and validates label ownership', async () => {

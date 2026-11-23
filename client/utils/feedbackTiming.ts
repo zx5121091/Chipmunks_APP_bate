@@ -1,4 +1,5 @@
 export type FeedbackType = 'success' | 'warning' | 'error' | 'info';
+export const WARNING_FEEDBACK_DURATION_MS = 2400;
 
 export interface FeedbackTimingOptions {
   /** Override the automatic dismissal delay, in milliseconds. */
@@ -9,5 +10,5 @@ export interface FeedbackTimingOptions {
 
 export function getFeedbackDuration(type: FeedbackType, options: FeedbackTimingOptions): number | null {
   if (type === 'error' && options.persistentErrors) return null;
-  return options.duration ?? (type === 'error' ? 5000 : type === 'warning' ? 2400 : 2200);
+  return options.duration ?? (type === 'error' ? 5000 : type === 'warning' ? WARNING_FEEDBACK_DURATION_MS : 2200);
 }

@@ -5,7 +5,7 @@ import '../global.css';
 import { useCallback, useEffect, useState } from 'react';
 import { Stack } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
-import { ActivityIndicator, AppState, StyleSheet, Text, View, type AppStateStatus } from 'react-native';
+import { ActivityIndicator, AppState, Platform, StyleSheet, Text, View, type AppStateStatus } from 'react-native';
 import {
   checkpointDatabaseToDisk,
   ensureDatabaseConnectionReady,
@@ -28,6 +28,8 @@ import {
   maybeRunAutoNasBackup,
 } from '@/utils/autoNasBackup';
 import { setSyncConnectionActive } from '@/utils/syncConnection';
+import { ANDROID_PACKAGE } from '@/constants/version';
+import { clearInstalledApkCache } from '@/utils/apkUpdateCache';
 
 SplashScreen.setOptions({ duration: APP_MOTION.enter, fade: true });
 
@@ -166,6 +168,14 @@ export default function RootLayout() {
   const [databaseReady, setDatabaseReady] = useState(false);
   const [databaseInitError, setDatabaseInitError] = useState<unknown>(null);
   const [databaseInitializing, setDatabaseInitializing] = useState(true);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    // Android 覆盖安装可能结束原进程，下一次启动时核对已有缓存。
+    void clearInstalledApkCache(ANDROID_PACKAGE).catch(() => {
+      logger.warn('[App] 已安装APK缓存清理暂未完成');
+    });
+  }, []);
 
   const initializeDatabase = useCallback(async () => {
     try {

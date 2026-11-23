@@ -1,7 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { STORAGE_KEYS, type SyncConfig } from '@/constants/config';
 import {
-  getNextUnpackIndex,
   getSupplierForInventoryBinding,
   requireActiveInternalLabel,
   type UnpackRecord,
@@ -56,16 +55,6 @@ const enrichUnpackRecordsWithSuppliers = async (
   }
 
   return enrichedRecords;
-};
-
-export const buildNextUnpackTraceNo = async (traceNo?: string | null) => {
-  const baseTraceNo = traceNo ? traceNo.replace(/-\d+$/, '') : '';
-  if (!baseTraceNo) {
-    return '';
-  }
-
-  const nextIndex = await getNextUnpackIndex(traceNo || '');
-  return `${baseTraceNo}-${nextIndex}`;
 };
 
 export const loadLabelSyncConfig = async (): Promise<SyncConfig> => {

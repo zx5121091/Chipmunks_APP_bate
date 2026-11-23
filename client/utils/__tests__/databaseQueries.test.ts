@@ -131,8 +131,10 @@ it('searches the original and split trace numbers in the web preview database', 
       warehouse_id: warehouse.id, warehouse_name: warehouse.name, operation_type: 'outbound' as const,
       raw_content: 'WEB-TRACE-ORIGINAL', scanned_at: new Date().toISOString(),
     };
-    await database.saveUnpackOperation({ material, createMaterial: { material, warehouse },
-      shippedQuantity: 100, remainingQuantity: 200, newTraceNo: 'WEB-TRACE-ORIGINAL-1' });
+    const split = await database.saveUnpackOperation({ material, createMaterial: { material, warehouse },
+      shippedQuantity: 100, remainingQuantity: 200 });
+    expect(split.shippedRecord.new_traceNo).toBe('WEB-TRACE-ORIGINAL-1');
+    expect(split.remainingRecord.new_traceNo).toBe('WEB-TRACE-ORIGINAL-2');
     const [order] = await database.getQueryFilteredOrders({
       searchType: 'trace', searchText: 'trace-original', warehouseId: warehouse.id,
     });

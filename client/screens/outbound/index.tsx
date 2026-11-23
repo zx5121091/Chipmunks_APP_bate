@@ -1,11 +1,12 @@
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
+import { useScannerSession } from '@/hooks/useScannerSession';
 import { MotionChevron } from '@/components/AppMotion';
 import { MotionCollapse } from '@/components/AppMotion';
 import { MotionPresence } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { AppModal as Modal } from '@/components/AppModal';
 import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
-import { View, Text, FlatList, TextInput, Platform, ScrollView, BackHandler, type NativeSyntheticEvent, type TextInputSubmitEditingEventData } from 'react-native';
+import { View, Text, FlatList, TextInput, Platform, ScrollView, BackHandler } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import { useConfirmedRouteExit } from '@/hooks/useConfirmedRouteExit';
 import { workDraftStorage as AsyncStorage } from '@/utils/workDraftIsolation';
@@ -32,6 +33,7 @@ import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalViewport } from '@/components/AppModalViewport';
 import { UiPageHeader, UiWorkflowSummary, UiToolbarButton } from '@/components/UiRedesign';
 import { WarehouseScanInput, type WarehouseScanInputHandle } from '@/components/WarehouseScanInput';
+import { WarehouseConnectionStatus, type WarehouseErpStatus } from '@/components/WarehouseConnectionStatus';
 import { useCustomAlert } from '@/components/CustomAlert';
 import { createStyles } from './styles';
 import {
@@ -91,16 +93,7 @@ import {
 import { useToast } from '@/utils/toast';
 import { getISODateTime } from '@/utils/time';
 import { formatPrintTaskTime } from '@/utils/printTaskTime';
-import {
-  cancelScanSubmit,
-  resolveScannerChangeAfterSubmit,
-  resolveScannerTextAfterConsumedPrefix,
-  MATERIAL_SCAN_QUIET_MS,
-  scheduleScanSubmit,
-  scheduleScanSubmitWithCompletionCheck,
-  resolvePendingScannerSubmit,
-  sanitizeStructuredScannerInput,
-} from '@/utils/scannerInput';
+import { sanitizeStructuredScannerInput } from '@/utils/scannerInput';
 import {
   DEFAULT_OUTBOUND_ORDER_RULE,
   getMatchingOutboundWarehouseOrderRules,
@@ -118,10 +111,7 @@ import {
   fetchSaleDispatchVoucher,
   type SaleDispatchVoucher,
 } from '@/utils/erpSaleDispatch';
-import {
-  buildNextUnpackTraceNo,
-  getUnpackSyncFailureMessage,
-} from '@/utils/unpackWorkflow';
+import { getUnpackSyncFailureMessage } from '@/utils/unpackWorkflow';
 import { loadUnpackPrintTasks, submitUnpackPrintTask, isUnpackPrintTaskInFlight } from '@/utils/unpackPrintTasks';
 import { formatUserFacingErrorMessage } from '@/utils/userFacingError';
 import { buildRuleConflictDiagnostic, formatRuleConflictDiagnostic } from '@/utils/ruleConflictDiagnosis';
@@ -133,9 +123,10 @@ import {
   isSalesReturnOrderComplete,
   isOutboundVerificationFresh,
   normalizeOutboundInventoryCode as normalizeInventoryCode,
+  OUTBOUND_VERIFICATION_TTL_MS,
   type OutboundLineProgress,
 } from '@/utils/outboundProgress';
-import { getSaleDispatchDirection } from '@/utils/salesReturn';
+import { getSaleDispatchDirection, SalesReturnScanRejectionError } from '@/utils/salesReturn';
 
 const LEGACY_OUTBOUND_SCAN_RECORDS_KEY = 'outbound_scan_records';
 const OUTBOUND_ERP_VOUCHER_CACHE_KEY = '@outbound_erp_voucher_cache';
@@ -180,7 +171,6 @@ type ErpLineProgress = OutboundLineProgress<MaterialItem>;
 
 interface PendingOutboundUnpack {
   lineSpecification: string;
-  newTraceNo: string;
   originalQuantity: number;
   rawContent: string;
   remainingQuantity: number;
@@ -678,7 +668,6 @@ export default function PDAScanScreen() {
 
   // 输入
   const inputRef = useRef<WarehouseScanInputHandle>(null);
-  const [inputValue, setInputValue] = useState('');
   const [isErpOrderLoading, setIsErpOrderLoading] = useState(false);
   const [pendingOutboundUnpack, setPendingOutboundUnpack] =
     useState<PendingOutboundUnpack | null>(null);
@@ -688,7 +677,6 @@ export default function PDAScanScreen() {
   const outboundUnpackingRef = useRef(false);
   const unpackOperationRef = useRef<object | null>(null);
   const processingRef = useRef(false);
-  const autoSubmitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const postProcessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const screenActiveRef = useRef(true);
   const pageSessionRef = useRef(0);
@@ -714,11 +702,6 @@ export default function PDAScanScreen() {
   const scanAcceptanceOrderRef = useRef('');
   const inputEventSequenceRef = useRef(0);
   const requestBackRef = useRef<() => void>(() => undefined);
-  const liveInputValueRef = useRef('');
-  const scannerInputRevisionRef = useRef(0);
-  const pendingNativeSubmitTextRef = useRef<string | null>(null);
-  const consumedNativePrefixRef = useRef('');
-  const lastConfirmedNativeTextRef = useRef<string | null>(null);
   const pendingScanCodesRef = useRef<PendingOutboundScan[]>([]);
   const processScanRef = useRef<(code: string, options?: OutboundScanOptions) => Promise<void>>(async () => undefined);
   const scannerFocusBlockedRef = useRef(false);
@@ -787,7 +770,7 @@ export default function PDAScanScreen() {
 
   const erpVoucherRef = useRef<SaleDispatchVoucher | null>(null);
   const verifiedErpVoucherRef = useRef<SaleDispatchVoucher | null>(null);
-  const [verifiedErpVoucher, setVerifiedErpVoucher] = useState<SaleDispatchVoucher | null>(null);
+  const [erpVerification, setErpVerification] = useState<{ voucher: SaleDispatchVoucher; receivedAt: number } | null>(null);
   const erpVerifiedAtRef = useRef(0);
   const erpVerificationErrorRef = useRef('');
   const erpVoucherRefreshRef = useRef<{
@@ -806,7 +789,7 @@ export default function PDAScanScreen() {
     if (verifiedErpVoucherRef.current !== nextVoucher) {
       verifiedErpVoucherRef.current = null;
       erpVerifiedAtRef.current = 0;
-      setVerifiedErpVoucher(null);
+      setErpVerification(null);
     }
     erpVoucherRef.current = nextVoucher;
     setErpVoucher(nextVoucher);
@@ -819,19 +802,19 @@ export default function PDAScanScreen() {
     // 并行请求可能早于本地恢复结束；核验有效期从收到响应起算。
     if (!isOutboundVerificationFresh(receivedAt)) {
       verifiedErpVoucherRef.current = null;
-      setVerifiedErpVoucher(null);
+      setErpVerification(null);
       erpVerifiedAtRef.current = 0;
       return;
     }
     verifiedErpVoucherRef.current = voucher;
-    setVerifiedErpVoucher(voucher);
+    setErpVerification({ voucher, receivedAt });
     erpVerifiedAtRef.current = receivedAt;
     erpVerificationErrorRef.current = '';
   }, []);
 
   const markErpVoucherUnverified = useCallback(() => {
     verifiedErpVoucherRef.current = null;
-    setVerifiedErpVoucher(null);
+    setErpVerification(null);
     erpVerifiedAtRef.current = 0;
   }, []);
 
@@ -986,6 +969,44 @@ export default function PDAScanScreen() {
     if (screenActiveRef.current && !scannerFocusBlockedRef.current) inputRef.current?.focus(delay);
   }, []);
 
+  const { inputValue, handleInputChange, handleSubmitEditing, resetScannerInput } = useScannerSession({
+    inputRef,
+    getSession: () => screenActiveRef.current ? pageSessionRef.current : null,
+    resolveCode: (text, previous) => sanitizeStructuredScannerInput(recoverConfirmedScannerContent(
+      text, previous, activeRulesRef.current ?? []
+    )),
+    getTiming: (text) => {
+      const orderCandidate = normalizeOrderNoCandidate(text);
+      const isInternalLabel = isInternalLabelInput(text);
+      const shouldFastSubmitOrder = !isInternalLabel && (
+        Boolean(getErpAccountByOutboundOrderNo(orderCandidate)) ||
+        getMatchingOutboundWarehouseOrderRules(orderCandidate, outboundWarehouseOrderRules).length > 0 ||
+        (Object.keys(outboundWarehouseOrderRules).length === 0 && isOutboundOrderNo(orderCandidate, outboundOrderRule))
+      );
+      if (shouldFastSubmitOrder) {
+        // 完整 LF/CRLF 表示订单号已收完。单独收到 CR 时继续等待 Enter 或防抖。
+        return {
+          delay: ORDER_SCAN_FAST_SUBMIT_DEBOUNCE_MS,
+          immediate: text.endsWith('\n') && !/[\r\n]/.test(text.replace(/[\r\n]+$/, '')),
+        };
+      }
+      return {
+        delay: SCAN_AUTO_SUBMIT_DEBOUNCE_MS,
+        shouldWaitForMore: async (isCurrent) => {
+          if (isInternalLabel) return shouldWaitForQRCodeContinuation(text, []);
+          const rules = activeRulesRef.current ?? await getActiveRules();
+          if (!isCurrent()) return false;
+          activeRulesRef.current = rules;
+          return shouldWaitForQRCodeContinuation(text, rules);
+        },
+      };
+    },
+    onScan: (code, confirmedNativePrefix) => acceptOutboundScan(code, confirmedNativePrefix),
+    onEmpty: () => {
+      if (!processingRef.current && pendingScanCodesRef.current.length === 0) focusScannerInput(0);
+    },
+  });
+
   const resumePendingScanCodes = useCallback(
     (delay = 0, sessionId = pageSessionRef.current) => {
       if (!isCurrentSession(sessionId)) return;
@@ -1016,9 +1037,6 @@ export default function PDAScanScreen() {
 
   useEffect(
     () => () => {
-      if (autoSubmitTimerRef.current) {
-        clearTimeout(autoSubmitTimerRef.current);
-      }
       if (postProcessTimerRef.current) {
         clearTimeout(postProcessTimerRef.current);
       }
@@ -1099,13 +1117,7 @@ export default function PDAScanScreen() {
       const sessionId = ++pageSessionRef.current;
       logger.log('[扫码出库] 初始化页面访问:', { sessionId, reloadGeneration });
       screenActiveRef.current = true;
-      scannerInputRevisionRef.current += 1;
-      pendingNativeSubmitTextRef.current = null;
-      consumedNativePrefixRef.current = '';
-      lastConfirmedNativeTextRef.current = null;
-      liveInputValueRef.current = '';
-      setInputValue('');
-      inputRef.current?.clear({ discardPendingSubmits: true });
+      resetScannerInput({ clearNative: true });
       initializingRef.current = true;
       processingRef.current = true;
       setIsErpOrderLoading(true);
@@ -1183,19 +1195,14 @@ export default function PDAScanScreen() {
         if (pageSessionRef.current !== sessionId) return;
         screenActiveRef.current = false;
         pageSessionRef.current += 1;
-        scannerInputRevisionRef.current += 1;
-        pendingNativeSubmitTextRef.current = null;
-        consumedNativePrefixRef.current = '';
-        lastConfirmedNativeTextRef.current = null;
-        liveInputValueRef.current = '';
+        resetScannerInput({ keepValue: true });
         processingRef.current = false;
         initializingRef.current = false;
-        cancelScanSubmit(autoSubmitTimerRef);
         if (postProcessTimerRef.current) clearTimeout(postProcessTimerRef.current);
         postProcessTimerRef.current = null;
       };
     }, [focusScannerInput, isCurrentSession, markErpVoucherUnverified, pausePendingScans,
-      notifyToast, reloadGeneration, reloadOutbound, resumePendingScanCodes, setActiveWarehouse, showToast])
+      notifyToast, reloadGeneration, reloadOutbound, resetScannerInput, resumePendingScanCodes, setActiveWarehouse, showToast])
   );
   // 加载扫码出库持久化状态（订单号、仓库、扫码记录）
   const loadOutboundState = useCallback(
@@ -2371,6 +2378,7 @@ export default function PDAScanScreen() {
         ensureCurrent();
 
         if (check.material && !check.canRescan) {
+          inputRef.current?.showRejection();
           showToast(packageKey ? '此包装已出库或已拆包，请核对标签' : (check.warning ?? '已扫过此追溯码'), 'warning');
           feedbackDuplicate();
           return;
@@ -2402,6 +2410,7 @@ export default function PDAScanScreen() {
           const erpRequiredQuantity = matchedErpLine?.requiredQuantity ?? 0;
 
           if (!matchedErpLine) {
+            inputRef.current?.showRejection();
             logger.warn('[扫码出库] 存货编码未出现在ERP单据中:', {
               inventoryCode: normalizedInventoryCode,
               model: normalizedModel,
@@ -2434,11 +2443,13 @@ export default function PDAScanScreen() {
           if (scannedQuantity + normalizedQuantity > erpRequiredQuantity) {
             const remainingQuantity = Math.max(0, erpRequiredQuantity - scannedQuantity);
             if (isReturnScan) {
+              inputRef.current?.showRejection();
               showToast(`本次退货数量 ${normalizedQuantity} 超过待收数量 ${remainingQuantity}，未保存；请核对实际退回包装和ERP退货单`, 'error');
               void feedbackError('退货数量超出，本次未录入');
               return;
             }
             if (remainingQuantity <= 0) {
+              inputRef.current?.showRejection();
               showToast(internalPackage ? '本物料已扫够' : `本物料已扫够：${normalizedModel}`, 'warning');
               feedbackOverQuantity();
               return;
@@ -2447,7 +2458,6 @@ export default function PDAScanScreen() {
             const splitRemainingQuantity = normalizedQuantity - remainingQuantity;
             const nextPendingOutboundUnpack: PendingOutboundUnpack = {
               lineSpecification: scannedSpecification || matchedErpLine.specification,
-              newTraceNo: internalPackage ? '' : await buildNextUnpackTraceNo(parsed.traceNo),
               originalQuantity: normalizedQuantity,
               rawContent: code,
               remainingQuantity: splitRemainingQuantity,
@@ -2647,6 +2657,7 @@ export default function PDAScanScreen() {
         }
         logger.error('[扫码出库] 处理失败', { codeLength: code.length, saved: materialSaved });
         const errorMessage = formatUserFacingErrorMessage(e, '扫码处理失败，请重新扫描');
+        if (e instanceof SalesReturnScanRejectionError) inputRef.current?.showRejection();
         showToast(materialSaved ? `数据已保存，后续处理失败：${errorMessage}` : `处理失败：${errorMessage}`, materialSaved ? 'warning' : 'error');
         void (materialSaved ? feedbackWarning('数据已保存，请检查界面提示') : feedbackError(failureSpeech));
       } finally {
@@ -2741,41 +2752,48 @@ export default function PDAScanScreen() {
     [erpLineProgressItems]
   );
   const isErpOrderComplete =
-    erpVoucher !== null && verifiedErpVoucher === erpVoucher &&
+    erpVoucher !== null && erpVerification?.voucher === erpVoucher &&
     orderMaterialsReady &&
     !erpVoucherRecoveryRequired &&
     erpLineProgressItems.length > 0 &&
     erpLineProgressItems.every((line) => line.status === 'complete');
 
-  const workflowSummaryItems = useMemo(
-    () => {
-      const inferredAccount = orderNo ? getErpAccountByOutboundOrderNo(orderNo) : null;
+  const inferredAccount = orderNo ? getErpAccountByOutboundOrderNo(orderNo) : null;
+  const currentVerification = erpVerification?.voucher === erpVoucher && erpVoucher &&
+    erpVoucher.accountKey === inferredAccount?.key &&
+    normalizeOrderNoCandidate(erpVoucher.code) === normalizeOrderNoCandidate(orderNo)
+    ? erpVerification : null;
+  const erpStatus: WarehouseErpStatus = isErpOrderLoading ? 'checking'
+    : erpVoucherRecoveryRequired ? 'failed'
+    : currentVerification ? 'verified'
+    : inferredAccount ? 'pending'
+    : orderNo ? 'local' : 'waiting';
 
-      return [
-        {
-          key: 'account',
-          label: '账套',
-          value: erpVoucher?.accountName || inferredAccount?.name || '待识别',
-          icon: 'layers' as const,
-          color: erpVoucher || inferredAccount ? theme.success : theme.textMuted,
-        },
-        {
-          key: 'order',
-          label: isSalesReturn ? '退货单号' : '出库单号',
-          value: orderNo || '待扫描',
-          icon: 'file-text' as const,
-          color: orderNo ? theme.success : theme.textMuted,
-        },
-        {
-          key: 'customer',
-          label: '客户',
-          value: customerName || (orderNo ? 'ERP未返回' : '待自动带出'),
-          icon: 'user' as const,
-          color: customerName ? theme.success : theme.warning,
-        },
-      ];
-    },
-    [customerName, erpVoucher, isSalesReturn, orderNo, theme.success, theme.textMuted, theme.warning]
+  const workflowSummaryItems = useMemo(
+    () => [
+      {
+        key: 'account',
+        label: '账套',
+        value: erpVoucher?.accountName || inferredAccount?.name || '待识别',
+        icon: 'layers' as const,
+        color: erpVoucher || inferredAccount ? theme.success : theme.textMuted,
+      },
+      {
+        key: 'order',
+        label: isSalesReturn ? '退货单号' : '出库单号',
+        value: orderNo || '待扫描',
+        icon: 'file-text' as const,
+        color: orderNo ? theme.success : theme.textMuted,
+      },
+      {
+        key: 'customer',
+        label: '客户',
+        value: customerName || (orderNo ? 'ERP未返回' : '待自动带出'),
+        icon: 'user' as const,
+        color: customerName ? theme.success : theme.warning,
+      },
+    ],
+    [customerName, erpVoucher, inferredAccount, isSalesReturn, orderNo, theme.success, theme.textMuted, theme.warning]
   );
 
   // 切换展开/折叠
@@ -3015,67 +3033,34 @@ export default function PDAScanScreen() {
   const aggregatedGroupKeyExtractor = useCallback((item: AggregatedGroup) => item.key, []);
   const erpLineKeyExtractor = useCallback((item: ErpLineProgress) => item.key, []);
 
-  const normalizeScannerInput = useCallback((rawText: string): string => {
-    return sanitizeStructuredScannerInput(rawText);
-  }, []);
-
-  const flushScannerInput = useCallback(
-    (rawText?: string, preserveNativeInput = false) => {
-      const sourceText = typeof rawText === 'string' ? rawText : liveInputValueRef.current;
-      const confirmedNativePrefix = lastConfirmedNativeTextRef.current;
-      const code = normalizeScannerInput(recoverConfirmedScannerContent(
-        sourceText, confirmedNativePrefix, activeRulesRef.current ?? []
-      ));
-      // 自动提交也会清空原生输入；保留已消费快照，供迟到的累计原文恢复使用。
-      lastConfirmedNativeTextRef.current = code
-        ? consumedNativePrefixRef.current + sourceText : null;
-
-      cancelScanSubmit(autoSubmitTimerRef);
-      scannerInputRevisionRef.current += 1;
-      pendingNativeSubmitTextRef.current = null;
-      liveInputValueRef.current = '';
-      setInputValue('');
-      // 新一包已到达时仅消费旧快照，避免旧清空命令抹去新输入。
-      if (!preserveNativeInput) {
-        consumedNativePrefixRef.current = '';
-        inputRef.current?.clear();
-      }
-
-      if (!code) {
-        if (!processingRef.current && pendingScanCodesRef.current.length === 0) {
-          focusScannerInput(0);
-        }
+  const acceptOutboundScan = (code: string, confirmedNativePrefix: string | null) => {
+    if (initializationError) {
+      showToast('出库数据未恢复，请点击右上角重新加载', 'error');
+      return;
+    }
+    const candidate = normalizeOrderNoCandidate(code);
+    const isOrder = !isInternalLabelInput(code) && Boolean(getErpAccountByOutboundOrderNo(candidate) ||
+      getMatchingOutboundWarehouseOrderRules(candidate, outboundWarehouseOrderRules).length ||
+      parseOutboundOrderNo(candidate, outboundOrderRule));
+    if (isOrder) scanAcceptanceOrderRef.current = candidate;
+    const request: PendingOutboundScan = {
+      code,
+      confirmedNativePrefix,
+      materialId: `outbound-${Date.now()}-${++inputEventSequenceRef.current}-${generateId()}`,
+      expectedOrderNo: scanAcceptanceOrderRef.current || orderNoRef.current || undefined,
+    };
+    if (processingRef.current || pendingOutboundUnpackRef.current ||
+        scannerFocusBlockedRef.current || (queuePausedRef.current && pendingScanCodesRef.current.length > 0 && !isOrder)) {
+      if (pendingScanCodesRef.current.length >= 100) {
+        showToast('已有100条扫码待处理，请等待或先处理异常；本次未接收，请稍后重扫', 'error');
         return;
       }
-      if (initializationError) {
-        showToast('出库数据未恢复，请点击右上角重新加载', 'error');
-        return;
-      }
-      const candidate = normalizeOrderNoCandidate(code);
-      const isOrder = !isInternalLabelInput(code) && Boolean(getErpAccountByOutboundOrderNo(candidate) ||
-        getMatchingOutboundWarehouseOrderRules(candidate, outboundWarehouseOrderRules).length ||
-        parseOutboundOrderNo(candidate, outboundOrderRule));
-      if (isOrder) scanAcceptanceOrderRef.current = candidate;
-      const request: PendingOutboundScan = {
-        code,
-        confirmedNativePrefix,
-        materialId: `outbound-${Date.now()}-${++inputEventSequenceRef.current}-${generateId()}`,
-        expectedOrderNo: scanAcceptanceOrderRef.current || orderNoRef.current || undefined,
-      };
-      if (processingRef.current || pendingOutboundUnpackRef.current ||
-          scannerFocusBlockedRef.current || (queuePausedRef.current && pendingScanCodesRef.current.length > 0 && !isOrder)) {
-        if (pendingScanCodesRef.current.length >= 100) {
-          showToast('已有100条扫码待处理，请等待或先处理异常；本次未接收，请稍后重扫', 'error');
-          return;
-        }
-        pendingScanCodesRef.current.push(request);
-        setPendingScanCount(pendingScanCodesRef.current.length);
-        return;
-      }
-      void processScan(code, request);
-    },
-    [focusScannerInput, initializationError, normalizeScannerInput, outboundOrderRule, outboundWarehouseOrderRules, processScan, showToast]
-  );
+      pendingScanCodesRef.current.push(request);
+      setPendingScanCount(pendingScanCodesRef.current.length);
+      return;
+    }
+    void processScan(code, request);
+  };
 
   const continuePendingScans = useCallback(() => {
     if (processingRef.current || initializingRef.current || initializationError || pendingOutboundUnpackRef.current) return;
@@ -3142,110 +3127,6 @@ export default function PDAScanScreen() {
     }
   }, [alert.visible, initializationError, pendingOutboundUnpack, pendingScanCount,
     resumePendingScanCodes, showLegacyReview, showPrintTasks, showWarehousePicker]);
-
-  // 输入变化时自动检测并触发（扫码器逐字符输入，需要防抖检测完成）
-  const handleInputChange = useCallback(
-    (incomingText: string, alreadyNormalized = false) => {
-      const native = alreadyNormalized
-        ? { text: incomingText, prefix: consumedNativePrefixRef.current }
-        : resolveScannerTextAfterConsumedPrefix(
-          consumedNativePrefixRef.current, incomingText, liveInputValueRef.current
-        );
-      if ('ignore' in native && native.ignore) return;
-      consumedNativePrefixRef.current = native.prefix;
-      const change = resolveScannerChangeAfterSubmit(pendingNativeSubmitTextRef.current, native.text);
-      if (change.ignore) return;
-      if (change.completedText) {
-        flushScannerInput(change.completedText, true);
-        if (native.text.startsWith(change.completedText)) {
-          consumedNativePrefixRef.current += change.completedText;
-        }
-      }
-      const text = change.text;
-      pendingNativeSubmitTextRef.current = change.confirmed ? text : null;
-      // 清除之前的定时器（每次输入都重置）
-      cancelScanSubmit(autoSubmitTimerRef);
-      const revision = ++scannerInputRevisionRef.current;
-      const sessionId = pageSessionRef.current;
-      if (pendingNativeSubmitTextRef.current !== text) pendingNativeSubmitTextRef.current = null;
-
-      liveInputValueRef.current = text;
-      setInputValue(text);
-
-      // 如果当前有输入内容，启动定时器检测扫码完成
-      if (text.length > 0) {
-        // Enter already supplied a complete native frame. Once its matching JS
-        // change arrives, it is safe to consume without another debounce cycle.
-        // A promoted submit snapshot alone still keeps the existing merge timer.
-        if (!alreadyNormalized && pendingNativeSubmitTextRef.current === text) {
-          flushScannerInput(text);
-          return;
-        }
-        const normalizedOrderText = normalizeOrderNoCandidate(text);
-        const shouldFastSubmitOrder = !isInternalLabelInput(text) &&
-          (Boolean(getErpAccountByOutboundOrderNo(normalizedOrderText)) ||
-            getMatchingOutboundWarehouseOrderRules(
-              normalizedOrderText,
-              outboundWarehouseOrderRules
-            ).length > 0 ||
-            (Object.keys(outboundWarehouseOrderRules).length === 0 &&
-              isOutboundOrderNo(normalizedOrderText, outboundOrderRule)));
-
-        // 明确收到完整订单的 LF/CRLF 后立即提交。CR 单字符继续走 Enter 或防抖，
-        // 避免扫码器分开发送 CR 与 CRLF 时产生两次立即提交。物料原码保持不变。
-        if (shouldFastSubmitOrder && text.endsWith('\n') &&
-            !/[\r\n]/.test(text.replace(/[\r\n]+$/, ''))) {
-          flushScannerInput(text);
-          return;
-        }
-
-        const isCurrent = () => isCurrentSession(sessionId) &&
-          scannerInputRevisionRef.current === revision && liveInputValueRef.current === text;
-        if (shouldFastSubmitOrder) {
-          scheduleScanSubmit(autoSubmitTimerRef, () => {
-            if (isCurrent()) flushScannerInput(text);
-          }, ORDER_SCAN_FAST_SUBMIT_DEBOUNCE_MS);
-        } else {
-          scheduleScanSubmitWithCompletionCheck(autoSubmitTimerRef, {
-            delay: SCAN_AUTO_SUBMIT_DEBOUNCE_MS,
-            minimumQuietMs: MATERIAL_SCAN_QUIET_MS,
-            isConfirmed: () => pendingNativeSubmitTextRef.current === text,
-            isCurrent,
-            shouldWaitForMore: async () => {
-              if (pendingNativeSubmitTextRef.current === text) return false;
-              if (isInternalLabelInput(text)) return shouldWaitForQRCodeContinuation(text, []);
-              const rules = activeRulesRef.current ?? await getActiveRules();
-              if (!isCurrent()) return false;
-              activeRulesRef.current = rules;
-              return shouldWaitForQRCodeContinuation(text, rules);
-            },
-            submit: () => flushScannerInput(text),
-          });
-        }
-        return;
-      }
-    },
-    [flushScannerInput, isCurrentSession, outboundOrderRule, outboundWarehouseOrderRules]
-  );
-
-  // 扫码完成确认（焦点录入模式：用户手动按回车）
-  const handleSubmitEditing = useCallback((event?: NativeSyntheticEvent<TextInputSubmitEditingEventData>) => {
-    const nativeText = event?.nativeEvent.text;
-    const native = typeof nativeText === 'string' ? resolveScannerTextAfterConsumedPrefix(
-      consumedNativePrefixRef.current, nativeText, liveInputValueRef.current
-    ) : undefined;
-    if (native && 'ignore' in native && native.ignore) return;
-    const pending = resolvePendingScannerSubmit(liveInputValueRef.current, native?.text);
-    if (!pending) return;
-    if (pending.advanced || pendingNativeSubmitTextRef.current === pending.text) {
-      // 原生回车已收到完整码，JS 的末尾输入回调可能还在路上。
-      // 留一个收码周期合并这些回调，避免无追溯码包装被保存两次。
-      pendingNativeSubmitTextRef.current = pending.text;
-      handleInputChange(pending.text, true);
-      return;
-    }
-    flushScannerInput(pending.text);
-  }, [flushScannerInput, handleInputChange]);
 
   const closePendingOutboundUnpack = useCallback(() => {
     if (outboundUnpackingRef.current) {
@@ -3320,8 +3201,6 @@ export default function PDAScanScreen() {
         savedPayload,
         pending.rawContent
       );
-      const resolvedNewTraceNo = pending.internalPackage ? ''
-        : pending.newTraceNo || (await buildNextUnpackTraceNo(savedPayload.traceNo));
       const unpackResult = await saveUnpackOperation({
         operationId: `outbound-unpack:${materialId}`,
         material: materialRecord,
@@ -3356,7 +3235,6 @@ export default function PDAScanScreen() {
         },
         shippedQuantity: pending.shippedQuantity,
         remainingQuantity: pending.remainingQuantity,
-        newTraceNo: resolvedNewTraceNo,
         notes: outboundUnpackNotes,
       });
       unpackSaved = true;
@@ -3614,11 +3492,16 @@ export default function PDAScanScreen() {
           />
 
           <UiWorkflowSummary items={workflowSummaryItems} />
+          <WarehouseConnectionStatus
+            erpStatus={erpStatus}
+            verifiedUntil={currentVerification ? currentVerification.receivedAt + OUTBOUND_VERIFICATION_TTL_MS : undefined}
+          />
         </View>
 
         {/* 扫码输入 */}
         <WarehouseScanInput
           inputRef={inputRef}
+          rejectionScope={`${isSalesReturn ? 'return' : 'outbound'}:${orderNo}:${currentWarehouse?.id ?? ''}:${erpVoucher?.accountKey ?? ''}`}
           active={inputValue.length > 0 || isErpOrderLoading}
           processing={isErpOrderLoading}
           acceptInputWhileProcessing={!initializationError}
@@ -3662,7 +3545,9 @@ export default function PDAScanScreen() {
             <Text style={styles.listTitle}>本单物料</Text>
             <Text style={styles.listCount}>
               {erpVoucher
-                ? `${erpLineProgressItems.length} 明细 / ${aggregateTotals.totalQuantity.toLocaleString()}/${erpRequiredTotal.toLocaleString()} PCS`
+                ? isSalesReturn
+                  ? `${erpLineProgressItems.length} 明细 / ${aggregateTotals.totalQuantity.toLocaleString()}/${erpRequiredTotal.toLocaleString()} PCS`
+                  : `${erpLineProgressItems.length.toLocaleString()} 条明细 / 已扫 ${scanRecords.length.toLocaleString()} 包`
                 : `${aggregateTotals.modelCount} 型号 / ${aggregateTotals.totalQuantity.toLocaleString()} PCS`}
             </Text>
           </View>
@@ -3915,7 +3800,7 @@ export default function PDAScanScreen() {
                         ? `原包 ${pendingOutboundUnpack.internalPackage.packageId}，确认后为两份标签分别编号`
                         : pendingOutboundUnpack?.savedPayload.package_key
                         ? `原箱号 ${pendingOutboundUnpack.savedPayload.sourceNo || '-'}，确认后为两份标签分别编号`
-                        : pendingOutboundUnpack?.newTraceNo || '-'}
+                        : pendingOutboundUnpack?.savedPayload.traceNo?.trim() ? '确认后自动生成' : '-'}
                     </Text>
                   </View>
                 </AppFormField>

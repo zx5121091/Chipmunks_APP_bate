@@ -5,6 +5,7 @@ import * as database from '@/utils/database';
 import { fetchSaleDispatchVoucher, mapSaleDispatchVoucher } from '@/utils/erpSaleDispatch';
 import { getErpAccountByOutboundOrderNo } from '@/utils/erpAccounts';
 import { WarehouseScanInput } from '@/components/WarehouseScanInput';
+import { WarehouseConnectionStatus } from '@/components/WarehouseConnectionStatus';
 import { UiPageHeader, UiToolbarButton, UiWorkflowSummary } from '@/components/UiRedesign';
 import { AppModalCard } from '@/components/AppModalCard';
 import { feedbackDuplicate, feedbackError, feedbackSuccess, feedbackWarning, feedbackUnpackRequired, feedbackUnpackComplete, feedbackOutboundOrderComplete, feedbackOutboundOrderReady, feedbackOverQuantity, feedbackNotBound, feedbackSalesReturnOrderReady, feedbackSalesReturnSaved } from '@/utils/feedback';
@@ -18,6 +19,7 @@ import { OUTBOUND_VERIFICATION_TTL_MS } from '@/utils/outboundProgress';
 import { scanQueue, QueueItemStatus, type QueueItem } from '@/utils/scanQueue';
 import { loadUnpackPrintTasks, submitUnpackPrintTask } from '@/utils/unpackPrintTasks';
 import { buildInternalLabel, internalLabelPackageKey, type InternalLabelPackage } from '@/utils/internalLabelCode';
+import { SalesReturnScanRejectionError } from '@/utils/salesReturn';
 
 let mockScreenFocused = true;
 const mockRouter = { back: jest.fn(), push: jest.fn() };
@@ -46,7 +48,16 @@ jest.mock('@/components/AppFormField', () => ({ AppFormField: 'Field' }));
 jest.mock('@/components/AppModalActions', () => ({ AppModalActions: 'Actions' }));
 jest.mock('@/components/AppModalCard', () => ({ AppModalCard: 'Card' }));
 jest.mock('@/components/UiRedesign', () => ({ UiPageHeader: 'Header', UiWorkflowSummary: 'Summary', UiToolbarButton: 'ToolbarButton' }));
-jest.mock('@/components/WarehouseScanInput', () => ({ WarehouseScanInput: 'ScanInput' }));
+const mockShowScanRejection = jest.fn();
+jest.mock('@/components/WarehouseScanInput', () => {
+  const React = require('react') as typeof import('react');
+  return { WarehouseScanInput: (props: import('@/components/WarehouseScanInput').WarehouseScanInputProps) => {
+    React.useImperativeHandle(props.inputRef, () => ({
+      focus: () => undefined, clear: () => undefined, showRejection: mockShowScanRejection,
+    }));
+    return React.createElement('ScanInput', props);
+  } };
+});
 jest.mock('@/components/CustomAlert', () => {
   const alert = { showAlert: jest.fn(), showConfirm: jest.fn(), AlertComponent: null };
   return { useCustomAlert: () => alert };
@@ -82,7 +93,6 @@ jest.mock('@/utils/unpackPrintTasks', () => ({
   loadUnpackPrintTasks: jest.fn(), submitUnpackPrintTask: jest.fn(), isUnpackPrintTaskInFlight: jest.fn(() => false),
 }));
 jest.mock('@/utils/unpackWorkflow', () => ({
-  buildNextUnpackTraceNo: jest.fn(async () => ''), syncUnpackRecordsToComputer: jest.fn(async () => undefined),
   getUnpackSyncFailureMessage: jest.fn(),
 }));
 jest.mock('@/utils/erpSaleDispatch', () => ({
@@ -100,7 +110,7 @@ jest.mock('@/utils/database', () => ({
   getActiveRules: jest.fn(), detectRule: jest.fn(), parseWithRule: jest.fn(),
   inspectQRCodeRule: jest.requireActual('@/utils/database').inspectQRCodeRule,
   QRCodeRuleConflictError: class QRCodeRuleConflictError extends Error {},
-  generateId: jest.fn(() => 'unpack-1'), saveUnpackOperation: jest.fn(), deleteMaterial: jest.fn(),
+  generateId: jest.fn(() => 'unpack-1'), getNextUnpackIndex: jest.fn(), saveUnpackOperation: jest.fn(), deleteMaterial: jest.fn(),
 }));
 
 const no = 'IO-2026-09-06-001';
@@ -125,6 +135,13 @@ async function scan(code: string) {
 }
 function summaryValue(key: string) {
   return root.root.findByType(UiWorkflowSummary).props.items.find((item: { key: string }) => item.key === key)?.value;
+}
+function expectErpStatus(label: string) {
+  expect(root.root.findByType(WarehouseConnectionStatus).findAllByType(Text).map(node => node.props.children))
+    .toContain(`ERP单据 ${label}`);
+}
+function expectMaterialSummary(summary: string) {
+  expect(root.root.findAllByType(Text).map(node => node.props.children)).toContain(summary);
 }
 function findAlertButton(title: string, label: string) {
   const matchingAlert = [...jest.mocked(jest.mocked(useCustomAlert)().showAlert).mock.calls]
@@ -408,7 +425,7 @@ describe('outbound internal package labels', () => {
 
     expect(database.saveUnpackOperation).toHaveBeenCalledWith(expect.objectContaining({
       material: expect.objectContaining({ package_key: internalLabelPackageKey(pkg.packageId), raw_content: code }),
-      shippedQuantity: 200, remainingQuantity: 277, newTraceNo: '',
+      shippedQuantity: 200, remainingQuantity: 277,
     }));
     expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
     expect(feedbackOutboundOrderComplete).toHaveBeenCalledWith(true);
@@ -537,6 +554,7 @@ it.each([[-1, 'current'], [-100, 'complete']] as const)(
     expect(feedbackSalesReturnOrderReady).toHaveBeenCalledWith(status);
     expect(feedbackOutboundOrderReady).not.toHaveBeenCalled();
     expect(root.root.findByType(FlatList).props.data[0].scannedQuantity).toBe(Math.abs(quantity));
+    expectMaterialSummary(`1 明细 / ${Math.abs(quantity)}/100 PCS`);
     expect(database.getMaterialsByOrder).not.toHaveBeenCalled();
   }
 );
@@ -581,6 +599,24 @@ it('keeps a rejected return customer check out of saved progress and does not an
   expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
   expect(root.root.findByType(FlatList).props.data[0].scannedQuantity).toBe(0);
   expect(useToast().showToast).toHaveBeenCalledWith(expect.stringContaining('客户A'), 'error');
+});
+
+it.each([
+  ['duplicate return', new SalesReturnScanRejectionError('追溯码 RETURN-1 已在本退货单登记，本次未录入'), 1],
+  ['quantity overflow', new SalesReturnScanRejectionError('退货数量超出应退数量，应退 1000、已收 950、本次 100'), 1],
+  ['storage failure', new Error('保存退货记录失败'), 0],
+] as const)('shows scan rejection feedback only for an expected sales return interception (%s)', async (_name, error, calls) => {
+  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValueOnce(voucher(-1000));
+  jest.mocked(database.saveSalesReturnWithOrder).mockRejectedValueOnce(error);
+  await scan(no);
+  await scan('Model A/RETURN-1');
+
+  expect(database.saveSalesReturnWithOrder).toHaveBeenCalledTimes(1);
+  expect(mockShowScanRejection).toHaveBeenCalledTimes(calls);
+  expect(useToast().showToast).toHaveBeenCalledWith(`处理失败：${error.message}`, 'error');
+  expect(feedbackError).toHaveBeenCalledWith('保存失败，请查看提示');
+  expect(feedbackSalesReturnSaved).not.toHaveBeenCalled();
+  expect(root.root.findByType(FlatList).props.data[0].scannedQuantity).toBe(0);
 });
 
 it('switches from a completed return into an ordinary outbound order using ordinary validation and speech', async () => {
@@ -733,6 +769,7 @@ it('shows cached verification without speech and waits for refreshed ERP quantit
   await scan(no);
 
   expect(feedbackOutboundOrderReady).not.toHaveBeenCalled();
+  expectErpStatus('核验中');
   expect(root.root.findByType(FlatList).props.data[0].scannedQuantity).toBe(3000);
   await act(async () => { finishVerification(voucher(4000)); });
   await tick();
@@ -740,6 +777,7 @@ it('shows cached verification without speech and waits for refreshed ERP quantit
   expect(jest.mocked(feedbackOutboundOrderReady).mock.calls).toEqual([
     ['switched'],
   ]);
+  expectErpStatus('已核验');
   expect(root.root.findByType(FlatList).props.data[0]).toMatchObject({
     requiredQuantity: 4000, scannedQuantity: 3000, status: 'partial',
   });
@@ -1365,23 +1403,29 @@ it('shows a read-only diagnostic for a true rule conflict without saving outboun
 
 it('revokes verification on refresh failure and requires successful recovery', async () => {
   await scan(no);
+  expectErpStatus('已核验');
   jest.mocked(fetchSaleDispatchVoucher).mockRejectedValueOnce(new Error('ERP单据已取消'));
   await act(async () => { await root.root.findByType(UiPageHeader).props.onRightPress(); });
   await tick();
+  expectErpStatus('核验失败');
   await scan('Model A/100');
   expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
   expect(useToast().showToast).toHaveBeenCalledWith(expect.stringContaining('已暂停扫码'), 'warning');
   await scan(no);
+  expectErpStatus('已核验');
   await scan('Model A/100');
   expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(1);
 });
 
 it('accepts separate identical no-trace scans, caches page configuration, and avoids per-scan draft writes', async () => {
   await scan(no);
+  expectMaterialSummary('1 条明细 / 已扫 0 包');
   const writesBefore = jest.mocked(AsyncStorage.multiSet).mock.calls.filter(([entries]) =>
     entries.some(([key]) => key === STORAGE_KEYS.OUTBOUND_WORK_DRAFT)).length;
   await scan('Model A/100');
   await scan('Model A/100');
+  expectMaterialSummary('1 条明细 / 已扫 2 包');
+  expect(root.root.findByType(FlatList).props.data[0]).toMatchObject({ requiredQuantity: 3000, scannedQuantity: 200 });
   expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(2);
   expect(feedbackSuccess).toHaveBeenCalledTimes(2);
   expect(fetchSaleDispatchVoucher).toHaveBeenCalledTimes(1);
@@ -1413,6 +1457,7 @@ it('reuses the same order verification for 15 minutes without extending it after
     return voucher();
   });
   await scan(no);
+  expectErpStatus('已核验');
   await scan('Model A/100');
   await tick(5 * 60 * 1000);
   await scan('Model A/100');
@@ -1425,9 +1470,11 @@ it('reuses the same order verification for 15 minutes without extending it after
   expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(3);
 
   await tick(verifiedAt + OUTBOUND_VERIFICATION_TTL_MS - Date.now());
+  expectErpStatus('待核验');
   expect(fetchSaleDispatchVoucher).toHaveBeenCalledTimes(1);
   await scan('Model A/100');
   expect(fetchSaleDispatchVoucher).toHaveBeenCalledTimes(2);
+  expectErpStatus('已核验');
   expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(4);
 });
 
@@ -1488,7 +1535,7 @@ it('commits a merged-line unpack only once when confirmation is tapped twice', a
   });
   expect(database.saveUnpackOperation).toHaveBeenCalledTimes(1);
   expect(database.saveUnpackOperation).toHaveBeenCalledWith(expect.objectContaining({
-    shippedQuantity: 1500, remainingQuantity: 1000, newTraceNo: '',
+    shippedQuantity: 1500, remainingQuantity: 1000,
   }));
   expect(feedbackUnpackComplete).not.toHaveBeenCalled();
   expect(feedbackOutboundOrderComplete).toHaveBeenCalledWith(true);
@@ -1525,16 +1572,62 @@ it.each([false, true])('announces unpack completion only for committed data (lis
   );
 });
 
-it('does not announce completion when the unpack dialog is cancelled', async () => {
+it('waits for confirmation to allocate a trace and reuses the operation ID on write retry', async () => {
   jest.mocked(fetchSaleDispatchVoucher).mockResolvedValueOnce(voucher(200));
   await scan(no);
-  jest.mocked(database.parseWithRule).mockReturnValue({ standardFields: { model: 'Model A', quantity: '2500' }, customFields: {} });
-  await scan('Model A/2500');
-  await act(async () => { root.root.findByType(AppModalCard).props.onClose(); });
-  expect(feedbackUnpackRequired).toHaveBeenCalledTimes(1);
+  const sourceTraceNo = 'ORIGINAL-5';
+  const code = `Model A/2500/${sourceTraceNo}`;
+  jest.mocked(database.parseWithRule).mockReturnValue({
+    standardFields: { model: 'Model A', quantity: '2500', traceNo: sourceTraceNo }, customFields: {},
+  });
+  const dialog = () => root.root.findByType(AppModalCard);
+  const showsTracePlaceholder = () => root.root.findAllByType(Text).some(
+    node => node.props.children === '确认后自动生成'
+  );
+
+  await scan(code);
+  expect(showsTracePlaceholder()).toBe(true);
+  await act(async () => { dialog().props.onClose(); });
   expect(database.saveUnpackOperation).not.toHaveBeenCalled();
+  await scan(code);
+  expect(showsTracePlaceholder()).toBe(true);
+  expect(feedbackUnpackRequired).toHaveBeenCalledTimes(2);
+  expect(database.getNextUnpackIndex).not.toHaveBeenCalled();
+  expect(database.saveUnpackOperation).not.toHaveBeenCalled();
+  expect(submitUnpackPrintTask).not.toHaveBeenCalled();
   expect(feedbackUnpackComplete).not.toHaveBeenCalled();
   expect(feedbackOutboundOrderComplete).not.toHaveBeenCalled();
+
+  const save = jest.mocked(database.saveUnpackOperation);
+  save.mockRejectedValueOnce(new Error('database write failed'));
+  await act(async () => { await dialog().props.footer.props.onPrimaryPress(); });
+  expect(showsTracePlaceholder()).toBe(true);
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(submitUnpackPrintTask).not.toHaveBeenCalled();
+  expect(feedbackOutboundOrderComplete).not.toHaveBeenCalled();
+  expect(root.root.findByType(FlatList).props.data[0].scannedQuantity).toBe(0);
+  expectMaterialSummary('1 条明细 / 已扫 0 包');
+
+  const committedTraceNo = 'ORIGINAL-12';
+  save.mockResolvedValueOnce({
+    pairId: 'committed-pair',
+    shippedRecord: { new_quantity: '200', new_traceNo: committedTraceNo },
+    remainingRecord: { new_quantity: '2300', new_traceNo: 'ORIGINAL-13' },
+  } as Awaited<ReturnType<typeof database.saveUnpackOperation>>);
+  await act(async () => { await dialog().props.footer.props.onPrimaryPress(); });
+  expect(save).toHaveBeenCalledTimes(2);
+  const [first, retry] = save.mock.calls.map(([options]) => options);
+  expect(first.operationId).toBe(`outbound-unpack:${first.material.id}`);
+  expect(retry.operationId).toBe(first.operationId);
+  expect(retry.material.traceNo).toBe(sourceTraceNo);
+  expect(first).not.toHaveProperty('newTraceNo');
+  expect(retry).not.toHaveProperty('newTraceNo');
+  expect(database.getNextUnpackIndex).not.toHaveBeenCalled();
+  expect(root.root.findByType(FlatList).props.data[0]).toMatchObject({
+    scannedQuantity: 200, scannedItems: [expect.objectContaining({ traceNo: committedTraceNo })],
+  });
+  expectMaterialSummary('1 条明细 / 已扫 1 包');
+  expect(submitUnpackPrintTask).toHaveBeenCalledWith('committed-pair', undefined, { retryConfirmed: false });
 });
 
 describe('outbound trace matches with an unknown historical warehouse', () => {

@@ -49,6 +49,13 @@ const ACCOUNT_LABELS: Record<ErpAccountConfig['key'], string> = {
 
 const getAccountLabel = (account: ErpAccountConfig) => ACCOUNT_LABELS[account.key] || account.name;
 
+const formatQueryCompletedAt = (timestamp: string) => {
+  const completedAt = new Date(timestamp);
+  if (!Number.isFinite(completedAt.getTime())) return '-';
+  const seconds = String(completedAt.getSeconds()).padStart(2, '0');
+  return `${formatDateTime(timestamp)}:${seconds}`;
+};
+
 const formatQuantity = (value: number | null) => {
   if (value === null) return '-';
   if (value > 0 && value < 0.00005) return '<0.0001';
@@ -475,7 +482,9 @@ export default function StockQueryScreen() {
                   <Text style={styles.queryLabel}>现存量合计</Text>
                   <Text style={styles.queryValue}>{formatQuantity(stockQuantity)}</Text>
                 </View>
-                <Text style={styles.queryTime}>上次查询：{formatDateTime(lastQuery.queriedAt)}</Text>
+                <Text style={styles.queryTime}>
+                  {`查询完成于 ${formatQueryCompletedAt(lastQuery.queriedAt)}\n查询时可能有约 30 秒缓存延迟`}
+                </Text>
               </View>
               <View style={styles.queryBadge}>
                 <Text style={styles.queryBadgeText}>{stockRows.length} 仓库</Text>

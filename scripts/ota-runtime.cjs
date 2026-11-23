@@ -16,7 +16,7 @@ function fingerprint() {
       }
     } else if (!/local.properties$|warehouse_ota.xml$/.test(relative)) files.push(relative);
   }
-  for (const input of ['client/android', 'client/plugins', 'patches', 'client/package.json', 'client/app.config.ts', 'client/constants/motionTiming.json', 'pnpm-lock.yaml']) walk(input);
+  for (const input of ['client/android', 'client/modules', 'client/plugins', 'patches', 'client/package.json', 'client/app.config.ts', 'client/constants/motionTiming.json', 'pnpm-lock.yaml']) walk(input);
   const hash = crypto.createHash('sha256');
   for (const file of files.sort()) hash.update(file).update('\0').update(fs.readFileSync(path.join(root, file)));
   return 'android-' + hash.digest('hex').slice(0, 32);

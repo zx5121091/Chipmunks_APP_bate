@@ -10,7 +10,7 @@ import { getISODateTime, getTodayLocal } from './time';
 import { parseQuantity } from './quantity';
 import { getTraceIdentity } from './scannerInput';
 import { normalizeOrderBatch } from './orderMaterialGroups';
-import { buildSalesReturnNotes } from './salesReturn';
+import { buildSalesReturnNotes, SalesReturnScanRejectionError } from './salesReturn';
 import {
   buildPackageKey, buildSplitBoxLabel, getPackageMatchKey, getSplitPackageKey,
   packageFieldValue, packageKeysMatch, readPackageIdentity,
@@ -4628,19 +4628,23 @@ export const saveSalesReturnWithOrder = async (params: {
     const traceNo = material.traceNo?.trim() || '';
     const packageKey = material.package_key;
     if (packageKey && prior.some(row => packageKeysMatch(row.package_key, packageKey))) {
-      throw new Error('此包装已在本退货单登记，本次未录入');
+      throw new SalesReturnScanRejectionError('此包装已在本退货单登记，本次未录入');
     }
     if (traceNo && prior.some(row => getTraceIdentity(row.traceNo) === getTraceIdentity(traceNo))) {
-      throw new Error(`追溯码 ${traceNo} 已在本退货单登记，本次未录入`);
+      throw new SalesReturnScanRejectionError(`追溯码 ${traceNo} 已在本退货单登记，本次未录入`);
     }
     const received = prior.filter(row => row.inventory_code.trim().toUpperCase() === material.inventory_code!.trim().toUpperCase())
       .reduce((sum, row) => sum + Number(row.quantity), 0);
-    if (received + quantity > required) throw new Error(`退货数量超出应退数量，应退 ${required}、已收 ${received}、本次 ${quantity}`);
+    if (received + quantity > required) {
+      throw new SalesReturnScanRejectionError(`退货数量超出应退数量，应退 ${required}、已收 ${received}、本次 ${quantity}`);
+    }
     if (traceNo || packageKey) {
       const sources = await getReturnSourcesWithDatabase(transaction, traceNo, undefined, packageKey);
       const credits = await getReturnCreditsWithDatabase(transaction, traceNo, material.inventory_code!, undefined, undefined, sources);
       if (credits.some(item => item.available > 0)) {
-        throw new Error(`${packageKey ? '此包装' : `追溯码 ${traceNo}`}已验收回库且尚未再次发出，本次未录入`);
+        throw new SalesReturnScanRejectionError(
+          `${packageKey ? '此包装' : `追溯码 ${traceNo}`}已验收回库且尚未再次发出，本次未录入`
+        );
       }
     }
     const source = await checkSalesReturnSourceWithDatabase(transaction, {
@@ -6661,7 +6665,7 @@ export const saveUnpackOperation = async (params: {
   };
   shippedQuantity: number;
   remainingQuantity: number;
-  newTraceNo: string;
+  newTraceNo?: string;
   notes?: string;
   operationId?: string;
 }): Promise<{
@@ -6673,7 +6677,7 @@ export const saveUnpackOperation = async (params: {
     throw new Error('原物料缺少 ID，无法拆包');
   }
 
-  const trimmedNewTraceNo = params.newTraceNo.trim();
+  const trimmedNewTraceNo = params.newTraceNo?.trim();
 
   if (!db) {
     logger.warn('[saveUnpackOperation] 数据库未初始化，等待初始化...');
@@ -6696,7 +6700,8 @@ export const saveUnpackOperation = async (params: {
             : 'SELECT * FROM unpack_records WHERE original_material_id = ?',
           [params.operationId || params.material.id]);
         const priorShipped = priorRecords.find(record => record.label_type === 'shipped' &&
-          (params.operationId || (params.createMaterial && record.new_traceNo === trimmedNewTraceNo)));
+          (params.operationId || (params.createMaterial &&
+            (trimmedNewTraceNo === undefined || record.new_traceNo === trimmedNewTraceNo))));
         const priorRemaining = priorShipped && priorRecords.find(record =>
           record.pair_id === priorShipped.pair_id && record.label_type === 'remaining');
         if (priorShipped && priorRemaining) {
@@ -6808,10 +6813,19 @@ export const saveUnpackOperation = async (params: {
           : currentMaterial.package_key ? await allocateBoxSplitLabels(
             transactionDatabase, currentMaterial, packageSupplier, shippedQuantity, remainingQuantity,
           ) : undefined;
-        const shippedTraceNo =
-          trimmedNewTraceNo || getNextUnpackTraceNoAfter(currentMaterial.traceNo);
-        const remainingTraceNo =
-          remainingQuantity > 0 ? getNextUnpackTraceNoAfter(shippedTraceNo) : '';
+        const sourceTraceNo = currentMaterial.traceNo || '';
+        const baseTraceNo = getBaseUnpackTraceNo(sourceTraceNo);
+        let shippedTraceNo = trimmedNewTraceNo || '';
+        let remainingTraceNo = remainingQuantity > 0 ? getNextUnpackTraceNoAfter(shippedTraceNo) : '';
+        if (!shippedTraceNo && baseTraceNo && !internalPackage) {
+          // Allocate from the locked history only after checking for a committed retry.
+          const nextIndex = await readNextUnpackIndex(transactionDatabase, sourceTraceNo);
+          if (remainingQuantity > 0 && !Number.isSafeInteger(nextIndex + 1)) {
+            throw new Error('拆包追溯码序号超出范围，请核对原标签');
+          }
+          shippedTraceNo = `${baseTraceNo}-${nextIndex}`;
+          remainingTraceNo = remainingQuantity > 0 ? `${baseTraceNo}-${nextIndex + 1}` : '';
+        }
 
         if (shippedTraceNo) {
           await assertUnpackTraceNoAvailable(
@@ -6840,7 +6854,6 @@ export const saveUnpackOperation = async (params: {
             ? currentMaterial.original_quantity.toString()
             : (currentMaterial.quantity ?? availableQuantity).toString();
         const splitOriginalQuantity = availableQuantity.toString();
-        const sourceTraceNo = currentMaterial.traceNo || '';
         const nextMaterialTraceNo = remainingTraceNo || shippedTraceNo || sourceTraceNo;
         const remainingRecordTraceNo = remainingQuantity > 0 ? nextMaterialTraceNo : '';
 
@@ -7240,57 +7253,46 @@ export const getUnpackHistoryByTraceNo = async (traceNo: string): Promise<Unpack
   }
 };
 
-// 获取下一个拆包序号
-export const getNextUnpackIndex = async (traceNo: string): Promise<number> => {
+const readNextUnpackIndex = async (database: SQLite.SQLiteDatabase, traceNo: string): Promise<number> => {
   try {
-    // 参数验证
-    if (!traceNo || typeof traceNo !== 'string' || traceNo.trim() === '') {
-      logger.warn('[getNextUnpackIndex] 无效的 traceNo:', traceNo);
-      return 1;
-    }
-
-    const database = getDb();
-    const trimmedTraceNo = traceNo.trim();
-    const baseTraceNo = trimmedTraceNo.replace(/-\d+$/, '');
-    const prefix = `${baseTraceNo}-`;
-    const likePrefix = prefix.replace(/[\\%_]/g, (char) => `\\${char}`);
-
-    const rows = await database.getAllAsync<{ traceNo: string }>(
-      `SELECT traceNo FROM materials WHERE traceNo LIKE ? ESCAPE '\\'
-       UNION ALL
-       SELECT new_traceNo AS traceNo FROM unpack_records WHERE new_traceNo LIKE ? ESCAPE '\\'
-       UNION ALL
-       SELECT traceNo FROM sales_return_records WHERE traceNo LIKE ? ESCAPE '\\'`,
-      [`${likePrefix}%`, `${likePrefix}%`, `${likePrefix}%`]
+    const base = getBaseUnpackTraceNo(getTraceIdentity(traceNo));
+    const prefix = `${base}-`;
+    // '-' and '.' are adjacent. This bounded prefix range uses the trace identity
+    // indexes and treats characters like %, _ and backslash literally.
+    const range = [prefix, `${base}.`];
+    const materials = await database.getAllAsync<{ traceNo: string }>(
+      'SELECT traceNo FROM materials WHERE UPPER(TRIM(traceNo)) >= ? AND UPPER(TRIM(traceNo)) < ?', range
     );
-
-    const maxExistingIndex = rows.reduce((maxIndex, row) => {
-      const value = row.traceNo?.trim();
-      if (!value?.startsWith(prefix)) {
-        return maxIndex;
-      }
-
-      const suffix = value.slice(prefix.length);
-      if (!/^\d+$/.test(suffix)) {
-        return maxIndex;
-      }
-
-      return Math.max(maxIndex, parseInt(suffix, 10));
-    }, 0);
-
-    if (maxExistingIndex > 0) {
-      return maxExistingIndex + 1;
-    }
-
-    const match = trimmedTraceNo.match(/^(.+)-(\d+)$/);
-    if (match) {
-      return parseInt(match[2], 10) + 1;
-    }
-
-    return 1;
+    const children = await database.getAllAsync<{ traceNo: string }>(
+      'SELECT new_traceNo AS traceNo FROM unpack_records WHERE UPPER(TRIM(new_traceNo)) >= ? AND UPPER(TRIM(new_traceNo)) < ?', range
+    );
+    const returns = await database.getAllAsync<{ traceNo: string }>(
+      'SELECT traceNo FROM sales_return_records WHERE UPPER(TRIM(traceNo)) >= ? AND UPPER(TRIM(traceNo)) < ?', range
+    );
+    const getIndex = (value: string) => {
+      const identity = getTraceIdentity(value);
+      const suffix = identity.startsWith(prefix) ? identity.slice(prefix.length) : '';
+      return /^\d+$/.test(suffix) ? Number(suffix) : 0;
+    };
+    const nextIndex = [...materials, ...children, ...returns].reduce(
+      (maxIndex, row) => Math.max(maxIndex, getIndex(row.traceNo)), getIndex(traceNo)
+    ) + 1;
+    if (!Number.isSafeInteger(nextIndex)) throw new Error('拆包追溯码序号超出范围');
+    return nextIndex;
   } catch (error) {
     logger.error('[getNextUnpackIndex] 获取拆包序号失败:', error);
+    // Preserve the SQLite error so the enclosing transaction can retry or reopen its connection.
+    if (isTransientDatabaseOperationError(error)) throw error;
     throw new Error('无法确定拆包序号，请重试');
+  }
+};
+
+export const getNextUnpackIndex = async (traceNo: string): Promise<number> => {
+  if (!traceNo || typeof traceNo !== 'string' || !traceNo.trim()) return 1;
+  try {
+    return await runDatabaseReadWithRetry('getNextUnpackIndex', () => readNextUnpackIndex(getDb(), traceNo));
+  } catch (error) {
+    throw new Error('无法确定拆包序号，请重试', { cause: error });
   }
 };
 

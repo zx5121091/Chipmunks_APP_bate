@@ -93,17 +93,14 @@ export async function probeApkUpdateArtifact(
   return null;
 }
 
-/** Read the APK-embedded native config, never the OTA-selected Expo config or JS version. */
-export function readInstalledApkVersionCode(): number | undefined {
+/** Only Android can confirm that these exact cached bytes were installed after download. */
+export async function wasCacheApkInstalled(uri: string): Promise<boolean> {
   try {
-    const native = requireOptionalNativeModule<{ manifest?: unknown }>('ExponentConstants');
-    const manifest: unknown = typeof native?.manifest === 'string' ? JSON.parse(native.manifest) : native?.manifest;
-    if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return undefined;
-    const android = (manifest as { android?: unknown }).android;
-    if (!android || typeof android !== 'object' || Array.isArray(android)) return undefined;
-    const versionCode = (android as { versionCode?: unknown }).versionCode;
-    return positiveInteger(versionCode) ? versionCode : undefined;
+    const native = requireOptionalNativeModule<{
+      wasCacheApkInstalled(uri: string): Promise<boolean>;
+    }>('WarehouseApkInstall');
+    return (await native?.wasCacheApkInstalled(uri)) === true;
   } catch {
-    return undefined;
+    return false;
   }
 }

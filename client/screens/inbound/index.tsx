@@ -3,7 +3,7 @@ import { MotionChevron } from '@/components/AppMotion';
 import { MotionCollapse } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
-import { View, Text, FlatList, Platform, BackHandler, type NativeSyntheticEvent, type TextInputSubmitEditingEventData } from 'react-native';
+import { View, Text, FlatList, Platform, BackHandler } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import { usePreventRemove } from 'expo-router/react-navigation';
 import { useTheme } from '@/hooks/useTheme';
@@ -17,6 +17,7 @@ import {
   UiWorkflowSummary,
 } from '@/components/UiRedesign';
 import { WarehouseScanInput, type WarehouseScanInputHandle } from '@/components/WarehouseScanInput';
+import { WarehouseConnectionStatus } from '@/components/WarehouseConnectionStatus';
 import { createStyles } from './styles';
 import { useCustomAlert } from '@/components/CustomAlert';
 import { useSafeRouter, useSafeSearchParams } from '@/hooks/useSafeRouter';
@@ -61,6 +62,7 @@ import {
   useFeedbackCleanup,
 } from '@/utils/feedback';
 import { useToast } from '@/utils/toast';
+import { useScannerSession } from '@/hooks/useScannerSession';
 import { Str } from '@/resources/strings';
 import { formatDateTime, formatDate, getISODateTime } from '@/utils/time';
 import { STORAGE_KEYS } from '@/constants/config';
@@ -73,13 +75,7 @@ import {
 } from '@/utils/inboundExport';
 import type { SyncConfig } from '@/constants/config';
 import {
-  cancelScanSubmit,
-  resolveScannerChangeAfterSubmit,
-  resolveScannerTextAfterConsumedPrefix,
-  MATERIAL_SCAN_QUIET_MS,
   hasMatchingTraceNo,
-  resolvePendingScannerSubmit,
-  scheduleScanSubmitWithCompletionCheck,
   sanitizeStructuredScannerInput,
 } from '@/utils/scannerInput';
 import { buildOutboundProgress as buildInboundProgress } from '@/utils/outboundProgress';
@@ -133,6 +129,12 @@ interface ScanRecord {
   confirmed?: boolean;
   saved?: boolean;
 }
+
+type PendingInboundScan = {
+  code: string;
+  confirmedNativePrefix: string | null;
+  validatedRecord?: ScanRecord;
+};
 
 const savedRecordToScan = (record: InboundRecord): ScanRecord => ({
   id: record.id, model: record.scan_model, inventoryCode: record.inventory_code,
@@ -223,12 +225,6 @@ export default function InboundScreen() {
 
   // 输入
   const inputRef = useRef<WarehouseScanInputHandle>(null);
-  const [inputValue, setInputValue] = useState('');
-  const liveInputValueRef = useRef('');
-  const inputRevisionRef = useRef(0);
-  const pendingNativeSubmitTextRef = useRef<string | null>(null);
-  const consumedNativePrefixRef = useRef('');
-  const lastConfirmedNativeTextRef = useRef<string | null>(null);
   const processingRef = useRef(false);
   const sessionIdRef = useRef(0);
   const draftReadyRef = useRef(false);
@@ -236,15 +232,17 @@ export default function InboundScreen() {
   const activeRulesRef = useRef<Awaited<ReturnType<typeof getActiveRules>> | null>(null);
   const inventoryBindingsRef = useRef(new Map<string, string>());
   const inboundDraftWriteQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const autoSubmitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const postProcessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const screenActiveRef = useRef(true);
   const isSessionActive = useCallback((id: number) =>
     screenActiveRef.current && sessionIdRef.current === id, []);
   const scannerFocusBlockedRef = useRef(false);
-  // 保留已接收扫码的原始提交边界，规则更新后可从冲突的那条重新解析。
-  const scanQueueRef = useRef<{ code: string; confirmedNativePrefix: string | null }[]>([]);
-  const pausedScanScopeRef = useRef<{ draftScope: string; warehouseId: string } | null>(null);
+  const scanQueueRef = useRef<PendingInboundScan[]>([]);
+  const pausedScanScopeRef = useRef<{
+    draftScope: string;
+    warehouseId: string;
+    reason: 'rule-conflict' | 'draft-write';
+  } | null>(null);
   const [pausedScanCount, setPausedScanCount] = useState(0);
   const inboundDraftScope = `${selectedAccountKey || ''}:${selectedVoucherCode}`;
   // 仓库
@@ -257,12 +255,15 @@ export default function InboundScreen() {
   const [inboundNo, setInboundNo] = useState('');
   const erpVoucherRef = useRef<PurchaseReceiveVoucher | null>(null);
   const [erpVoucher, setErpVoucher] = useState<PurchaseReceiveVoucher | null>(null);
+  const [erpVoucherFromCache, setErpVoucherFromCache] = useState(false);
   const [erpVoucherLoading, setErpVoucherLoading] = useState(Boolean(selectedVoucherCode));
+  const [checkingVoucherOnSave, setCheckingVoucherOnSave] = useState(false);
   const [erpVoucherError, setErpVoucherError] = useState('');
 
-  const setActiveErpVoucher = useCallback((voucher: PurchaseReceiveVoucher | null) => {
+  const setActiveErpVoucher = useCallback((voucher: PurchaseReceiveVoucher | null, fromCache = false) => {
     erpVoucherRef.current = voucher;
     setErpVoucher(voucher);
+    setErpVoucherFromCache(fromCache);
   }, []);
 
   // AsyncStorage Key
@@ -329,6 +330,24 @@ export default function InboundScreen() {
   const [scanBusy, setScanBusy] = useState(false);
   const [leaveAfterSave, setLeaveAfterSave] = useState(false);
   const saveInProgressRef = useRef(false);
+  const { inputValue, liveInputValueRef, resetScannerInput, handleInputChange, handleSubmitEditing } = useScannerSession({
+    inputRef,
+    getSession: () => screenActiveRef.current ? sessionIdRef.current : null,
+    canAccept: () => draftReadyRef.current && !saveInProgressRef.current,
+    resolveCode: (raw, previous) => sanitizeStructuredScannerInput(
+      recoverConfirmedScannerContent(raw, previous, activeRulesRef.current ?? [])
+    ),
+    getTiming: (text) => ({
+      delay: 150,
+      shouldWaitForMore: async (isCurrent) => {
+        const rules = activeRulesRef.current ?? await getActiveRules();
+        if (!isCurrent()) return false;
+        activeRulesRef.current = rules;
+        return shouldWaitForQRCodeContinuation(sanitizeStructuredScannerInput(text), rules);
+      },
+    }),
+    onScan: (code, confirmedNativePrefix) => acceptScannerCode(code, confirmedNativePrefix),
+  });
 
   // 已保存入库记录
   // Toast
@@ -366,9 +385,6 @@ export default function InboundScreen() {
 
   useEffect(
     () => () => {
-      if (autoSubmitTimerRef.current) {
-        clearTimeout(autoSubmitTimerRef.current);
-      }
       if (postProcessTimerRef.current) {
         clearTimeout(postProcessTimerRef.current);
       }
@@ -403,6 +419,13 @@ export default function InboundScreen() {
         const currentWarehouseId = warehouse?.id;
         if (!currentWarehouseId) {
           logger.log('[loadScanRecords] 当前仓库未加载，跳过恢复');
+          return null;
+        }
+
+        const paused = pausedScanScopeRef.current;
+        if (paused?.reason === 'draft-write' && paused.draftScope === inboundDraftScope &&
+          paused.warehouseId === currentWarehouseId) {
+          // 上次写入可能只落下部分内容，等待同一记录重试成功再更新已扫数量。
           return null;
         }
 
@@ -560,7 +583,7 @@ export default function InboundScreen() {
 
       return null;
     },
-    [getInboundDraftKeys, getLegacyInboundDraftKeys, isSessionActive, selectedAccountKey, showToast]
+    [getInboundDraftKeys, getLegacyInboundDraftKeys, inboundDraftScope, isSessionActive, selectedAccountKey, showToast]
   );
 
   // 保存扫描记录
@@ -614,6 +637,10 @@ export default function InboundScreen() {
 
   const blockBackDuringWork = useCallback(() => {
     if (!saveInProgressRef.current && !processingRef.current && scanQueueRef.current.length === 0 && !liveInputValueRef.current.trim()) return false;
+    if (pausedScanScopeRef.current?.reason === 'draft-write') {
+      showToast('扫码暂存尚未确认，请先点扫码框右侧重试', 'warning');
+      return true;
+    }
     if (pausedScanScopeRef.current && !processingRef.current && !saveInProgressRef.current) {
       const sessionId = sessionIdRef.current;
       const count = scanQueueRef.current.length;
@@ -623,14 +650,7 @@ export default function InboundScreen() {
         () => {
           if (!isSessionActive(sessionId) || !pausedScanScopeRef.current) return;
           clearPendingScans();
-          cancelScanSubmit(autoSubmitTimerRef);
-          liveInputValueRef.current = '';
-          inputRevisionRef.current += 1;
-          pendingNativeSubmitTextRef.current = null;
-          consumedNativePrefixRef.current = '';
-          lastConfirmedNativeTextRef.current = null;
-          setInputValue('');
-          inputRef.current?.clear({ discardPendingSubmits: true });
+          resetScannerInput({ clearNative: true });
         },
         true,
         '放弃待处理'
@@ -639,9 +659,9 @@ export default function InboundScreen() {
     }
     showToast('正在处理入库数据，请完成后返回', 'warning');
     return true;
-  }, [clearPendingScans, isSessionActive, showToast]);
+  }, [clearPendingScans, isSessionActive, liveInputValueRef, resetScannerInput, showToast]);
 
-  usePreventRemove(saving || scanBusy || Boolean(inputValue.trim()), blockBackDuringWork);
+  usePreventRemove(saving || scanBusy || pausedScanCount > 0 || Boolean(inputValue.trim()), blockBackDuringWork);
   useFocusEffect(useCallback(() => {
     const subscription = Platform.OS === 'web' ? null : BackHandler.addEventListener('hardwareBackPress', blockBackDuringWork);
     return () => subscription?.remove();
@@ -725,8 +745,9 @@ export default function InboundScreen() {
 
       const cachedAt = cached ? Date.parse(cached.cachedAt) : NaN;
       const cacheIsFresh = Number.isFinite(cachedAt) && Date.now() >= cachedAt && Date.now() - cachedAt < 5 * 60_000;
+      const cachedVoucher = cacheIsFresh ? cached?.data : null;
       const voucher =
-        (cacheIsFresh ? cached?.data : null) ||
+        cachedVoucher ||
         (await fetchPurchaseReceiveVoucher(account, selectedVoucherCode, {
           bypassCache: true,
         }));
@@ -736,7 +757,7 @@ export default function InboundScreen() {
       if (!isSessionActive(sessionId)) throw new Error('已离开当前入库作业');
       savedInboundRecordsRef.current = scopedSavedRecords;
       setSavedInboundRecords(scopedSavedRecords);
-      setActiveErpVoucher(voucher);
+      setActiveErpVoucher(voucher, Boolean(cachedVoucher));
       return voucher;
     } catch (error) {
       if (isSessionActive(sessionId)) {
@@ -757,6 +778,7 @@ export default function InboundScreen() {
 
   const handleRefreshErpVoucher = useCallback(async () => {
     if (!selectedVoucherCode || !selectedAccountKey || erpVoucherLoading || saveInProgressRef.current ||
+        (draftReadyRef.current && pausedScanScopeRef.current?.reason === 'draft-write') ||
         processingRef.current || (!pausedScanScopeRef.current && scanQueueRef.current.length > 0) ||
         liveInputValueRef.current.trim()) {
       focusScannerInput(0);
@@ -811,6 +833,7 @@ export default function InboundScreen() {
     erpVoucherLoading,
     focusScannerInput,
     isSessionActive,
+    liveInputValueRef,
     loadScanRecords,
     loadSelectedErpVoucher,
     selectedAccountKey,
@@ -825,6 +848,7 @@ export default function InboundScreen() {
       screenActiveRef.current = true;
       const sessionId = ++sessionIdRef.current;
       clearPausedScansOutsideScope();
+      if (pausedScanScopeRef.current?.reason === 'draft-write') setScanBusy(false);
       if (visibleDraftScopeRef.current !== inboundDraftScope) {
         visibleDraftScopeRef.current = inboundDraftScope;
         scanRecordsRef.current = [];
@@ -833,14 +857,10 @@ export default function InboundScreen() {
       draftReadyRef.current = false;
       setDraftReady(false);
       setActiveErpVoucher(null);
+      setCheckingVoucherOnSave(false);
       activeRulesRef.current = null;
       inventoryBindingsRef.current.clear();
-      liveInputValueRef.current = '';
-      inputRevisionRef.current += 1;
-      pendingNativeSubmitTextRef.current = null;
-      consumedNativePrefixRef.current = '';
-      lastConfirmedNativeTextRef.current = null;
-      setInputValue('');
+      resetScannerInput();
       setSaving(false);
       let isActive = true;
       const init = async () => {
@@ -903,23 +923,53 @@ export default function InboundScreen() {
         if (!pausedScanScopeRef.current) clearPendingScans();
         processingRef.current = false;
         saveInProgressRef.current = false;
-        inputRevisionRef.current += 1;
-        pendingNativeSubmitTextRef.current = null;
-        consumedNativePrefixRef.current = '';
-        lastConfirmedNativeTextRef.current = null;
-        cancelScanSubmit(autoSubmitTimerRef);
+        resetScannerInput({ keepValue: true });
         if (postProcessTimerRef.current) {
           clearTimeout(postProcessTimerRef.current);
           postProcessTimerRef.current = null;
         }
       };
     }, [clearPausedScansOutsideScope, clearPendingScans, focusScannerInput, inboundDraftScope, isSessionActive,
-      loadScanRecords, loadSelectedErpVoucher, setActiveErpVoucher, showToast])
+      loadScanRecords, loadSelectedErpVoucher, resetScannerInput, setActiveErpVoucher, showToast])
   );
 
   // 处理扫描（带参数版本，供自动触发调用）
+  const persistScannedRecord = useCallback(async (record: ScanRecord, sessionId: number) => {
+    if (!currentWarehouse || !isSessionActive(sessionId)) return;
+
+    const retrying = scanQueueRef.current[0]?.validatedRecord === record;
+    const nextRecords = [record, ...scanRecordsRef.current];
+    const written = await saveScanRecords(nextRecords, record.supplier);
+    if (!isSessionActive(sessionId)) return;
+    if (!written) {
+      pausedScanScopeRef.current = {
+        draftScope: inboundDraftScope,
+        warehouseId: currentWarehouse.id,
+        reason: 'draft-write',
+      };
+      if (!retrying) {
+        scanQueueRef.current.unshift({ code: record.rawContent, confirmedNativePrefix: null, validatedRecord: record });
+      }
+      const count = scanQueueRef.current.length;
+      setPausedScanCount(count);
+      showToast(`扫码暂存失败，${count} 条待保存。请点扫码框右侧重试`, 'error');
+      feedbackError();
+      return;
+    }
+
+    if (retrying) {
+      scanQueueRef.current.shift();
+      pausedScanScopeRef.current = null;
+      setPausedScanCount(0);
+    }
+    scanRecordsRef.current = nextRecords;
+    setScanRecords(nextRecords);
+    showToast(`已扫码：${record.model}`, 'success');
+    feedbackSuccess();
+  }, [currentWarehouse, inboundDraftScope, isSessionActive, saveScanRecords, showToast]);
+
   const processScan = useCallback(
-    async (rawCode: string, confirmedNativePrefix: string | null = null) => {
+    async ({ code: rawCode, confirmedNativePrefix, validatedRecord }: PendingInboundScan) => {
       let code = rawCode;
       if (!code || processingRef.current) return;
       const sessionId = sessionIdRef.current;
@@ -945,6 +995,11 @@ export default function InboundScreen() {
       } | null = null;
 
       try {
+        if (validatedRecord) {
+          // 重试原记录，保留 ID 和原始数据，避免一次已落盘但未确认的写入变成两条记录。
+          await persistScannedRecord(validatedRecord, sessionId);
+          return;
+        }
         // 解析二维码
         try {
           const rules = activeRulesRef.current ?? await getActiveRules();
@@ -1004,7 +1059,11 @@ export default function InboundScreen() {
         } catch (e) {
           if (e instanceof QRCodeRuleConflictError && currentWarehouse) {
             if (!isSessionActive(sessionId)) return;
-            pausedScanScopeRef.current = { draftScope: inboundDraftScope, warehouseId: currentWarehouse.id };
+            pausedScanScopeRef.current = {
+              draftScope: inboundDraftScope,
+              warehouseId: currentWarehouse.id,
+              reason: 'rule-conflict',
+            };
             // 这条已经恢复出实际标签内容，重新解析时不再剥离上一包的前缀。
             scanQueueRef.current.unshift({ code, confirmedNativePrefix: null });
             setPausedScanCount(scanQueueRef.current.length);
@@ -1103,6 +1162,7 @@ export default function InboundScreen() {
           const requiredQuantity = matchedLine?.requiredQuantity || 0;
 
           if (!matchedLine || requiredQuantity <= 0) {
+            inputRef.current?.showRejection();
             showToast(
               `不在ERP采购入库单：${normalizedModel}${normalizedVersion ? ` / ${normalizedVersion}` : ''}`,
               'error'
@@ -1117,6 +1177,7 @@ export default function InboundScreen() {
           const scannedQuantity = matchedLine.scannedQuantity;
           if (scannedQuantity + quantity > requiredQuantity) {
             const remainingQuantity = Math.max(0, requiredQuantity - scannedQuantity);
+            inputRef.current?.showRejection();
             showToast(
               remainingQuantity > 0
                 ? `超出本单数量：最多还可入 ${remainingQuantity.toLocaleString()}`
@@ -1140,6 +1201,7 @@ export default function InboundScreen() {
         if (!isSessionActive(sessionId)) return;
 
         if (isDuplicate) {
+          inputRef.current?.showRejection();
           showToast(packageKey ? '此包装已入库或已扫过' : '已扫过此追溯码', 'warning');
           feedbackDuplicate();
           return;
@@ -1168,27 +1230,7 @@ export default function InboundScreen() {
           customFields: parsedRecord.customFields,
         };
         if (!isSessionActive(sessionId) || erpVoucherRef.current !== activeErpVoucher) return;
-        const nextRecords = [newRecord, ...scanRecordsRef.current];
-        if (!(await saveScanRecords(nextRecords, activeErpVoucher.partnerName || currentSupplier))) {
-          if (isSessionActive(sessionId)) {
-            draftReadyRef.current = false;
-            setDraftReady(false);
-            scanQueueRef.current = [];
-            liveInputValueRef.current = '';
-            inputRevisionRef.current += 1;
-            pendingNativeSubmitTextRef.current = null;
-            consumedNativePrefixRef.current = '';
-            lastConfirmedNativeTextRef.current = null;
-            setInputValue('');
-            cancelScanSubmit(autoSubmitTimerRef);
-          }
-          throw new Error('扫码草稿保存失败，本次和排队扫码均未确认成功，请点击刷新恢复后核对重扫');
-        }
-        if (!isSessionActive(sessionId)) return;
-        scanRecordsRef.current = nextRecords;
-        setScanRecords(nextRecords);
-        showToast(`已扫码：${normalizedModel}`, 'success');
-        feedbackSuccess();
+        await persistScannedRecord(newRecord, sessionId);
       } catch (e) {
         if (!isSessionActive(sessionId)) return;
         if (e instanceof RuleSupplierValidationError) {
@@ -1214,6 +1256,7 @@ export default function InboundScreen() {
         // 注意：使用 setTimeout 让 React 有机会更新状态，避免重复检测失败
         if (isSessionActive(sessionId) && pausedScanScopeRef.current) {
           processingRef.current = false;
+          if (pausedScanScopeRef.current.reason === 'draft-write') setScanBusy(false);
         } else if (isSessionActive(sessionId)) {
           if (postProcessTimerRef.current) {
             clearTimeout(postProcessTimerRef.current);
@@ -1225,7 +1268,7 @@ export default function InboundScreen() {
             setScanBusy(scanQueueRef.current.length > 0);
             if (scanQueueRef.current.length > 0) {
               const nextCode = scanQueueRef.current.shift();
-              if (nextCode) processScanRef.current(nextCode.code, nextCode.confirmedNativePrefix);
+              if (nextCode) void processScanRef.current(nextCode);
             } else {
               focusScannerInput(50);
             }
@@ -1239,7 +1282,7 @@ export default function InboundScreen() {
       inboundDraftScope,
       isSessionActive,
       focusScannerInput,
-      saveScanRecords,
+      persistScannedRecord,
       showToast,
     ]
   );
@@ -1254,36 +1297,22 @@ export default function InboundScreen() {
     if (!pausedScope || processingRef.current || !draftReadyRef.current ||
       saveInProgressRef.current || !erpVoucherRef.current || !screenActiveRef.current ||
       pausedScope.draftScope !== inboundDraftScope || pausedScope.warehouseId !== currentWarehouse?.id) return;
-    const nextScan = scanQueueRef.current.shift();
+    const nextScan = scanQueueRef.current[0];
     if (!nextScan) {
       clearPendingScans();
       return;
     }
-    pausedScanScopeRef.current = null;
-    setPausedScanCount(0);
-    activeRulesRef.current = null;
-    inventoryBindingsRef.current.clear();
-    void processScanRef.current(nextScan.code, nextScan.confirmedNativePrefix);
+    if (pausedScope.reason === 'rule-conflict') {
+      scanQueueRef.current.shift();
+      pausedScanScopeRef.current = null;
+      setPausedScanCount(0);
+      activeRulesRef.current = null;
+      inventoryBindingsRef.current.clear();
+    }
+    void processScanRef.current(nextScan);
   }, [clearPendingScans, currentWarehouse?.id, inboundDraftScope]);
 
-  // 自动提交和回车共用一次消费入口，已消费的扫码不能被迟到的回车重新提交。
-  const flushScannerInput = useCallback((rawText?: string, preserveNativeInput = false) => {
-    if (!draftReadyRef.current || saveInProgressRef.current) return;
-    const sourceText = typeof rawText === 'string' ? rawText : liveInputValueRef.current;
-    const confirmedNativePrefix = lastConfirmedNativeTextRef.current;
-    const code = sanitizeStructuredScannerInput(recoverConfirmedScannerContent(
-      sourceText, confirmedNativePrefix, activeRulesRef.current ?? []
-    ));
-    if (!code) return;
-    // 与回车提交一样，自动提交后的原生清空也可能晚于下一包输入。
-    lastConfirmedNativeTextRef.current = consumedNativePrefixRef.current + sourceText;
-    cancelScanSubmit(autoSubmitTimerRef);
-    liveInputValueRef.current = '';
-    inputRevisionRef.current += 1;
-    pendingNativeSubmitTextRef.current = null;
-    setInputValue('');
-    if (!preserveNativeInput) inputRef.current?.clear();
-    if (!preserveNativeInput) consumedNativePrefixRef.current = '';
+  const acceptScannerCode = (code: string, confirmedNativePrefix: string | null) => {
     if (processingRef.current || pausedScanScopeRef.current) {
       if (scanQueueRef.current.length >= 100) {
         showToast('扫码队列已满，本次未接收，请处理后重扫', 'error');
@@ -1294,78 +1323,8 @@ export default function InboundScreen() {
       if (pausedScanScopeRef.current) setPausedScanCount(scanQueueRef.current.length);
       return;
     }
-    void processScan(code, confirmedNativePrefix);
-  }, [processScan, showToast]);
-
-  // 真实文本与原生回车一致时立即提交；无结束事件时保留静默收尾保护。
-  const handleInputChange = useCallback((incomingText: string, alreadyNormalized = false) => {
-    if (!draftReadyRef.current || saveInProgressRef.current) return;
-    const native = alreadyNormalized
-      ? { text: incomingText, prefix: consumedNativePrefixRef.current }
-      : resolveScannerTextAfterConsumedPrefix(
-        consumedNativePrefixRef.current, incomingText, liveInputValueRef.current
-      );
-    if ('ignore' in native && native.ignore) return;
-    consumedNativePrefixRef.current = native.prefix;
-    const change = resolveScannerChangeAfterSubmit(pendingNativeSubmitTextRef.current, native.text);
-    if (change.ignore) return;
-    if (change.completedText) {
-      flushScannerInput(change.completedText, true);
-      if (native.text.startsWith(change.completedText)) {
-        consumedNativePrefixRef.current += change.completedText;
-      }
-    }
-    const text = change.text;
-    pendingNativeSubmitTextRef.current = change.confirmed ? text : null;
-    cancelScanSubmit(autoSubmitTimerRef);
-    const revision = ++inputRevisionRef.current;
-    if (pendingNativeSubmitTextRef.current !== text) pendingNativeSubmitTextRef.current = null;
-    if (!draftReadyRef.current || saveInProgressRef.current) return;
-    liveInputValueRef.current = text;
-    setInputValue(text);
-    if (!text) return;
-    if (!alreadyNormalized && pendingNativeSubmitTextRef.current === text) {
-      flushScannerInput(text);
-      return;
-    }
-
-    const sessionId = sessionIdRef.current;
-    const isCurrent = () => isSessionActive(sessionId)
-      && draftReadyRef.current && !saveInProgressRef.current
-      && inputRevisionRef.current === revision && liveInputValueRef.current === text;
-    scheduleScanSubmitWithCompletionCheck(autoSubmitTimerRef, {
-      delay: 150,
-      minimumQuietMs: MATERIAL_SCAN_QUIET_MS,
-      isConfirmed: () => pendingNativeSubmitTextRef.current === text,
-      isCurrent,
-      shouldWaitForMore: async () => {
-        if (pendingNativeSubmitTextRef.current === text) return false;
-        const rules = activeRulesRef.current ?? await getActiveRules();
-        if (!isCurrent()) return false;
-        activeRulesRef.current = rules;
-        return shouldWaitForQRCodeContinuation(sanitizeStructuredScannerInput(text), rules);
-      },
-      submit: () => flushScannerInput(text),
-    });
-  }, [flushScannerInput, isSessionActive]);
-
-  // 某些 PDA 的回车会先于最后一次 onChangeText 抵达，优先保留回车携带的完整文本。
-  const handleSubmitEditing = useCallback((event?: NativeSyntheticEvent<TextInputSubmitEditingEventData>) => {
-    if (!draftReadyRef.current || saveInProgressRef.current) return;
-    const nativeText = event?.nativeEvent.text;
-    const native = typeof nativeText === 'string' ? resolveScannerTextAfterConsumedPrefix(
-      consumedNativePrefixRef.current, nativeText, liveInputValueRef.current
-    ) : undefined;
-    if (native && 'ignore' in native && native.ignore) return;
-    const pending = resolvePendingScannerSubmit(liveInputValueRef.current, native?.text);
-    if (!pending) return;
-    if (pending.advanced || pendingNativeSubmitTextRef.current === pending.text) {
-      pendingNativeSubmitTextRef.current = pending.text;
-      handleInputChange(pending.text, true);
-      return;
-    }
-    flushScannerInput(pending.text);
-  }, [flushScannerInput, handleInputChange]);
+    void processScan({ code, confirmedNativePrefix });
+  };
 
   const syncInboundSnapshot = async (
     records: InboundExportRecord[],
@@ -1407,6 +1366,10 @@ export default function InboundScreen() {
 
   const beginDraftMutation = useCallback(() => {
     if (saveInProgressRef.current) return false;
+    if (pausedScanScopeRef.current?.reason === 'draft-write') {
+      showToast('扫码暂存尚未确认，请先点扫码框右侧重试', 'warning');
+      return false;
+    }
     if (!draftReadyRef.current || !erpVoucherRef.current) {
       showToast('本单草稿或ERP未验证，请点击刷新后重试', 'warning');
       return false;
@@ -1418,7 +1381,7 @@ export default function InboundScreen() {
     saveInProgressRef.current = true;
     setSaving(true);
     return true;
-  }, [showToast]);
+  }, [liveInputValueRef, showToast]);
 
   // 确认入库
   const handleSaveInbound = async (allowPartial = false) => {
@@ -1454,6 +1417,7 @@ export default function InboundScreen() {
         }
 
         let verifiedErpVoucher = activeErpVoucher;
+        setCheckingVoucherOnSave(true);
         try {
           [verifiedErpVoucher] = await Promise.all([
             fetchPurchaseReceiveVoucher(account, activeErpVoucher.code, { bypassCache: true }),
@@ -1484,6 +1448,8 @@ export default function InboundScreen() {
           );
           feedbackWarning();
           return;
+        } finally {
+          if (isSessionActive(sessionId)) setCheckingVoucherOnSave(false);
         }
 
         const progress = buildInboundProgress(getPurchaseReceiveBindingLines(verifiedErpVoucher),
@@ -1751,15 +1717,18 @@ export default function InboundScreen() {
   const confirmedCount = confirmedGroups.size;
   const currentInboundStep = scanRecords.length === 0 ? 'scan' : 'review';
   const hasPausedScans = pausedScanCount > 0;
-  const currentInboundPlaceholder = hasPausedScans
-    ? `待处理 ${pausedScanCount} 条，点右侧继续`
-    : erpVoucherLoading
-      ? '正在读取ERP采购入库单...'
-      : erpVoucherError
-        ? 'ERP采购入库单加载失败'
-        : currentInboundStep === 'scan'
-          ? '持续扫描物料二维码'
-          : '继续扫描或确认保存';
+  const draftWritePaused = hasPausedScans && pausedScanScopeRef.current?.reason === 'draft-write';
+  const currentInboundPlaceholder = draftWritePaused
+    ? `待保存 ${pausedScanCount} 条，点右侧重试`
+    : hasPausedScans
+      ? `待处理 ${pausedScanCount} 条，点右侧继续`
+      : erpVoucherLoading
+        ? '正在读取ERP采购入库单...'
+        : erpVoucherError
+          ? 'ERP采购入库单加载失败'
+          : currentInboundStep === 'scan'
+            ? '持续扫描物料二维码'
+            : '继续扫描或确认保存';
 
   // 入库作业按型号聚合；不同版本保留在展开明细中，不重复计算型号数。
   const aggregatedRecords = useMemo(() => {
@@ -1811,6 +1780,15 @@ export default function InboundScreen() {
   const incompleteErpLineCount = erpVoucher
     ? Math.max(0, erpLineProgressItems.length - erpCompletedLineCount)
     : 0;
+  const hasMatchingErpVoucher = draftReady && erpVoucher?.accountKey === selectedAccountKey &&
+    erpVoucher?.code.trim().toUpperCase() === selectedVoucherCode &&
+    inboundNo.trim().toUpperCase() === selectedVoucherCode &&
+    Boolean(currentWarehouse && erpVoucher?.warehouseName.trim() === currentWarehouse.name.trim());
+  const erpStatus = !selectedAccountKey || !selectedVoucherCode ? 'waiting'
+    : erpVoucherError ? 'failed'
+    : erpVoucherLoading || checkingVoucherOnSave ? 'checking'
+    : hasMatchingErpVoucher ? (erpVoucherFromCache ? 'cached' : 'verified')
+    : 'pending';
   const inboundReadyToSave = !hasPausedScans && draftReady && Boolean(erpVoucher) && scanRecords.length > 0 &&
     erpLineProgressItems.length > 0 && !erpLineProgressItems.some(line => ['over', 'invalid', 'unmatched'].includes(line.status));
   const inboundSaveLabel = !draftReady || !erpVoucher ? '请刷新核验'
@@ -2070,30 +2048,34 @@ export default function InboundScreen() {
             backLabel="返回采购入库单列表"
             rightIcon="refresh-cw"
             rightLabel="刷新ERP采购入库单与草稿"
-            rightDisabled={erpVoucherLoading || saving}
+            rightDisabled={erpVoucherLoading || saving || (draftWritePaused && draftReady)}
             onRightPress={() => {
               void handleRefreshErpVoucher();
             }}
           />
 
           <UiWorkflowSummary items={workflowSummaryItems} />
+          <WarehouseConnectionStatus erpStatus={erpStatus} />
         </View>
 
         {/* 扫码输入 */}
         <WarehouseScanInput
           inputRef={inputRef}
+          rejectionScope={`${inboundDraftScope}:${currentWarehouse?.id ?? ''}`}
           active={inputValue.length > 0}
           processing={erpVoucherLoading || saving}
           statusLabel={
-            hasPausedScans
-              ? `待处理 ${pausedScanCount} 条已暂停`
-              : erpVoucherLoading
-                ? '正在读取ERP采购入库单'
-                : erpVoucher
-                  ? '采购入库扫码核对'
-                  : currentInboundStep === 'scan'
-                    ? '入库扫码录入'
-                    : '继续扫码或确认保存'
+            draftWritePaused
+              ? `暂存失败 · 待保存 ${pausedScanCount} 条`
+              : hasPausedScans
+                ? `待处理 ${pausedScanCount} 条已暂停`
+                : erpVoucherLoading
+                  ? '正在读取ERP采购入库单'
+                  : erpVoucher
+                    ? '采购入库扫码核对'
+                    : currentInboundStep === 'scan'
+                      ? '入库扫码录入'
+                      : '继续扫码或确认保存'
           }
           value={inputValue}
           onChangeText={handleInputChange}
@@ -2104,10 +2086,10 @@ export default function InboundScreen() {
           autoFocus={!alert.visible}
           editable={draftReady && !saving && !erpVoucherLoading && Boolean(erpVoucher)}
           showSoftInputOnFocus={false}
-          actionIcon={hasPausedScans ? 'play' : undefined}
-          actionLabel={hasPausedScans ? '继续处理待扫码队列' : '提交入库扫码内容'}
-          actionDisabled={!draftReady || !erpVoucher || saving}
-          actionLoading={erpVoucherLoading}
+          actionIcon={draftWritePaused ? 'rotate-cw' : hasPausedScans ? 'play' : undefined}
+          actionLabel={draftWritePaused ? '重试保存扫码' : hasPausedScans ? '继续处理待扫码队列' : '提交入库扫码内容'}
+          actionDisabled={!draftReady || !erpVoucher || saving || (draftWritePaused && scanBusy)}
+          actionLoading={erpVoucherLoading || (draftWritePaused && scanBusy)}
           onActionPress={() => {
             if (hasPausedScans) {
               resumePausedScans();
