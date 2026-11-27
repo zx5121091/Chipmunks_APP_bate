@@ -34,7 +34,11 @@ jest.mock('@/components/CustomAlert', () => ({
 jest.mock('@/utils/database', () => ({
   getMaterial: jest.fn(), getQueryOrder: jest.fn(), getMaterialRemarks: jest.fn(), updateSalesReturnNotes: jest.fn(),
   getRuleById: jest.fn(), getAllRules: jest.fn(async () => []),
+  splitContentByRule: (...args: Parameters<typeof import('@/utils/database')['splitContentByRule']>) =>
+    jest.requireActual<typeof import('@/utils/database')>('@/utils/database').splitContentByRule(...args),
 }));
+jest.mock('@react-native-async-storage/async-storage', () =>
+  require('@react-native-async-storage/async-storage/jest/async-storage-mock'));
 jest.mock('@/utils/time', () => ({ formatDateTime: (value: string) => value }));
 jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn(async () => true) }));
 jest.mock('@/utils/logger', () => ({ logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
@@ -73,6 +77,14 @@ beforeEach(() => {
 afterEach(async () => {
   if (root) await act(async () => { root!.unmount(); });
   root = undefined;
+});
+
+it('keeps the saved separator and shows the original field numbers after a rule was removed', async () => {
+  jest.mocked(getMaterial).mockResolvedValue({ ...material(), raw_content: '型号||批次||||7',
+    separator: '||', rule_id: 'removed' });
+  await renderScreen();
+  const fields = textValues().filter(Array.isArray).map(children => children.join(''));
+  expect(fields).toEqual(expect.arrayContaining(['[3] （空）', '[4] 7']));
 });
 
 it('shows the complete existing remark directly after scan time and copies it', async () => {

@@ -6,6 +6,7 @@ Only the worker invokes the supplied desktop-notification callback.
 
 from collections import OrderedDict
 from dataclasses import dataclass, field
+import os
 import re
 import threading
 import time
@@ -33,6 +34,7 @@ _REASONS = {
     'service_error': '同步服务处理失败，请检查同步助手后重试。',
 }
 _MAX_TOTAL = 999999999
+_DOCUMENT_CATEGORIES = frozenset(('inbound', 'outbound', 'inventory'))
 
 
 def _count(value):
@@ -59,19 +61,26 @@ class _Pending:
     count: int = 0
     label_count: int = 0
     file_names: list = field(default_factory=list)
+    document_path: str = ''
+    document_directory: str = ''
 
-    def merge(self, count, label_count, file_name):
+    def merge(self, count, label_count, file_name, document_path):
         self.jobs = min(self.jobs + 1, _MAX_TOTAL)
         self.count = min(self.count + count, _MAX_TOTAL)
         self.label_count = min(self.label_count + label_count, _MAX_TOTAL)
         if file_name and file_name not in self.file_names and len(self.file_names) < 3:
             self.file_names.append(file_name)
+        self.document_path = document_path if self.jobs == 1 else ''
+        if document_path:
+            directory = os.path.dirname(document_path)
+            self.document_directory = os.path.commonpath([self.document_directory, directory]) if self.document_directory else directory
 
 
 @dataclass
 class _Run:
     sender: object
     ephemeral_sender: object = None
+    document_sender: object = None
     pending: OrderedDict = field(default_factory=OrderedDict)
     failures: dict = field(default_factory=dict)
     stopped: bool = False
@@ -136,7 +145,7 @@ class BusinessNotificationDispatcher:
         self._condition = threading.Condition()
         self._run = None
 
-    def start(self, sender, *, ephemeral_sender=None):
+    def start(self, sender, *, ephemeral_sender=None, document_sender=None):
         try:
             if not callable(sender):
                 return
@@ -144,7 +153,8 @@ class BusinessNotificationDispatcher:
                 self._stop_locked()
                 # Reprint has no persistent history. Its callback must not use
                 # the normal tray sender, which also writes notification logs.
-                run = _Run(sender, ephemeral_sender if callable(ephemeral_sender) else None)
+                run = _Run(sender, ephemeral_sender if callable(ephemeral_sender) else None,
+                           document_sender if callable(document_sender) else None)
                 self._run = run
                 thread = threading.Thread(
                     target=self._work, args=(run,),
@@ -172,7 +182,7 @@ class BusinessNotificationDispatcher:
         except Exception:
             return
 
-    def publish(self, category, outcome, *, count=0, file_name='',
+    def publish(self, category, outcome, *, count=0, file_name='', document_path='',
                 label_count=0, reason=''):
         try:
             if outcome not in _CATEGORY_OUTCOMES.get(category, ()):
@@ -222,7 +232,9 @@ class BusinessNotificationDispatcher:
                 # Never retain filenames or label identifiers for reprints,
                 # even if an accidental caller supplies one.
                 safe_file_name = '' if category == 'reprint' else _file_name(file_name)
-                item.merge(_count(count), _count(label_count), safe_file_name)
+                safe_document_path = (document_path if outcome == 'success' and category in _DOCUMENT_CATEGORIES
+                                      and isinstance(document_path, str) and os.path.isabs(document_path) else '')
+                item.merge(_count(count), _count(label_count), safe_file_name, safe_document_path)
                 if failed:
                     run.failures[key] = now
                 self._condition.notify_all()
@@ -251,11 +263,15 @@ class BusinessNotificationDispatcher:
                 # Commit this one delivery while the run is still current.
                 # No lifecycle lock is held across the external system call.
                 sender = run.ephemeral_sender if item.category == 'reprint' else run.sender
+                document_sender = run.document_sender if item.document_directory else None
             try:
                 if sender is None:
                     continue
                 title, message = _render(item)
-                sender(title, message)
+                if document_sender is not None:
+                    document_sender(title, message, item.document_path, item.document_directory)
+                else:
+                    sender(title, message)
             except Exception:
                 # A platform notification failure must not kill the worker.
                 pass

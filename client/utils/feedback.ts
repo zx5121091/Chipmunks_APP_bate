@@ -13,6 +13,19 @@ import { logger } from './logger';
 
 // 声音开关状态缓存（同步访问）
 let soundEnabled: boolean = true;
+let soundSettingRevision = 0;
+const soundSettingListeners = new Set<() => void>();
+
+export function subscribeSoundSetting(listener: () => void) {
+  soundSettingListeners.add(listener);
+  return () => { soundSettingListeners.delete(listener); };
+}
+
+function publishSoundSetting(value: boolean) {
+  if (soundEnabled === value) return;
+  soundEnabled = value;
+  soundSettingListeners.forEach(listener => listener());
+}
 let speechSessionGeneration = 0;
 let speechReadyAt = 0;
 let lastSpeechStartedAt = 0;
@@ -155,16 +168,22 @@ const trackCompletionPlayback = (): ActiveCompletionSpeech => {
  * 初始化声音开关状态
  */
 export async function initSoundSetting() {
+  const revision = ++soundSettingRevision;
   try {
     const value = await AsyncStorage.getItem(STORAGE_KEYS.SOUND_ENABLED);
-    soundEnabled = value !== 'false';
+    if (revision !== soundSettingRevision) return;
+    const enabled = value !== 'false';
+    const shouldStopSpeech = soundEnabled && !enabled && !isWebPlatform;
+    publishSoundSetting(enabled);
+    if (shouldStopSpeech) void cancelSpeechSession('sound-disabled');
     logger.log('[Feedback] 声音开关状态:', soundEnabled);
     if (soundEnabled) {
       void warmupSpeechEngine('sound-setting');
     }
-  } catch {
-    soundEnabled = true;
-    void warmupSpeechEngine('sound-setting-fallback');
+  } catch (error) {
+    if (revision !== soundSettingRevision) return;
+    logger.warn('[Feedback] 读取声音开关失败，沿用当前设置', error);
+    if (soundEnabled) void warmupSpeechEngine('sound-setting-fallback');
   }
 }
 
@@ -172,7 +191,8 @@ export async function initSoundSetting() {
  * 设置声音开关状态（设置页面调用）
  */
 export function setSoundEnabled(enabled: boolean) {
-  soundEnabled = enabled;
+  soundSettingRevision += 1;
+  publishSoundSetting(enabled);
   AsyncStorage.setItem(STORAGE_KEYS.SOUND_ENABLED, String(enabled)).catch(logger.error);
   if (!enabled && !isWebPlatform) {
     void cancelSpeechSession('sound-disabled');

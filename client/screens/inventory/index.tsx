@@ -1,18 +1,20 @@
+import { receiptWarning, recordAcceptedDocument } from '@/utils/documentSyncReceipt';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { AppModal as Modal } from '@/components/AppModal';
 import React, { useState, useCallback, useEffect, useRef, useMemo } from 'react';
-import { View, Text, TextInput, Platform, FlatList } from 'react-native';
+import { View, Text, Platform, FlatList, type TextInput } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import { usePreventRemove } from 'expo-router/react-navigation';
 import { Feather } from '@expo/vector-icons';
 import { useTheme } from '@/hooks/useTheme';
-import { BorderRadius, Spacing, Typography } from '@/constants/theme';
+import { Spacing, Typography } from '@/constants/theme';
 import { Screen } from '@/components/Screen';
 import { AppModalActions } from '@/components/AppModalActions';
 import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalViewport } from '@/components/AppModalViewport';
 import { AppFormField } from '@/components/AppFormField';
+import { IntegerInput } from '@/components/IntegerInput';
 import { AppEmptyState } from '@/components/AppEmptyState';
 import { AggregatedRecordItem } from '@/components/AggregatedRecordItem';
 import {
@@ -32,6 +34,7 @@ import {
   Warehouse,
   getActiveRules,
   detectRule,
+  QRCodeRuleConflictError,
   parseWithRule,
   FIELD_LABELS,
   assertPackageIsNotSplit,
@@ -39,6 +42,7 @@ import {
   requireActiveInternalLabel,
   getInternalLabelSpecifications,
   getInventoryCodeByModel,
+  getExistingInventoryCheckRecordIds,
   addInventoryCheckRecordsBatch,
   generateCheckNo,
   generateId,
@@ -67,7 +71,7 @@ import {
 import { useToast } from '@/utils/toast';
 import { workDraftStorage as AsyncStorage } from '@/utils/workDraftIsolation';
 import { safeJsonParseNullable } from '@/utils/json';
-import { formatDateTime, formatDate, getISODateTime } from '@/utils/time';
+import { formatDate, getISODateTime } from '@/utils/time';
 import { STORAGE_KEYS, SyncConfig } from '@/constants/config';
 import { formatSyncErrorMessage, syncExcelToComputer } from '@/utils/excel';
 import {
@@ -155,7 +159,7 @@ const getInventoryWarehouseForAccount = (account: ErpAccountConfig): Warehouse =
 const getDraftScopeKey = (accountKey: ErpAccountKey, warehouseId: string): string =>
   `${accountKey}::${warehouseId}`;
 
-const createQuantityModalStyles = (theme: ReturnType<typeof useTheme>['theme']) => ({
+const createQuantityModalStyles = () => ({
   modalOverlay: {
     flex: 1,
     backgroundColor: 'rgba(0,0,0,0.45)',
@@ -172,17 +176,7 @@ const createQuantityModalStyles = (theme: ReturnType<typeof useTheme>['theme']) 
   quantityActions: {
     marginTop: 0,
   },
-  textInput: {
-    height: 44,
-    borderWidth: 1,
-    borderColor: theme.border,
-    borderRadius: BorderRadius.md,
-    paddingHorizontal: Spacing.md,
-    paddingVertical: Spacing.sm,
-    fontSize: Typography.body.fontSize,
-    color: theme.textPrimary,
-    backgroundColor: theme.backgroundTertiary,
-  },
+  quantityInput: { minHeight: 44 },
 });
 
 export default function InventoryScreen() {
@@ -211,6 +205,8 @@ export default function InventoryScreen() {
   const scanQueueRef = useRef<InventoryScanInput[]>([]);
   const processScanRef = useRef<(scan: InventoryScanInput | InventoryScanDraft) => void>(() => undefined);
   const pendingScanDraftRef = useRef<InventoryScanDraft | null>(null);
+  const conflictScanRef = useRef<InventoryScanInput | null>(null);
+  const [ruleConflictPaused, setRuleConflictPaused] = useState(false);
   const scanDraftWriteRef = useRef<Promise<void> | null>(null);
   const [pausedScanCount, setPausedScanCount] = useState(0);
 
@@ -277,13 +273,30 @@ export default function InventoryScreen() {
         return [];
       }
 
-      await draftMutationQueueRef.current;
-      const store = await readCheckDraftStore();
-      const records = store[getDraftScopeKey(accountKey, warehouse.id)];
-      if (records !== undefined && !Array.isArray(records)) {
-        throw new Error('本账套盘点草稿格式异常，未覆盖原草稿');
-      }
-      if (!Array.isArray(records)) return [];
+      const records = await enqueueDraftMutation(async () => {
+        const store = await readCheckDraftStore();
+        const scope = getDraftScopeKey(accountKey, warehouse.id);
+        const savedRecords = store[scope];
+        if (savedRecords !== undefined && !Array.isArray(savedRecords)) {
+          throw new Error('本账套盘点草稿格式异常，未覆盖原草稿');
+        }
+        if (!savedRecords?.length) return [];
+
+        // SQLite is committed before draft cleanup. An interrupted cleanup can
+        // leave a mixture of committed records and genuinely pending scans.
+        const committed = await getExistingInventoryCheckRecordIds(savedRecords.map(record => record.id));
+        if (!committed.size) return savedRecords;
+        const pending = savedRecords.filter(record => !committed.has(record.id.trim()));
+        const nextStore = { ...store };
+        if (pending.length) nextStore[scope] = pending;
+        else delete nextStore[scope];
+        try {
+          await writeCheckDraftStore(nextStore);
+        } catch (error) {
+          logger.warn('[盘点] 清理已保存草稿失败，仍只恢复未落库记录:', error);
+        }
+        return pending;
+      });
 
       // Older drafts contain only the package key. Recover the display value locally.
       const missingSpecifications = records.filter(record =>
@@ -299,7 +312,7 @@ export default function InventoryScreen() {
         return specification ? { ...record, internalSpecification: specification } : record;
       });
     },
-    [readCheckDraftStore]
+    [enqueueDraftMutation, readCheckDraftStore, writeCheckDraftStore]
   );
 
   // 每个 ERP 账套拥有独立盘点草稿；仓库由账套固定映射。
@@ -417,24 +430,6 @@ export default function InventoryScreen() {
   const [editingRecord, setEditingRecord] = useState<ScanRecord | null>(null);
   const [quantityInput, setQuantityInput] = useState('');
   const quantityInputRef = useRef<TextInput>(null);
-  const quantityFocusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  // 数量弹窗打开时聚焦输入框
-  useEffect(() => {
-    if (quantityModalVisible && quantityInputRef.current) {
-      quantityFocusTimerRef.current = setTimeout(() => {
-        quantityInputRef.current?.focus();
-        quantityFocusTimerRef.current = null;
-      }, 300);
-    }
-
-    return () => {
-      if (quantityFocusTimerRef.current) {
-        clearTimeout(quantityFocusTimerRef.current);
-        quantityFocusTimerRef.current = null;
-      }
-    };
-  }, [quantityModalVisible]);
 
   // 保存状态
   const [saving, setSaving] = useState(false);
@@ -486,6 +481,10 @@ export default function InventoryScreen() {
   });
 
   const blockWhileScanPaused = useCallback(() => {
+    if (conflictScanRef.current) {
+      showToast('解析规则冲突，请先修正规则并继续处理待盘扫码', 'warning');
+      return true;
+    }
     if (pendingScanDraftRef.current) {
       showToast('请先重试保存待处理扫码', 'warning');
       return true;
@@ -510,7 +509,7 @@ export default function InventoryScreen() {
   }, []);
 
   const resumeQueuedScans = useCallback(() => {
-    if (!screenActiveRef.current || processingRef.current || pendingScanDraftRef.current || quantityModalVisibleRef.current || saveConfirmRef.current ||
+    if (!screenActiveRef.current || processingRef.current || conflictScanRef.current || pendingScanDraftRef.current || quantityModalVisibleRef.current || saveConfirmRef.current ||
       saveInProgressRef.current || accountSwitchInProgressRef.current) {
       return;
     }
@@ -607,7 +606,7 @@ export default function InventoryScreen() {
       draftReadyRef.current = false;
       setDraftReady(false);
       processingRef.current = false;
-      setScanBusy(!pendingScanDraftRef.current && scanQueueRef.current.length > 0);
+      setScanBusy(!conflictScanRef.current && !pendingScanDraftRef.current && scanQueueRef.current.length > 0);
       let isActive = true;
       const init = async () => {
         try {
@@ -625,7 +624,7 @@ export default function InventoryScreen() {
           if (isActive && session === inventorySessionRef.current) {
             draftReadyRef.current = true;
             setDraftReady(true);
-            const pendingCount = pendingScanDraftRef.current ? scanQueueRef.current.length + 1 : 0;
+            const pendingCount = pendingScanDraftRef.current || conflictScanRef.current ? scanQueueRef.current.length + 1 : 0;
             setPausedScanCount(pendingCount);
             setScanBusy(pendingCount === 0 && scanQueueRef.current.length > 0);
             if (pendingCount === 0 && scanQueueRef.current.length > 0) resumeQueuedScans();
@@ -647,7 +646,7 @@ export default function InventoryScreen() {
         inventorySessionRef.current += 1;
         draftReadyRef.current = false;
         screenActiveRef.current = false;
-        if (!pendingScanDraftRef.current && !scanDraftWriteRef.current) scanQueueRef.current = [];
+        if (!conflictScanRef.current && !pendingScanDraftRef.current && !scanDraftWriteRef.current) scanQueueRef.current = [];
         resetScannerInput();
         saveConfirmRef.current = false;
         setSaveConfirmVisible(false);
@@ -758,7 +757,10 @@ export default function InventoryScreen() {
         if (!isCurrent()) return;
         activeRulesRef.current = rules;
         code = recoverConfirmedScannerContent(code, scan.previousNativeText, rules);
-        if (!isQRCode(code, rules)) return;
+        if (!isQRCode(code, rules)) {
+          if (scan === conflictScanRef.current) showToast('仍未匹配到解析规则，待盘扫码已保留', 'warning');
+          return;
+        }
         if (accountSwitchInProgressRef.current || switchingAccount) {
           showToast('正在切换账套，请稍候', 'warning');
           return;
@@ -779,6 +781,11 @@ export default function InventoryScreen() {
           return;
         }
 
+        if (conflictScanRef.current === scan) {
+          conflictScanRef.current = null;
+          setRuleConflictPaused(false);
+          setPausedScanCount(0);
+        }
         const { standardFields, customFields } = rule ? parseWithRule(code, rule) : { standardFields: {}, customFields: {} };
         const packageKey = internal ? internalLabelPackageKey(internal.packageId)
           : rule ? buildPackageKey(rule, standardFields, FIELD_LABELS) : undefined;
@@ -840,7 +847,7 @@ export default function InventoryScreen() {
           actualQuantity: quantity,
           inventoryCode: inventoryCode || undefined,
           internalSpecification: internal?.specification.trim(),
-          scanTime: formatDateTime(new Date().toISOString()),
+          scanTime: new Date().toISOString(),
           ruleId: rule?.id ?? INTERNAL_LABEL_RULE_ID,
           ruleName: rule?.name ?? INTERNAL_LABEL_RULE_NAME,
           // 扩展字段
@@ -859,13 +866,24 @@ export default function InventoryScreen() {
         await saveScannedDraft({ record: newRecord, successMessage }, isCurrent);
       } catch (e) {
         if (!isCurrent()) return;
+        if (e instanceof QRCodeRuleConflictError && 'code' in scan) {
+          conflictScanRef.current = scan;
+          setRuleConflictPaused(true);
+          const count = scanQueueRef.current.length + 1;
+          setPausedScanCount(count);
+          inputRef.current?.showRejection();
+          alert.showAlert('解析规则冲突', `${e.message}\n含当前包共 ${count} 条已暂停。修正规则后，点扫码框右侧继续。`,
+            [{ text: '知道了' }, { text: '去配置规则', onPress: () => router.push('/rules') }], 'warning');
+          feedbackWarning();
+          return;
+        }
         logger.error('[盘点] 处理失败', { codeLength: code.length });
         showToast(e instanceof Error && e.message ? e.message : '处理失败，请重新扫描', 'error');
         feedbackError();
       } finally {
         if (isCurrent()) {
           processingRef.current = false;
-          setScanBusy(!pendingScanDraftRef.current && scanQueueRef.current.length > 0);
+          setScanBusy(!conflictScanRef.current && !pendingScanDraftRef.current && scanQueueRef.current.length > 0);
           // 当前会话处理完成后再接收下一条；旧页面不得解除新页面的扫码锁。
           if (postProcessTimerRef.current) {
             clearTimeout(postProcessTimerRef.current);
@@ -879,6 +897,7 @@ export default function InventoryScreen() {
     },
     [
       resumeQueuedScans,
+      alert, router,
       saveScannedDraft,
       selectedAccount,
       selectedAccountAvailable,
@@ -891,14 +910,14 @@ export default function InventoryScreen() {
   }, [processScan]);
 
   const acceptInventoryScan = (code: string, previousNativeText: string | null) => {
-    if (processingRef.current || pendingScanDraftRef.current || scanQueueRef.current.length > 0) {
+    if (processingRef.current || pendingScanDraftRef.current || conflictScanRef.current || scanQueueRef.current.length > 0) {
       if (scanQueueRef.current.length >= 100) {
         showToast('已有 100 条扫码待处理，本次未接收，请等待后重扫', 'error');
         feedbackError();
         return;
       }
       scanQueueRef.current.push({ code, previousNativeText });
-      if (pendingScanDraftRef.current) setPausedScanCount(scanQueueRef.current.length + 1);
+      if (pendingScanDraftRef.current || conflictScanRef.current) setPausedScanCount(scanQueueRef.current.length + 1);
       return;
     }
     processScan({ code, previousNativeText });
@@ -1065,6 +1084,7 @@ export default function InventoryScreen() {
         const base = {
           id: record.id,
           check_no: checkNo,
+          scanned_at: record.scanTime || null,
           warehouse_id: currentWarehouse.id,
           warehouse_name: currentWarehouse.name,
           inventory_code: inventoryCode,
@@ -1131,23 +1151,32 @@ export default function InventoryScreen() {
           message: syncError instanceof Error ? syncError.message : String(syncError),
         };
       }
-      try {
-        await updateInventoryCheckDocumentSyncStatus(
-          checkNo,
-          currentWarehouse.id,
-          syncResult.success ? 'success' : syncResult.skipped ? 'pending' : 'failed',
-          syncResult.fileName,
-          syncResult.message
-        );
-      } catch (statusError) {
-        logger.warn('[库存盘点] 盘点单同步状态更新失败:', statusError);
+      const receipt = syncResult.success
+        ? await recordAcceptedDocument({ type: 'inventory' as const, no: checkNo, warehouseId: currentWarehouse.id },
+          allDraftRecords.map(record => record.id), syncResult.fileName)
+        : null;
+      if (!syncResult.success) {
+        try {
+          await updateInventoryCheckDocumentSyncStatus(
+            checkNo,
+            currentWarehouse.id,
+            syncResult.skipped ? 'pending' : 'failed',
+            syncResult.fileName,
+            syncResult.message
+          );
+        } catch (statusError) {
+          logger.warn('[库存盘点] 盘点单同步状态更新失败:', statusError);
+        }
       }
 
       logger.log('[库存盘点] 保存成功');
       replaceScanRecords([]);
       expandedGroupsRef.current = new Set();
       setExpandedGroups(new Set());
-      if (syncResult.success) {
+      const statusWarning = receipt && receipt !== 'saved' ? receiptWarning(receipt) : '';
+      if (statusWarning) {
+        showToast([statusWarning, draftsCleared ? '' : '本地草稿未清理，请重新进入页面确认。'].filter(Boolean).join('\n'), 'warning');
+      } else if (syncResult.success) {
         showToast(
           syncResult.fileName
             ? `盘点已保存并同步\n${syncResult.fileName}`
@@ -1164,7 +1193,7 @@ export default function InventoryScreen() {
       }
       feedbackInventoryComplete();
 
-      if (!draftsCleared) {
+      if (!draftsCleared && !statusWarning) {
         showToast('盘点已保存，但本地草稿未清理，请重新进入页面确认', 'warning');
       }
     } catch (error) {
@@ -1210,12 +1239,18 @@ export default function InventoryScreen() {
   // 清空记录
   const handleClearRecords = () => {
     if (scanRecords.length === 0 || switchingAccount || saveInProgressRef.current || blockWhileScanPaused()) return;
+    const session = inventorySessionRef.current;
     alert.showConfirm(
       '清空盘点记录',
-      `将清空 ${selectedAccount.name} 的 ${scanRecords.length} 条盘点暂存，确定继续吗？`,
+      `将清空「${selectedAccount.name}」账套「${currentWarehouse.name}」仓库的 ${scanRecords.length} 条盘点暂存，确定继续吗？`,
       () => {
-        if (saveInProgressRef.current || accountSwitchInProgressRef.current ||
+        if (!screenActiveRef.current || session !== inventorySessionRef.current ||
+          saveInProgressRef.current || accountSwitchInProgressRef.current ||
           selectedAccountRef.current.key !== selectedAccount.key) return;
+        if (scanRecordsRef.current !== scanRecords) {
+          showToast('盘点暂存已变化，请重新核对后清空', 'warning');
+          return;
+        }
         if (blockWhileScanPaused()) return;
         if (processingRef.current || scanQueueRef.current.length > 0 || submitTimerRef.current) {
           showToast('正在处理扫码，请稍后清空', 'warning');
@@ -1224,11 +1259,11 @@ export default function InventoryScreen() {
         saveInProgressRef.current = true;
         setReconciliationProgress('正在清空盘点记录');
         setSaving(true);
-        const session = inventorySessionRef.current;
         const operation = beginSaveOperation();
         void (async () => {
           try {
             const cleared = await clearCheckRecords(currentWarehouse, selectedAccount.key);
+            if (!screenActiveRef.current || session !== inventorySessionRef.current) return;
             if (!cleared) {
               showToast('清空失败，请重试', 'error');
               void feedbackClearFailed();
@@ -1255,7 +1290,7 @@ export default function InventoryScreen() {
         : 'review';
   const currentInventoryPlaceholder =
     pausedScanCount > 0
-      ? `待保存 ${pausedScanCount} 条，点右侧重试`
+      ? ruleConflictPaused ? `规则冲突，待处理 ${pausedScanCount} 条` : `待保存 ${pausedScanCount} 条，点右侧重试`
       : saving
       ? reconciliationProgress || '正在准备库存核对…'
       : switchingAccount
@@ -1565,10 +1600,16 @@ export default function InventoryScreen() {
           autoFocus={!quantityModalVisible && !saveConfirmVisible && !alert.visible}
           showSoftInputOnFocus={false}
           actionIcon={pausedScanCount > 0 ? 'rotate-cw' : undefined}
-          actionLabel={pausedScanCount > 0 ? '重试保存扫码' : '提交盘点扫码内容'}
+          actionLabel={ruleConflictPaused ? '继续处理待盘扫码' : pausedScanCount > 0 ? '重试保存扫码' : '提交盘点扫码内容'}
           actionDisabled={!draftReady || !selectedAccountAvailable || saving || switchingAccount || (pausedScanCount > 0 && scanBusy)}
           actionLoading={saving || switchingAccount || (pausedScanCount > 0 && scanBusy)}
           onActionPress={() => {
+            const conflict = conflictScanRef.current;
+            if (conflict && draftReadyRef.current && !processingRef.current && !saveInProgressRef.current && !saveConfirmRef.current) {
+              activeRulesRef.current = null;
+              void processScan(conflict);
+              return;
+            }
             const pendingDraft = pendingScanDraftRef.current;
             if (pendingDraft) {
               void processScan(pendingDraft);
@@ -1646,6 +1687,7 @@ export default function InventoryScreen() {
           visible={quantityModalVisible}
           transparent
           animationType="fade"
+          initialFocusRef={quantityInputRef}
           onRequestClose={handleCancelQuantity}
         >
           <AppModalViewport style={[quantityModalStyles.modalOverlay, quantityModalStyles.editOverlay]}>
@@ -1668,17 +1710,15 @@ export default function InventoryScreen() {
             >
               {editingRecord && (
                 <AppFormField label="实际数量" style={quantityModalStyles.quantityField}>
-                  <TextInput
+                  <IntegerInput
                     ref={quantityInputRef}
-                    style={quantityModalStyles.textInput}
+                    style={quantityModalStyles.quantityInput}
+                    accessibilityLabel="实际数量"
                     value={quantityInput}
                     editable={!saving}
                     onChangeText={setQuantityInput}
                     onSubmitEditing={() => void handleConfirmQuantity()}
                     placeholder="实际数量"
-                    placeholderTextColor={theme.textMuted}
-                    keyboardType="numeric"
-                    autoFocus
                     returnKeyType="done"
                   />
                 </AppFormField>

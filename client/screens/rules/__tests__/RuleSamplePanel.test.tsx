@@ -8,7 +8,8 @@ import { isIgnoredRuleField, nextIgnoredRuleField } from '@/utils/ruleConditions
 
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'));
-jest.mock('@/hooks/useTheme', () => ({ useTheme: () => ({ theme: {}, isDark: false }) }));
+jest.mock('@/hooks/useTheme', () => ({ useTheme: () => ({ theme: require('@/constants/theme').Colors.light, isDark: false }) }));
+jest.mock('@/utils/feedback', () => ({ feedbackCancel: jest.fn(), feedbackConfirm: jest.fn() }));
 jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon' }));
 jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
 jest.mock('@/components/AppModalHeader', () => ({ AppModalHeader: 'Header' }));
@@ -19,10 +20,13 @@ const base: QRCodeRule = {
 };
 let root: TestRenderer.ReactTestRenderer;
 const latest = (): QRCodeRule => root.root.findByType(RuleSamplePanel).props.rule;
-function Harness({ sample, initial = base, rules = [] }: { sample: string; initial?: QRCodeRule; rules?: QRCodeRule[] }) {
+function Harness({ sample, initial = base, rules = [], onCloseFlow }: {
+  sample: string; initial?: QRCodeRule; rules?: QRCodeRule[]; onCloseFlow?: () => void;
+}) {
   const [rule, setRule] = useState(initial);
   return <RuleSamplePanel sample={sample} onSampleChange={() => undefined} rule={rule} rules={rules}
     configurationError="" fieldLabel={field => isIgnoredRuleField(field) ? '忽略此段' : FIELD_LABELS[field]}
+    onCloseFlow={onCloseFlow}
     onSeparatorSelect={separator => setRule(current => ({ ...current, separator }))}
     onAssign={(index, field, count) => setRule(current => {
       const fieldOrder = [...current.fieldOrder];
@@ -70,6 +74,21 @@ it('confirms the separator then assigns every segment continuously without using
   expect(dismiss).toHaveBeenCalled();
 });
 
+it('uses the lower action to return from field selection and the header close for the full editor flow', async () => {
+  const onCloseFlow = jest.fn();
+  await act(async () => { root = TestRenderer.create(<Harness sample="A/B/C" onCloseFlow={onCloseFlow} />); });
+  await act(async () => { button('设置第1段字段').props.onPress(); });
+  expect(picker().props.visible).toBe(true);
+  expect(picker().props.onPrevious).toEqual(expect.any(Function));
+  await act(async () => { picker().props.onPrevious(); });
+  expect(picker().props.visible).toBe(false);
+
+  await act(async () => { button('设置第1段字段').props.onPress(); });
+  await act(async () => { picker().props.onClose(); });
+  expect(onCloseFlow).toHaveBeenCalledTimes(1);
+  root.unmount();
+});
+
 it('supports backtracking, dismissing mid-flow, and editing the second or third segment directly', async () => {
   await act(async () => { root = TestRenderer.create(<Harness sample="MODEL;LOT;100" />); });
   await press('拆分并逐段分配');
@@ -77,6 +96,9 @@ it('supports backtracking, dismissing mid-flow, and editing the second or third 
   await choose('model');
   await act(async () => { picker().props.onPrevious(); });
   expect(picker().props.title).toBe('第1 / 3段');
+  await act(async () => { picker().props.onPrevious(); });
+  expect(picker().props.title).toBe('确认分隔符');
+  await choose(';');
   expect(picker().props.options.find((option: { value: string }) => option.value === 'model').disabled).toBe(false);
   await choose('model');
   await act(async () => { picker().props.onClose(); });

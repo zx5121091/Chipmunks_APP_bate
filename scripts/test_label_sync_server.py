@@ -10,7 +10,7 @@ from PIL import Image
 
 from scripts import label_sync_server
 from scripts import label_templates
-from scripts.label_templates import apm, boya, union, unpack_time
+from scripts.label_templates import apm, boya, sgmicro, union, unpack_time
 from scripts.label_templates.code128 import get_reprint_barcode_width
 from scripts.label_templates.common import get_native_text_width
 from scripts.test_label_code128 import decode_manual_content
@@ -137,8 +137,8 @@ class NativeLabelWithoutTraceTest(unittest.TestCase):
             )
 
         self.assertEqual(record['trace_no'], '')
-        self.assertIn((445, 250, '-', False), captured_text_items)
-        self.assertNotRegex(commands, rb'BARCODE \d+,276,')
+        self.assertIn((455, 246, '-', False), captured_text_items)
+        self.assertNotIn(b'BARCODE 350,270,', commands)
         self.assertNotIn(b'QRCODE ', commands)
         self.assertEqual(qr.call_args.args[0], 'A/LOT-1/SOT223/PN-1/960/20260411//BOX-1')
 
@@ -151,7 +151,7 @@ class NativeLabelWithoutTraceTest(unittest.TestCase):
                 label_templates.NATIVE_LABEL_TEMPLATE_LEADCORE,
             )
 
-        self.assertRegex(commands, rb'BARCODE \d+,276,')
+        self.assertIn(b'BARCODE 350,270,', commands)
         self.assertEqual(qr.call_args.args[0], 'A/LOT-1/SOT223/PN-1/960/20260411/TRACE-1/BOX-1')
 
     def test_boya_supplier_uses_its_own_layout(self):
@@ -411,6 +411,14 @@ class UnpackTimeLabelTest(unittest.TestCase):
                 workbook.active.append([supplier, 'BL0942', 'SSOP-10L', quantity, '2645', 'D85637ABPP',
                                         'FPD85004SLC', f'HY111426R00218-{index}', label_type, '2026-09-15 14:30'])
             return label_sync_server.get_native_label_records(workbook)
+        if label_templates.NATIVE_LABEL_TEMPLATE_BY_SUPPLIER.get(supplier) is label_templates.NATIVE_LABEL_TEMPLATE_SGMICRO:
+            workbook.active.append(['供应商', '型号', '标签数量', '生产日期', '批次',
+                                    '追溯码', '标签类型', '拆包时间'])
+            workbook.active.append([supplier, 'VCE2755Q104', 2, '2609S', 'FFUW65.1JX1',
+                                    'A-1', '发货标签', '2026-09-15 14:30'])
+            workbook.active.append([supplier, 'VCE2755Q104', 3, '2609S', 'FFUW65.1JX1',
+                                    'A-2', '剩余标签', '2026-09-15 14:30'])
+            return label_sync_server.get_native_label_records(workbook)
         workbook.active.append(['型号', '存货编码', '标签数量', '追溯码', '标签类型', '供应商', '拆包时间'])
         for sequence, (label_type, quantity) in enumerate([('发货标签', 200), ('剩余标签', 2300)], start=1):
             trace_no = f'DEMO-{sequence}' if supplier == '南京沁恒微电子股份有限公司' else ''
@@ -588,12 +596,25 @@ class UnpackTimeLabelTest(unittest.TestCase):
             send.assert_not_called()
 
     @patch.object(label_sync_server, 'log')
+    def test_sgmicro_split_builds_child_qrs_from_the_pda_workbook(self, _log):
+        records = self.records('圣邦微电子（北京）股份有限公司')
+        with patch.object(sgmicro, 'build_reprint_qr_image', wraps=sgmicro.build_reprint_qr_image) as qr, \
+                patch.object(label_sync_server, 'send_raw_tspl_to_printer', return_value=42):
+            result = label_sync_server.submit_native_unpack_labels(records, 'SGMICRO-SPLIT')
+        self.assertEqual(result['template_names'], ['圣邦微'])
+        self.assertEqual(result['printed_count'], 2)
+        self.assertEqual([call.args[0] for call in qr.call_args_list], [
+            'VCE2755Q104|FFUW65.1JX1|2|2609S|A-1',
+            'VCE2755Q104|FFUW65.1JX1|3|2609S|A-2',
+        ])
+
+    @patch.object(label_sync_server, 'log')
     @patch.object(label_sync_server, 'send_raw_tspl_to_printer', return_value=42)
     def test_five_labels_in_one_job_and_no_extra_prints_on_retry(self, send, _log):
         for index, supplier in enumerate(label_templates.NATIVE_LABEL_TEMPLATE_BY_SUPPLIER):
             with self.subTest(supplier=supplier):
                 records = self.records(supplier)
-                if supplier == '荣湃半导体(上海)有限公司':
+                if label_templates.NATIVE_LABEL_TEMPLATE_BY_SUPPLIER[supplier]['key'] == 'rongpai':
                     for row_index, record in enumerate(records):
                         record.update(model='Pai8485E-W1R', batch='A552588.1',
                                       production_date='2528HE', version='LEVEL2',

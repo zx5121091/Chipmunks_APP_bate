@@ -1,7 +1,7 @@
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { UiPageHeader } from '@/components/UiRedesign';
 import { AppModal as Modal } from '@/components/AppModal';
-import { useState, useCallback, useRef } from 'react';
+import { useState, useCallback, useRef, useMemo } from 'react';
 import { View, Text, ScrollView, TextInput } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import { Feather } from '@expo/vector-icons';
@@ -24,7 +24,10 @@ import {
   updateSalesReturnNotes,
   getRuleById,
   getAllRules,
+  splitContentByRule,
+  type QRCodeRule,
 } from '@/utils/database';
+import { visualizeScanCharacters } from '@/utils/ruleConditions';
 import { formatDateTime } from '@/utils/time';
 import { useCustomAlert } from '@/components/CustomAlert';
 import { rf } from '@/utils/responsive';
@@ -63,7 +66,14 @@ export default function DetailScreen() {
   const [notesSaveError, setNotesSaveError] = useState<string | null>(null);
   const detailSessionRef = useRef(0);
   const notesSaveOwnerRef = useRef<object | null>(null);
-  const [ruleSeparator, setRuleSeparator] = useState<string>('/'); // 规则的分隔符
+  const [detailRule, setDetailRule] = useState<QRCodeRule | null>(null);
+  const rawContent = record?.raw_content || '';
+  const legacyBracket = ['{}', '()', '[]', '<>'].find(([left, right]) =>
+    rawContent.startsWith(left) && rawContent.includes(right + left));
+  const separator = record?.separator || detailRule?.separator || legacyBracket || '/';
+  const parts = useMemo(() => rawContent ? splitContentByRule(rawContent,
+    detailRule?.separator === separator ? detailRule : { separator, fieldOrder: [] }) : [],
+  [detailRule, rawContent, separator]);
   const [ruleName, setRuleName] = useState<string>(''); // 规则名称
   
   // 初始化数据库并加载记录
@@ -91,7 +101,7 @@ export default function DetailScreen() {
         notesSaveOwnerRef.current = null;
 
         setRuleName('');
-        setRuleSeparator('/');
+        setDetailRule(null);
       });
 
       if (!searchParams.id) {
@@ -145,15 +155,12 @@ export default function DetailScreen() {
           const rule = await getRuleById(result.rule_id);
           if (rule) {
             updateIfActive(() => {
-              setRuleSeparator(result.separator || rule.separator || '/');
+              setDetailRule(rule);
               setRuleName(rule.name || '');
             });
           }
         } else if (result.separator) {
           // 没有规则ID时，使用记录中存储的分隔符
-          updateIfActive(() => {
-            setRuleSeparator(result.separator || '/');
-          });
           // 优先按扫码时保存的规则名称恢复；旧记录再按分隔符兼容查找。
           const rules = await getAllRules();
           const matchedRule =
@@ -162,6 +169,7 @@ export default function DetailScreen() {
           if (matchedRule) {
             updateIfActive(() => {
               setRuleName(matchedRule.name || '');
+              if (result.rule_name === matchedRule.name) setDetailRule(matchedRule);
             });
           }
         }
@@ -410,83 +418,14 @@ ${remarksContent ? `备注: ${remarksContent}\n` : ''}原始内容: ${record.raw
               <Text style={[styles.cardTitle, { fontSize: rf(13), marginBottom: 8 }]}>
                 字段拆分结果：
               </Text>
-              {(() => {
-                // 支持多种括号格式的解析
-                const BRACKET_PAIRS: Record<string, string> = {
-                  '{': '}',
-                  '(': ')',
-                  '[': ']',
-                  '<': '>',
-                };
-                
-                // 检测括号格式
-                const detectBracketFormat = (str: string): string | null => {
-                  for (const left of Object.keys(BRACKET_PAIRS)) {
-                    const right = BRACKET_PAIRS[left];
-                    if (str.startsWith(left) && str.includes(right + left)) {
-                      return left;
-                    }
-                  }
-                  return null;
-                };
-                
-                // 解析括号格式
-                const splitByBracket = (str: string, leftBracket: string): string[] => {
-                  const rightBracket = BRACKET_PAIRS[leftBracket];
-                  let s = str.trim();
-                  if (s.startsWith(leftBracket)) s = s.slice(1);
-                  if (s.endsWith(rightBracket)) s = s.slice(0, -1);
-                  return s.split(rightBracket + leftBracket).map(p => p.trim()).filter(p => p.length > 0);
-                };
-                
-                let parts: string[];
-                let displaySeparator: string;
-                
-                // 分隔符存储值到显示值的映射
-                const separatorDisplayMap: Record<string, string> = {
-                  '{}': '{ * }',
-                  '()': '( * )',
-                  '[]': '[ * ]',
-                  '<>': '< * >',
-                };
-                
-                const bracketLeft = detectBracketFormat(record.raw_content);
-                const isBracketRule = ['{}', '()', '[]', '<>'].includes(ruleSeparator);
-                // 检测是否为自定义特殊分隔符（长度为2，非预设括号）
-                const isSpecialSeparator = ruleSeparator.length === 2 && !isBracketRule;
-                
-                if (isBracketRule || bracketLeft) {
-                  // 预设括号格式
-                  const leftBracket = bracketLeft || ruleSeparator[0];
-                  parts = splitByBracket(record.raw_content, leftBracket);
-                  displaySeparator = separatorDisplayMap[ruleSeparator] || ruleSeparator;
-                } else if (isSpecialSeparator) {
-                  // 自定义特殊分隔符（左右括号）
-                  const leftBracket = ruleSeparator[0];
-                  const rightBracket = ruleSeparator[1];
-                  let str = record.raw_content.trim();
-                  if (str.startsWith(leftBracket)) str = str.slice(1);
-                  if (str.endsWith(rightBracket)) str = str.slice(0, -1);
-                  parts = str.split(rightBracket + leftBracket).map(p => p.trim()).filter(p => p.length > 0);
-                  displaySeparator = `${leftBracket} * ${rightBracket}`;
-                } else {
-                  parts = record.raw_content.split(ruleSeparator).filter(p => p.trim());
-                  displaySeparator = ruleSeparator === ' ' ? '空格' : ruleSeparator;
-                }
-                
-                return (
-                  <View>
-                    {parts.map((part, index) => (
-                      <Text key={index} style={styles.rawContentText}>
-                        [{index + 1}] {part}
-                      </Text>
-                    ))}
-                    <Text style={[styles.rawContentText, { marginTop: Spacing.xs, color: theme.textSecondary }]}>
-                      共 {parts.length} 个字段（分隔符: &quot;{displaySeparator}&quot;）
-                    </Text>
-                  </View>
-                );
-              })()}
+              {parts.map((part, index) => (
+                <Text key={index} style={styles.rawContentText}>
+                  [{index + 1}] {part || '（空）'}
+                </Text>
+              ))}
+              <Text style={[styles.rawContentText, { marginTop: Spacing.xs, color: theme.textSecondary }]}>
+                共 {parts.length} 个字段（分隔符: &quot;{separator === ' ' ? '空格' : visualizeScanCharacters(separator)}&quot;）
+              </Text>
             </View>
           )}
           

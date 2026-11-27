@@ -101,7 +101,6 @@ import {
   isOutboundOrderNo,
   loadOutboundOrderRule,
   loadOutboundWarehouseOrderRules,
-  parseOutboundOrderNo,
   type OutboundOrderRuleConfig,
   type OutboundWarehouseSampleRuleMap,
 } from '@/utils/outboundOrderRule';
@@ -184,14 +183,28 @@ interface PendingOutboundUnpack {
 }
 
 interface OutboundScanOptions {
+  fromQueue?: boolean;
   materialId?: string;
   expectedOrderNo?: string;
+  expectedWarehouseId?: string;
   recoveryItem?: QueueItem;
   confirmedNativePrefix?: string | null;
 }
 
 interface PendingOutboundScan extends OutboundScanOptions {
   code: string;
+  isOrder: boolean;
+  classifyAfterInit?: boolean;
+}
+
+function isOutboundOrderScan(code: string, warehouseRules: OutboundWarehouseSampleRuleMap,
+  legacyRule: OutboundOrderRuleConfig, warehouses: Warehouse[]): boolean {
+  if (isInternalLabelInput(code)) return false;
+  const candidate = normalizeOrderNoCandidate(code);
+  if (getErpAccountByOutboundOrderNo(candidate)) return true;
+  if (!Object.keys(warehouseRules).length) return isOutboundOrderNo(candidate, legacyRule);
+  return getMatchingOutboundWarehouseOrderRules(candidate, warehouseRules)
+    .some(rule => warehouses.some(warehouse => warehouse.id === rule.warehouseId));
 }
 
 const MATERIAL_ITEM_SIGNATURE_FIELDS = [
@@ -379,7 +392,8 @@ const loadCachedErpVoucher = async (
   const cacheKey = buildErpVoucherCacheKey(accountKey, voucherCode);
   const entry = cache[cacheKey];
 
-  if (!entry) {
+  if (!entry || entry.voucher.accountKey !== accountKey ||
+      normalizeOrderNoCandidate(entry.voucher.code) !== normalizeOrderNoCandidate(voucherCode)) {
     return null;
   }
 
@@ -692,14 +706,13 @@ export default function PDAScanScreen() {
   const legacyPromptSessionRef = useRef(-1);
   const printFailureNoticeRef = useRef('');
   const [legacyReviewItems, setLegacyReviewItems] = useState<QueueItem[]>([]);
-  const [legacyReviewBodyHeight, setLegacyReviewBodyHeight] = useState<number>();
   const [legacyReviewError, setLegacyReviewError] = useState<string | null>(null);
   const [showLegacyReview, setShowLegacyReview] = useState(false);
   const [showPrintTasks, setShowPrintTasks] = useState(false);
   const [printTasks, setPrintTasks] = useState<UnpackPrintTask[]>([]);
-  const [printTasksBodyHeight, setPrintTasksBodyHeight] = useState<number>();
   const [retryingPrintTask, setRetryingPrintTask] = useState<string | null>(null);
   const scanAcceptanceOrderRef = useRef('');
+  const needsOrderRescanRef = useRef(false);
   const inputEventSequenceRef = useRef(0);
   const requestBackRef = useRef<() => void>(() => undefined);
   const pendingScanCodesRef = useRef<PendingOutboundScan[]>([]);
@@ -748,8 +761,7 @@ export default function PDAScanScreen() {
     orderMaterialsKeyRef.current = null;
     setOrderMaterialsReady(false);
     orderNoRef.current = nextOrderNo;
-    const hasLaterAcceptedOrder = pendingScanCodesRef.current.some((item) =>
-      item.expectedOrderNo && normalizeOrderNoCandidate(item.code) === normalizeOrderNoCandidate(item.expectedOrderNo));
+    const hasLaterAcceptedOrder = pendingScanCodesRef.current.some(item => item.isOrder);
     if (!hasLaterAcceptedOrder) scanAcceptanceOrderRef.current = nextOrderNo;
     setOrderNo(nextOrderNo);
   }, []);
@@ -835,6 +847,8 @@ export default function PDAScanScreen() {
 
   const clearPendingScans = useCallback(() => {
     pendingScanCodesRef.current = [];
+    scanAcceptanceOrderRef.current = orderNoRef.current;
+    needsOrderRescanRef.current = false;
     setPendingScanCount(0);
     queuePausedRef.current = false;
     queuePausePromptRef.current = false;
@@ -905,7 +919,7 @@ export default function PDAScanScreen() {
         await refreshPrintTasks(no, warehouseId, sessionId);
         if (!ownsCurrentOrder()) return;
         if (task.status === 'submitted') {
-          notifyPrintStatus('标签任务已提交同步助手', 'success');
+          notifyPrintStatus(task.last_message || '标签任务已提交同步助手', 'success');
           if (options?.closeOnSuccess) setShowPrintTasks(false);
         }
         else if (task.status === 'skipped') notifyPrintStatus('该供应商标签按策略跳过打印', 'warning');
@@ -976,13 +990,8 @@ export default function PDAScanScreen() {
       text, previous, activeRulesRef.current ?? []
     )),
     getTiming: (text) => {
-      const orderCandidate = normalizeOrderNoCandidate(text);
       const isInternalLabel = isInternalLabelInput(text);
-      const shouldFastSubmitOrder = !isInternalLabel && (
-        Boolean(getErpAccountByOutboundOrderNo(orderCandidate)) ||
-        getMatchingOutboundWarehouseOrderRules(orderCandidate, outboundWarehouseOrderRules).length > 0 ||
-        (Object.keys(outboundWarehouseOrderRules).length === 0 && isOutboundOrderNo(orderCandidate, outboundOrderRule))
-      );
+      const shouldFastSubmitOrder = isOutboundOrderScan(text, outboundWarehouseOrderRules, outboundOrderRule, warehouses);
       if (shouldFastSubmitOrder) {
         // 完整 LF/CRLF 表示订单号已收完。单独收到 CR 时继续等待 Enter 或防抖。
         return {
@@ -1025,7 +1034,7 @@ export default function PDAScanScreen() {
         const nextPendingCode = pendingScanCodesRef.current.shift();
         setPendingScanCount(pendingScanCodesRef.current.length);
         if (nextPendingCode) {
-          void processScanRef.current(nextPendingCode.code, nextPendingCode);
+          void processScanRef.current(nextPendingCode.code, { ...nextPendingCode, fromQueue: true });
           return;
         }
 
@@ -1170,6 +1179,20 @@ export default function PDAScanScreen() {
           setActiveWarehouse(warehouse);
           await loadOutboundStateRef.current(list, warehouse, sessionId);
           if (!isCurrentSession(sessionId)) return;
+          // Scans received during startup precede the restored rules and active order.
+          // Assign their scope in capture order before allowing any of them to run.
+          let acceptedOrder = orderNoRef.current;
+          for (const item of pendingScanCodesRef.current) {
+            if (item.classifyAfterInit) {
+              item.isOrder = isOutboundOrderScan(item.code, warehouseOrderRules, orderRule, list);
+              if (item.isOrder) acceptedOrder = normalizeOrderNoCandidate(item.code);
+              item.expectedOrderNo = acceptedOrder || undefined;
+              item.classifyAfterInit = false;
+            } else if (item.isOrder && item.expectedOrderNo) {
+              acceptedOrder = item.expectedOrderNo;
+            }
+          }
+          scanAcceptanceOrderRef.current = acceptedOrder;
           initializingRef.current = false;
           focusScannerInput(0);
         } catch (error) {
@@ -1239,7 +1262,9 @@ export default function PDAScanScreen() {
             if (!isCurrentSession(sessionId)) return;
           }
 
-          const cachedErpVoucher = savedDraft.erpVoucher
+          const cachedErpVoucher = savedDraft.erpVoucher &&
+            savedDraft.erpVoucher.accountKey === getErpAccountByOutboundOrderNo(draftOrderNo)?.key &&
+            normalizeOrderNoCandidate(savedDraft.erpVoucher.code) === normalizeOrderNoCandidate(draftOrderNo)
             ? restoreErpVoucherFromDraft(savedDraft.erpVoucher)
             : null;
           const immediateCustomerName = (
@@ -1417,28 +1442,15 @@ export default function PDAScanScreen() {
     processingRef.current = true;
     setScanProcessing(true);
     try {
-    let draftsCleared = false;
     try {
-      await AsyncStorage.multiRemove([
-        STORAGE_KEYS.OUTBOUND_WORK_DRAFT,
-        STORAGE_KEYS.OUTBOUND_ORDER_NO,
-        STORAGE_KEYS.OUTBOUND_SCAN_RECORDS,
-        LEGACY_OUTBOUND_SCAN_RECORDS_KEY,
+      // Android multiSet 在同一事务中写入新仓库和空作业，失败时保留原现场。
+      await AsyncStorage.multiSet([
+        [STORAGE_KEYS.GLOBAL_WAREHOUSE, JSON.stringify(warehouse)],
+        [STORAGE_KEYS.OUTBOUND_WORK_DRAFT, ''],
+        [STORAGE_KEYS.OUTBOUND_ORDER_NO, ''],
+        [STORAGE_KEYS.OUTBOUND_SCAN_RECORDS, ''],
+        [LEGACY_OUTBOUND_SCAN_RECORDS_KEY, ''],
       ]);
-      savedOutboundDraftRef.current = null;
-      draftsCleared = true;
-    } catch (error) {
-      logger.error('[扫码出库] 切换仓库时清理暂存失败:', error);
-    }
-    if (!isCurrentSession(sessionId)) return false;
-    if (!draftsCleared) {
-      showToast('当前出库暂存清理失败，已取消切换仓库', 'error');
-      feedbackError();
-      return false;
-    }
-
-    try {
-      await AsyncStorage.setItem(STORAGE_KEYS.GLOBAL_WAREHOUSE, JSON.stringify(warehouse));
     } catch (error) {
       if (!isCurrentSession(sessionId)) return false;
       logger.error('[扫码出库] 切换仓库时保存设置失败:', error);
@@ -1447,6 +1459,7 @@ export default function PDAScanScreen() {
       return false;
     }
     if (!isCurrentSession(sessionId)) return false;
+    savedOutboundDraftRef.current = null;
     setActiveWarehouse(warehouse);
     setActiveOrderNo('');
     setActiveCustomerName('');
@@ -1882,6 +1895,11 @@ export default function PDAScanScreen() {
       setScanProcessing(true);
       let failureSpeech = '扫码处理失败，请查看提示';
       let materialSaved = false;
+      const retainQueuedMaterial = () => {
+        if (!options.fromQueue || !isCurrentSession(sessionId)) return;
+        pendingScanCodesRef.current.unshift({ ...options, materialId: eventId, code: rawCode, isOrder: false });
+        setPendingScanCount(pendingScanCodesRef.current.length);
+      };
       try {
         const confirmedPrefix = options.confirmedNativePrefix;
         if (confirmedPrefix && isInternalLabelInput(confirmedPrefix) &&
@@ -1897,21 +1915,7 @@ export default function PDAScanScreen() {
           ? getErpAccountByOutboundOrderNo(activeOrderNo)
           : null;
         const hasWarehouseSampleRules = Object.keys(outboundWarehouseOrderRules).length > 0;
-        const matchedWarehouseRules = getMatchingOutboundWarehouseOrderRules(
-          normalizedOrderCode,
-          outboundWarehouseOrderRules
-        );
-        const availableWarehouseIds = new Set(warehouses.map((warehouse) => String(warehouse.id)));
-        const matchedAvailableWarehouseRules = matchedWarehouseRules.filter((rule) =>
-          availableWarehouseIds.has(rule.warehouseId)
-        );
-        const legacyParsedOrderNo = hasWarehouseSampleRules
-          ? null
-          : parseOutboundOrderNo(normalizedOrderCode, outboundOrderRule);
-        const isOrderNoScan = !internalInput && (
-          matchedErpAccount !== null ||
-          matchedAvailableWarehouseRules.length > 0 ||
-          legacyParsedOrderNo !== null);
+        const isOrderNoScan = isOutboundOrderScan(code, outboundWarehouseOrderRules, outboundOrderRule, warehouses);
         // 订单号仍可用一维码录入；无分隔符的物料码静默忽略。
         if (!internalInput && !isOrderNoScan && !isQRCode(code)) {
           activeRulesRef.current ??= await getActiveRules();
@@ -1921,16 +1925,23 @@ export default function PDAScanScreen() {
           }
         }
         if (!isOrderNoScan) {
+          if (options.expectedWarehouseId && options.expectedWarehouseId !== activeWarehouse?.id) {
+            retainQueuedMaterial();
+            throw new Error('这笔待处理扫码的仓库已变更，请核对原仓库后继续');
+          }
           if (options.expectedOrderNo && normalizeOrderNoCandidate(options.expectedOrderNo) !== normalizeOrderNoCandidate(activeOrderNo)) {
+            retainQueuedMaterial();
             throw new Error(`这笔待处理扫码属于 ${options.expectedOrderNo}，请先加载该订单再继续`);
           }
         }
         if (erpVoucherRecoveryRequired && activeOrderNo && !isOrderNoScan) {
+          retainQueuedMaterial();
           showToast(erpVerificationErrorRef.current || 'ERP单据未验证，请重新扫描订单或点击刷新', 'error');
           void feedbackError('订单未核验，请重新扫描订单');
           return;
         }
         if (activeErpAccount && !activeErpVoucher && !isOrderNoScan) {
+          retainQueuedMaterial();
           showToast('ERP单据尚未验证，请重新扫描订单或点击刷新', 'error');
           void feedbackError('订单未核验，请重新扫描订单');
           return;
@@ -1946,6 +1957,7 @@ export default function PDAScanScreen() {
           if (!isCurrentSession(sessionId) || orderNoRef.current !== activeOrderNo ||
               currentWarehouseRef.current?.id !== activeWarehouse?.id ||
               orderMaterialsKeyRef.current !== buildOrderMaterialsKey(activeOrderNo, activeWarehouse?.id)) {
+            retainQueuedMaterial();
             showToast('本单记录未加载，已暂停扫码。请重新扫描订单或点击刷新', 'error');
             void feedbackError('订单记录未加载，请重新扫描订单');
             return;
@@ -2304,6 +2316,7 @@ export default function PDAScanScreen() {
           const refreshed = await forceRefreshErpVoucherForOrder(activeOrderNo, warehouses);
           ensureCurrent();
           if (!refreshed) {
+            retainQueuedMaterial();
             showToast(erpVerificationErrorRef.current || 'ERP单据实时核验失败，已阻止本次物料扫码', 'error');
             void feedbackError('订单核验失败，本次未录入');
             return;
@@ -2615,6 +2628,13 @@ export default function PDAScanScreen() {
           setLegacyReviewItems(await scanQueue.restoreForReview());
         }
         if (e instanceof QRCodeRuleConflictError) {
+          if (!options.recoveryItem && !materialSaved) {
+            pendingScanCodesRef.current.unshift({
+              code, isOrder: false, materialId: eventId, expectedOrderNo: activeOrderNo,
+              expectedWarehouseId: activeWarehouse?.id, confirmedNativePrefix: null,
+            });
+            setPendingScanCount(pendingScanCodesRef.current.length);
+          }
           const activeRules = activeRulesRef.current ?? [];
           const voucherInventoryCodes = new Set(
             (activeErpVoucher?.lines || [])
@@ -2624,23 +2644,22 @@ export default function PDAScanScreen() {
           const diagnostic = await buildRuleConflictDiagnostic(code, activeRules, {
             isInventoryCodeInCurrentDocument: (inventoryCode) =>
               voucherInventoryCodes.has(normalizeInventoryCode(inventoryCode)),
+          }).catch((error) => {
+            logger.warn('[扫码出库] 无法读取规则冲突诊断:', error);
+            return null;
           });
           if (!isCurrentSession(sessionId)) return;
-          if (diagnostic) {
-            // 不在查看诊断时继续处理排队扫码；本次不会写入任何出库记录。
-            scannerFocusBlockedRef.current = true;
-            alertRef.current.showAlert(
-              '解析规则冲突',
-              `${formatRuleConflictDiagnostic(diagnostic, '当前出库单')}\n待处理 ${pendingScanCodesRef.current.length} 条已暂停，修正规则后可继续。`,
-              [
-                { text: '知道了' },
-                { text: '去配置规则', onPress: () => routerRef.current.push('/rules') },
-              ],
-              'warning'
-            );
-            void feedbackWarning('解析规则冲突，请查看提示');
-            return;
-          }
+          const explanation = diagnostic ? formatRuleConflictDiagnostic(diagnostic, '当前出库单')
+            : '多条解析规则同时匹配，请核对适用规则。';
+          const pending = options.recoveryItem ? '此条保留在历史待核对扫码中，修正规则后可重试。'
+            : `待处理 ${pendingScanCodesRef.current.length} 条已暂停，修正规则后可继续。`;
+          scannerFocusBlockedRef.current = true;
+          alertRef.current.showAlert('解析规则冲突', `${explanation}\n${pending}`, [
+            { text: '知道了' },
+            { text: '去配置规则', onPress: () => routerRef.current.push('/rules') },
+          ], 'warning');
+          void feedbackWarning('解析规则冲突，请查看提示');
+          return;
         }
         if (e instanceof RuleSupplierValidationError) {
           scannerFocusBlockedRef.current = true;
@@ -3039,24 +3058,34 @@ export default function PDAScanScreen() {
       return;
     }
     const candidate = normalizeOrderNoCandidate(code);
-    const isOrder = !isInternalLabelInput(code) && Boolean(getErpAccountByOutboundOrderNo(candidate) ||
-      getMatchingOutboundWarehouseOrderRules(candidate, outboundWarehouseOrderRules).length ||
-      parseOutboundOrderNo(candidate, outboundOrderRule));
-    if (isOrder) scanAcceptanceOrderRef.current = candidate;
+    const isOrder = isOutboundOrderScan(code, outboundWarehouseOrderRules, outboundOrderRule, warehouses);
+    const waiting = pendingScanCodesRef.current;
+    const queueRequest = processingRef.current || pendingOutboundUnpackRef.current ||
+      scannerFocusBlockedRef.current || (waiting.length > 0 && !(queuePausedRef.current && isOrder));
+    if (needsOrderRescanRef.current && !isOrder) {
+      showToast('上一张单号因队列已满未接收，请先重扫订单；本包未接收', 'error');
+      return;
+    }
+    if (queueRequest && waiting.length >= 100) {
+      if (isOrder) needsOrderRescanRef.current = true;
+      showToast('已有100条扫码待处理，请等待或先处理异常；本次未接收，请稍后重扫', 'error');
+      return;
+    }
+    if (isOrder) needsOrderRescanRef.current = false;
+    if (isOrder && (queueRequest || !waiting.some(item => item.isOrder))) {
+      scanAcceptanceOrderRef.current = candidate;
+    }
     const request: PendingOutboundScan = {
       code,
+      isOrder,
+      classifyAfterInit: initializingRef.current,
       confirmedNativePrefix,
       materialId: `outbound-${Date.now()}-${++inputEventSequenceRef.current}-${generateId()}`,
-      expectedOrderNo: scanAcceptanceOrderRef.current || orderNoRef.current || undefined,
+      expectedOrderNo: isOrder ? candidate : scanAcceptanceOrderRef.current || orderNoRef.current || undefined,
     };
-    if (processingRef.current || pendingOutboundUnpackRef.current ||
-        scannerFocusBlockedRef.current || (queuePausedRef.current && pendingScanCodesRef.current.length > 0 && !isOrder)) {
-      if (pendingScanCodesRef.current.length >= 100) {
-        showToast('已有100条扫码待处理，请等待或先处理异常；本次未接收，请稍后重扫', 'error');
-        return;
-      }
-      pendingScanCodesRef.current.push(request);
-      setPendingScanCount(pendingScanCodesRef.current.length);
+    if (queueRequest) {
+      waiting.push(request);
+      setPendingScanCount(waiting.length);
       return;
     }
     void processScan(code, request);
@@ -3064,6 +3093,8 @@ export default function PDAScanScreen() {
 
   const continuePendingScans = useCallback(() => {
     if (processingRef.current || initializingRef.current || initializationError || pendingOutboundUnpackRef.current) return;
+    activeRulesRef.current = null;
+    inventoryBindingsRef.current.clear();
     queuePausedRef.current = false;
     queuePausePromptRef.current = false;
     setQueuePaused(false);
@@ -3076,9 +3107,22 @@ export default function PDAScanScreen() {
     if (!queuePausedRef.current || count === 0) return;
     queuePausePromptRef.current = true;
     const sessionId = pageSessionRef.current;
+    const first = pendingScanCodesRef.current[0];
+    const requiredOrder = !first.isOrder && first.expectedOrderNo !== normalizeOrderNoCandidate(orderNoRef.current)
+      ? first.expectedOrderNo : undefined;
+    const unsupported = requiredOrder && !getErpAccountByOutboundOrderNo(requiredOrder);
+    const guidance = unsupported
+      ? `首包所属单号 ${requiredOrder} 无法匹配 ERP 账套。请核对实物，可移除这一包后在正确单据重扫。\n首包码值：${first.code}`
+      : requiredOrder ? `首包属于 ${requiredOrder}。请先核对并扫描该订单，再继续处理。`
+      : '请核对刚才的错误及当前订单，再点击扫码框右侧按钮继续。';
     alertRef.current.showAlert('待处理扫码已暂停',
-      `还有 ${count} 条扫码尚未保存。请核对刚才的错误及当前订单，确认后继续处理。也可以先核对，再点击扫码框右侧按钮继续。`,
-      [{ text: '先核对' }, { text: '继续处理', onPress: () => {
+      `还有 ${count} 条扫码尚未保存。${guidance}`,
+      [{ text: '先核对' }, unsupported ? { text: '移除首包并重扫', onPress: () => {
+        if (!isCurrentSession(sessionId) || processingRef.current || pendingScanCodesRef.current[0] !== first) return;
+        pendingScanCodesRef.current.shift();
+        setPendingScanCount(pendingScanCodesRef.current.length);
+        continuePendingScans();
+      } } : { text: '继续处理', onPress: () => {
         if (isCurrentSession(sessionId)) continuePendingScans();
       } }], 'warning');
   }, [continuePendingScans, initializationError, isCurrentSession]);
@@ -3169,20 +3213,17 @@ export default function PDAScanScreen() {
     setOutboundUnpacking(true);
 
     try {
-      let voucher = erpVoucherRef.current;
       if (!isCurrentSession(sessionId) || orderNoRef.current !== savedPayload.orderNo ||
           currentWarehouseRef.current?.id !== warehouse.id ||
           orderMaterialsKeyRef.current !== buildOrderMaterialsKey(savedPayload.orderNo, warehouse.id)) {
         throw new Error('订单或已扫记录发生变化，请取消拆包后重新扫描');
       }
-      if (!voucher || !isErpVoucherVerified(voucher)) {
-        const refreshed = await forceRefreshErpVoucherForOrder(savedPayload.orderNo, warehouses, {
-          clearOnFailure: false,
-        });
-        if (!isCurrentSession(sessionId)) return;
-        if (!refreshed) throw new Error(erpVerificationErrorRef.current || 'ERP核验失败，尚未保存拆包');
-        voucher = refreshed.voucher;
-      }
+      const refreshed = await forceRefreshErpVoucherForOrder(savedPayload.orderNo, warehouses, {
+        clearOnFailure: false,
+      });
+      if (!isCurrentSession(sessionId)) return;
+      if (!refreshed) throw new Error(erpVerificationErrorRef.current || 'ERP核验失败，尚未保存拆包');
+      const voucher = refreshed.voucher;
       if (currentWarehouseRef.current?.id !== warehouse.id || orderNoRef.current !== savedPayload.orderNo ||
           orderMaterialsKeyRef.current !== buildOrderMaterialsKey(savedPayload.orderNo, warehouse.id)) {
         throw new Error('ERP仓库发生变化，请取消拆包后重新扫描');
@@ -3329,7 +3370,6 @@ export default function PDAScanScreen() {
   }, [
     forceRefreshErpVoucherForOrder,
     isCurrentSession,
-    isErpVoucherVerified,
     loadOrderMaterials,
     outboundUnpackNotes,
     pausePendingScans,
@@ -3607,9 +3647,8 @@ export default function PDAScanScreen() {
         {<Modal transparent visible={Boolean(showLegacyReview) && (true)} animationType="fade" onRequestClose={() => setShowLegacyReview(false)}>{showLegacyReview ? <>
             <AppModalViewport style={styles.modalOverlay}>
               <AppModalCard title="历史扫码待核对" subtitle="先核对原订单，再按当前规则恢复；不会自动补写"
-                size="list" scrollMode="body" bodyContentHeight={legacyReviewBodyHeight} stretchBody onClose={() => setShowLegacyReview(false)}>
+                size="list" stableListHeight scrollMode="body" style={{ maxHeight: 440 }} stretchBody onClose={() => setShowLegacyReview(false)}>
                 <ScrollView style={styles.modalScroll} contentContainerStyle={styles.listContent}
-                  onContentSizeChange={(_width, height) => setLegacyReviewBodyHeight(Math.min(height, 360))}
                   showsVerticalScrollIndicator keyboardDismissMode="on-drag" keyboardShouldPersistTaps="handled">
                   {legacyReviewError ? (
                     <View style={styles.erpLineDetails}>
@@ -3651,9 +3690,8 @@ export default function PDAScanScreen() {
         {<Modal transparent visible={Boolean(showPrintTasks) && (true)} animationType="fade" onRequestClose={() => setShowPrintTasks(false)}>{showPrintTasks ? <>
             <AppModalViewport style={styles.modalOverlay}>
               <AppModalCard title="拆包标签任务" subtitle="任务回执由同步助手提供，请核对标签是否实际出纸"
-                size="list" scrollMode="body" bodyContentHeight={printTasksBodyHeight} stretchBody onClose={() => setShowPrintTasks(false)}>
+                size="list" stableListHeight scrollMode="body" style={{ maxHeight: 440 }} stretchBody onClose={() => setShowPrintTasks(false)}>
                 <ScrollView style={styles.modalScroll} contentContainerStyle={styles.listContent}
-                  onContentSizeChange={(_width, height) => setPrintTasksBodyHeight(Math.min(height, 360))}
                   showsVerticalScrollIndicator keyboardDismissMode="on-drag" keyboardShouldPersistTaps="handled">
                   {printTasks.map((task) => {
                     const label = task.status === 'submitted' ? '已提交同步助手' : task.status === 'skipped' ? '按策略跳过'

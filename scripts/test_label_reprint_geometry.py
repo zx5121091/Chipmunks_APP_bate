@@ -33,6 +33,29 @@ def synthetic_source(template, record):
 
 
 class ReprintGeometryTest(unittest.TestCase):
+    def test_apm_supplier_samples_fit_above_trace_in_both_routes(self):
+        cases = (
+            ('G32A1085MAT0MLF/CC4Y8.61/LQFP48/801217700001/220/2622/SYBA2026092000154-2/SYBA2026092000154', 45),
+            ('APM32F402TBU7/CYAR3/QFN36/81121310001/478/2527/BT212607170031-3/ZAVTXH3KPS.02', 41),
+        )
+        fields = ('model', 'batch', 'package', 'inventory_code', 'quantity', 'production_date', 'trace_no', 'source_no')
+        for template in (registry.NATIVE_LABEL_TEMPLATE_GEEHY, registry.NATIVE_LABEL_TEMPLATE_LEADCORE):
+            for raw, modules in cases:
+                record = dict(zip(fields, raw.split('/')))
+                with self.subTest(template=template['key'], model=record['model']), patch.object(
+                    apm, 'build_reprint_qr_image', wraps=build_reprint_qr_image,
+                ) as render:
+                    split = registry.build_native_label(record, template)
+                    reprint = registry.build_native_label(record, template, source_qr=raw)
+                    self.assertEqual(split, reprint)
+                    self.assertEqual(render.call_args.args[0], raw)
+                    qr = build_reprint_qr_image(*render.call_args.args, **render.call_args.kwargs)
+                    self.assertEqual((qr.modules, qr.cell_dots), (modules, 4 if modules == 45 else 5))
+                    marker = b'BITMAP 0,0,100,400,0,'
+                    offset = split.index(marker) + len(marker)
+                    raster = Image.frombytes('1', (800, 400), bytes(v ^ 255 for v in split[offset:offset + 40000]))
+                    self.assertEqual(raster.crop((qr.x, qr.y, qr.quiet_right, qr.quiet_bottom)).tobytes(), qr.image.tobytes())
+
     def test_apm_unpack_and_reprint_fit_and_encode_the_same_complete_model(self):
         cases = (
             ('APM32F103CBT6', 150, False),
@@ -73,9 +96,9 @@ class ReprintGeometryTest(unittest.TestCase):
                         marker = b'BITMAP 0,0,100,400,0,'
                         offset = commands.index(marker) + len(marker)
                         raster = Image.frombytes('1', (800, 400), bytes(value ^ 255 for value in commands[offset:offset + 40000]))
-                        self.assertIsNotNone(raster.crop((x, y, 342, 108)).getbbox())
-                        self.assertIsNone(raster.crop((342, y, 350, 108)).getbbox())
-                        match = re.search(rb'BARCODE 30,108,"128M",32,0,0,1,1,"([^"]+)"', commands[offset + 40000:])
+                        self.assertIsNotNone(raster.crop((x, y, 342, 106)).getbbox())
+                        self.assertIsNone(raster.crop((342, y, 350, 106)).getbbox())
+                        match = re.search(rb'BARCODE 30,106,"128M",32,0,0,1,1,"([^"]+)"', commands[offset + 40000:])
                         self.assertIsNotNone(match)
                         decoded, words = decode_manual_content(match.group(1).decode('ascii'))
                         self.assertEqual(decoded, model)
@@ -153,7 +176,7 @@ class ReprintGeometryTest(unittest.TestCase):
                     self.assertEqual(raster.crop((qr.x, qr.y, qr.quiet_right, qr.quiet_bottom)).tobytes(), qr.image.tobytes())
 
                     bottom_barcodes = {}
-                    pattern = rb'BARCODE (\d+),346,"128M",32,0,0,(\d+),(\d+),"([^"]+)"'
+                    pattern = rb'BARCODE (\d+),352,"128M",32,0,0,(\d+),(\d+),"([^"]+)"'
                     for match in re.finditer(pattern, unpacked[offset + 40000:]):
                         x, narrow, wide = map(int, match.groups()[:3])
                         value, words = decode_manual_content(match[4].decode('ascii'))
@@ -172,7 +195,7 @@ class ReprintGeometryTest(unittest.TestCase):
                     self.assertEqual(pb_position, (733, 336))
                     quiet_dots = 10 * box_module_dots
                     self.assertGreaterEqual(pb_x - (box_x + box_width), quiet_dots)
-                    self.assertIsNone(raster.crop((box_x - quiet_dots, 346, box_x + box_width + quiet_dots, 378)).getbbox())
+                    self.assertIsNone(raster.crop((box_x - quiet_dots, 352, box_x + box_width + quiet_dots, 384)).getbbox())
                     self.assertEqual(raster.crop((pb_x, pb_y, pb_x + 40, pb_y + 40)).tobytes(), pb_image.tobytes())
 
     def test_fixed_box_id_origin_preserves_previously_printable_long_part_number(self):
@@ -180,8 +203,8 @@ class ReprintGeometryTest(unittest.TestCase):
         for template in (registry.NATIVE_LABEL_TEMPLATE_GEEHY, registry.NATIVE_LABEL_TEMPLATE_LEADCORE):
             with self.subTest(template=template['key']):
                 commands = registry.build_native_label(record, template)
-                self.assertIn(b'BARCODE 30,346,"128M",32,0,0,1,1,"!104ABCDEFGHIJK"', commands)
-                self.assertIn(b'BARCODE 350,346,"128M",32,0,0,2,2,', commands)
+                self.assertIn(b'BARCODE 30,352,"128M",32,0,0,1,1,"!104ABCDEFGHIJK"', commands)
+                self.assertIn(b'BARCODE 350,352,"128M",32,0,0,2,2,', commands)
 
     def test_apm_unpack_and_reprint_reject_a_box_id_that_cannot_fit_one_dot_bars(self):
         record = dict(synthetic_record(), source_no='I' * 32)
@@ -288,7 +311,7 @@ class ReprintGeometryTest(unittest.TestCase):
                 trace_text = next(item for item in text_bitmap.call_args.args[0] if item[2] == record['trace_no'])
                 # No smaller font override: the template still uses Arial 8pt / 23 dots.
                 self.assertEqual(trace_text[4:], ())
-                self.assertLessEqual(trace_text[0], 445)
+                self.assertLessEqual(trace_text[0], 455)
                 marker = b'BITMAP 0,0,100,400,0,'
                 offset = commands.index(marker) + len(marker)
                 raster = Image.frombytes('1', (800, 400), bytes(value ^ 255 for value in commands[offset:offset + 40000]))
@@ -302,7 +325,7 @@ class ReprintGeometryTest(unittest.TestCase):
                     barcodes[decoded] = (x, y, height, narrow, wide, width)
                 x, y, height, narrow, wide, width = barcodes[record['trace_no']]
                 pkg_x, _pkg_y, _pkg_height, _narrow, _wide, pkg_width = barcodes[record['package']]
-                self.assertEqual((x, y, height, narrow, wide), (350, 276, 32, expected_dots, expected_dots))
+                self.assertEqual((x, y, height, narrow, wide), (350, 270, 32, expected_dots, expected_dots))
                 self.assertGreaterEqual(x - (pkg_x + pkg_width), 20)
                 self.assertLessEqual(x + width, 690)
                 # Compliance text and all other bitmap ink stay outside bars + quiet zones.
@@ -323,10 +346,10 @@ class ReprintGeometryTest(unittest.TestCase):
             'model', 'batch', 'package', 'version', 'quantity', 'production_date', 'trace_no', 'source_no',
         ))
         expected = {
-            (30, 108): ('model', 1), (350, 108): ('quantity', 2),
-            (30, 190): ('batch', 1), (350, 190): ('production_date', 1),
-            (30, 268): ('package', 1), (350, 276): ('trace_no', 1),
-            (30, 346): ('inventory_code', 1), (350, 346): ('source_no', 2),
+            (30, 106): ('model', 1), (350, 106): ('quantity', 2),
+            (30, 188): ('batch', 1), (350, 188): ('production_date', 1),
+            (30, 270): ('package', 1), (350, 270): ('trace_no', 1),
+            (30, 352): ('inventory_code', 1), (350, 352): ('source_no', 2),
         }
         for template in (registry.NATIVE_LABEL_TEMPLATE_GEEHY, registry.NATIVE_LABEL_TEMPLATE_LEADCORE):
             with self.subTest(template=template['key']):

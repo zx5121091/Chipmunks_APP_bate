@@ -1,10 +1,11 @@
-import { APP_VERSION } from '@/constants/version';
+import { ANDROID_VERSION_CODE, APP_VERSION } from '@/constants/version';
 import * as Updates from 'expo-updates';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const KEY = 'warehouse.ota.applied.v1';
 const RETURN_HOME_KEY = 'warehouse.ota.return-home';
 export async function markOtaReload(): Promise<void> { await AsyncStorage.setItem(RETURN_HOME_KEY, '1'); }
+export async function clearOtaReloadMarker(): Promise<void> { await AsyncStorage.removeItem(RETURN_HOME_KEY); }
 export async function consumeOtaReturnHome(): Promise<boolean> {
   const pending = await AsyncStorage.getItem(RETURN_HOME_KEY);
   if (pending) await AsyncStorage.removeItem(RETURN_HOME_KEY);
@@ -57,25 +58,54 @@ export async function readAppliedUpdate(): Promise<AppliedUpdate | null> {
   try { return value ? JSON.parse(value) : null; } catch { return null; }
 }
 let checking: Promise<'downloaded' | 'latest'> | null = null;
+
+async function withOtaDeadline<T>(
+  operation: Promise<T>, timeoutMs: number, message: string, cancel?: () => void,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(message));
+      cancel?.();
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([operation, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function verifyOtaCompatibility(runtime: string): Promise<void> {
+  const controller = new AbortController();
+  const loadStatus = async () => {
+    const response = await fetch(
+      `https://erp.chipmunks.fun/app-updates/status?runtime=${encodeURIComponent(runtime)}&apkVersion=${encodeURIComponent(APP_VERSION)}&apkBuild=${ANDROID_VERSION_CODE}`,
+      { signal: controller.signal },
+    );
+    if (!response.ok) throw new Error('无法确认热更新兼容性，请重试。');
+    return await response.json() as { requiresApk?: boolean; otherRuntime?: boolean };
+  };
+  const status = await withOtaDeadline(loadStatus(), 10_000, '检查热更新兼容性超时，请重试。', () => controller.abort());
+  if (status.requiresApk) throw new Error('服务器上的热更新需要新版 APK，请先检查 APK 更新。');
+  if (status.otherRuntime) throw new Error('服务器上的热更新适用于其他 APK 运行环境，请检查 APK 更新。');
+}
+
 export function downloadOtaUpdate(): Promise<'downloaded' | 'latest'> {
   if (!Updates.isEnabled) return Promise.reject(new Error('请先安装启用热更新的新 APK；WEB 预览不支持热更新。'));
   if (!checking) {
     checking = (async () => {
-      const result = await Updates.checkForUpdateAsync();
+      const result = await withOtaDeadline(Updates.checkForUpdateAsync(), 15_000, '检查热更新超时，请重试。');
       if (result.isAvailable) {
         const manifest = result.manifest as { id?: string; createdAt?: string } | undefined;
         const candidate = { updateId: manifest?.id, createdAt: manifest?.createdAt ? new Date(manifest.createdAt) : undefined };
         // The native launch timestamp is available even with empty app storage.
         if (isCurrentOrOlderUpdate(candidate, Updates)) return 'latest' as const;
-        await Updates.fetchUpdateAsync(); return 'downloaded' as const;
+        await withOtaDeadline(Updates.fetchUpdateAsync(), 120_000, '下载热更新超时，请重试。');
+        return 'downloaded' as const;
       }
       if (Updates.runtimeVersion) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 10000);
-        try {
-          const response = await fetch(`https://erp.chipmunks.fun/app-updates/status?runtime=${encodeURIComponent(Updates.runtimeVersion)}&apkVersion=${encodeURIComponent(APP_VERSION)}`, { signal: controller.signal });
-          if (response.ok && (await response.json()).requiresApk) throw new Error('服务器上的热更新需要新版 APK，请先检查 APK 更新。');
-        } finally { clearTimeout(timer); }
+        await verifyOtaCompatibility(Updates.runtimeVersion);
       }
       return 'latest' as const;
     })().finally(() => { checking = null; });

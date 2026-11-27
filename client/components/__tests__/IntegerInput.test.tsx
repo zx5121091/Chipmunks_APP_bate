@@ -1,0 +1,76 @@
+import { useState } from 'react';
+import { TextInput } from 'react-native';
+import TestRenderer, { act } from 'react-test-renderer';
+import { IntegerInput } from '../IntegerInput';
+
+jest.mock('@/hooks/useTheme', () => ({
+  useTheme: () => ({ theme: jest.requireActual('@/constants/theme').Colors.light }),
+}));
+
+describe('IntegerInput', () => {
+  let renderer: TestRenderer.ReactTestRenderer | undefined;
+
+  beforeEach(() => {
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  });
+
+  afterEach(async () => {
+    await act(async () => { renderer?.unmount(); });
+    renderer = undefined;
+  });
+
+  async function renderInput(maxDigits?: number) {
+    const onAcceptedChange = jest.fn();
+
+    function ControlledInput() {
+      const [value, setValue] = useState('50');
+
+      return (
+        <IntegerInput value={value} maxDigits={maxDigits} onChangeText={(nextValue) => {
+          onAcceptedChange(nextValue);
+          setValue(nextValue);
+        }} />
+      );
+    }
+
+    await act(async () => { renderer = TestRenderer.create(<ControlledInput />); });
+    return { input: renderer!.root.findByType(TextInput), onAcceptedChange };
+  }
+
+  it('requests the number pad and accepts ASCII digits and clearing the field', async () => {
+    const { input, onAcceptedChange } = await renderInput();
+    expect(input.props.keyboardType).toBe('number-pad');
+    expect(input.props.showSoftInputOnFocus).toBe(true);
+
+    await act(async () => { input.props.onChangeText('0123456789'); });
+    expect(input.props.value).toBe('0123456789');
+
+    await act(async () => { input.props.onChangeText(''); });
+    expect(input.props.value).toBe('');
+    expect(onAcceptedChange.mock.calls).toEqual([['0123456789'], ['']]);
+  });
+
+  it('keeps the previous value when an edit contains a non-ASCII-digit character', async () => {
+    const { input, onAcceptedChange } = await renderInput();
+    const rejectedChanges = ['一二一三', '12A3', '12a3', '１２３', '12.3', '-12', '12 13', ' 1213', '1213\n'];
+
+    for (const value of rejectedChanges) {
+      await act(async () => { input.props.onChangeText(value); });
+      expect(input.props.value).toBe('50');
+    }
+    expect(onAcceptedChange).not.toHaveBeenCalled();
+  });
+
+  it('checks the entire edit before limiting the length of a port number', async () => {
+    const { input, onAcceptedChange } = await renderInput(5);
+    expect(input.props.maxLength).toBeUndefined();
+
+    await act(async () => { input.props.onChangeText('12345A'); });
+    expect(input.props.value).toBe('50');
+    expect(onAcceptedChange).not.toHaveBeenCalled();
+
+    await act(async () => { input.props.onChangeText('123456'); });
+    expect(input.props.value).toBe('12345');
+    expect(onAcceptedChange).toHaveBeenCalledWith('12345');
+  });
+});

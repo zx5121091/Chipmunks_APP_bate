@@ -1,16 +1,15 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { exportOutboundHistoryToComputer } from '../outboundHistoryExport';
-import { getOutboundExportRows, getTodayExportCount, incrementExportCount } from '../database';
+import { getOutboundExportRows, reserveExportSequence } from '../database';
 import { syncExcelToComputer } from '../excel';
-import { scanQueue } from '../scanQueue';
+import { QueueItemStatus, scanQueue } from '../scanQueue';
 import { STORAGE_KEYS } from '@/constants/config';
 
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'));
-jest.mock('../database', () => ({ getOutboundExportRows: jest.fn(), getTodayExportCount: jest.fn(), incrementExportCount: jest.fn() }));
-jest.mock('../scanQueue', () => ({ scanQueue: { flushPendingWrites: jest.fn() } }));
+jest.mock('../database', () => ({ getOutboundExportRows: jest.fn(), reserveExportSequence: jest.fn() }));
+jest.mock('../scanQueue', () => ({ ...jest.requireActual('../scanQueue'), scanQueue: { restoreForReview: jest.fn() } }));
 jest.mock('../excel', () => ({ syncExcelToComputer: jest.fn() }));
-jest.mock('../logger', () => ({ logger: { warn: jest.fn(), error: jest.fn() } }));
 const warehouse = { id: 'A', name: 'A仓库' };
 const rows = [
   { order_no: 'OLD', model: 'OLD-MODEL', warehouse_name: 'A仓库', quantity: 5, scanned_at: '2025-01-03' },
@@ -20,9 +19,9 @@ beforeEach(async () => {
   jest.clearAllMocks();
   await AsyncStorage.clear();
   await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1', port: '8080', pairingKey: 'fixture-key' }));
-  jest.mocked(scanQueue.flushPendingWrites).mockResolvedValue({ failed: 0 } as Awaited<ReturnType<typeof scanQueue.flushPendingWrites>>);
+  jest.mocked(scanQueue.restoreForReview).mockResolvedValue([]);
   jest.mocked(getOutboundExportRows).mockResolvedValue(rows);
-  jest.mocked(getTodayExportCount).mockResolvedValue(3);
+  jest.mocked(reserveExportSequence).mockResolvedValue(4);
   jest.mocked(syncExcelToComputer).mockResolvedValue({ success: true });
 });
 it('exports all months for exactly the requested warehouse and preserves pairing', async () => {
@@ -36,7 +35,10 @@ it('exports all months for exactly the requested warehouse and preserves pairing
   expect(call[2]).toEqual({ ip: '127.0.0.1', port: '8080', pairingKey: 'fixture-key' });
   expect(call[6]).toBe(result.fileName);
   expect(call[7]).toEqual({ warehouse });
-  expect(incrementExportCount).toHaveBeenCalledWith('outbound');
+  expect(reserveExportSequence).toHaveBeenCalledWith('outbound', expect.any(Date));
+  expect(jest.mocked(reserveExportSequence).mock.invocationCallOrder[0]).toBeLessThan(
+    jest.mocked(syncExcelToComputer).mock.invocationCallOrder[0],
+  );
   await exportOutboundHistoryToComputer({ id: 'B', name: 'B仓库' });
   expect(getOutboundExportRows).toHaveBeenLastCalledWith('B');
 });
@@ -52,20 +54,43 @@ it('rejects missing settings and allows a later retry', async () => {
   await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1', port: '8080' }));
   await expect(exportOutboundHistoryToComputer(warehouse)).resolves.toMatchObject({ recordCount: 2 });
 });
-it('does not send empty data or data with failed queued writes', async () => {
-  jest.mocked(scanQueue.flushPendingWrites).mockResolvedValueOnce({ failed: 1 } as Awaited<ReturnType<typeof scanQueue.flushPendingWrites>>);
-  await expect(exportOutboundHistoryToComputer(warehouse)).rejects.toThrow('写入失败');
-  expect(getOutboundExportRows).not.toHaveBeenCalled();
+it('does not send empty data', async () => {
   jest.mocked(getOutboundExportRows).mockResolvedValueOnce([]);
   await expect(exportOutboundHistoryToComputer(warehouse)).rejects.toThrow('暂无历史出库记录');
   expect(syncExcelToComputer).not.toHaveBeenCalled();
 });
-it('allows retry after network failure and advances the counter only on success', async () => {
+const reviewItem = (warehouseId: string, status: QueueItemStatus) => ({
+  id: 'legacy-1', scanData: 'MODEL', status, timestamp: 1,
+  parsed: { orderNo: 'ORDER', model: 'MODEL', batch: 'B', quantity: '1', warehouseId, warehouseName: '' },
+});
+it.each([
+  ['A', QueueItemStatus.PENDING],
+  ['A', QueueItemStatus.WRITING],
+  [' ', QueueItemStatus.FAILED],
+] as const)('blocks unresolved scans with warehouse "%s" and status %s', async (id, status) => {
+  jest.mocked(scanQueue.restoreForReview).mockResolvedValueOnce([reviewItem(id, status), reviewItem('B', status)]);
+  await expect(exportOutboundHistoryToComputer(warehouse)).rejects.toThrow('1 条本仓库或仓库不明');
+  expect(getOutboundExportRows).not.toHaveBeenCalled();
+  expect(reserveExportSequence).not.toHaveBeenCalled();
+  expect(syncExcelToComputer).not.toHaveBeenCalled();
+});
+it('allows exporting A while B has a pending review, and still blocks exporting B', async () => {
+  jest.mocked(scanQueue.restoreForReview).mockResolvedValue([reviewItem('B', QueueItemStatus.FAILED)]);
+  await expect(exportOutboundHistoryToComputer(warehouse)).resolves.toMatchObject({ recordCount: 2 });
+  await expect(exportOutboundHistoryToComputer({ id: 'B', name: 'B仓库' })).rejects.toThrow('待核对');
+  expect(getOutboundExportRows).toHaveBeenCalledTimes(1);
+  expect(getOutboundExportRows).toHaveBeenCalledWith('A');
+  expect(syncExcelToComputer).toHaveBeenCalledTimes(1);
+});
+it('uses a new reserved filename for a later export after an unknown transfer outcome', async () => {
+  jest.mocked(reserveExportSequence).mockResolvedValueOnce(4).mockResolvedValueOnce(5);
   jest.mocked(syncExcelToComputer).mockResolvedValueOnce({ success: false, message: 'offline' });
   await expect(exportOutboundHistoryToComputer(warehouse)).rejects.toThrow('offline');
-  expect(incrementExportCount).not.toHaveBeenCalled();
   await exportOutboundHistoryToComputer(warehouse);
-  expect(incrementExportCount).toHaveBeenCalledTimes(1);
+  expect(jest.mocked(syncExcelToComputer).mock.calls.map(call => call[6])).toEqual([
+    expect.stringMatching(/_04\.xlsx$/),
+    expect.stringMatching(/_05\.xlsx$/),
+  ]);
 });
 it('serializes exports until the current transfer settles', async () => {
   let finish!: (result: { success: boolean }) => void;
@@ -78,7 +103,9 @@ it('serializes exports until the current transfer settles', async () => {
   await first;
   await expect(exportOutboundHistoryToComputer(warehouse)).resolves.toMatchObject({ recordCount: 2 });
 });
-it('keeps a successful transfer successful if updating the local counter fails', async () => {
-  jest.mocked(incrementExportCount).mockRejectedValueOnce(new Error('db busy'));
+it('never uploads with a recycled sequence when the local reservation fails', async () => {
+  jest.mocked(reserveExportSequence).mockRejectedValueOnce(new Error('无法保存导出序号'));
+  await expect(exportOutboundHistoryToComputer(warehouse)).rejects.toThrow('无法保存导出序号');
+  expect(syncExcelToComputer).not.toHaveBeenCalled();
   await expect(exportOutboundHistoryToComputer(warehouse)).resolves.toMatchObject({ recordCount: 2 });
 });

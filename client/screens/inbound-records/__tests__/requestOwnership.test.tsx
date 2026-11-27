@@ -210,6 +210,13 @@ describe.each(variants)('$name document request ownership', variant => {
         '批次：BATCH-A', '生产日期：2528', '追溯码：-',
         variant.name === 'inventory' ? '实盘 0' : '20', '/ PCS',
       ]);
+      for (const detail of details) {
+        mockAlert.showConfirm.mockImplementationOnce(() => undefined);
+        await act(async () => { detail.props.onLongPress(); });
+      }
+      const messages = mockAlert.showConfirm.mock.calls.slice(-2).map(([, message]) => message);
+      expect(messages[0]).toContain('追溯码：TRACE-A');
+      expect(messages[1]).toContain('记录保存时间：2026-10-15 15:00\n记录编号：R2');
     } finally {
       if (row) await act(async () => { row.unmount(); });
     }
@@ -312,6 +319,44 @@ describe.each(variants)('$name document request ownership', variant => {
     });
     await act(async () => { oldVisit.resolve([document('OLD-VISIT')]); });
     expect(list(root).props.data).toEqual([document('REENTERED')]);
+  });
+
+  it.each(['refresh', 'reenter'] as const)('reloads expanded details on %s and discards the collapsed cache', async action => {
+    await mount();
+    const first = document('A');
+    const second = document('OTHER');
+    jest.mocked(variant.query).mockResolvedValue([first, second]);
+    await refresh(root);
+    const toggle = (item: Row) => act(async () => { list(root).props.renderItem({ item }).props.onPress(); });
+    await toggle(first);
+    await toggle(second);
+    await toggle(second);
+    expect(variant.read).toHaveBeenCalledTimes(2);
+    if (action === 'refresh') await refresh(root);
+    else await act(async () => {
+      mockFocusCleanup?.();
+      mockFocusCleanup = mockFocusCallback?.() || undefined;
+    });
+    expect(variant.read).toHaveBeenCalledTimes(3);
+    expect(variant.read).toHaveBeenLastCalledWith(variant.name === 'inventory' ? first.check_no : first.inbound_no,
+      'W1', ...(variant.name === 'inventory' ? [] : ['shanghai-chipmunk']));
+    await toggle(second);
+    expect(variant.read).toHaveBeenCalledTimes(4);
+  });
+
+  it('ignores a superseded detail failure while the refreshed detail is still loading', async () => {
+    await mount();
+    const old = deferred<never[]>();
+    const latest = deferred<never[]>();
+    jest.mocked(variant.read).mockImplementationOnce(() => old.promise).mockImplementationOnce(() => latest.promise);
+    const render = () => list(root).props.renderItem({ item: document('A') });
+    await act(async () => { render().props.onPress(); });
+    await refresh(root);
+    await act(async () => { old.reject(new Error('old request')); });
+    expect(root.root.findAllByType('Notice').filter(node => node.props.visible !== false)).toHaveLength(0);
+    expect(JSON.stringify(render().props.children)).not.toContain('document-expanded-details');
+    await act(async () => { latest.resolve([]); });
+    expect(JSON.stringify(render().props.children)).toContain('document-expanded-details');
   });
 
   it('ignores a late delete reload after the filter has changed', async () => {
@@ -496,8 +541,45 @@ describe.each(variants)('$name repeat document sync', variant => {
     expect(calls[1][1]).toBe(variant.name === 'inbound' ? '/inbound' : '/inventory');
     expect(calls[1][0]).toEqual(variant.name === 'inbound' ? buildInboundSheets(rows) : buildInventorySheets(rows.map(row => ({ ...row, account_name: '账套 A' }))));
     expect(variant.update).toHaveBeenLastCalledWith(no, 'W1', 'success', fileName, undefined,
-      ...(variant.name === 'inbound' ? ['shanghai-chipmunk'] : []));
+      ...(variant.name === 'inbound' ? ['shanghai-chipmunk'] : []), ['NEW', 'OLD']);
     expect(button().props.disabled).toBe(false);
+  });
+
+  it('repairs an acknowledged upload offline without sending the file twice', async () => {
+    await mount('pending');
+    jest.mocked(variant.update).mockRejectedValueOnce(new Error('storage busy'));
+    await pressSync();
+    expect(root.root.findByType('Notice').props.text).toContain('电脑已接收文件');
+    await AsyncStorage.removeItem(STORAGE_KEYS.SYNC_CONFIG);
+    await pressSync();
+    expect(root.root.findByType('Notice').props.text).toContain('本机同步状态已补记');
+    expect(syncExcelToComputer).toHaveBeenCalledTimes(1);
+    expect(variant.update).toHaveBeenCalledTimes(2);
+  });
+
+  it('displays the current saved rows when the document changed during upload', async () => {
+    await mount();
+    const render = () => list(root).props.renderItem({ item: document('A') });
+    await act(async () => { render().props.onPress(); });
+    const upload = deferred<{ success: boolean }>();
+    jest.mocked(syncExcelToComputer).mockReturnValueOnce(upload.promise);
+    await pressSync();
+    expect(syncExcelToComputer).toHaveBeenCalledTimes(1);
+    jest.mocked(variant.read).mockResolvedValue([savedRow('AFTER-UPLOAD', 50)]);
+    await act(async () => { upload.resolve({ success: true }); });
+    const row = JSON.stringify(render().props.children);
+    expect(row).toContain('AFTER-UPLOAD');
+    expect(row).not.toContain('"OLD"');
+  });
+
+  it('sends the changed document when a receipt belongs to a previous set of items', async () => {
+    await mount('pending');
+    jest.mocked(variant.update).mockRejectedValueOnce(new Error('storage busy'));
+    await pressSync();
+    jest.mocked(variant.read).mockResolvedValueOnce([savedRow('NEW', 40)]);
+    await pressSync();
+    expect(syncExcelToComputer).toHaveBeenCalledTimes(2);
+    expect(root.root.findByType('Notice').props.text).toContain('已重新同步');
   });
 
   it('blocks rapid taps and retains the lock when leaving and returning to the page', async () => {

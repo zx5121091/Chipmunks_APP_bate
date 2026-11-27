@@ -12,7 +12,7 @@ from wsgiref.util import setup_testing_defaults
 
 from scripts import label_sync_server as server
 from scripts import label_templates
-from scripts.label_templates import apm, belling, boya, dongwei, linearin, renmao, rongpai, union, wch
+from scripts.label_templates import apm, belling, boya, dongwei, linearin, renmao, rongpai, sgmicro, union, wch
 from scripts.label_templates.common import build_reprint_qr_image, get_native_arial_font, normalize_print_value
 from scripts.test_label_code128 import decode_manual_content
 
@@ -88,6 +88,25 @@ class EphemeralReprintTest(unittest.TestCase):
         retained = repr(server.EPHEMERAL_REPRINT_JOBS)
         for field in ('CH334U', 'W52609160004006-1', SOURCE_QR, '313174G25'):
             self.assertNotIn(field, retained)
+
+    def test_sgmicro_reprint_selects_same_template_for_both_supplier_spellings(self):
+        raw = 'VCE2755Q104|FFUW65.1JX1|5|2609S|A'
+        suppliers = ['圣邦微电子（北京）股份有限公司', '圣邦微电子(北京)股份有限公司']
+        with patch.object(server, 'enable_cors'), patch.object(server, 'get_lan_ipv4_addresses', return_value=[]):
+            advertised = json.loads(server.Health().GET())['labelReprintSuppliers']
+        with patch.object(sgmicro, 'build_reprint_qr_image', wraps=sgmicro.build_reprint_qr_image) as qr, \
+                patch.object(server, 'send_raw_tspl_to_printer', return_value=42) as send:
+            for index, supplier in enumerate(suppliers):
+                with self.subTest(supplier=supplier):
+                    self.assertIn(supplier, advertised)
+                    payload = make_payload(supplier=supplier, model='VCE2755Q104', batch='FFUW65.1JX1', quantity='5',
+                                           production_date='2609S', trace_no='A', version='', package='', source_qr=raw)
+                    payload['print_job_id'] = f'SGMICRO-REPRINT-{index}'
+                    result = server.submit_native_label_reprint(payload)
+                    self.assertTrue(result['success'], result)
+                    self.assertEqual(result['copies'], 2)
+        self.assertEqual([call.args[0] for call in qr.call_args_list], [raw, raw])
+        self.assertEqual(send.call_args_list[0].args[1], send.call_args_list[1].args[1])
 
     def test_task_id_cannot_be_reused_with_changed_label(self):
         with patch.object(server, 'build_native_label', return_value=b'PRINT 1,2'), patch.object(server, 'send_raw_tspl_to_printer', return_value=42) as send:
@@ -269,7 +288,7 @@ class OriginalPayloadTemplateTest(unittest.TestCase):
                 with patch.object(apm, 'build_native_text_bitmap', return_value=b'BITMAP\r\n'):
                     regular = label_templates.build_native_label(record, template).decode('ascii')
                 regular_box_barcode = next(line for line in regular.splitlines()
-                                           if line.startswith('BARCODE 350,346,'))
+                                           if line.startswith('BARCODE 350,352,'))
                 self.assertIn(',2,2,"', regular_box_barcode)
                 self.assertEqual(decode_manual_content(regular_box_barcode.split('"')[-2])[0], record['source_no'])
 
@@ -279,7 +298,7 @@ class OriginalPayloadTemplateTest(unittest.TestCase):
                 with patch.object(apm, 'build_native_text_bitmap', return_value=b'BITMAP\r\n'):
                     reprint = label_templates.build_native_label(record, template, source_qr=original).decode('ascii')
                 reprint_box_barcode = next(line for line in reprint.splitlines()
-                                           if line.startswith('BARCODE 350,346,'))
+                                           if line.startswith('BARCODE 350,352,'))
                 self.assertEqual(reprint_box_barcode, regular_box_barcode)
 
     def test_line_breaks_cannot_turn_qr_content_into_print_commands(self):
@@ -309,9 +328,9 @@ class OriginalPayloadTemplateTest(unittest.TestCase):
         source = ' CH334U|LOT|QSOP28|V1|250||TRACE|BOX;'
         for supplier, template in label_templates.NATIVE_LABEL_TEMPLATE_BY_SUPPLIER.items():
             with self.subTest(supplier=supplier), ExitStack() as stack:
-                for module in (apm, belling, boya, dongwei, linearin, renmao, rongpai, union, wch):
+                for module in (apm, belling, boya, dongwei, linearin, renmao, rongpai, sgmicro, union, wch):
                     stack.enter_context(patch.object(module, 'build_native_text_bitmap', return_value=b'BITMAP\r\n'))
-                module = {'geehy': apm, 'leadcore': apm, 'belling': belling, 'boya': boya, 'union': union, 'wch': wch, 'dongwei': dongwei, 'linearin': linearin, 'renmao': renmao, 'rongpai': rongpai}[template['key']]
+                module = {'geehy': apm, 'leadcore': apm, 'belling': belling, 'boya': boya, 'union': union, 'wch': wch, 'dongwei': dongwei, 'linearin': linearin, 'renmao': renmao, 'rongpai': rongpai, 'sgmicro': sgmicro}[template['key']]
                 qr_layer = stack.enter_context(patch.object(module, 'build_reprint_qr_image', wraps=build_reprint_qr_image))
                 raw = SOURCE_QR if template['key'] == 'wch' else source
                 supplier_record = dict(record, production_date='2638') if template['key'] == 'union' else record
@@ -343,6 +362,11 @@ class OriginalPayloadTemplateTest(unittest.TestCase):
                                            quantity='3000', production_date='2642', batch='D85637ABPP',
                                            source_no='FPD85004SLC', trace_no='HY111426R00218')
                     raw = 'BL0942||SSOP-10L||3000||2642||D85637ABPP||FPD85004SLC||HY111426R00218'
+                if template['key'] == 'sgmicro':
+                    supplier_record = dict(record, supplier=supplier, model='VCE2755Q104', batch='FFUW65.1JX1',
+                                           quantity='5', production_date='2609S', trace_no='A',
+                                           version='', package='', source_no='')
+                    raw = 'VCE2755Q104|FFUW65.1JX1|5|2609S|A'
                 commands = label_templates.build_native_label(supplier_record, template, source_qr=raw)
             self.assertEqual(qr_layer.call_args.args[0], raw)
             self.assertEqual(commands.count(b'PRINT 1,2\r\n'), 1)
@@ -395,9 +419,9 @@ class OriginalPayloadTemplateTest(unittest.TestCase):
         record = make_payload(batch='AB1234567890', trace_no='AB1234567890-2')['record']
         with patch.object(apm, 'build_native_text_bitmap', return_value=b'BITMAP\r\n'):
             commands = label_templates.build_native_label(record, label_templates.NATIVE_LABEL_TEMPLATE_GEEHY, source_qr='SYNTH/250')
-        self.assertIn(b'BARCODE 30,190,"128M",32,0,0,2,2,', commands)
-        self.assertIn(b'BARCODE 350,276,"128M",32,0,0,2,2,', commands)
-        self.assertIn(b'BARCODE 30,108,"128M",32,0,0,1,1,', commands)
+        self.assertIn(b'BARCODE 30,188,"128M",32,0,0,2,2,', commands)
+        self.assertRegex(commands, rb'BARCODE 350,270,"128M",32,0,0,2,2,')
+        self.assertIn(b'BARCODE 30,106,"128M",32,0,0,1,1,', commands)
 
     def test_qr_reprint_uses_actual_matrix_near_template_size_with_full_quiet_border(self):
         for length in (17, 54, 78, 80, 106, 134, 154, 190):
@@ -428,12 +452,9 @@ class OriginalPayloadTemplateTest(unittest.TestCase):
                 self.assertNotIn(b'QRCODE ', commands)
                 if module is apm:
                     self.assertEqual(qr_options[0]['error_correction'], 'H')
-                    self.assertTrue(qr_options[0]['keep_symbol_position'])
-                    if length <= 154:
-                        self.assertEqual(qr.symbol_x, apm.NATIVE_LABEL_QR_X)
-                        self.assertEqual(qr.symbol_y, apm.NATIVE_LABEL_QR_Y)
+                    self.assertGreaterEqual(qr.symbol_x, bounds[0] + 4 * qr.cell_dots)
 
-    def test_geehy_and_leadcore_reprint_qr_uses_h_level_without_moving_symbol_origin(self):
+    def test_geehy_and_leadcore_long_reprint_qr_keeps_preferred_origin_when_it_fits(self):
         raw = 'X' * 190
         for template in (label_templates.NATIVE_LABEL_TEMPLATE_GEEHY,
                          label_templates.NATIVE_LABEL_TEMPLATE_LEADCORE):
@@ -449,12 +470,10 @@ class OriginalPayloadTemplateTest(unittest.TestCase):
                     patch.object(apm, 'build_reprint_qr_image', side_effect=capture):
                 label_templates.build_native_label(make_payload()['record'], template, source_qr=raw)
             self.assertEqual(qr_arguments[0]['error_correction'], 'H')
-            self.assertTrue(qr_arguments[0]['keep_symbol_position'])
             [qr] = qr_results
             self.assertLessEqual(qr.quiet_right, 800)
             self.assertLessEqual(qr.quiet_bottom, 246)
-            self.assertGreaterEqual(qr.symbol_x, 568)
-            self.assertGreaterEqual(qr.symbol_y, 15)
+            self.assertEqual((qr.symbol_x, qr.symbol_y), (575, 20))
 
     def test_wch_quantity_from_original_code_is_positive_integral_and_matches_record(self):
         for raw_quantity in ('249', '1.5', '-1', 'NaN', '9007199254740992'):

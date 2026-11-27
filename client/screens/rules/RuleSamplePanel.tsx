@@ -14,6 +14,7 @@ import { parseQuantity } from '@/utils/quantity';
 import { useTheme } from '@/hooks/useTheme';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { RuleOptionPicker } from './RuleOptionPicker';
+import { useModalSteps } from '@/components/AppModalFlow';
 import { Typography } from '@/constants/theme';
 
 const inspectSample = (sample: string, rule: QRCodeRule) => {
@@ -25,16 +26,18 @@ const inspectSample = (sample: string, rule: QRCodeRule) => {
   return { ...inspection, parts, values: inspection.values.slice(0, parts.length) };
 };
 
-export function RuleSamplePanel({ sample, onSampleChange, rule, rules, configurationError, fieldLabel, onAssign, onSeparatorSelect }: {
+export function RuleSamplePanel({ sample, onSampleChange, rule, rules, configurationError, fieldLabel, onAssign, onSeparatorSelect, onCloseFlow }: {
   sample: string; onSampleChange: (value: string) => void; rule: QRCodeRule; rules: QRCodeRule[];
   configurationError: string; fieldLabel: (field: string) => string;
   onAssign: (index: number, field: string, count: number, rawValue: string) => void;
   onSeparatorSelect: (separator: string) => void;
+  onCloseFlow?: () => void;
 }) {
   const { theme } = useTheme();
   const styles = useResponsiveStyles(theme, createStyles);
-  const [mappingIndex, setMappingIndex] = useState<number | null>(null);
-  const [separatorPicker, setSeparatorPicker] = useState(false);
+  const steps = useModalSteps<number | 'separator' | 'closed'>('closed');
+  const mappingIndex = typeof steps.current === 'number' ? steps.current : null;
+  const separatorPicker = steps.current === 'separator';
   const [continuousMapping, setContinuousMapping] = useState(false);
   const suggestions = useMemo(() => suggestRuleSeparators(sample, [rule.separator, ...rules.map(item => item.separator)]), [sample, rules, rule.separator]);
   const inspection = useMemo(() => sample && !configurationError ? inspectSample(sample, rule) : null,
@@ -72,15 +75,14 @@ export function RuleSamplePanel({ sample, onSampleChange, rule, rules, configura
   const segmentCount = inspection?.parts.length ?? 0;
   const canMap = segmentCount >= 2 && segmentCount <= 128 && !configurationError;
   const closePicker = () => {
-    setSeparatorPicker(false);
-    setMappingIndex(null);
+    steps.reset();
     setContinuousMapping(false);
   };
   const startMapping = () => {
     Keyboard.dismiss();
     setContinuousMapping(true);
-    if (suggestions.length) setSeparatorPicker(true);
-    else if (canMap) setMappingIndex(0);
+    if (suggestions.length) steps.push('separator');
+    else if (canMap) steps.push(0);
   };
   return (
     <View style={[styles.section, { borderColor: theme.border }]}>
@@ -141,7 +143,7 @@ export function RuleSamplePanel({ sample, onSampleChange, rule, rules, configura
                 </View>
                   <TouchableOpacity accessibilityRole="button" accessibilityLabel={`设置第${index + 1}段字段`}
                     disabled={!canMap || index >= segmentCount}
-                    onPress={() => { Keyboard.dismiss(); setContinuousMapping(false); setMappingIndex(index); }} style={styles.mapping}>
+                    onPress={() => { Keyboard.dismiss(); setContinuousMapping(false); steps.push(index); }} style={styles.mapping}>
                     <Text style={[Typography.smallMedium, { color: theme.primary, flexShrink: 1 }]}>{field ? fieldLabel(field) : '选择字段'}</Text>
                     <Feather name="chevron-down" size={16} color={theme.primary} />
                   </TouchableOpacity>
@@ -161,14 +163,13 @@ export function RuleSamplePanel({ sample, onSampleChange, rule, rules, configura
           label: `${suggestion.label} · ${suggestion.fieldCount}段${index === 0 ? '（推荐）' : ''}`,
           disabled: suggestion.fieldCount > 128,
         })) : [{ value: '__ignore__', label: '忽略此段' }, ...choices]}
-        onPrevious={!separatorPicker && continuousMapping && (mappingIndex ?? 0) > 0
-          ? () => setMappingIndex(index => Math.max(0, (index ?? 0) - 1)) : undefined}
-        onClose={closePicker} onSelect={value => {
+        onPrevious={steps.previous !== undefined && steps.previous !== 'closed' ? steps.pop : closePicker}
+        onClose={onCloseFlow ?? closePicker} onSelect={value => {
           if (separatorPicker) {
             const count = inspectSample(sample, { ...rule, separator: value }).parts.length;
             onSeparatorSelect(value);
-            setSeparatorPicker(false);
-            setMappingIndex(count >= 2 && count <= 128 ? 0 : null);
+            if (count >= 2 && count <= 128) steps.push(0);
+            else closePicker();
           } else if (mappingIndex !== null && canMap) {
             onAssign(
               mappingIndex,
@@ -176,7 +177,7 @@ export function RuleSamplePanel({ sample, onSampleChange, rule, rules, configura
               Math.max(segmentCount, rule.fieldOrder.length),
               inspection?.parts[mappingIndex] ?? '',
             );
-            if (continuousMapping && mappingIndex + 1 < segmentCount) setMappingIndex(mappingIndex + 1);
+            if (continuousMapping && mappingIndex + 1 < segmentCount) steps.push(mappingIndex + 1);
             else closePicker();
           }
         }}  visible={Boolean((separatorPicker || mappingIndex !== null))} />}

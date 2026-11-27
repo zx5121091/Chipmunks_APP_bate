@@ -127,6 +127,7 @@ class BusinessNotificationWiringTest(unittest.TestCase):
                 self.assertEqual((actual_category, outcome), (category, 'success'))
                 self.assertEqual(details['count'], 3)
                 self.assertEqual(details['file_name'], filename)
+                self.assertEqual(details['document_path'], result['path'])
                 self.assertNotIn('private-', repr(self.events()))
 
     def test_save_failure_publishes_only_safe_reason_and_no_success(self):
@@ -338,6 +339,7 @@ class BusinessNotificationWiringTest(unittest.TestCase):
                 self.dispatcher.reset_mock()
                 tray = object.__new__(server.TrayIcon)
                 tray.running = True
+                tray.document_notifications = None
                 tray.address_monitor = Mock()
                 tray.create_icon_image = Mock(return_value='test-icon-image')
                 icon = Mock()
@@ -346,7 +348,9 @@ class BusinessNotificationWiringTest(unittest.TestCase):
                 )
 
                 def run_tray():
-                    self.dispatcher.start.assert_called_once_with(tray.notify, ephemeral_sender=tray.notify_ephemeral)
+                    self.dispatcher.start.assert_called_once_with(
+                        tray.notify, ephemeral_sender=tray.notify_ephemeral, document_sender=tray.notify_document,
+                    )
                     tray.address_monitor.start.assert_called_once_with(tray.refresh_network_address)
                     if run_error is not None:
                         raise run_error

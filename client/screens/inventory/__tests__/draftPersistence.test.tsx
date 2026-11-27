@@ -6,7 +6,7 @@ import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalActions } from '@/components/AppModalActions';
 import { MotionSurface } from '@/components/AppMotion';
 import { feedbackSuccess, feedbackConfirm } from '@/utils/feedback';
-import { addInventoryCheckRecordsBatch, detectRule, generateCheckNo, generateId, getActiveRules, getInternalLabelSpecifications, getInventoryBindingByCode, getInventoryCodeByModel, getInventorySupplierById, requireActiveInternalLabel, updateInventoryCheckDocumentSyncStatus, type QRCodeRule } from '@/utils/database';
+import { addInventoryCheckRecordsBatch, detectRule, generateCheckNo, generateId, getActiveRules, getExistingInventoryCheckRecordIds, getInternalLabelSpecifications, getInventoryBindingByCode, getInventoryCodeByModel, getInventorySupplierById, requireActiveInternalLabel, updateInventoryCheckDocumentSyncStatus, type QRCodeRule } from '@/utils/database';
 import { buildInternalLabel, internalLabelPackageKey, parseInternalLabel } from '@/utils/internalLabelCode';
 import { shouldWaitForQRCodeContinuation } from '@/utils/qrcodeParser';
 import { reconcileInventoryRecords } from '@/utils/inventoryReconciliation';
@@ -14,7 +14,7 @@ import { syncExcelToComputer } from '@/utils/excel';
 import { STORAGE_KEYS } from '@/constants/config';
 
 const mockToast = jest.fn();
-const mockAlert = { visible: false, showConfirm: jest.fn() };
+const mockAlert = { visible: false, showConfirm: jest.fn(), showAlert: jest.fn() };
 const mockScannerFocus = jest.fn();
 const mockShowScanRejection = jest.fn();
 const mockRouter = { back: jest.fn() };
@@ -67,11 +67,13 @@ jest.mock('@/utils/feedback', () => ({
   feedbackNotBound: jest.fn(), feedbackDeleted: jest.fn(), useFeedbackCleanup: jest.fn(),
 }));
 jest.mock('@/utils/database', () => ({
+  QRCodeRuleConflictError: jest.requireActual('@/utils/database').QRCodeRuleConflictError,
   getActiveRules: jest.fn(async () => [{}]), detectRule: jest.fn(async () => ({ id: 'R', name: '规则' })),
   parseWithRule: (code: string) => ({ standardFields: { model: 'MODEL', quantity: '10', traceNo: code }, customFields: {} }),
   getInventoryCodeByModel: jest.fn(async () => 'INV'), generateId: jest.fn(() => 'record-1'),
   getInventorySupplierById: jest.fn(), getInventoryBindingByCode: jest.fn(),
   requireActiveInternalLabel: jest.fn(),
+  getExistingInventoryCheckRecordIds: jest.fn(),
   getInternalLabelSpecifications: jest.fn(async () => new Map()),
   addInventoryCheckRecordsBatch: jest.fn(), generateCheckNo: jest.fn(), updateInventoryCheckDocumentSyncStatus: jest.fn(),
 }));
@@ -119,6 +121,7 @@ beforeEach(async () => {
   });
   jest.mocked(generateCheckNo).mockReset().mockResolvedValue('CHECK-1');
   jest.mocked(addInventoryCheckRecordsBatch).mockReset().mockResolvedValue({ ids: ['record-1'], checkNo: 'CHECK-1', reusedExisting: false });
+  jest.mocked(getExistingInventoryCheckRecordIds).mockReset().mockResolvedValue(new Set());
   jest.mocked(updateInventoryCheckDocumentSyncStatus).mockReset().mockResolvedValue(undefined);
   jest.mocked(syncExcelToComputer).mockReset().mockResolvedValue({ success: true, fileName: '盘点.xlsx' });
   jest.mocked(shouldWaitForQRCodeContinuation).mockReturnValue(false);
@@ -130,6 +133,44 @@ const openSaveConfirmation = async () => {
     root.root.findAllByType('Toolbar' as never).find(button => button.props.label === '完成盘点')!.props.onPress();
   });
 };
+
+it('preserves the conflicting pack and following scans across rule configuration and repeated retries', async () => {
+  const { QRCodeRuleConflictError } = jest.requireActual('@/utils/database');
+  const conflict = new QRCodeRuleConflictError(['甲', '乙']);
+  let reject!: (reason: Error) => void;
+  jest.mocked(detectRule).mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }))
+    .mockRejectedValueOnce(conflict);
+  await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
+  await scan('A/10/FIRST');
+  await scan('B/10/NEXT');
+  await act(async () => { reject(conflict); });
+  await act(async () => { await jest.advanceTimersByTimeAsync(20); });
+  expect(mockPreventRemove).toBe(true);
+  expect(modalCard('完成盘点')).toBeUndefined();
+  expect(feedbackSuccess).not.toHaveBeenCalled();
+  await act(async () => { mockFocusCleanup?.(); mockFocusCleanup = mockFocusCallback(); });
+  await act(async () => { scanner().onActionPress(); });
+  expect(mockAlert.showAlert).toHaveBeenCalledTimes(2);
+  await act(async () => { scanner().onActionPress(); });
+  await act(async () => { await jest.advanceTimersByTimeAsync(20); });
+  expect(jest.mocked(detectRule).mock.calls.map(([code]) => code)).toEqual(['A/10/FIRST','A/10/FIRST','A/10/FIRST','B/10/NEXT']);
+  expect(feedbackSuccess).toHaveBeenCalledTimes(2);
+  expect(JSON.parse((await AsyncStorage.getItem(DRAFT_KEY))!)[SCOPE]).toHaveLength(2);
+});
+it('requires a new clear confirmation after another pack enters the draft', async () => {
+  await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
+  await scan('A/10/FIRST');
+  await act(async () => {
+    root.root.findAllByType('Toolbar' as never).find(button => button.props.label === '清空盘点')!.props.onPress();
+  });
+  const [, description, confirm] = mockAlert.showConfirm.mock.calls[0];
+  expect(description).toContain('1 条盘点暂存');
+  await scan('B/10/SECOND');
+  await act(async () => { confirm(); });
+  expect(mockToast).toHaveBeenCalledWith('盘点暂存已变化，请重新核对后清空', 'warning');
+  expect(JSON.parse((await AsyncStorage.getItem(DRAFT_KEY))!)[SCOPE]).toHaveLength(2);
+});
+
 const confirmSave = async () => {
   await openSaveConfirmation();
   await act(async () => {
@@ -353,6 +394,18 @@ it.each(['ERP', 'database'])('releases leave protection after %s failure while p
   expect(mockToast).toHaveBeenCalledWith(expect.stringContaining('扫描暂存已保留'), 'error');
 });
 
+it('reports the accepted file separately from a failed local sync status write', async () => {
+  await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1' }));
+  await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
+  await scan();
+  await act(async () => { await jest.advanceTimersByTimeAsync(1); });
+  jest.mocked(updateInventoryCheckDocumentSyncStatus).mockRejectedValueOnce(new Error('storage busy'));
+  await confirmSave();
+  expect(records()).toEqual([]);
+  expect(addInventoryCheckRecordsBatch).toHaveBeenCalledTimes(1);
+  expect(mockToast).toHaveBeenCalledWith(expect.stringContaining('电脑已接收文件'), 'warning');
+});
+
 it('allows leaving after a saved count finishes with a computer sync failure', async () => {
   await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1' }));
   await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
@@ -365,6 +418,37 @@ it('allows leaving after a saved count finishes with a computer sync failure', a
   expect(records()).toEqual([]);
   expect(updateInventoryCheckDocumentSyncStatus).toHaveBeenCalledWith('CHECK-1', expect.any(String), 'failed', undefined, 'computer offline');
   expect(mockToast).toHaveBeenCalledWith(expect.stringContaining('盘点已保存，稍后可在盘点记录重新同步'), 'warning');
+});
+
+it('recovers only unsaved scans after a committed inventory batch could not clear its draft', async () => {
+  const otherAccountScope = 'wuxi-duneng::erp-account:wuxi-duneng';
+  const otherDraft = { id: 'other-account', traceCode: 'OTHER', model: 'OTHER', quantity: 10, scanTime: '2026-11-19' };
+  await AsyncStorage.setItem(DRAFT_KEY, JSON.stringify({ [otherAccountScope]: [otherDraft] }));
+  await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1' }));
+  await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
+  await scan();
+  await act(async () => { await jest.advanceTimersByTimeAsync(1); });
+  jest.spyOn(AsyncStorage, 'setItem').mockRejectedValueOnce(new Error('clean-up unavailable'));
+  await confirmSave();
+  expect(syncExcelToComputer).toHaveBeenCalledTimes(1);
+  expect(records()).toEqual([]);
+
+  const staleDrafts = JSON.parse((await AsyncStorage.getItem(DRAFT_KEY))!);
+  expect(staleDrafts[SCOPE]).toEqual([expect.objectContaining({ id: 'record-1' })]);
+  const pending = { ...staleDrafts[SCOPE][0], id: 'record-pending', traceCode: 'MODEL/10/PENDING' };
+  staleDrafts[SCOPE].push(pending);
+  await AsyncStorage.setItem(DRAFT_KEY, JSON.stringify(staleDrafts));
+  jest.mocked(getExistingInventoryCheckRecordIds).mockResolvedValue(new Set(['record-1']));
+  await act(async () => { root.unmount(); root = TestRenderer.create(<InventoryScreen />); });
+
+  expect(getExistingInventoryCheckRecordIds).toHaveBeenLastCalledWith(['record-1', 'record-pending']);
+  expect(records()[0].records).toEqual([pending]);
+  expect(JSON.parse((await AsyncStorage.getItem(DRAFT_KEY))!)).toEqual({
+    [SCOPE]: [pending], [otherAccountScope]: [otherDraft],
+  });
+  expect(reconcileInventoryRecords).toHaveBeenCalledTimes(1);
+  expect(addInventoryCheckRecordsBatch).toHaveBeenCalledTimes(1);
+  expect(syncExcelToComputer).toHaveBeenCalledTimes(1);
 });
 
 it('restores a delayed write after leaving and re-entering without a stale success acknowledgment', async () => {
@@ -560,7 +644,10 @@ it.each([[320, 480, 1.3], [360, 640, 1]])('keeps the actual quantity editor comp
   expect(actions.findAllByType(Text).map(node => node.props.children)).toEqual(['取消', '保存']);
 
   const input = card.findByType(TextInput);
+  expect(input.props.keyboardType).toBe('number-pad');
   await act(async () => { input.props.onChangeText('7'); });
+  await act(async () => { input.props.onChangeText('8\n'); });
+  expect(input.props.value).toBe('7');
   await measure(viewport, 180);
   expect(card.findByType(ScrollView).props.scrollEnabled).toBe(true);
   expect(StyleSheet.flatten(section('body').props.style).height).toBeUndefined();
@@ -633,6 +720,24 @@ it('a late Enter from the previous scan does not submit or cancel the next scan'
   await act(async () => { await jest.advanceTimersByTimeAsync(500); });
   expect(records()[0].records).toHaveLength(2);
   expect(records()[0].records.map((item: { traceCode: string }) => item.traceCode)).toEqual(['NEW/10/TRACE', 'OLD/10/TRACE']);
+});
+
+it('splits a coalesced native change at the first confirmed Enter boundary', async () => {
+  const first = 'MODEL/10/FIRST';
+  const second = 'MODEL/10/SECOND';
+  const combined = first + second;
+  jest.mocked(generateId).mockReturnValueOnce('first').mockReturnValueOnce('second');
+  await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
+  await act(async () => {
+    scanner().onChangeText('MODEL/10/');
+    scanner().onSubmitEditing({ nativeEvent: { text: first } });
+    scanner().onChangeText(combined);
+    scanner().onSubmitEditing({ nativeEvent: { text: combined } });
+    await jest.advanceTimersByTimeAsync(501);
+  });
+
+  expect(records()[0].records.map((item: { traceCode: string }) => item.traceCode)).toEqual([second, first]);
+  expect(feedbackSuccess).toHaveBeenCalledTimes(2);
 });
 
 it('a completion check from an old visit cannot save a scan after re-entry', async () => {

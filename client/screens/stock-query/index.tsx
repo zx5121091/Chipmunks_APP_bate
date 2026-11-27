@@ -86,7 +86,7 @@ export default function StockQueryScreen() {
   const inputRef = useRef<WarehouseScanInputHandle>(null);
   const autoSubmitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const screenActiveRef = useRef(false);
-  const requestIdRef = useRef(0);
+  const queryRevisionRef = useRef(0);
   const liveInputRef = useRef('');
   const inputRevisionRef = useRef(0);
   const pendingNativeSubmitTextRef = useRef<string | null>(null);
@@ -165,9 +165,8 @@ export default function StockQueryScreen() {
         focusSessionRef.current += 1;
         activeRulesRef.current = null;
         rulesPreparationRef.current = null;
-        requestIdRef.current += 1;
         liveInputRef.current = '';
-        inputRevisionRef.current += 1;
+        queryRevisionRef.current = ++inputRevisionRef.current;
         pendingNativeSubmitTextRef.current = null;
         setInputValue('');
         inputRef.current?.clear({ discardPendingSubmits: true });
@@ -216,14 +215,16 @@ export default function StockQueryScreen() {
       lastConsumedInputRef.current = { text: rawContent, at: Date.now() };
 
       liveInputRef.current = '';
-      inputRevisionRef.current += 1;
+      const revision = ++inputRevisionRef.current;
       pendingNativeSubmitTextRef.current = null;
       setInputValue('');
-      queryingRef.current = true;
       const account = selectedAccountRef.current;
-      const requestId = ++requestIdRef.current;
-      const isCurrent = () => screenActiveRef.current && requestIdRef.current === requestId
+      const focusSession = focusSessionRef.current;
+      const isCurrentScope = () => screenActiveRef.current && focusSessionRef.current === focusSession
         && selectedAccountRef.current.key === account.key;
+      const isCurrent = () => isCurrentScope() && queryRevisionRef.current === revision;
+      const isLatestIdleInput = () => isCurrentScope() && inputRevisionRef.current === revision
+        && !queryingRef.current;
       const presentError = (error: string) => {
         saveStockQueryOutcome(account.key, { error });
         setErrorMessage(error);
@@ -233,8 +234,10 @@ export default function StockQueryScreen() {
       try {
         const internalInput = isInternalLabelInput(rawContent);
         const rules = internalInput ? [] : await prepareActiveRules();
-        if (!isCurrent()) return;
-        if (!isQRCode(rawContent, rules)) return;
+        // An ignored scan must not take ownership from a valid query in flight.
+        if (!isCurrentScope() || queryRevisionRef.current >= revision || !isQRCode(rawContent, rules)) return;
+        queryRevisionRef.current = revision;
+        queryingRef.current = true;
         setQuerying(true);
         setErrorMessage('');
         setLastQuery(null);
@@ -279,7 +282,7 @@ export default function StockQueryScreen() {
         setLastQuery(snapshot);
         void feedbackQuerySuccess();
       } catch (error) {
-        if (!isCurrent()) return;
+        if (!isCurrent() && !isLatestIdleInput()) return;
         logger.error('[库存查询] 查询失败:', error);
         presentError(formatUserFacingErrorMessage(error, '库存查询失败，请稍后重试'));
         void feedbackQueryFailed();
@@ -287,6 +290,8 @@ export default function StockQueryScreen() {
         if (isCurrent()) {
           queryingRef.current = false;
           setQuerying(false);
+          focusScannerInput(120);
+        } else if (isLatestIdleInput()) {
           focusScannerInput(120);
         }
       }
@@ -303,9 +308,8 @@ export default function StockQueryScreen() {
     setInputValue(text);
     if (!sanitizeStructuredScannerInput(text)) return;
 
-    const requestId = requestIdRef.current;
     const isCurrent = () => screenActiveRef.current
-      && requestIdRef.current === requestId && inputRevisionRef.current === revision
+      && inputRevisionRef.current === revision
       && liveInputRef.current === text;
     scheduleScanSubmitWithCompletionCheck(autoSubmitTimerRef, {
       delay: STOCK_QUERY_AUTO_SUBMIT_DEBOUNCE_MS,
@@ -351,9 +355,8 @@ export default function StockQueryScreen() {
             if (queryingRef.current) return;
             cancelScanSubmit(autoSubmitTimerRef);
             inputRef.current?.clear({ discardPendingSubmits: true });
-            requestIdRef.current += 1;
             liveInputRef.current = '';
-            inputRevisionRef.current += 1;
+            queryRevisionRef.current = ++inputRevisionRef.current;
             pendingNativeSubmitTextRef.current = null;
 
             selectedAccountRef.current = account;

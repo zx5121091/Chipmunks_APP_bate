@@ -72,6 +72,24 @@ class OtaTest(unittest.TestCase):
         self.assertEqual(list((server.ROOT / 'releases').iterdir()), [])
         self.assertEqual(self.request('/manifest').status, 204)
 
+    def test_status_compares_build_and_v_prefixed_versions_without_guessing_runtime_order(self):
+        other = 'android-' + 'b' * 32
+        active = server.ROOT / 'active' / (other + '.json')
+        config = {'version': 'V1.01', 'android': {'versionCode': 200}}
+        status_url = '/status?runtime=' + self.runtime
+
+        def status(version, build=''):
+            active.write_text(json.dumps({'extra': {'expoClient': config}}))
+            return json.load(self.request(status_url + '&apkVersion=' + version + '&apkBuild=' + build))
+
+        self.assertFalse(status('V1.02')['requiresApk'])
+        self.assertTrue(status('V1.0')['requiresApk'])
+        self.assertTrue(status('V1.01', '199')['requiresApk'])
+        self.assertEqual(status('V1.01', '200'), {'requiresApk': False, 'otherRuntime': True})
+        self.assertEqual(status('V1.01', '201'), {'requiresApk': False, 'otherRuntime': False})
+        self.request('/publish', self.package).close()
+        self.assertEqual(status('V1.0'), {'requiresApk': False, 'otherRuntime': False})
+
     def test_connection_check_rejects_missing_credentials(self):
         with self.assertRaises(urllib.error.HTTPError) as error:
             self.request('/publish/check', auth=False)

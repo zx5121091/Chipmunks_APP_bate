@@ -90,6 +90,13 @@ export const getErpAccountByKey = (accountKey: ErpAccountKey): ErpAccountConfig 
 export const isErpAccountAvailable = (account: ErpAccountConfig): boolean =>
   account.erpEnabled && Boolean(account.backendBaseUrl);
 
+export const assertErpResponseAccount = (response: unknown, account: ErpAccountConfig): void => {
+  if (response && typeof response === 'object' && 'accountKey' in response &&
+      response.accountKey !== undefined && response.accountKey !== account.key) {
+    throw new Error('ERP返回的账套与当前账套不一致，请重新查询');
+  }
+};
+
 export const requireErpAccountBackend = (account: ErpAccountConfig): string => {
   if (!account.erpEnabled) {
     throw new Error(`${account.name}账套暂未开放`);

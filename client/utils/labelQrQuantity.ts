@@ -25,7 +25,8 @@ export const nextLabelTraceNo = (traceNo: string): string => {
 export const rewriteLabelQrQuantity = (
   raw: string,
   rule: QRCodeRule,
-  newQuantity: number
+  newQuantity: number,
+  allocatedTraceNo?: string,
 ): { sourceQr: string; traceNo: string; quantity: number } => {
   if (!Number.isSafeInteger(newQuantity) || newQuantity <= 0) {
     throw new Error('正确数量必须是大于 0 的整数，且不能超过系统支持的整数范围。');
@@ -51,7 +52,7 @@ export const rewriteLabelQrQuantity = (
   if (!quantityMatch || quantityText !== original.standardFields.quantity) {
     throw new Error('无法准确定位二维码中的数量数值，本次未打印，请核对数量字段和解析规则。');
   }
-  const nextTrace = nextLabelTraceNo(traceNo);
+  const nextTrace = allocatedTraceNo ?? nextLabelTraceNo(traceNo);
   const edits = [{ start: quantitySpan.start, end: quantitySpan.start + quantityMatch[1].length, value: String(newQuantity) }];
   if (traceNo) {
     const traceSpan = traceSpans[0];

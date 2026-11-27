@@ -6,10 +6,16 @@ import { saveSyncConnectionConfig } from '@/utils/syncConnection';
 import { verifySyncPairingConnection } from '@/utils/syncPairing';
 
 const mockParams = { section: 'sync' };
+let mockResume!: () => void;
+let mockLeave!: () => void;
 const mockBack = jest.fn();
 const mockLongDiagnosticValue = 'backup-' + 'long-file-name-'.repeat(30) + '.db';
 const mockSnapshot = { config: { ip: '192.168.1.8', port: '8080', pairingKey: 'test-key' }, status: 'success' };
-jest.mock('expo-router', () => ({ useFocusEffect: (fn: () => void) => require('react').useEffect(fn, [fn]) }));
+jest.mock('expo-router', () => ({ useFocusEffect: (fn: () => () => void) => require('react').useEffect(() => {
+  mockResume = () => { mockLeave = fn(); };
+  mockResume();
+  return () => mockLeave();
+}, [fn]) }));
 jest.mock('@/hooks/useSafeRouter', () => ({ useSafeSearchParams: () => mockParams,
   useSafeRouter: () => ({ back: mockBack, canGoBack: () => true }) }));
 jest.mock('@/hooks/useTheme', () => ({ useTheme: () => ({ theme: {}, isDark: false }) }));
@@ -81,6 +87,19 @@ it('waits for a complete scanner frame and does not save after leaving the page'
   await act(async () => { finish(); });
   expect(saveSyncConnectionConfig).not.toHaveBeenCalled();
 });
+it('clears a partial pairing scan when leaving and returning to the settings tool', async () => {
+  mockParams.section = 'sync';
+  await act(async () => { root = TestRenderer.create(<SettingsToolsScreen />); });
+  const scanner = () => root!.root.findByType('Scanner');
+  await act(async () => { scanner().props.onChangeText(code().slice(0, 40)); });
+  expect(scanner().props.value).toBe(code().slice(0, 40));
+
+  await act(async () => { mockLeave(); });
+  expect(scanner().props.value).toBe('');
+  await act(async () => { mockResume(); });
+  expect(scanner().props.value).toBe('');
+  expect(verifySyncPairingConnection).not.toHaveBeenCalled();
+});
 it('ignores duplicate scans while validating and saves camera scans through the same flow', async () => {
   mockParams.section = 'sync';
   let finish!: () => void;
@@ -124,6 +143,37 @@ it('shows complete failures before expanding diagnostics and permits refresh aft
     && view.findAllByType(Text).some(text => text.props.children === mockLongDiagnosticValue))).toBe(true);
   await press('收起详细诊断');
   expect(root.root.findAllByType(Text).some(node => node.props.children === mockLongDiagnosticValue)).toBe(false);
+});
+it('keeps the successful manual diagnostic when the initial read fails late', async () => {
+  mockParams.section = 'nas';
+  let failInitial!: (reason: Error) => void;
+  jest.mocked(readBackupDiagnostic).mockImplementationOnce(() => new Promise((_resolve, reject) => { failInitial = reject; }));
+  await act(async () => { root = TestRenderer.create(<SettingsToolsScreen />); });
+  await press('刷新状态');
+  await act(async () => { failInitial(Error('late')); });
+  expect(root.root.findAllByType(Text).some(node => node.props.children === '备份异常')).toBe(true);
+  expect(root.root.findAllByType(Text).some(node => node.props.accessibilityRole === 'alert')).toBe(false);
+});
+
+it('lets a new visit pair immediately and ignores the old verification while the new check is active', async () => {
+  mockParams.section = 'sync';
+  let finishOld!: () => void;
+  let finishNew!: () => void;
+  jest.mocked(verifySyncPairingConnection)
+    .mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve; }))
+    .mockImplementationOnce(() => new Promise(resolve => { finishNew = resolve; }));
+  await act(async () => { root = TestRenderer.create(<SettingsToolsScreen />); });
+  const scanner = () => root.root.findByType('Scanner');
+  await act(async () => { scanner().props.onChangeText(code('old')); });
+  await act(async () => { mockLeave(); mockResume(); });
+  expect(scanner().props.processing).toBe(false);
+  await act(async () => { scanner().props.onChangeText(code('new')); });
+  await act(async () => { finishOld(); });
+  expect(scanner().props.processing).toBe(true);
+  expect(saveSyncConnectionConfig).not.toHaveBeenCalled();
+  await act(async () => { finishNew(); });
+  expect(saveSyncConnectionConfig).toHaveBeenCalledTimes(1);
+  expect(saveSyncConnectionConfig).toHaveBeenCalledWith(expect.objectContaining({ pairingKey: 'new' }));
 });
 it('opens system app settings as fallback when the battery settings activity is unavailable', async () => {
   mockParams.section = 'background';

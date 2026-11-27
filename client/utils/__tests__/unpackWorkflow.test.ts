@@ -97,6 +97,14 @@ describe('unpack native submission response', () => {
     expect(await submitUnpackRecordsToComputer(records, config)).toMatchObject({ status: 'skipped', message: '供应商不适用' });
   });
 
+  it('recognizes a partial submission and preserves its skip reason on receipt replay', async () => {
+    jest.mocked(syncExcelToComputer).mockResolvedValue({ success: true, nativePrint: true, nativePrintSkipped: true,
+      nativePrintDuplicate: true, nativePrintJobId: 'pair-1', nativePrintTemplateNames: ['盈力半导体'],
+      nativePrintSkipReason: '供应商 其他公司 未配置自动打印模板' });
+    expect(await submitUnpackRecordsToComputer(records, config)).toMatchObject({ status: 'submitted', duplicate: true,
+      message: expect.stringContaining('其他公司') });
+  });
+
   it('stops a split retry before the helper if a registered child code is now obsolete', async () => {
     const parentPackageId = 'PARENT00000001';
     const labels = ['CHILDSHIP00001', 'CHILDLEFT00001'].map((packageId, index) => ({
@@ -118,9 +126,10 @@ describe('unpack native submission response', () => {
     expect(getSupplierForInventoryBinding).not.toHaveBeenCalled();
   });
 
-  it('rejects a mismatched response ID', async () => {
-    jest.mocked(syncExcelToComputer).mockResolvedValue({ success: true, nativePrint: true, nativePrintJobId: 'other-pair' });
-    await expect(submitUnpackRecordsToComputer(records, config)).rejects.toThrow('任务标识不一致');
+  it.each([undefined, '', ' ', 'other-pair'])('requires a matching ID on a submitted receipt (%p)', async id => {
+    jest.mocked(syncExcelToComputer).mockResolvedValue({ success: true, nativePrint: true, nativePrintJobId: id });
+    await expect(submitUnpackRecordsToComputer(records, config)).rejects.toThrow('打印结果待核对');
+    expect(syncExcelToComputer).toHaveBeenCalledTimes(1);
   });
 
   it('submits only the positive shipped label for a full box split, preserving the saved pair ID', async () => {

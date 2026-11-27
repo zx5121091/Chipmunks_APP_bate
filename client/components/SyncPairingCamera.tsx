@@ -1,7 +1,7 @@
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CameraView, useCameraPermissions } from 'expo-camera';
-import { Linking, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { AppState, Linking, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { Feather } from '@expo/vector-icons';
 import { useTheme } from '@/hooks/useTheme';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
@@ -9,7 +9,36 @@ import { UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { getScanGuideSize, isQrInsideScanGuide } from '@/utils/scanGuide';
 
 export function SyncPairingCamera({ onScan, onClose, onError }: { onScan: (value: string) => void; onClose: () => void; onError: () => void }) {
-  const [permission, requestPermission] = useCameraPermissions();
+  const [permission, requestPermission, getPermission] = useCameraPermissions({ get: false });
+  const [permissionError, setPermissionError] = useState('');
+  const requesting = useRef(false);
+  useEffect(() => {
+    let mounted = true;
+    const refresh = () => {
+      void getPermission().catch(() => {
+        if (mounted) setPermissionError('无法读取相机权限，请重试或返回使用 PDA 扫描头。');
+      });
+    };
+    refresh();
+    const subscription = AppState.addEventListener('change', state => {
+      if (state === 'active') refresh();
+    });
+    return () => { mounted = false; subscription.remove(); };
+  }, [getPermission]);
+
+  const enableCamera = async () => {
+    if (requesting.current) return;
+    requesting.current = true;
+    setPermissionError('');
+    try {
+      if (permission?.canAskAgain === false) await Linking.openSettings();
+      else await requestPermission();
+    } catch {
+      setPermissionError('无法打开相机权限，请在系统设置中允许掌上仓库使用相机。');
+    } finally {
+      requesting.current = false;
+    }
+  };
   const consumed = useRef(false);
   const [preview, setPreview] = useState({ width: 0, height: 0 });
   const previewRef = useRef<View>(null);
@@ -67,8 +96,9 @@ export function SyncPairingCamera({ onScan, onClose, onError }: { onScan: (value
       </View>}
     </View> : <View style={styles.permission}>
         <Text style={{ color: theme.textPrimary }}>使用摄像头扫描连接码需要相机权限，也可以返回使用 PDA 扫描头。</Text>
+        {!!permissionError && <Text accessibilityRole="alert" style={{ color: theme.error }}>{permissionError}</Text>}
         <TouchableOpacity accessibilityRole="button" style={[styles.button, { backgroundColor: theme.primary }]}
-          onPress={() => { void (permission?.canAskAgain === false ? Linking.openSettings() : requestPermission()); }}>
+          onPress={enableCamera}>
           <Text style={{ color: theme.buttonPrimaryText }}>{permission?.canAskAgain === false ? '打开权限设置' : '允许使用相机'}</Text>
         </TouchableOpacity>
       </View>}

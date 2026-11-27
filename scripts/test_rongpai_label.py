@@ -69,7 +69,8 @@ class RongpaiLabelTest(unittest.TestCase):
         self.assertIs(label_templates.get_native_label_template(make_record()), template)
         self.assertIs(template['builder'], rongpai.build_native_rongpai_label)
         self.assertIs(label_templates.get_native_label_template(make_record(supplier='  ' + SUPPLIER + '  ')), template)
-        for name in ('荣湃', '2Pai Semi', '荣湃半导体（上海）有限公司', SUPPLIER + '分公司'):
+        self.assertIs(label_templates.get_native_label_template(make_record(supplier='荣湃半导体（上海）有限公司')), template)
+        for name in ('荣湃', '2Pai Semi', SUPPLIER + '分公司'):
             with self.subTest(supplier=name):
                 self.assertIsNone(label_templates.get_native_label_template({'supplier': name}))
 
@@ -117,6 +118,18 @@ class RongpaiLabelTest(unittest.TestCase):
             with self.subTest(index=index), self.assertRaisesRegex(ValueError, f'第{index + 1}段固定标识应为{expected}'):
                 capture_label(make_record(), source_qr=';'.join(fields))
 
+    def test_rule_snapshot_controls_reprint_and_workbook_qr(self):
+        raw = 'Pai8301E-W5R;KD20683R1;2642HD;5;N611121460014;A;LEVEL3;3001-260915019'
+        for count, source in ((8, raw), (8, raw + ';'), (10, SAMPLE_QR),
+                              (10, SAMPLE_QR.replace('01-A0162;', ';'))):
+            record = {key: value for key, value in zip(QR_FIELDS, source.split(';')) if key}
+            record.update(qr_field_count=str(count), source_qr=source)
+            self.assertEqual(capture_label(record, source)[1]['payload'], source)
+            self.assertEqual(capture_label(record)[1]['payload'], source)
+            record['qr_field_count'] = 10 if count == 8 else 8
+            with self.assertRaisesRegex(ValueError, '规则不一致'):
+                capture_label(record, source)
+
     def test_quantity_normalization_never_changes_original_reprint_bytes(self):
         _commands, captured = capture_label(make_record(quantity='1500.0'))
         self.assertEqual(captured['payload'], SAMPLE_QR)
@@ -136,7 +149,7 @@ class RongpaiLabelTest(unittest.TestCase):
         self.assertEqual([item[2] for item in rows], ['Pai8485E-W1R', 'A552588.1', '2528HE', '1500', '2507260140109'])
         self.assertTrue(rows[1][3])
         self.assertEqual(rows[3][3:], (True, round(10 * 203 / 72)))
-        self.assertIn((610, 360, '2Pai Semi', True, round(10 * 203 / 72)), text)
+        self.assertIn((626, 360, '2Pai Semi', True, round(10 * 203 / 72)), text)
         printed = [item[2] for item in text]
         self.assertIn('RoHS', printed)
         self.assertIn('MSL: LEVEL2', printed)
@@ -182,10 +195,10 @@ class RongpaiLabelTest(unittest.TestCase):
             quiet = 10 * narrow
             right = x + get_reprint_barcode_width(value, narrow)
             self.assertIsNone(raster.crop((x - quiet, y, right + quiet, y + height)).getbbox())
-        for value, x, right in ((record['batch'], 180, 540), ('MSL: ' + record['version'], 552, 792)):
-            [item] = [item for item in unpacked['text'] if item[0] == x and item[2] == value]
+        for value, right in ((record['batch'], 540), ('MSL: ' + record['version'], 792)):
+            [item] = [item for item in unpacked['text'] if item[2] == value]
             self.assertLess(item[4], NATIVE_LABEL_FONT_SIZE_PIXELS)
-            self.assertLessEqual(x + get_native_text_width(value, item[4], bold=True), right)
+            self.assertLessEqual(item[0] + get_native_text_width(value, item[4], bold=True), right)
 
     def test_even_one_dot_barcode_overflow_is_reported_in_both_modes(self):
         trace = 'I' * 44
@@ -206,7 +219,8 @@ class RongpaiLabelTest(unittest.TestCase):
         for (x, y, height, _content), value in zip(barcodes, values):
             self.assertGreaterEqual(int(x), 20)
             self.assertLessEqual(int(x) + get_reprint_barcode_width(value, 2), 540)
-            self.assertLessEqual(int(y) + int(height), 380)
+            self.assertEqual(int(height), 32)
+            self.assertLessEqual(int(y) + int(height), 392)
 
     def test_missing_required_and_unsafe_fields_fail_without_truncation(self):
         for key in ('model', 'trace_no'):
@@ -229,7 +243,7 @@ class RongpaiLabelTest(unittest.TestCase):
         self.assertEqual(len(barcodes), 5)
         text_tops = []
         for index, (_x, barcode_y, _height) in enumerate(barcodes):
-            row_y, barcode_y = 60 + index * 64, int(barcode_y)
+            row_y, barcode_y = 58 + index * 67, int(barcode_y)
             ink = text_layer.crop((24, row_y, 540, barcode_y)).getbbox()
             self.assertIsNotNone(ink)
             text_tops.append(row_y + ink[1])
@@ -239,7 +253,7 @@ class RongpaiLabelTest(unittest.TestCase):
             self.assertLessEqual(barcode_y - text_bottom, 5)
         for index, (_x, barcode_y, height) in enumerate(barcodes[:-1]):
             gap_to_next_field = text_tops[index + 1] - (int(barcode_y) + int(height))
-            self.assertGreaterEqual(gap_to_next_field, 12)
+            self.assertGreaterEqual(gap_to_next_field, 8)
 
     def test_actual_raster_keeps_the_complete_qr_and_four_module_quiet_zone(self):
         for quantity, trace, source in (('1500', '2507260140109', SAMPLE_QR),
@@ -259,6 +273,9 @@ class RongpaiLabelTest(unittest.TestCase):
                 )
             [qr] = qr_images
             raster = raster_from_commands(commands)
+            for top, bottom in ((12, 76), (86, 116), (120, 150)):
+                bounds = raster.crop((540, top, 800, bottom)).getbbox()
+                self.assertEqual(540 + bounds[2], qr.symbol_x + qr.symbol_size)
             crop = raster.crop((qr.x, qr.y, qr.quiet_right, qr.quiet_bottom))
             self.assertEqual(crop.tobytes(), qr.image.tobytes())
             self.assertGreaterEqual(qr.cell_dots, 3)

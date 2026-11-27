@@ -29,8 +29,8 @@ const readSavedConfig = (serialized: string | null): SyncConfig | null => {
     if (!value || typeof value !== 'object') return null;
     const config = value as Partial<SyncConfig>;
     if (typeof config.ip !== 'string' || typeof config.port !== 'string') return null;
-    const normalized = normalizeSyncConfig(config as SyncConfig);
-    return getSyncConfigError(normalized) ? null : normalized;
+    const candidate = config as SyncConfig;
+    return getSyncConfigError(candidate) ? null : normalizeSyncConfig(candidate);
   } catch {
     return null;
   }
@@ -214,17 +214,24 @@ export const createSyncConnectionMonitor = (dependencies: SyncConnectionDependen
   };
 
   const saveConfig = async (config: SyncConfig): Promise<void> => {
-    const normalized = normalizeSyncConfig(config);
-    const configError = getSyncConfigError(normalized);
+    const configError = getSyncConfigError(config);
     if (configError) throw new Error(configError);
+    const normalized = normalizeSyncConfig(config);
 
     // Invalidate the old target before an asynchronous storage write can yield.
     generation += 1;
     const savedGeneration = generation;
-    failureCount = 0;
-    confirmedOnline = false;
-    publish(normalized, active ? 'testing' : 'idle');
-    await queueWrite(() => dependencies.storage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify(normalized)));
+    try {
+      await queueWrite(async () => {
+        await dependencies.storage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify(normalized));
+        failureCount = 0;
+        confirmedOnline = false;
+        publish(normalized, active ? 'testing' : 'idle');
+      });
+    } catch (error) {
+      if (generation === savedGeneration && active) void requestCheck(true);
+      throw error;
+    }
     if (generation === savedGeneration) await requestCheck(true);
   };
 
@@ -232,8 +239,8 @@ export const createSyncConnectionMonitor = (dependencies: SyncConnectionDependen
     config: SyncConfig,
     status: 'success' | 'disconnected'
   ): Promise<void> => {
+    if (getSyncConfigError(config)) return;
     const normalized = normalizeSyncConfig(config);
-    if (getSyncConfigError(normalized)) return;
     const expectedGeneration = generation;
     await writes;
     if (generation !== expectedGeneration) return;

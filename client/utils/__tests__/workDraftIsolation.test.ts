@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { lockForOtaApply } from '../otaSafety';
 import {
   beginWorkDraftIsolation, completeWorkDraftIsolation, isWorkDraftStorageKey,
   listIsolatedWorkDrafts, recoverInterruptedWorkDraftIsolation,
@@ -16,6 +17,20 @@ const deferred = <T,>() => {
   const promise = new Promise<T>(done => { resolve = done; });
   return { promise, resolve };
 };
+
+it('keeps OTA reload and pending inventory draft writes mutually exclusive', async () => {
+  const key = 'inventory_check_records_by_erp_account_v1';
+  const gate = deferred<void>();
+  jest.spyOn(AsyncStorage, 'setItem').mockImplementationOnce(() => gate.promise);
+  const write = workDraftStorage.setItem(key, 'last pack');
+  expect(() => lockForOtaApply()).toThrow('正在保存');
+  gate.resolve();
+  await write;
+  const unlock = lockForOtaApply();
+  try {
+    await expect(workDraftStorage.removeItem(key)).rejects.toThrow('正在应用更新');
+  } finally { unlock(); }
+});
 
 it('does not serialize ordinary order writes behind a blocked ERP cache read', async () => {
   const cache = deferred<string | null>();

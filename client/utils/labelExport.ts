@@ -14,11 +14,12 @@ export interface UnpackLabelExportRecord {
   order_no?: string;
   customer_name?: string;
   supplier?: string;
+  package_supplier?: string | null;
   inventory_code?: string;
   inventory_name?: string | null;
   specification?: string | null;
   source_qr?: string | null;
-  qr_field_count?: 6 | 7 | null;
+  qr_field_count?: 6 | 7 | 8 | 10 | null;
   model?: string;
   version?: string;
   package?: string;
@@ -51,7 +52,7 @@ export const buildUnpackLabelSheet = (
       },
       { header: EXCEL_HEADERS.outboundNo, value: (record) => record.order_no || '' },
       { header: EXCEL_HEADERS.customer, value: (record) => record.customer_name || '' },
-      { header: EXCEL_HEADERS.supplier, value: (record) => record.supplier || '' },
+      { header: EXCEL_HEADERS.supplier, value: (record) => record.package_supplier || record.supplier || '' },
       ...buildMaterialDetailColumns<UnpackLabelExportRecord>({
         includeWarehouse: false,
         quantityColumns: [

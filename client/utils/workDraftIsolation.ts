@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { STORAGE_KEYS } from '@/constants/config';
+import { beginOtaSensitiveOperation } from './otaSafety';
 
 const ARCHIVE_PREFIX = '@database_restore_work_copy_v1:';
 const PENDING_KEY = '@database_restore_work_copy_pending_v1';
@@ -37,16 +38,16 @@ const serializeStorageOperation = <T,>(operation: () => Promise<T>): Promise<T> 
 // and writes. In particular, a slow ERP cache read cannot hold the order save.
 // Restore establishes its barrier synchronously, then drains writes which
 // started before that barrier before capturing/removing any active draft keys.
-const mutateDraftStorage = <T,>(keys: readonly string[], operation: () => Promise<T>): Promise<T> => {
+const mutateDraftStorage = async <T,>(keys: readonly string[], operation: () => Promise<T>): Promise<T> => {
   if (!keys.some(isWorkDraftStorageKey)) return operation();
-  if (isolationActive || draftWriteArchiveId) return serializeStorageOperation(operation);
-  const result = operation();
-  activeDraftWrites.add(result);
-  void result.then(
-    () => { activeDraftWrites.delete(result); },
-    () => { activeDraftWrites.delete(result); }
-  );
-  return result;
+  const finish = beginOtaSensitiveOperation();
+  try {
+    if (isolationActive || draftWriteArchiveId) return await serializeStorageOperation(operation);
+    const result = operation();
+    activeDraftWrites.add(result);
+    try { return await result; }
+    finally { activeDraftWrites.delete(result); }
+  } finally { finish(); }
 };
 
 const waitForActiveDraftWrites = async (): Promise<void> => {

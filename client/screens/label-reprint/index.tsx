@@ -2,15 +2,16 @@ import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { useScannerSession } from '@/hooks/useScannerSession';
 import { AppModal as Modal } from '@/components/AppModal';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Keyboard, ScrollView, Text, View, useWindowDimensions } from 'react-native';
+import { Keyboard, ScrollView, Text, View, useWindowDimensions, type TextInput } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect } from 'expo-router';
 import { Feather } from '@expo/vector-icons';
 import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalViewport } from '@/components/AppModalViewport';
+import { IntegerInput } from '@/components/IntegerInput';
 import { CustomAlert, type AlertButtonType } from '@/components/CustomAlert';
 import { Screen } from '@/components/Screen';
-import { UiInput, UiToolbarButton } from '@/components/UiRedesign';
+import { UiToolbarButton } from '@/components/UiRedesign';
 import { WarehouseScanInput, type WarehouseScanInputHandle } from '@/components/WarehouseScanInput';
 import { useTheme } from '@/hooks/useTheme';
 import { Spacing } from '@/constants/theme';
@@ -19,7 +20,7 @@ import {
   type InternalLabelStock,
 } from '@/utils/internalLabels';
 import {
-  applyLabelQuantityCorrection, getLabelCorrectionTraceNo, getLabelPrintCopies, IgnoredLabelReprintScan,
+  applyLabelQuantityCorrection, getLabelPrintCopies, IgnoredLabelReprintScan,
   LabelReprintValidationError, parseLabelCorrectionQuantity, prepareLabelReprint,
   submitLabelReprint, type LabelReprintTask,
 } from '@/utils/labelReprint';
@@ -57,7 +58,6 @@ export default function LabelReprintScreen() {
   const showHeaderActionIcons = windowWidth >= 300 * Math.max(1, fontScale);
   const insets = useSafeAreaInsets();
   const [taskViewportHeight, setTaskViewportHeight] = useState(0);
-  const [taskContentHeight, setTaskContentHeight] = useState<number>();
   const taskOverlayPadding = {
     paddingTop: Math.max(Spacing.md, insets.top),
     paddingBottom: Math.max(Spacing.md, insets.bottom),
@@ -80,6 +80,9 @@ export default function LabelReprintScreen() {
   const [processing, setProcessing] = useState(false);
   // Supplier reprints are visit-local. Internal label jobs are restored on focus.
   const [tasks, setTasks] = useState<LabelReprintTask[]>([]);
+  const [unreadableTaskIds, setUnreadableTaskIds] = useState<string[]>([]);
+  const [historyStatus, setHistoryStatus] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const loadingHistorySession = useRef<number | null>(null);
   const [queueVersion, setQueueVersion] = useState(0);
   const [showTasks, setShowTasks] = useState(false);
   const [showInternalForm, setShowInternalForm] = useState(false);
@@ -89,15 +92,16 @@ export default function LabelReprintScreen() {
   const [quantityMode, setQuantityMode] = useState(false);
   const [correctionTask, setCorrectionTask] = useState<LabelReprintTask | null>(null);
   const [quantityInput, setQuantityInput] = useState('');
+  const quantityInputRef = useRef<TextInput>(null);
   const [quantityError, setQuantityError] = useState('');
 
   const quantityPreview = useMemo(() => {
     if (!correctionTask || !quantityInput.trim()) return null;
     try {
       const quantity = parseLabelCorrectionQuantity(quantityInput);
-      return { quantity, traceNo: getLabelCorrectionTraceNo(correctionTask, quantity), error: '' };
+      return { quantity, error: '' };
     } catch (error) {
-      return { quantity: null, traceNo: '', error: error instanceof Error ? error.message : '请输入大于 0 的整数' };
+      return { quantity: null, error: error instanceof Error ? error.message : '请输入大于 0 的整数' };
     }
   }, [correctionTask, quantityInput]);
 
@@ -126,8 +130,39 @@ export default function LabelReprintScreen() {
     resetScannerInput({ clearNative: true });
   }, [resetScannerInput]);
 
+  const updateTask = useCallback((task: LabelReprintTask) => {
+    setTasks((previous) => {
+      const existing = previous.findIndex((item) => item.id === task.id);
+      if (existing < 0) return [task, ...previous];
+      return previous.map((item) => item.id === task.id ? task : item);
+    });
+  }, []);
+
+  const loadTaskHistory = useCallback(async () => {
+    const session = sessionRef.current;
+    if (!activeRef.current || loadingHistorySession.current === session) return;
+    loadingHistorySession.current = session;
+    setHistoryStatus('loading');
+    try {
+      const { tasks: stored, unreadableIds } = await loadInternalLabelTasks(result => {
+        if (activeRef.current && sessionRef.current === session) updateTask(result);
+      });
+      if (!activeRef.current || sessionRef.current !== session) return;
+      setUnreadableTaskIds(unreadableIds);
+      setTasks(current => {
+        const ids = new Set(current.map(task => task.id));
+        return [...current, ...stored.filter(job => !ids.has(job.id))];
+      });
+      setHistoryStatus('ready');
+    } catch {
+      if (activeRef.current && sessionRef.current === session) setHistoryStatus('failed');
+    } finally {
+      if (loadingHistorySession.current === session) loadingHistorySession.current = null;
+    }
+  }, [updateTask]);
+
   useFocusEffect(useCallback(() => {
-    const session = ++sessionRef.current;
+    sessionRef.current += 1;
     activeRef.current = true;
     busyRef.current = false;
     modalOpenRef.current = false;
@@ -137,8 +172,8 @@ export default function LabelReprintScreen() {
     clearScannerInput();
     setProcessing(false);
     setTasks([]);
+    setUnreadableTaskIds([]);
     setTaskViewportHeight(0);
-    setTaskContentHeight(undefined);
     setShowTasks(false);
     setShowInternalForm(false);
     setNotice(null);
@@ -149,14 +184,7 @@ export default function LabelReprintScreen() {
     setQuantityInput('');
     setQuantityError('');
     focusScanner(120);
-    void loadInternalLabelTasks().then((stored) => {
-      if (!activeRef.current || sessionRef.current !== session) return;
-      setTasks((current) => [...current, ...stored.filter((job) => !current.some((item) => item.id === job.id))]);
-    }).catch(() => {
-      if (!activeRef.current || sessionRef.current !== session || busyRef.current) return;
-      setFeedback('无法加载内部标签打印任务，请重新打开标签页');
-      setFeedbackIsError(true);
-    });
+    void loadTaskHistory();
     return () => {
       activeRef.current = false;
       sessionRef.current += 1;
@@ -180,15 +208,7 @@ export default function LabelReprintScreen() {
       setQuantityInput('');
       setQuantityError('');
     };
-  }, [clearScannerInput, focusScanner]));
-
-  const updateTask = useCallback((task: LabelReprintTask) => {
-    setTasks((previous) => {
-      const existing = previous.findIndex((item) => item.id === task.id);
-      if (existing < 0) return [task, ...previous];
-      return previous.map((item) => item.id === task.id ? task : item);
-    });
-  }, []);
+  }, [clearScannerInput, focusScanner, loadTaskHistory]));
 
   const displayResult = useCallback((result: LabelReprintTask, manualRetry: boolean) => {
     updateTask(result);
@@ -492,7 +512,8 @@ export default function LabelReprintScreen() {
       onPress: () => { if (notice.internalChange) void confirmInternalLabelChange(notice.internalChange); } },
   ] : [{ text: '知道了', onPress: closeNotice }];
 
-  const latestTask = tasks[0];
+  const latestTask = useMemo(() => tasks.reduce<LabelReprintTask | undefined>((latest, task) =>
+    !latest || Date.parse(task.createdAt) > Date.parse(latest.createdAt) ? task : latest, undefined), [tasks]);
   const taskStatusColor = (task: LabelReprintTask) => {
     if (task.internalCanceled) return theme.textMuted;
     if (task.status === 'submitted') return theme.success;
@@ -579,6 +600,12 @@ export default function LabelReprintScreen() {
           <Text accessibilityLiveRegion="polite" style={[styles.feedback, { color: feedbackIsError ? theme.error : theme.success }]}>{feedback}</Text>
         </View>
         <ScrollView style={styles.scroll} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+          {historyStatus === 'failed' && <Text style={styles.correctionError} accessibilityLiveRegion="polite">
+            内部标签任务未能加载，可在「打印任务」中重试。
+          </Text>}
+          {unreadableTaskIds.length > 0 && <Text style={styles.correctionError} accessibilityLiveRegion="polite">
+            {unreadableTaskIds.length} 条内部标签任务记录异常，请在「打印任务」中核对编号。
+          </Text>}
           {latestTask ? <><Text style={styles.sectionTitle}>{latestTask.internalPackageId ? '最近标签任务' : '最近补打结果'}</Text>{renderTaskReceipt(latestTask)}</> : (
             <View style={styles.empty}>
               <Feather name="maximize" size={30} color={theme.textMuted} />
@@ -590,7 +617,8 @@ export default function LabelReprintScreen() {
       </View>
       {showInternalForm ? <InternalLabelForm styles={styles} overlayPadding={taskOverlayPadding} modalHeight={modalHeightLimit}
         onClose={closeInternalForm} onPrint={printInternalLabels} /> : null}
-      {<Modal transparent visible={Boolean(correctionTask)} animationType="fade" onRequestClose={closeQuantityCorrection}>{correctionTask ? <>
+      {<Modal transparent visible={Boolean(correctionTask)} animationType="fade"
+        initialFocusRef={quantityInputRef} onRequestClose={closeQuantityCorrection}>{correctionTask ? <>
           <AppModalViewport style={[styles.modalOverlay, taskOverlayPadding]}>
               <AppModalCard title="修改标签数量" subtitle="确认后打印两张相同标签"
                 size="auto" style={{ maxHeight: modalHeightLimit }}
@@ -608,14 +636,17 @@ export default function LabelReprintScreen() {
                   <Text style={styles.detail}>{correctionTask.internalPackageId
                     ? `包号：${correctionTask.internalPackageId}` : `原追溯码：${correctionTask.traceNo || '无'}`}</Text>
                   <Text style={styles.sectionTitle}>正确数量</Text>
-                  <UiInput value={quantityInput} onChangeText={(value) => { setQuantityInput(value); setQuantityError(''); }}
-                    accessibilityLabel="正确数量" placeholder="请输入大于 0 的整数" keyboardType="number-pad"
-                    editable={!processing} autoFocus returnKeyType="done" onSubmitEditing={() => { void confirmQuantityCorrection(); }} />
+                  <IntegerInput ref={quantityInputRef} value={quantityInput}
+                    onChangeText={(value) => { setQuantityInput(value); setQuantityError(''); }}
+                    accessibilityLabel="正确数量" placeholder="请输入大于 0 的整数"
+                    editable={!processing} returnKeyType="done" onSubmitEditing={() => { void confirmQuantityCorrection(); }} />
                   {quantityError || quantityPreview?.error ? <Text accessibilityLiveRegion="polite"
                     style={styles.correctionError}>{quantityError || quantityPreview?.error}</Text> : null}
                   {quantityPreview?.quantity !== null && quantityPreview?.quantity !== undefined && !quantityPreview.error ? <>
                     {correctionTask.internalPackageId ? null :
-                      <Text style={styles.trace}>新追溯码：{quantityPreview.traceNo || '无（保持为空）'}</Text>}
+                      <Text style={styles.trace}>新追溯码：{quantityPreview.quantity === correctionTask.quantity
+                        ? correctionTask.traceNo || '无（保持为空）'
+                        : correctionTask.traceNo ? '提交时分配' : '无（保持为空）'}</Text>}
                     {quantityPreview.quantity === correctionTask.quantity
                       ? <Text style={styles.detail}>{correctionTask.internalPackageId
                         ? '数量未变，将原样补打' : '数量未变，将原样补打，追溯码保持不变'}</Text>
@@ -623,7 +654,7 @@ export default function LabelReprintScreen() {
                   </> : null}
                   <Text style={styles.modalHint}>可大于原数量；只修改标签，不改变库存和订单记录。</Text>
                   {correctionTask.internalPackageId ? <Text style={styles.modalHint}>数量有变更时包号保持不变，换贴后请在打印任务中确认启用新标签。</Text>
-                    : correctionTask.traceNo ? <Text style={styles.modalHint}>原标签未拆包且数量改变时，追溯码按末尾序号递增。同一原标签会生成相同的新码。</Text> : null}
+                    : correctionTask.traceNo ? <Text style={styles.modalHint}>数量改变时自动分配可用序号。同一原标签补打改量会沿用已分配的新码。</Text> : null}
                 </View>
               </AppModalCard>
           </AppModalViewport>
@@ -636,17 +667,24 @@ export default function LabelReprintScreen() {
                 if (height > 0) setTaskViewportHeight(height);
               }}>
               <AppModalCard title="补打标签任务" subtitle="任务回执由同步助手提供，请核对标签是否实际出纸"
-                size="list" stretchBody scrollMode="body" bodyContentHeight={taskContentHeight}
+                size="list" stableListHeight stretchBody scrollMode="body"
                 style={{ maxHeight: taskModalHeight }} bodyStyle={styles.modalBody}
                 onClose={processing ? undefined : closeTasks} footer={<UiToolbarButton label="稍后" disabled={processing} onPress={closeTasks} />}>
                 <ScrollView style={styles.taskScroll} contentContainerStyle={styles.taskList}
                   testID="label-reprint-task-list" keyboardShouldPersistTaps="handled"
-                  onContentSizeChange={(_width, height) => setTaskContentHeight(height)}
                   scrollEnabled showsVerticalScrollIndicator keyboardDismissMode="on-drag">
-                  <Text style={styles.modalHint}>{tasks.some((task) => task.internalAction)
-                    ? '内部标签建标和换贴任务可在重新打开页面后继续处理' : '仅显示本次页面内的任务，离开页面后清空'}</Text>
+                  {historyStatus === 'loading' && <Text style={styles.modalHint}>正在读取内部标签任务…</Text>}
+                  {historyStatus === 'failed' && <>
+                    <Text accessibilityLiveRegion="polite" style={styles.correctionError}>内部标签任务未能加载，当前列表可能不完整。</Text>
+                    <UiToolbarButton label="重新加载任务" compact onPress={() => { void loadTaskHistory(); }} />
+                  </>}
+                  {historyStatus === 'ready' && <Text style={styles.modalHint}>{unreadableTaskIds.length > 0 || tasks.some((task) => task.internalAction)
+                    ? '内部标签建标和换贴任务可在重新打开页面后继续处理' : '仅显示本次页面内的任务，离开页面后清空'}</Text>}
                   {tasks.map(task => renderTaskReceipt(task, true))}
-                  {tasks.length === 0 ? <View style={styles.taskEmpty}><Text style={styles.emptyTitle}>暂无补打任务</Text></View> : null}
+                  {unreadableTaskIds.map(id => <Text key={id} selectable style={styles.correctionError}>
+                    { `任务记录异常，已保留待核对\n编号：${id}` }
+                  </Text>)}
+                  {historyStatus === 'ready' && tasks.length === 0 && unreadableTaskIds.length === 0 ? <View style={styles.taskEmpty}><Text style={styles.emptyTitle}>暂无补打任务</Text></View> : null}
                 </ScrollView>
               </AppModalCard>
             </View>

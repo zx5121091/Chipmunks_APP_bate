@@ -4,7 +4,7 @@ import {
   backendJsonRequest,
   buildErpProxyPath,
 } from '@/utils/backendApi';
-import { type ErpAccountConfig, requireErpAccountBackend } from '@/utils/erpAccounts';
+import { assertErpResponseAccount, type ErpAccountConfig, requireErpAccountBackend } from '@/utils/erpAccounts';
 import { formatUserFacingErrorMessage } from '@/utils/userFacingError';
 
 const CURRENT_STOCK_QUERY_PATH = buildErpProxyPath('/api/erp/tplus/current-stock/query');
@@ -299,10 +299,7 @@ const fetchCurrentStockPages = async (
       await new Promise((resolve) => setTimeout(resolve, 1000));
       response = await requestPage();
     }
-    const responseAccount = (asRecord(response) as ChanjetProxyResponse<unknown>).accountKey;
-    if (responseAccount !== undefined && responseAccount !== account.key) {
-      throw new Error('ERP返回的账套与当前账套不一致，请重新查询');
-    }
+    assertErpResponseAccount(response, account);
     const payload = extractPayload(response);
     const page = findStockPage(payload);
     if (!page || (asRecord(response).success !== true && String(payload.code) !== '0')) {

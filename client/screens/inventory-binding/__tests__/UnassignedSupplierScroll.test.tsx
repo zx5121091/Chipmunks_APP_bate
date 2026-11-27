@@ -67,7 +67,7 @@ it.each([
     root = TestRenderer.create(<AppModalViewport style={{ flex: 1, padding: 20 }}>
       <UnassignedSupplierBindings closeRef={{ current: null }} suppliers={suppliers} suppliersLoading={false}
         suppliersFailed={false} onReloadSuppliers={async () => undefined} isActive={() => true}
-        onBack={jest.fn()} onAssigned={assigned} />
+        onBack={jest.fn()} onClose={jest.fn()} onAssigned={assigned} />
     </AppModalViewport>);
   });
   const materialList = root!.root.findByType(FlatList);
@@ -85,7 +85,12 @@ it.each([
   expect(supplierList.props.data).toHaveLength(18);
   const lastSupplier = supplierList.props.renderItem({ item: suppliers[17], index: 17, separators: {} });
   await act(async () => { lastSupplier.props.onPress(); });
-  const footer = root!.root.findByType(AppModalCard).props.footer as React.ReactElement<React.ComponentProps<typeof AppModalActions>>;
+  await act(async () => {
+    root!.root.findByProps({ accessibilityLabel: '搜索可分配的供应商' }).props.onChangeText('其他名称');
+  });
+  expect(supplierList.props.data).toHaveLength(0);
+  expect(root!.root.findByType(AppModalCard).props.subtitle).toContain(suppliers[17].name);
+  const footer = root!.root.findByType(AppModalActions);
   expect(footer.props.primaryDisabled).toBe(false);
   expect(footer.props.primaryLabel).toBe('保存分配');
   await act(async () => { footer.props.onPrimaryPress(); });
@@ -96,61 +101,68 @@ it.each([
   expect(StyleSheet.flatten(body.props.style)).toMatchObject({ flex: 1, minHeight: 0 });
 });
 
-it.each([0, 1])('shrinks a list of %i unassigned materials and remeasures the supplier picker', async count => {
+it.each([0, 1])('keeps the same bounded height when loading finishes with %i unassigned materials', async count => {
   Dimensions.set({ window: { width: 360, height: 640, scale: 1, fontScale: 1 }, screen: originalScreen });
-  jest.mocked(database.getInventoryBindingsPage).mockResolvedValue({ items: materials.slice(0, count), total: count, page: 1, pageSize: 10 });
+  let finishLoad!: (result: Awaited<ReturnType<typeof database.getInventoryBindingsPage>>) => void;
+  jest.mocked(database.getInventoryBindingsPage).mockImplementationOnce(() => new Promise(resolve => { finishLoad = resolve; }));
   await act(async () => {
     root = TestRenderer.create(<AppModalViewport style={{ flex: 1, padding: 20 }}>
       <UnassignedSupplierBindings closeRef={{ current: null }} suppliers={suppliers.slice(0, 1)} suppliersLoading={false}
         suppliersFailed={false} onReloadSuppliers={async () => undefined} isActive={() => true}
-        onBack={jest.fn()} onAssigned={assigned} />
+        onBack={jest.fn()} onClose={jest.fn()} onAssigned={assigned} />
     </AppModalViewport>);
   });
   const list = root!.root.findByType(FlatList);
+  const surfaceStyle = () => StyleSheet.flatten(root!.root.findByType('ModalSurface' as React.ElementType).props.style);
+  const height = surfaceStyle().height;
+  expect(height).toBeGreaterThan(0);
+  expect(height).toBeLessThan(surfaceStyle().maxHeight);
+  expect(list.props.data).toHaveLength(0);
+
   await act(async () => {
-    root!.root.findByProps({ testID: 'unassigned-search-tools' }).props.onLayout({ nativeEvent: { layout: { height: 44 } } });
-    list.props.onContentSizeChange(280, 80);
-    root!.root.findByProps({ testID: 'app-modal-card-header' }).props.onLayout({ nativeEvent: { layout: { height: 80 } } });
-    root!.root.findByProps({ testID: 'app-modal-card-footer' }).props.onLayout({ nativeEvent: { layout: { height: 64 } } });
+    finishLoad({ items: materials.slice(0, count), total: count, page: 1, pageSize: 10 });
   });
-  expect(root!.root.findByType(AppModalCard).props.size).toBe('list');
-  const surface = () => root!.root.findByType('ModalSurface' as React.ElementType);
-  const materialHeight = StyleSheet.flatten(surface().props.style).height;
-  expect(materialHeight).toBeLessThan(340);
+  expect(root!.root.findByType(AppModalCard).props).toMatchObject({ size: 'list', stableListHeight: true });
+  expect(list.props.data).toHaveLength(count);
+  expect(list.props.onContentSizeChange).toBeUndefined();
+  expect(surfaceStyle().height).toBe(height);
   assertListOwnsScrolling(list);
   if (count === 0) return;
 
   await act(async () => { list.props.renderItem({ item: materials[0], index: 0, separators: {} }).props.onPress(); });
   const picker = root!.root.findByType(FlatList);
+  expect(picker.props.onContentSizeChange).toBeUndefined();
+  expect(surfaceStyle().height).toBe(height);
   await act(async () => {
     root!.root.findAllByType(TextInput).find(input => input.props.accessibilityLabel === '搜索可分配的供应商')!
-      .props.onLayout({ nativeEvent: { layout: { height: 44 } } });
-    picker.props.onContentSizeChange(280, 130);
+      .props.onChangeText('查不到的供应商');
   });
-  expect(StyleSheet.flatten(surface().props.style).height).toBeLessThan(390);
+  expect(picker.props.data).toHaveLength(0);
+  expect(surfaceStyle().height).toBe(height);
   assertListOwnsScrolling(picker);
-  await act(async () => { picker.props.onContentSizeChange(280, 1800); });
-  const expanded = StyleSheet.flatten(surface().props.style);
-  expect(expanded.height).toBeGreaterThan(materialHeight);
-  expect(expanded.height).toBeLessThanOrEqual(expanded.maxHeight);
 });
 
-it('includes the pagination row in the measured content height', async () => {
-  jest.mocked(database.getInventoryBindingsPage).mockResolvedValue({ items: materials.slice(0, 1), total: 21, page: 3, pageSize: 10 });
+it('keeps pagination available outside the list without moving the card while loading the next page', async () => {
+  let finishPage!: (result: Awaited<ReturnType<typeof database.getInventoryBindingsPage>>) => void;
+  jest.mocked(database.getInventoryBindingsPage)
+    .mockResolvedValueOnce({ items: materials, total: 21, page: 1, pageSize: 10 })
+    .mockImplementationOnce(() => new Promise(resolve => { finishPage = resolve; }));
   await act(async () => {
     root = TestRenderer.create(<AppModalViewport style={{ flex: 1, padding: 20 }}>
       <UnassignedSupplierBindings closeRef={{ current: null }} suppliers={suppliers} suppliersLoading={false}
         suppliersFailed={false} onReloadSuppliers={async () => undefined} isActive={() => true}
-        onBack={jest.fn()} onAssigned={assigned} />
+        onBack={jest.fn()} onClose={jest.fn()} onAssigned={assigned} />
     </AppModalViewport>);
   });
-  await act(async () => {
-    root!.root.findByType(FlatList).props.onContentSizeChange(280, 80);
-    root!.root.findByProps({ testID: 'unassigned-search-tools' }).props.onLayout({ nativeEvent: { layout: { height: 44 } } });
-  });
-  const before = root!.root.findByType(AppModalCard).props.bodyContentHeight;
-  await act(async () => {
-    root!.root.findByProps({ testID: 'unassigned-pagination' }).props.onLayout({ nativeEvent: { layout: { height: 48 } } });
-  });
-  expect(root!.root.findByType(AppModalCard).props.bodyContentHeight).toBe(before + 48);
+  const height = () => StyleSheet.flatten(root!.root.findByType('ModalSurface' as React.ElementType).props.style).height;
+  const next = () => root!.root.findByProps({ testID: 'unassigned-pagination' }).findByProps({ label: '下一页' });
+  const initialHeight = height();
+  expect(next().props.disabled).toBe(false);
+  await act(async () => { next().props.onPress(); });
+  expect(next().props.disabled).toBe(true);
+  expect(height()).toBe(initialHeight);
+  await act(async () => { finishPage({ items: materials.slice(0, 2), total: 21, page: 2, pageSize: 10 }); });
+  expect(next().props.disabled).toBe(false);
+  expect(root!.root.findByType(FlatList).props.data).toHaveLength(2);
+  expect(height()).toBe(initialHeight);
 });

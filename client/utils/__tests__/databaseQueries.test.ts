@@ -108,6 +108,10 @@ it('enforces inbound batch trace checks and idempotency while allowing identical
       { ...record, id: 'trace-2', traceNo: ' SAME ' },
     ])).rejects.toThrow('重复追踪码');
     await database.addInboundRecordsBatch([{ ...record, id: 'trace-1', traceNo: 'SAME' }]);
+    expect(await database.checkInboundTraceNoExists(' same ')).toBe(true);
+    expect(await database.checkInboundTraceNoExists('UNUSED')).toBe(false);
+    await expect(database.addInboundRecord({ ...record, id: 'other-single', inbound_no: 'OTHER',
+      warehouse_id: 'BATCH-W2', traceNo: ' same ' })).rejects.toThrow('已入库');
     await expect(database.addInboundRecordsBatch([{ ...record, id: 'trace-2', traceNo: 'SAME' }]))
       .rejects.toThrow('追踪码已入库');
   } finally {
@@ -232,6 +236,15 @@ it('checks the latest shipment when a returned trace was sent to a different cus
     await expect(database.checkSalesReturnSource({ ...lookup, customerName: '客户 A' }))
       .rejects.toThrow('对应客户 客户 B');
     await expect(database.checkSalesReturnSource({ ...lookup, customerName: '客户 B' }))
+      .resolves.toMatchObject({ kind: 'trace_matched' });
+    const pack = { ...source, id: 'WEB-RETURN-SPLIT', order_no: 'WEB-RETURN-SPLIT', traceNo: 'WEB-BOX' };
+    const split = await database.saveUnpackOperation({ material: pack,
+      createMaterial: { material: pack, customerName: pack.customer_name, warehouse },
+      shippedQuantity: 40, remainingQuantity: 60 });
+    const splitLookup = { inventoryCode: pack.inventory_code, customerName: pack.customer_name };
+    await expect(database.checkSalesReturnSource({ ...splitLookup, traceNo: split.remainingRecord.new_traceNo }))
+      .rejects.toThrow('余料标签');
+    await expect(database.checkSalesReturnSource({ ...splitLookup, traceNo: split.shippedRecord.new_traceNo }))
       .resolves.toMatchObject({ kind: 'trace_matched' });
   } finally {
     if (platform) Object.defineProperty(Platform, 'OS', platform);

@@ -4,11 +4,13 @@ import { UiListItem } from '@/components/UiRedesign';
 import { backendJsonRequest } from '@/utils/backendApi';
 import { ERP_ACCOUNTS } from '@/utils/erpAccounts';
 import SettingsScreen from '../index';
+import { readBackupDiagnostic } from '@/utils/backupDiagnostic';
+import { listIsolatedWorkDrafts } from '@/utils/workDraftIsolation';
 
 let mockFocused = true;
 const mockNavigation = { addListener: () => () => undefined };
 const mockRouter = { push: jest.fn(), back: jest.fn() };
-const mockAlert = { showError: jest.fn(), AlertComponent: null };
+const mockAlert = { showError: jest.fn(), close: jest.fn(), AlertComponent: null };
 jest.mock('expo-router', () => ({
   useFocusEffect: (effect: () => void | (() => void)) =>
     require('react').useEffect(() => mockFocused ? effect() : undefined, [effect, mockFocused]),
@@ -24,7 +26,7 @@ jest.mock('expo-constants', () => ({ __esModule: true, default: { expoConfig: { 
 jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
 jest.mock('@/components/CustomAlert', () => ({ useCustomAlert: () => mockAlert }));
 jest.mock('@/utils/toast', () => ({ useToast: () => ({ ToastContainer: () => null }) }));
-jest.mock('@/utils/feedback', () => ({ initSoundSetting: jest.fn(), setSoundEnabled: jest.fn() }));
+jest.mock('@/utils/feedback', () => ({ initSoundSetting: jest.fn(), setSoundEnabled: jest.fn(), isSoundEnabled: () => true, subscribeSoundSetting: () => () => undefined }));
 jest.mock('@/utils/logger', () => ({ logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
 jest.mock('@/utils/database', () => ({
   STORAGE_KEYS: { SYNC_CONFIG: 'mock-sync-config', SOUND_ENABLED: 'mock-sound' },
@@ -71,8 +73,9 @@ const healthy = (account: (typeof ERP_ACCOUNTS)[number]) => ({
 
 function deferred() {
   let resolve!: (value: unknown) => void;
-  const promise = new Promise<unknown>(done => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<unknown>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 async function appState(state: AppStateStatus) {
@@ -111,6 +114,20 @@ afterEach(async () => {
   jest.useRealTimers();
 });
 
+it('allows a manual check when focus arrives before an active app state', async () => {
+  AppState.currentState = 'background';
+  request.mockImplementation(() => new Promise(() => undefined));
+  await mount();
+  expect(statusSubtitle()).toBe('尚未检测ERP后端');
+  expect(request).not.toHaveBeenCalled();
+
+  await act(async () => { item('ERP对接').props.onPress(); });
+  expect(item('重新检测ERP').props.disabled).toBe(false);
+  await act(async () => { item('重新检测ERP').props.onPress(); });
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(statusSubtitle()).toBe('正在检测ERP后端');
+});
+
 it('reruns a pending two-account check on return to the foreground and ignores old responses', async () => {
   const first = ERP_ACCOUNTS.map(() => deferred());
   const resumed = ERP_ACCOUNTS.map(() => deferred());
@@ -124,7 +141,6 @@ it('reruns a pending two-account check on return to the foreground and ignores o
     expect(request).toHaveBeenNthCalledWith(index + 1, '/api/erp/health', expect.objectContaining({
       baseUrl: account.backendBaseUrl,
       erpAccountKey: account.key,
-      settleOnAbort: true,
       timeoutMs: 8_000,
     }));
   });
@@ -159,21 +175,30 @@ it('aborts a check on navigation blur and does not probe in the background of an
   expect(request).toHaveBeenCalledTimes(2);
 });
 
-it('does not probe ERP health from the application-update-only route', async () => {
+it('skips ERP and settings diagnostics on the application-update-only route', async () => {
+  jest.mocked(readBackupDiagnostic).mockClear();
+  jest.mocked(listIsolatedWorkDrafts).mockClear();
   await mount(true);
+  await act(async () => { jest.advanceTimersByTime(1); });
   await appState('background');
   await appState('active');
   expect(request).not.toHaveBeenCalled();
+  expect(readBackupDiagnostic).not.toHaveBeenCalled();
+  expect(listIsolatedWorkDrafts).not.toHaveBeenCalled();
 });
 
 it('keeps the healthy account visible and lets the operator retry after the other account times out', async () => {
   const [first, second] = ERP_ACCOUNTS;
-  request.mockResolvedValueOnce(healthy(first)).mockRejectedValueOnce(new Error('请求超时（8秒）'));
+  const slow = deferred();
+  request.mockResolvedValueOnce(healthy(first)).mockReturnValueOnce(slow.promise);
   await mount();
-  expect(statusSubtitle()).toBe('1/2 套已就绪');
 
   await act(async () => { item('ERP对接').props.onPress(); });
   expect(item(first.name).props.rightText).toBe('正常');
+  expect(statusSubtitle()).toBe('正在检测ERP后端');
+
+  await act(async () => { slow.reject(new Error('请求超时（8秒）')); });
+  expect(statusSubtitle()).toBe('1/2 套已就绪');
   expect(item(second.name).props.rightText).toBe('异常');
   expect(item(second.name).props.subtitle).toContain('超时');
   expect(item('重新检测ERP').props.disabled).toBe(false);
@@ -181,5 +206,16 @@ it('keeps the healthy account visible and lets the operator retry after the othe
   request.mockResolvedValueOnce(healthy(first)).mockResolvedValueOnce(healthy(second));
   await act(async () => { item('重新检测ERP').props.onPress(); });
   expect(request).toHaveBeenCalledTimes(4);
+  expect(statusSubtitle()).toBe('2/2 套已就绪');
+});
+
+it('recovers both failed accounts on manual retry in the same app session', async () => {
+  request.mockRejectedValue(new Error('请求超时（8秒）'));
+  await mount();
+  await act(async () => { item('ERP对接').props.onPress(); });
+  for (const account of ERP_ACCOUNTS) expect(item(account.name).props.rightText).toBe('异常');
+  expect(item('重新检测ERP').props.disabled).toBe(false);
+  ERP_ACCOUNTS.forEach(account => request.mockResolvedValueOnce(healthy(account)));
+  await act(async () => { item('重新检测ERP').props.onPress(); });
   expect(statusSubtitle()).toBe('2/2 套已就绪');
 });

@@ -49,6 +49,58 @@ afterAll(() => {
   if (originalPlatform) Object.defineProperty(Platform, 'OS', originalPlatform);
 });
 
+// Hold the next local write before BEGIN so another page can read the last committed snapshot.
+async function reopenDuringWrite<T>(write: () => Promise<T>) {
+  let entered!: () => void;
+  let release!: () => void;
+  const starting = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const original = mockAdapter.withExclusiveTransactionAsync;
+  const pause = jest.spyOn(mockAdapter, 'withExclusiveTransactionAsync').mockImplementationOnce(async task => {
+    entered();
+    await gate;
+    return original(task);
+  });
+  try {
+    const operation = write();
+    await starting;
+    const history = labels.loadInternalLabelTasks();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    release();
+    return await Promise.all([operation, history] as const);
+  } finally { release(); pause.mockRestore(); }
+}
+
+it('restores every pending package when a page reopens during batch registration', async () => {
+  const [created, history] = await reopenDuringWrite(() =>
+    labels.createInternalLabelTasks(stock('RES.REOPEN'), [40, 60]));
+  for (const task of created) {
+    expect(history.tasks.find(job => job.id === task.id)).toMatchObject({ quantity: task.quantity, status: 'pending' });
+  }
+});
+
+it('can reopen existing jobs after an overlapping registration rolls back', async () => {
+  const [saved] = await labels.createInternalLabelTasks(stock('RES.KEPT'), [100]);
+  mockFailJobInsert = true;
+  try {
+    const [, history] = await reopenDuringWrite(() =>
+      expect(labels.createInternalLabelTasks(stock('RES.ABORTED'), [40, 60])).rejects.toThrow('fixture job insert failure'));
+    expect(history.tasks.some(task => task.id === saved.id)).toBe(true);
+    expect(await labels.findExistingInternalLabelPackage(stock('RES.ABORTED'))).toBe(false);
+  } finally { mockFailJobInsert = false; }
+});
+
+it.each([true, false])('restores the committed correction state on reopen (activate=%s)', async activate => {
+  const [created] = await labels.createInternalLabelTasks(stock('RES.HANDOVER.' + activate), [100]);
+  const source = await printing.prepareLabelReprint(created.sourceQr);
+  const [correction, staged] = await reopenDuringWrite(() => printing.applyLabelQuantityCorrection(source, 90));
+  expect(staged.tasks.find(job => job.id === correction.id)).toMatchObject({ status: 'pending', quantity: 90 });
+  await database.storeInternalLabelPrintTask({ ...correction, status: 'submitted', printedCopies: 2 });
+  const [, finished] = await reopenDuringWrite(() => database.finishInternalLabelCorrection(correction.id, activate));
+  expect(finished.tasks.find(job => job.id === correction.id)).toMatchObject(
+    activate ? { internalActivated: true } : { internalCanceled: true });
+});
+
 it('atomically rejects a competing registration while allowing multiple packs in one allocation', async () => {
   const item = stock('RES.CONCURRENT');
   const results = await Promise.allSettled([
@@ -121,5 +173,61 @@ it('rejects a backup containing only HLS inbound references without its package 
     await expect(database.validateRestoredDatabaseSchema(mockAdapter as unknown as SQLiteDatabase))
       .rejects.toThrow('备份含内部标签作业记录');
   } finally { sqlite.exec('ROLLBACK TO missing_internal_registry; RELEASE missing_internal_registry'); }
+});
+
+it('reattaches to a live print while its receipt is saving and only recovers orphaned jobs as unknown', async () => {
+  const [live, interrupted] = await labels.createInternalLabelTasks(stock('RES.RECOVERY'), [50, 50]);
+  await database.storeInternalLabelPrintTask({ ...interrupted, status: 'submitting' });
+  const response = (payload: unknown) => ({ ok: true, status: 200, json: async () => payload });
+  const fetch = jest.spyOn(global, 'fetch').mockImplementation(jest.fn()
+    .mockResolvedValueOnce(response({
+      status: 'ok', serviceId: 'palm-warehouse-sync', labelReprintApiVersion: 1, labelReprintSessionId: 'session-1',
+      labelReprintSuppliers: [], labelReprintInternal: true, labelReprintInternalCreateSingle: true,
+    }))
+    .mockResolvedValueOnce(response({ success: true, state: 'submitted', jobId: live.id, copies: 1 })));
+  let entered!: () => void;
+  let release!: () => void;
+  const saving = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const persist = database.storeInternalLabelPrintTask;
+  const save = jest.spyOn(database, 'storeInternalLabelPrintTask').mockImplementation(async task => {
+    if (task.status === 'submitted') { entered(); await gate; }
+    return persist(task);
+  });
+  const settled = jest.fn();
+  const request = printing.submitLabelReprint(live, { syncConfig: { ip: '127.0.0.1', port: '8080' } });
+  try {
+    await saving;
+    const { tasks } = await labels.loadInternalLabelTasks(settled);
+    expect(tasks.find(task => task.id === live.id)).toMatchObject({ status: 'submitting', retryAllowed: false });
+    expect(tasks.find(task => task.id === interrupted.id)).toMatchObject({ status: 'failed', resultUnknown: true });
+    expect(settled).not.toHaveBeenCalled();
+    release();
+    await request;
+    expect(settled).toHaveBeenCalledWith(expect.objectContaining({ id: live.id, status: 'submitted', printedCopies: 1 }));
+    expect(fetch.mock.calls.map(([, options]) => options?.method)).toEqual(['GET', 'POST']);
+  } finally {
+    release();
+    await request;
+    save.mockRestore();
+    fetch.mockRestore();
+  }
+});
+
+it('returns the stored receipt to a stale retry without resending, preserving correction activation', async () => {
+  const [created] = await labels.createInternalLabelTasks(stock('RES.RECEIPT'), [100]);
+  await database.storeInternalLabelPrintTask({ ...created, status: 'submitted', printedCopies: 1 });
+  const correction = await printing.applyLabelQuantityCorrection(await printing.prepareLabelReprint(created.sourceQr), 90);
+  const receipt = { ...correction, status: 'submitted' as const, printedCopies: 2 as const, reprintSessionId: 'session-1' };
+  await database.storeInternalLabelPrintTask(receipt);
+  const fetch = jest.spyOn(global, 'fetch').mockRejectedValue(new Error('offline'));
+  try {
+    const stale = { ...correction, status: 'failed' as const };
+    await expect(printing.submitLabelReprint(stale, { retryConfirmed: true })).resolves.toEqual(receipt);
+    expect(fetch).not.toHaveBeenCalled();
+    expect((await database.readInternalLabelPrintTasks()).tasks.find(job => job.id === correction.id)).toEqual(receipt);
+    await database.finishInternalLabelCorrection(correction.id, true);
+    await expect(database.requireActiveInternalLabel(correction.sourceQr)).resolves.toMatchObject({ quantity: 90 });
+  } finally { fetch.mockRestore(); }
 });
 

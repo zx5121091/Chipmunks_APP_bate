@@ -180,6 +180,21 @@ describe('sync helper health requests', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it('releases a stuck response body and ignores its late success after a new probe', async () => {
+    let finishBody!: (body: unknown) => void;
+    fetchMock.mockResolvedValueOnce({ ok: true, json: () => new Promise(resolve => { finishBody = resolve; }) })
+      .mockResolvedValueOnce(response({}, false)).mockResolvedValueOnce(response());
+    let first: boolean | undefined;
+    const request = heartbeat.testConnection(config).then(value => { first = value; });
+    await jest.advanceTimersByTimeAsync(5001);
+    expect(first).toBe(false);
+    expect(await heartbeat.testConnection(config)).toBe(false);
+    finishBody(healthyPayload);
+    await request;
+    expect(await heartbeat.testConnection(config)).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
   it('invalidates the matching health cache when an actual upload fails', async () => {
     const otherConfig = { ip: '192.0.2.11', port: config.port };
     fetchMock.mockResolvedValue(response());

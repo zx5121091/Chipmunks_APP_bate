@@ -287,12 +287,9 @@ describe('unsupported order formats and legacy local history', () => {
     expect(useCustomAlert().showAlert).toHaveBeenCalledWith(
       '待处理扫码已暂停', expect.stringContaining('还有 1 条扫码尚未保存'), expect.any(Array), 'warning',
     );
-    // Releasing the existing pause must revalidate the queued item against its
-    // originally accepted order, rather than silently assigning it to the old one.
-    await pressAlertButton('待处理扫码已暂停', '继续处理');
-    expect(useToast().showToast).toHaveBeenCalledWith(
-      '处理失败：这笔待处理扫码属于 CUSTOM-2026-09-06-01，请先加载该订单再继续', 'error',
-    );
+    expect(useCustomAlert().showAlert).toHaveBeenCalledWith('待处理扫码已暂停',
+      expect.stringContaining('CUSTOM-2026-09-06-01 无法匹配 ERP'), expect.any(Array), 'warning');
+    await pressAlertButton('待处理扫码已暂停', '先核对');
     expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
     expect(summaryValue('order')).toBe(no);
   });
@@ -414,7 +411,7 @@ describe('outbound internal package labels', () => {
     const pkg = { ...internalPackage(), quantity: 477 };
     const code = buildInternalLabel(pkg);
     jest.mocked(database.requireActiveInternalLabel).mockResolvedValueOnce(pkg);
-    jest.mocked(fetchSaleDispatchVoucher).mockResolvedValueOnce(voucher(200));
+    jest.mocked(fetchSaleDispatchVoucher).mockResolvedValue(voucher(200));
     jest.mocked(database.saveUnpackOperation).mockResolvedValueOnce({
       pairId: 'internal-split', shippedRecord: { new_quantity: '200' }, remainingRecord: { new_quantity: '277' },
     } as Awaited<ReturnType<typeof database.saveUnpackOperation>>);
@@ -900,6 +897,86 @@ it('pauses queued material scans after the requested order fails ERP loading', a
   expectSilentDeferredButton('待处理扫码已暂停', '先核对');
   expect(feedbackSuccess).not.toHaveBeenCalled();
   expect(feedbackError).toHaveBeenCalled();
+  // A premature resume must not consume the package while the wrong order is open.
+  await pressAlertButton('待处理扫码已暂停', '继续处理');
+  await pressAlertButton('待处理扫码已暂停', '继续处理');
+  expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
+  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValueOnce(voucher(3000, secondNo));
+  await scan(secondNo);
+  await pressAlertButton('待处理扫码已暂停', '继续处理');
+  expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(1);
+  expect(database.addMaterialWithOrder).toHaveBeenCalledWith(
+    expect.objectContaining({ order_no: secondNo, raw_content: 'Model A/100' }), expect.anything(), expect.anything()
+  );
+});
+
+it.each(['legacy-only', 'deleted-warehouse'])('ignores a %s order sample at every scan stage', async variant => {
+  await act(async () => { root.unmount(); });
+  const customRule = { ...DEFAULT_OUTBOUND_ORDER_RULE, sample: 'CUSTOM-2000-01-01-01', prefix: 'CUSTOM' };
+  await AsyncStorage.setItem(STORAGE_KEYS.OUTBOUND_ORDER_RULE, JSON.stringify(customRule));
+  await AsyncStorage.setItem(STORAGE_KEYS.OUTBOUND_WAREHOUSE_ORDER_RULES, JSON.stringify(
+    variant === 'legacy-only' ? { [warehouse.id]: DEFAULT_OUTBOUND_ORDER_RULE } : { removed: customRule }
+  ));
+  await act(async () => { root = TestRenderer.create(<PDAScanScreen />); });
+  await tick();
+  let finish!: (loaded: ReturnType<typeof voucher>) => void;
+  jest.mocked(fetchSaleDispatchVoucher).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await scan(no);
+  await scan('CUSTOM-2026-09-06-01');
+  await scan('Model A/100');
+  await act(async () => { finish(voucher()); });
+  await tick();
+  expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(1);
+  expect(database.addMaterialWithOrder).toHaveBeenCalledWith(
+    expect.objectContaining({ order_no: no, raw_content: 'Model A/100' }), expect.anything(), expect.anything()
+  );
+  expect(feedbackError).not.toHaveBeenCalled();
+});
+
+it('classifies cold-start scans with restored rules and lets the operator release only the unsupported package', async () => {
+  await act(async () => { root.unmount(); });
+  await AsyncStorage.setItem(STORAGE_KEYS.OUTBOUND_ORDER_RULE, JSON.stringify({
+    ...DEFAULT_OUTBOUND_ORDER_RULE, sample: 'CUSTOM-2000-01-01-01', prefix: 'CUSTOM',
+  }));
+  let release!: (rows: database.Warehouse[]) => void;
+  jest.mocked(database.getAllWarehouses).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  await act(async () => { root = TestRenderer.create(<PDAScanScreen />); });
+  const secondNo = 'IO-2026-09-06-002';
+  jest.mocked(fetchSaleDispatchVoucher).mockImplementation(async (_account, order) => voucher(3000, order));
+  for (const code of [no, 'CUSTOM-2026-09-06-01', 'Model A/BAD/1', secondNo, 'Model A/GOOD/1']) await scan(code);
+  await act(async () => { release([warehouse, shanghaiWarehouse]); });
+  await tick(1000);
+  expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
+  await pressAlertButton('待处理扫码已暂停', '移除首包并重扫');
+  expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(1);
+  expect(database.addMaterialWithOrder).toHaveBeenCalledWith(
+    expect.objectContaining({ order_no: secondNo, raw_content: 'Model A/GOOD/1' }), expect.anything(), expect.anything()
+  );
+});
+
+it('does not assign the next package to an order rejected by a full queue', async () => {
+  await scan(no);
+  jest.mocked(database.parseWithRule).mockReturnValue({ standardFields: { model: 'Model A', quantity: '1' }, customFields: {} });
+  let release!: (id: string) => void;
+  jest.mocked(database.addMaterialWithOrder).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  await scan('Model A/FIRST/1');
+  for (let i = 0; i < 100; i++) await scan(`Model A/${i}/1`);
+  await scan('IO-2026-09-06-002');
+  expect(useToast().showToast).toHaveBeenCalledWith(expect.stringContaining('本次未接收'), 'error');
+  await act(async () => { release('saved-first'); });
+  await tick();
+  await pressAlertButton('待处理扫码已暂停', '继续处理');
+  await tick(1000);
+  await scan('Model A/AMBIGUOUS/1');
+  expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(101);
+  expect(useToast().showToast).toHaveBeenCalledWith(expect.stringContaining('请先重扫订单'), 'error');
+  await scan(no);
+  await scan('Model A/LAST/1');
+  expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(102);
+  expect(database.addMaterialWithOrder).toHaveBeenLastCalledWith(
+    expect.objectContaining({ order_no: no, raw_content: 'Model A/LAST/1' }), expect.anything(), expect.anything()
+  );
+  expect(fetchSaleDispatchVoucher).toHaveBeenCalledTimes(1);
 });
 
 it('keeps material accepted after a queued order attached to that order when the previous load completes', async () => {
@@ -978,6 +1055,29 @@ it.each([
   expect(database.upsertOrder).not.toHaveBeenCalled();
   expect(database.getMaterialsByOrder).not.toHaveBeenCalled();
   expect(feedbackOutboundOrderReady).not.toHaveBeenCalled();
+});
+
+it('restores only the first warehouse order and its saved items after a round trip through another warehouse', async () => {
+  const secondNo = 'IO-2026-09-06-01';
+  const saved: database.MaterialRecord[] = [];
+  jest.mocked(fetchSaleDispatchVoucher).mockImplementation(async (_account, orderNo) => voucher(500, orderNo));
+  jest.mocked(database.addMaterialWithOrder).mockImplementation(async material => {
+    const record = { ...historical(), ...material, id: 'ROUND-' + saved.length };
+    saved.push(record);
+    return record.id;
+  });
+  jest.mocked(database.getMaterialsByOrder).mockImplementation(async (orderNo, warehouseId) =>
+    saved.filter(record => record.order_no === orderNo && record.warehouse_id === warehouseId));
+  await scan(no);
+  await scan('Model A/100');
+  await scan(secondNo);
+  expect(root.root.findByType(FlatList).props.data[0].scannedQuantity).toBe(0);
+  await scan('Model A/100');
+  await scan(no);
+  expect(summaryValue('order')).toBe(no);
+  expect(root.root.findByType(FlatList).props.data[0].scannedQuantity).toBe(100);
+  expect(JSON.parse((await AsyncStorage.getItem(STORAGE_KEYS.GLOBAL_WAREHOUSE))!).id).toBe(warehouse.id);
+  expect(saved.map(record => [record.order_no, record.warehouse_id])).toEqual([[no, warehouse.id], [secondNo, shanghaiWarehouse.id]]);
 });
 
 it('keeps existing scans in the old warehouse when refreshing an ERP order that was moved', async () => {
@@ -1153,7 +1253,7 @@ it.each([false, true])('reloads committed quantities after legacy acknowledgemen
   jest.mocked(scanQueue.restoreForReview).mockResolvedValue([legacy]);
   jest.mocked(scanQueue.acknowledgeRecovered).mockRejectedValueOnce(new Error('review acknowledgement unavailable'));
   jest.mocked(database.getMaterialsByOrder).mockImplementation(async () => persisted);
-  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValueOnce(voucher(100));
+  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValue(voucher(100));
   jest.mocked(database.parseWithRule).mockReturnValue({ standardFields: {
     model: 'Model A', quantity: String(originalQuantity),
   }, customFields: {} });
@@ -1394,11 +1494,40 @@ it('shows a read-only diagnostic for a true rule conflict without saving outboun
   expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
   expect(useCustomAlert().showAlert).toHaveBeenCalledWith(
     '解析规则冲突',
-    expect.stringContaining('规则冲突诊断'),
+    expect.stringContaining('规则冲突诊断\n待处理 1 条已暂停'),
     expect.any(Array),
     'warning'
   );
   expect(feedbackWarning).toHaveBeenCalled();
+});
+
+it('retains the first conflicting package through repeated retries and saves all three in order', async () => {
+  await scan(no);
+  const codes = ['Model A/FIRST/100', 'Model A/NEXT/100', 'Model A/LAST/100'];
+  const ConflictError = database.QRCodeRuleConflictError as unknown as new () => Error;
+  let rejectFirst!: (error: Error) => void;
+  jest.mocked(database.detectRule).mockImplementationOnce(() => new Promise((_, reject) => { rejectFirst = reject; }))
+    .mockRejectedValueOnce(new ConflictError());
+  jest.mocked(buildRuleConflictDiagnostic).mockRejectedValue(new Error('诊断不可用'));
+  for (const code of codes) await scan(code);
+  await act(async () => { rejectFirst(new ConflictError()); });
+  await tick();
+
+  const alert = useCustomAlert();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    expect(jest.mocked(alert.showAlert).mock.calls.filter(([title]) => title === '解析规则冲突'))
+      .toHaveLength(attempt + 1);
+    expect(alert.showAlert).toHaveBeenCalledWith('解析规则冲突', expect.stringContaining('待处理 3 条已暂停'), expect.any(Array), 'warning');
+    expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
+    // Mirror the shared alert's visible/hidden transitions before tapping Continue.
+    Object.assign(alert, { visible: true });
+    await act(async () => { root.update(<PDAScanScreen />); });
+    Reflect.deleteProperty(alert, 'visible');
+    await act(async () => { root.update(<PDAScanScreen />); });
+    await pressAlertButton('待处理扫码已暂停', '继续处理');
+  }
+  expect(jest.mocked(database.addMaterialWithOrder).mock.calls.map(([item]) => item.raw_content)).toEqual(codes);
+  expect(feedbackSuccess).toHaveBeenCalledTimes(3);
 });
 
 it('revokes verification on refresh failure and requires successful recovery', async () => {
@@ -1494,16 +1623,19 @@ it('refreshes expired verification before recording the next package and routes 
   expect(jest.mocked(database.addMaterialWithOrder).mock.calls.at(-1)?.[0].warehouse_id).toBe('W2');
 });
 
-it('revalidates a stale unpack confirmation instead of saving the previous split quantity', async () => {
+it.each(['immediate reduction', 'immediate removal', 'expired reduction'])('revalidates an unpack before saving: %s', async change => {
   jest.mocked(fetchSaleDispatchVoucher).mockResolvedValueOnce(voucher(1500));
   await scan(no);
   jest.mocked(database.parseWithRule).mockReturnValue({ standardFields: { model: 'Model A', quantity: '2500' }, customFields: {} });
   await scan('Model A/100');
   expect(database.saveUnpackOperation).not.toHaveBeenCalled();
-  await tick(OUTBOUND_VERIFICATION_TTL_MS);
-  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValueOnce(voucher(1200));
+  if (change === 'expired reduction') await tick(OUTBOUND_VERIFICATION_TTL_MS);
+  const revised = voucher(1200);
+  if (change === 'immediate removal') revised.lines[0].inventoryCode = 'B';
+  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValueOnce(revised);
   await act(async () => { await root.root.findByType(AppModalCard).props.footer.props.onPrimaryPress(); });
   expect(database.saveUnpackOperation).not.toHaveBeenCalled();
+  expect(submitUnpackPrintTask).not.toHaveBeenCalled();
   expect(useToast().showToast).toHaveBeenCalledWith(expect.stringContaining('ERP需求或已扫数量已变化'), 'error');
   expect(feedbackUnpackRequired).toHaveBeenCalledTimes(1);
   expect(feedbackUnpackComplete).not.toHaveBeenCalled();
@@ -1512,7 +1644,7 @@ it('revalidates a stale unpack confirmation instead of saving the previous split
 it('commits a merged-line unpack only once when confirmation is tapped twice', async () => {
   const merged = voucher(1000);
   merged.lines.push({ ...merged.lines[0], quantity: 500 });
-  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValueOnce(merged);
+  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValue(merged);
   await scan(no);
   jest.mocked(database.parseWithRule).mockReturnValue({ standardFields: { model: 'Model A', quantity: '2500' }, customFields: {} });
   await scan('Model A/100');
@@ -1551,7 +1683,7 @@ it.each([false, true])('announces unpack completion only for committed data (lis
     specification: 'Model B',
     quantity: 100,
   });
-  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValueOnce(partialOrder);
+  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValue(partialOrder);
   await scan(no);
   jest.mocked(database.parseWithRule).mockReturnValue({ standardFields: { model: 'Model A', quantity: '2500' }, customFields: {} });
   await scan('Model A/2500');
@@ -1573,7 +1705,7 @@ it.each([false, true])('announces unpack completion only for committed data (lis
 });
 
 it('waits for confirmation to allocate a trace and reuses the operation ID on write retry', async () => {
-  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValueOnce(voucher(200));
+  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValue(voucher(200));
   await scan(no);
   const sourceTraceNo = 'ORIGINAL-5';
   const code = `Model A/2500/${sourceTraceNo}`;
@@ -1693,7 +1825,7 @@ describe('outbound trace matches with an unknown historical warehouse', () => {
 });
 
 it('counts an available 20-unit remainder first and splits only 180 from a fresh package for a 200-unit order', async () => {
-  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValueOnce(voucher(200));
+  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValue(voucher(200));
   await scan(no);
   jest.mocked(database.parseWithRule).mockReturnValue({ standardFields: {
     model: 'Model A', quantity: '20', traceNo: 'REMAINDER-2',
@@ -1777,7 +1909,7 @@ it('announces a failed material save without claiming success or advancing order
 });
 
 it.each([false, true])('allows re-splitting after deleting shipped material (history refresh fails: %s)', async refreshFails => {
-  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValueOnce(voucher(1500));
+  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValue(voucher(1500));
   await scan(no);
   jest.mocked(database.parseWithRule).mockReturnValue({ standardFields: {
     model: 'Model A', quantity: '2500', traceNo: 'ORIGINAL',

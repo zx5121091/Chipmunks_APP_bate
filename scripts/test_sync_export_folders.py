@@ -68,19 +68,24 @@ class WarehouseArchiveTest(unittest.TestCase):
         body = json.dumps({'warehouses': list(items)}, ensure_ascii=False).encode('utf-8')
         return self.request(server.Warehouses(), body=body, key=key)
 
-    def upload(self, endpoint, *, quantity=4, **params):
-        workbook = Workbook()
-        workbook.active.append(['数量'])
-        workbook.active.append([quantity])
-        stream = io.BytesIO()
-        workbook.save(stream)
+    def upload(self, endpoint, *, quantity=4, body=None, **params):
+        body = body if body is not None else self.workbook_bytes(quantity)
         status, result = self.request(
-            endpoint, params=params, body=stream.getvalue(),
+            endpoint, params=params, body=body,
             content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         )
         self.assertEqual(status, 200)
         self.assertTrue(result['success'], result)
         return result
+
+    @staticmethod
+    def workbook_bytes(quantity):
+        workbook = Workbook()
+        workbook.active.append(['数量'])
+        workbook.active.append([quantity])
+        stream = io.BytesIO()
+        workbook.save(stream)
+        return stream.getvalue()
 
     def test_capability_and_pairing(self):
         status, health = self.request(server.Health(), method='GET')
@@ -129,7 +134,9 @@ class WarehouseArchiveTest(unittest.TestCase):
                 finally:
                     workbook.close()
                 self.assertEqual(list(expected.parent.iterdir()), [expected])
-                self.notifications.assert_called_with(category, 'success', count=1, file_name=args['file_name'])
+                self.notifications.assert_called_with(
+                    category, 'success', count=1, file_name=args['file_name'], document_path=str(expected),
+                )
         self.assertEqual([path.name for path in self.root.iterdir() if path.is_dir()], ['主仓'])
 
     def test_legacy_uploads_and_unpack_label_export_use_original_root(self):
@@ -148,6 +155,23 @@ class WarehouseArchiveTest(unittest.TestCase):
         second = self.upload(server.Outbound(), file_name='同名.xlsx', warehouse_name='备仓', quantity=7)
         self.assertEqual(Path(second['path']), self.root / '备仓' / DOCUMENT_FOLDERS['outbound'] / '同名.xlsx')
         self.assertEqual(first_path.read_bytes(), first_content)
+
+    def test_history_snapshot_collision_preserves_first_and_retries_identical_upload(self):
+        args = dict(file_name='出库单_主仓_20261124_01.xlsx', warehouse_name='主仓')
+        first = self.upload(server.Outbound(), **args)
+        original = Path(first['path']).read_bytes()
+        second_body = self.workbook_bytes(7)
+        second = self.upload(server.Outbound(), body=second_body, **args)
+        self.assertEqual(second['fileName'], '出库单_主仓_20261124_02.xlsx')
+        self.assertEqual(Path(first['path']).read_bytes(), original)
+        self.notifications.reset_mock()
+        retry = self.upload(server.Outbound(), body=second_body, **args)
+        self.assertEqual(retry['path'], second['path'])
+        self.notifications.assert_not_called()
+        with open(second['path'], 'rb') as stream:
+            workbook = load_workbook(stream)
+            self.assertEqual(workbook.active['A2'].value, 7)
+            workbook.close()
 
     def test_folder_names_are_safe_distinct_and_stable_across_retries(self):
         names = ['A', 'a', 'A/B', 'A_B', 'A\\B', 'NUL.txt', '仓库.', '..\\外部']

@@ -11,7 +11,8 @@ import { buildUnpackLabelSheet } from '@/utils/labelExport';
 import { internalLabelPackageKey, isInternalLabelPackageKey } from '@/utils/internalLabelCode';
 import { parseQuantity } from '@/utils/quantity';
 import { DONGWEI_SUPPLIER } from '@/utils/dongweiLabel';
-import { assertDongweiSixPrintSupported, DongweiPrintCompatibilityError } from '@/utils/dongweiPrintCompatibility';
+import { assertDongweiSixPrintSupported, assertRongpaiEightPrintSupported, DongweiPrintCompatibilityError } from '@/utils/dongweiPrintCompatibility';
+import { isRongpaiSupplier } from '@/utils/rongpaiLabel';
 
 const NATIVE_LABEL_PRINT_MODE = 'native_tsc_supplier_v2';
 
@@ -132,6 +133,9 @@ export const submitUnpackRecordsToComputer = async (
   }
   const config = syncConfig || (await loadLabelSyncConfig());
   const enrichedRecords = await enrichUnpackRecordsWithSuppliers(printableRecords);
+  if (enrichedRecords.some(record => isRongpaiSupplier(record.supplier) && record.qr_field_count === 8)) {
+    await assertRongpaiEightPrintSupported(config);
+  }
   if (enrichedRecords.some(record => record.supplier === DONGWEI_SUPPLIER && record.qr_field_count === 6)) {
     await assertDongweiSixPrintSupported(config);
   }
@@ -160,11 +164,22 @@ export const submitUnpackRecordsToComputer = async (
     throw new Error(result.message || '拆包标签自动打印失败');
   }
 
-  if (result.nativePrintJobId && result.nativePrintJobId !== printJobId) {
-    throw new Error('同步助手返回的打印任务标识不一致，请先核对标签');
+  if ((result.nativePrint === true || result.nativePrintJobId !== undefined) &&
+      result.nativePrintJobId !== printJobId) {
+    throw new Error('打印结果待核对：回执缺少任务标识或任务标识不一致。请先核对是否出纸，再处理原任务');
   }
   if (result.nativePrintSkipped === true && result.nativePrint === true) {
-    throw new Error('同步助手返回的打印状态冲突，请先核对标签');
+    if (internalRecords.length || !result.nativePrintSkipReason?.trim() || !result.nativePrintTemplateNames?.length) {
+      throw new Error('同步助手返回的打印状态冲突，请先核对标签');
+    }
+    return {
+      status: 'submitted',
+      printJobId,
+      fileName: result.fileName || nameSuffix,
+      message: `部分标签已提交，${result.nativePrintSkipReason}。请核对出纸`,
+      duplicate: result.nativePrintDuplicate === true,
+      templateNames: result.nativePrintTemplateNames,
+    };
   }
   if (result.nativePrintSkipped !== true && result.nativePrint !== true) {
     throw new Error('同步助手未确认打印任务结果，请先核对标签');

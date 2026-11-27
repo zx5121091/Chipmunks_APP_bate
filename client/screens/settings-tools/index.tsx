@@ -7,6 +7,7 @@ import { useFocusEffect } from 'expo-router';
 import * as IntentLauncher from 'expo-intent-launcher';
 import { Feather } from '@expo/vector-icons';
 import { Screen } from '@/components/Screen';
+import { IntegerInput } from '@/components/IntegerInput';
 import { useTheme } from '@/hooks/useTheme';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { useSafeRouter, useSafeSearchParams } from '@/hooks/useSafeRouter';
@@ -41,6 +42,7 @@ export default function SettingsToolsScreen() {
   const scanRef = useRef<WarehouseScanInputHandle>(null);
   const scanTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const visit = useRef(0);
+  const diagnosticRequest = useRef(0);
   const active = useRef(false);
   const busyRef = useRef(false);
   const dirty = useRef(false);
@@ -53,12 +55,30 @@ export default function SettingsToolsScreen() {
     return true;
   }, [camera]));
 
+  const readDiagnostic = useCallback(async (manualRefresh: boolean) => {
+    if (!active.current || (manualRefresh && busyRef.current)) return;
+    const request = ++diagnosticRequest.current;
+    const isCurrent = () => active.current && diagnosticRequest.current === request;
+    if (manualRefresh) { busyRef.current = true; setBusy(true); }
+    try {
+      const result = await readBackupDiagnostic();
+      if (isCurrent()) { setData(result); setError(''); }
+    } catch {
+      if (isCurrent()) setError('读取备份状态失败，请点击刷新重试');
+    } finally {
+      if (manualRefresh && isCurrent()) { busyRef.current = false; setBusy(false); }
+    }
+  }, []);
+
   useFocusEffect(useCallback(() => {
     let current = true;
     active.current = true;
+    busyRef.current = false;
+    setBusy(false);
+    setError('');
+    setNotice('');
     if (mode === 'nas') {
-      void readBackupDiagnostic().then(value => { if (current) { setData(value); setError(''); } })
-        .catch(() => { if (current) setError('读取备份状态失败，请点击刷新重试'); });
+      void readDiagnostic(false);
     } else if (mode === 'sync') {
       void refreshSyncConnection().then(() => {
         if (current) {
@@ -67,8 +87,11 @@ export default function SettingsToolsScreen() {
         }
       }).catch(() => { if (current) { setReady(true); setError('读取连接状态失败，请重新检测'); } });
     }
-    return () => { current = false; active.current = false; visit.current += 1; clearScanTimer(); setCamera(false); };
-  }, [mode]));
+    return () => {
+      current = false; active.current = false; visit.current += 1; diagnosticRequest.current += 1;
+      clearScanTimer(); setScanText(''); scanRef.current?.clear(); setCamera(false);
+    };
+  }, [mode, readDiagnostic]));
 
   const change = (key: keyof SyncConfig, value: string) => {
     dirty.current = true;
@@ -77,7 +100,7 @@ export default function SettingsToolsScreen() {
     setConfig(previous => ({ ...previous, [key]: value }));
   };
   const detect = async (candidate: SyncConfig = config) => {
-    if (busyRef.current || !ready) return;
+    if (!active.current || busyRef.current || !ready) return;
     const normalized = normalizeSyncConfig(candidate);
     const validation = getSyncConfigError(normalized);
     if (validation) { setError(validation); return; }
@@ -94,8 +117,7 @@ export default function SettingsToolsScreen() {
     } catch (failure) {
       if (active.current && visit.current === expectedVisit) setError(failure instanceof Error ? failure.message : '连接失败，请重试');
     } finally {
-      busyRef.current = false;
-      if (active.current) setBusy(false);
+      if (active.current && visit.current === expectedVisit) { busyRef.current = false; setBusy(false); }
     }
   };
   const scan = (raw: string) => {
@@ -114,15 +136,6 @@ export default function SettingsToolsScreen() {
     // A complete JSON frame can be submitted immediately; never process partial scanner input.
     try { JSON.parse(raw.trim()); scan(raw); return; } catch { /* Wait for the rest of the frame. */ }
     scanTimer.current = setTimeout(() => { if (active.current) scan(raw); }, 800);
-  };
-  const refresh = async () => {
-    if (busyRef.current) return;
-    busyRef.current = true; setBusy(true);
-    try {
-      const value = await readBackupDiagnostic();
-      if (active.current) { setData(value); setError(''); }
-    } catch { if (active.current) setError('读取备份状态失败，请重试'); }
-    finally { busyRef.current = false; if (active.current) setBusy(false); }
   };
   const openBatterySettings = async () => {
     setError('');
@@ -180,15 +193,20 @@ export default function SettingsToolsScreen() {
         </TouchableOpacity>
         {<MotionCollapse open={Boolean(manual)}>{manual && <>
         <View style={styles.addressRow}>
-          {(['ip', 'port'] as const).map(key => <View key={key} style={key === 'ip' ? styles.ipField : styles.portField}>
-            <Text style={[styles.label, mutedStyle]}>{key === 'ip' ? '电脑 IP' : '端口'}</Text>
-            <TextInput accessibilityLabel={key === 'ip' ? '电脑 IP' : '端口'}
+          <View style={styles.ipField}>
+            <Text style={[styles.label, mutedStyle]}>电脑 IP</Text>
+            <TextInput accessibilityLabel="电脑 IP"
               style={[styles.input, { color: theme.textPrimary, borderColor: theme.border, backgroundColor: theme.backgroundDefault }]}
-              value={config[key]} editable={ready && !busy} autoCapitalize="none" autoCorrect={false}
-              keyboardType={key === 'port' ? 'numeric' : 'default'}
-              placeholder={key === 'ip' ? '192.168.1.100' : '8080'} placeholderTextColor={theme.textMuted}
-              onChangeText={value => change(key, key === 'port' ? value.replace(/\D/g, '').slice(0, 5) : value)} />
-          </View>)}
+              value={config.ip} editable={ready && !busy} autoCapitalize="none" autoCorrect={false}
+              placeholder="192.168.1.100" placeholderTextColor={theme.textMuted}
+              onChangeText={value => change('ip', value)} />
+          </View>
+          <View style={styles.portField}>
+            <Text style={[styles.label, mutedStyle]}>端口</Text>
+            <IntegerInput accessibilityLabel="端口" style={styles.portInput} maxDigits={5}
+              value={config.port} editable={ready && !busy} placeholder="8080"
+              onChangeText={value => change('port', value)} />
+          </View>
         </View>
         <View style={styles.field}>
           <Text style={[styles.label, mutedStyle]}>配对密钥（选填）</Text>
@@ -222,7 +240,7 @@ export default function SettingsToolsScreen() {
             ))}
           </MotionCollapse>
         </>}
-        <ActionButton label={busy ? '刷新中…' : '刷新状态'} onPress={() => void refresh()} disabled={busy} />
+        <ActionButton label={busy ? '刷新中…' : '刷新状态'} onPress={() => void readDiagnostic(true)} disabled={busy} />
       </>}
       {mode === 'background' && <>
         <Text style={[styles.status, textStyle]}>允许锁屏后继续备份</Text>
@@ -259,6 +277,7 @@ const createStyles = () => StyleSheet.create({
   ipField: { flex: 1, minWidth: 0 }, portField: { width: 78 },
   field: { marginBottom: 4 }, label: { ...Typography.smallMedium },
   input: { minHeight: 48, borderWidth: 1, borderRadius: BorderRadius.md, padding: 12, marginTop: 8, ...Typography.body },
+  portInput: { minHeight: 48, marginTop: 8, paddingHorizontal: Spacing.xs },
   button: { minHeight: 48, borderRadius: BorderRadius.md, padding: 12, alignItems: 'center', justifyContent: 'center', marginVertical: 12 },
   buttonText: { ...Typography.smallMedium },
   disclosure: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', borderWidth: 1, borderRadius: BorderRadius.md, padding: 12, minHeight: 48 },

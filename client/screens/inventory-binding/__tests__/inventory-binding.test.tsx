@@ -3,8 +3,11 @@ import { Text, TextInput, TouchableOpacity } from 'react-native';
 import * as XLSX from 'xlsx';
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system/legacy';
+import * as Sharing from 'expo-sharing';
 import InventoryBindingScreen from '../index';
 import { AppFormField } from '@/components/AppFormField';
+import { AppModal } from '@/components/AppModal';
+import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalActions } from '@/components/AppModalActions';
 import { AnimatedButton } from '@/components/AnimatedButton';
 import { UiToolbarButton } from '@/components/UiRedesign';
@@ -41,7 +44,7 @@ jest.mock('expo-file-system/legacy', () => ({
   readAsStringAsync: jest.fn(), writeAsStringAsync: jest.fn(), cacheDirectory: 'cache/',
   EncodingType: { Base64: 'base64' },
 }));
-jest.mock('expo-sharing', () => ({ isAvailableAsync: async () => true, shareAsync: jest.fn() }));
+jest.mock('expo-sharing', () => ({ isAvailableAsync: jest.fn(async () => true), shareAsync: jest.fn() }));
 jest.mock('@/utils/database', () => ({
   getAllInventoryBindings: jest.fn(), getInventoryBindingsPage: jest.fn(),
   addInventoryBinding: jest.fn(), updateInventoryBinding: jest.fn(),
@@ -75,11 +78,66 @@ async function pressTool(label: string) {
     root.root.findAllByType(UiToolbarButton).find(button => button.props.label === label)!.props.onPress();
   });
 }
+const visibleModals = () => root.root.findAllByType(AppModal).filter(modal => modal.props.visible);
+async function openExcelTools() {
+  await pressTool('数据工具');
+}
+it('keeps the three original actions in a single dialog and returns to the binding page on cancel', async () => {
+  expect(visibleModals()).toHaveLength(0);
+  expect(root.root.findAllByType(UiToolbarButton).map(button => button.props.label)).toEqual(['新增', '维护供应商', '数据工具']);
+  await openExcelTools();
+  expect(visibleModals()).toHaveLength(1);
+  const card = visibleModals()[0].findByType(AppModalCard);
+  expect(card.props.title).toBe('物料绑定数据工具');
+  expect(card.findAllByType(UiToolbarButton).map(button => button.props.label)).toEqual(['下载导入模板', '从 Excel 导入', '导出全部绑定']);
+  await act(async () => { card.props.onClose(); });
+  expect(visibleModals()).toHaveLength(0);
+  await openExcelTools();
+  await act(async () => { visibleModals()[0].props.onRequestClose(); });
+  expect(visibleModals()).toHaveLength(0);
+  await openExcelTools();
+  jest.mocked(DocumentPicker.getDocumentAsync).mockResolvedValueOnce({ canceled: true, assets: null });
+  await pressTool('从 Excel 导入');
+  expect(database.importInventoryBindings).not.toHaveBeenCalled();
+  expect(useCustomAlert().showSuccess).not.toHaveBeenCalled();
+  expect(visibleModals()).toHaveLength(0);
+});
+
+it('opens only one system picker and reports file creation when the Android share sheet returns', async () => {
+  let finishSharing!: () => void;
+  jest.mocked(Sharing.shareAsync).mockReturnValueOnce(new Promise(resolve => { finishSharing = resolve; }));
+  await openExcelTools();
+  const actions = visibleModals()[0].findAllByType(UiToolbarButton);
+  await act(async () => {
+    actions[0].props.onPress();
+    actions[2].props.onPress();
+  });
+  expect(visibleModals()).toHaveLength(0);
+  expect(Sharing.shareAsync).toHaveBeenCalledTimes(1);
+  expect(FileSystem.writeAsStringAsync).toHaveBeenCalledTimes(1);
+  await act(async () => { finishSharing(); });
+  expect(useCustomAlert().showSuccess).toHaveBeenCalledWith('导入模板文件已生成');
+  await openExcelTools();
+  await pressTool('导出全部绑定');
+  expect(useCustomAlert().showSuccess).toHaveBeenCalledWith('已生成绑定文件，共 1 条');
+});
+
+it('reports unavailable sharing and allows another export after a failed read', async () => {
+  await openExcelTools();
+  jest.mocked(database.getAllInventoryBindings).mockRejectedValueOnce(new Error('读取失败'));
+  await pressTool('导出全部绑定');
+  expect(useCustomAlert().showError).toHaveBeenCalledWith('导出失败，请重试');
+  jest.mocked(Sharing.isAvailableAsync).mockResolvedValueOnce(false);
+  await openExcelTools();
+  await pressTool('导出全部绑定');
+  expect(useCustomAlert().showError).toHaveBeenCalledWith('当前设备不支持文件分享，未能导出绑定');
+  expect(Sharing.shareAsync).not.toHaveBeenCalled();
+});
 async function importRows(rows: unknown[][]) {
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(rows), 'Bindings');
   jest.mocked(FileSystem.readAsStringAsync).mockResolvedValue(XLSX.write(workbook, { type: 'base64', bookType: 'xlsx' }));
-  await pressTool('数据工具');
+  await openExcelTools();
   await pressTool('从 Excel 导入');
 }
 function exportedRows(): unknown[][] {
@@ -87,6 +145,39 @@ function exportedRows(): unknown[][] {
   const workbook = XLSX.read(data, { type: 'base64' });
   return XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]], { header: 1 });
 }
+
+it('imports formatted identifiers and reports actual worksheet rows including gaps', async () => {
+  const sheet = XLSX.utils.aoa_to_sheet([]);
+  XLSX.utils.sheet_add_aoa(sheet, [fieldOrder, ['M', 1, '', 1], [], ['NO-CODE'], ['', '002.00']], { origin: 'C4' });
+  sheet['!ref'] = 'C4:G8';
+  sheet.D5.z = '000.00';
+  sheet.F5.z = '000';
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, sheet, '绑定');
+  jest.mocked(FileSystem.readAsStringAsync).mockResolvedValue(XLSX.write(book, { type: 'base64', bookType: 'xlsx' }));
+  await openExcelTools();
+  await pressTool('从 Excel 导入');
+  expect(database.importInventoryBindings).toHaveBeenCalledWith([expect.objectContaining({
+    excelRow: 5, scan_model: 'M', inventory_code: '001.00', versions: ['001'],
+  })]);
+  const message = jest.mocked(useCustomAlert().showWarning).mock.calls[0][0];
+  expect(message).toContain('跳过 2 行');
+  expect(message).toContain('第 7 行：缺少存货编码');
+  expect(message).toContain('第 8 行：缺少型号');
+});
+
+it('reports every incomplete data row when none can be imported', async () => {
+  await importRows([fieldOrder, ['ONLY-MODEL'], [], ['', '', '只有供应商']]);
+  expect(database.importInventoryBindings).not.toHaveBeenCalled();
+  expect(useCustomAlert().showWarning).toHaveBeenCalledWith(expect.stringContaining('第 4 行：缺少型号、存货编码'));
+});
+
+it('includes conflicts beyond the fifth one in the scrollable result', async () => {
+  const conflicts = Array.from({ length: 7 }, (_, i) => `第 ${i + 2} 行：冲突`);
+  jest.mocked(database.importInventoryBindings).mockResolvedValue({ inserted: 0, updated: 0, unchanged: 0, conflicts });
+  await importRows([fieldOrder, ...conflicts.map((_, i) => ['M', 'C' + i])]);
+  expect(useCustomAlert().showWarning).toHaveBeenCalledWith(expect.stringContaining(conflicts.join('\n')));
+});
 
 it.each(['新增', '编辑'])('keeps %s form fields in the requested order with correct values', async (mode) => {
   if (mode === '新增') await pressTool('新增');
@@ -199,17 +290,17 @@ it('loads only once when changing binding pages', async () => {
 });
 
 it('exports columns and values in the new order and can import the result unchanged', async () => {
-  await pressTool('数据工具');
+  await openExcelTools();
   await pressTool('导出全部绑定');
   const rows = exportedRows();
   expect(rows[0]).toEqual([...fieldOrder, '创建时间']);
   expect(rows[1].slice(0, 5)).toEqual([binding.scan_model, binding.inventory_code, binding.supplier, binding.version, binding.description]);
   await importRows(rows);
-  expect(database.importInventoryBindings).toHaveBeenCalledWith([expectedBinding]);
+  expect(database.importInventoryBindings).toHaveBeenCalledWith([{ ...expectedBinding, excelRow: 2 }]);
 });
 
 it('exports the reordered template without a hint row that could be imported as data', async () => {
-  await pressTool('数据工具');
+  await openExcelTools();
   await pressTool('下载导入模板');
   const rows = exportedRows();
   expect(rows).toEqual([
@@ -218,7 +309,7 @@ it('exports the reordered template without a hint row that could be imported as 
   ]);
   await importRows(rows);
   expect(database.importInventoryBindings).toHaveBeenCalledWith([
-    { scan_model: '示例型号ABC', inventory_code: 'INV001', supplier: '供应商A', version: 'A1', versions: ['A1', 'A2'], description: '这是示例描述' },
+    { excelRow: 2, scan_model: '示例型号ABC', inventory_code: 'INV001', supplier: '供应商A', version: 'A1', versions: ['A1', 'A2'], description: '这是示例描述' },
   ]);
 });
 
@@ -227,7 +318,7 @@ it.each(['版本号', '版本号（可选）'])('imports the old column order wi
     ['型号', versionHeader, '存货编码', '供应商', '描述（可选）'],
     [binding.scan_model, binding.version, binding.inventory_code, binding.supplier, binding.description],
   ]);
-  expect(database.importInventoryBindings).toHaveBeenCalledWith([expectedBinding]);
+  expect(database.importInventoryBindings).toHaveBeenCalledWith([{ ...expectedBinding, excelRow: 2 }]);
 });
 
 it('accepts an empty version and reordered columns while preserving case', async () => {
@@ -235,7 +326,7 @@ it('accepts an empty version and reordered columns while preserving case', async
     ['供应商', '扫描型号', '版本号', '描述', '存货编码'],
     [binding.supplier, binding.scan_model, '', binding.description, binding.inventory_code],
   ]);
-  expect(database.importInventoryBindings).toHaveBeenCalledWith([{ ...expectedBinding, version: undefined, versions: [] }]);
+  expect(database.importInventoryBindings).toHaveBeenCalledWith([{ ...expectedBinding, excelRow: 2, version: undefined, versions: [] }]);
 });
 
 it.each([
@@ -364,7 +455,7 @@ it('exports every saved version in one cell and imports the generated workbook d
     { ...binding, versions: ['A1', 'V2/R8', 'B,3'] },
     { ...binding, scan_model: 'OTHER', inventory_code: 'OTHER-CODE', version: '', versions: [] },
   ]);
-  await pressTool('数据工具');
+  await openExcelTools();
   await pressTool('导出全部绑定');
   const rows = exportedRows();
   expect(rows[0]).toEqual([...fieldOrder, '创建时间']);
@@ -382,11 +473,11 @@ it('exports every saved version in one cell and imports the generated workbook d
   expect(Number(sheetXml.match(/<row\b[^>]* r="2"[^>]* ht="(\d+)"/)?.[1])).toBeGreaterThanOrEqual(45);
 
   jest.mocked(FileSystem.readAsStringAsync).mockResolvedValue(data);
-  await pressTool('数据工具');
+  await openExcelTools();
   await pressTool('从 Excel 导入');
   expect(database.importInventoryBindings).toHaveBeenCalledWith([
-    { ...expectedBinding, versions: ['A1', 'V2/R8', 'B,3'] },
-    { ...expectedBinding, scan_model: 'OTHER', inventory_code: 'OTHER-CODE', version: undefined, versions: [] },
+    { ...expectedBinding, excelRow: 2, versions: ['A1', 'V2/R8', 'B,3'] },
+    { ...expectedBinding, excelRow: 3, scan_model: 'OTHER', inventory_code: 'OTHER-CODE', version: undefined, versions: [] },
   ]);
 });
 
@@ -396,7 +487,7 @@ it('imports Excel line breaks and deduplicates versions without splitting their 
     [binding.scan_model, binding.inventory_code, binding.supplier, ' A1\r\nV2/R8\rB,3\n a1 \n', binding.description],
   ]);
   expect(database.importInventoryBindings).toHaveBeenCalledWith([
-    { ...expectedBinding, versions: ['A1', 'V2/R8', 'B,3'] },
+    { ...expectedBinding, excelRow: 2, versions: ['A1', 'V2/R8', 'B,3'] },
   ]);
 });
 
@@ -406,6 +497,6 @@ it('imports reordered numbered version columns as whole values and ignores blank
     [binding.scan_model, 'B,3', binding.inventory_code, 'V2/R8', 'A1', binding.supplier, ' a1 ', binding.description],
   ]);
   expect(database.importInventoryBindings).toHaveBeenCalledWith([
-    { ...expectedBinding, versions: ['A1', 'V2/R8', 'B,3'] },
+    { ...expectedBinding, excelRow: 2, versions: ['A1', 'V2/R8', 'B,3'] },
   ]);
 });

@@ -7,6 +7,7 @@ import { Feather } from '@expo/vector-icons';
 import { AppEmptyState } from '@/components/AppEmptyState';
 import { AppFormField } from '@/components/AppFormField';
 import { AppModalActions } from '@/components/AppModalActions';
+import { createModalFlow } from '@/components/AppModalFlow';
 import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalViewport } from '@/components/AppModalViewport';
 import { useCustomAlert } from '@/components/CustomAlert';
@@ -16,12 +17,13 @@ import {
   addInventorySupplier,
   deleteInventorySupplier,
   getInventorySuppliers,
+  getInventorySupplierById,
   getInventoryBindingsPage,
   InventorySupplier,
 } from '@/utils/database';
 import { logger } from '@/utils/logger';
 import { createStyles } from './styles';
-import { MotionContent, MotionPresence } from '@/components/AppMotion';
+import { MotionPresence } from '@/components/AppMotion';
 import { UnassignedSupplierBindings } from './UnassignedSupplierBindings';
 
 interface SupplierManagerProps {
@@ -42,17 +44,17 @@ export function SupplierManager({ mode, value, onSelect, onDeleted, onClose, onA
   const { theme } = useTheme();
   const styles = useResponsiveStyles(theme, createStyles);
   const alert = useCustomAlert();
-  const [managing, setManaging] = useState(mode === 'manage');
+  const managing = mode === 'manage';
   const [suppliers, setSuppliers] = useState<InventorySupplier[]>([]);
   const [keyword, setKeyword] = useState('');
   const [newName, setNewName] = useState('');
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [listContentHeight, setListContentHeight] = useState<number>();
   const busyRef = useRef(false);
   const activeRef = useRef(true);
   const requestRef = useRef(0);
+  const visitRef = useRef(0);
   const visibleRef = useRef(visible);
   useLayoutEffect(() => { visibleRef.current = visible; }, [visible]);
   const [unassignedOpen, setUnassignedOpen] = useState(false);
@@ -64,7 +66,7 @@ export function SupplierManager({ mode, value, onSelect, onDeleted, onClose, onA
   if (visibleMode !== (visible ? mode : null)) {
     setVisibleMode(visible ? mode : null);
     if (visible) {
-      setManaging(mode === 'manage'); setKeyword(''); setNewName('');
+      setKeyword(''); setNewName(''); setBusy(false);
       setLoading(true); setLoadFailed(false);
       setUnassignedOpen(false); setUnassignedCount(null); setCountFailed(false);
     }
@@ -111,6 +113,8 @@ export function SupplierManager({ mode, value, onSelect, onDeleted, onClose, onA
     void loadSuppliers();
     return () => {
       activeRef.current = false;
+      visitRef.current += 1;
+      busyRef.current = false;
       requestRef.current += 1;
       countRequest.current += 1;
     };
@@ -132,26 +136,27 @@ export function SupplierManager({ mode, value, onSelect, onDeleted, onClose, onA
     void loadSuppliers(); void loadUnassignedCount();
   }, [isActive, onAssigned, loadSuppliers, loadUnassignedCount]);
 
-  const close = useCallback(() => {
+  const flow = createModalFlow({ onClose, busy });
+  const requestBack = () => {
     if (busyRef.current) return;
-    Keyboard.dismiss();
-    if (unassignedOpen) { unassignedCloseRef.current?.(); return; }
-    if (managing && mode === 'select') {
-      setKeyword('');
-      setManaging(false);
-      return;
-    }
-    onClose();
-  }, [managing, mode, onClose, unassignedOpen]);
+    if (unassignedOpen) unassignedCloseRef.current?.();
+    else flow.requestBack();
+  };
+  const requestClose = flow.headerClose ? () => {
+    if (!busyRef.current) flow.headerClose?.();
+  } : undefined;
+  const closeManagement = () => {
+    if (!busyRef.current) flow.back();
+  };
   useLayoutEffect(() => {
     if (!closeRef) return;
-    closeRef.current = close;
+    closeRef.current = requestBack;
     return () => { closeRef.current = null; };
-  }, [close, closeRef]);
+  });
 
   const handleAdd = async () => {
-    if (busyRef.current || !activeRef.current || loading || loadFailed) return;
-    const name = newName.trim();
+    if (busyRef.current || !isActive() || loading || loadFailed) return;
+    const name = (managing ? newName : keyword).trim();
     if (!name) {
       alert.showWarning('请输入供应商名称');
       return;
@@ -161,20 +166,31 @@ export function SupplierManager({ mode, value, onSelect, onDeleted, onClose, onA
       return;
     }
     busyRef.current = true;
+    const visit = visitRef.current;
     setBusy(true);
     Keyboard.dismiss();
     try {
-      await addInventorySupplier(name);
-      if (!activeRef.current) return;
+      const id = await addInventorySupplier(name);
+      if (!isActive() || visit !== visitRef.current) return;
+      if (!managing) {
+        // Another writer may have already registered this name using different capitalization.
+        const supplier = await getInventorySupplierById(id);
+        if (!isActive() || visit !== visitRef.current) return;
+        if (!supplier) throw new Error('供应商已不存在，请重新搜索');
+        onSelect(supplier.name, supplier.id);
+        return;
+      }
       setNewName('');
       setKeyword('');
       await refreshSuppliers();
     } catch (error) {
       logger.error('新增供应商失败:', error);
-      if (activeRef.current) alert.showError(error instanceof Error ? error.message : '新增供应商失败，请重试');
+      if (isActive() && visit === visitRef.current) alert.showError(error instanceof Error ? error.message : '新增供应商失败，请重试');
     } finally {
-      busyRef.current = false;
-      if (activeRef.current) setBusy(false);
+      if (isActive() && visit === visitRef.current) {
+        busyRef.current = false;
+        setBusy(false);
+      }
     }
   };
 
@@ -186,19 +202,22 @@ export function SupplierManager({ mode, value, onSelect, onDeleted, onClose, onA
     }
     alert.showConfirm('删除供应商', `确定从供应商列表删除「${supplier.name}」吗？`, async () => {
       if (busyRef.current || !activeRef.current) return;
+      const visit = visitRef.current;
       busyRef.current = true;
       setBusy(true);
       try {
         await deleteInventorySupplier(supplier.id);
-        if (!activeRef.current) return;
+        if (!isActive() || visit !== visitRef.current) return;
         onDeleted(supplier.name);
         await refreshSuppliers();
       } catch (error) {
         logger.error('删除供应商失败:', error);
-        if (activeRef.current) alert.showError(error instanceof Error ? error.message : '删除供应商失败，请重试');
+        if (isActive() && visit === visitRef.current) alert.showError(error instanceof Error ? error.message : '删除供应商失败，请重试');
       } finally {
-        busyRef.current = false;
-        if (activeRef.current) setBusy(false);
+        if (isActive() && visit === visitRef.current) {
+          busyRef.current = false;
+          setBusy(false);
+        }
       }
     }, true);
   };
@@ -207,6 +226,8 @@ export function SupplierManager({ mode, value, onSelect, onDeleted, onClose, onA
     const search = nameKey(keyword);
     return suppliers.filter(supplier => nameKey(supplier.name).includes(search));
   }, [keyword, suppliers]);
+  const canCreateFromSearch = !managing && !loading && !loadFailed && Boolean(keyword.trim())
+    && !filteredSuppliers.some(supplier => nameKey(supplier.name) === nameKey(keyword));
 
   const selectSupplier = (name: string, id?: string) => {
     if (busyRef.current || loading || loadFailed) return;
@@ -218,31 +239,30 @@ export function SupplierManager({ mode, value, onSelect, onDeleted, onClose, onA
         <AppModalViewport style={styles.modalOverlay}>
           {unassignedOpen ? <UnassignedSupplierBindings closeRef={unassignedCloseRef} suppliers={suppliers}
             suppliersLoading={loading} suppliersFailed={loadFailed} onReloadSuppliers={refreshSuppliers}
-            isActive={isActive} onBack={returnToManagement} onAssigned={bindingAssigned} /> : <AppModalCard
+            isActive={isActive} onBack={returnToManagement} onClose={onClose} onAssigned={bindingAssigned} /> : <AppModalCard
             title={managing ? '维护供应商' : '选择供应商'}
-            subtitle={managing ? '物料和解析规则共用供应商名录，导入物料的新名称也会自动加入' : '选择后返回当前表单，也可以不设置供应商'}
-            onClose={busy ? undefined : close}
+            subtitle={managing ? '物料和解析规则共用供应商名录，导入物料的新名称也会自动加入' : '点名称即可选用。新增时请输入完整供应商名称。'}
+            onClose={requestClose}
             style={styles.modalContent}
             bodyStyle={styles.supplierBody}
             size="list"
-            bodyContentHeight={listContentHeight}
+             stableListHeight
             stretchBody
             scrollMode="body"
             footer={
               <AppModalActions
                 containerStyle={styles.modalActions}
-                primaryLabel={managing && mode === 'select' ? '返回选择' : managing ? '完成' : '取消'}
-                onPrimaryPress={close}
+                primaryLabel={managing ? '完成' : canCreateFromSearch ? '新增并选用' : '取消'}
+                onPrimaryPress={canCreateFromSearch ? handleAdd : closeManagement}
                 primaryDisabled={busy}
-                secondaryLabel={!managing ? '维护供应商' : undefined}
-                onSecondaryPress={!managing ? () => { Keyboard.dismiss(); setKeyword(''); setManaging(true); } : undefined}
+                secondaryLabel={canCreateFromSearch ? '取消' : undefined}
+                onSecondaryPress={canCreateFromSearch ? closeManagement : undefined}
                 secondaryDisabled={busy}
               />
             }
           >
-            <MotionContent contentKey={managing} direction={managing ? 'forward' : 'back'} style={{ flex: 1 }}><FlatList keyboardDismissMode="on-drag"
+            <FlatList keyboardDismissMode="on-drag"
               style={styles.supplierList}
-              onContentSizeChange={(_width, height) => setListContentHeight(height)}
               data={loading || loadFailed ? [] : filteredSuppliers}
               keyExtractor={item => item.id}
               keyboardShouldPersistTaps="handled"
@@ -285,6 +305,7 @@ export function SupplierManager({ mode, value, onSelect, onDeleted, onClose, onA
                     accessibilityLabel="搜索供应商"
                     style={styles.input}
                     value={keyword}
+                    editable={!busy}
                     onChangeText={setKeyword}
                     placeholder="搜索供应商"
                     placeholderTextColor={theme.textMuted}
@@ -324,18 +345,18 @@ export function SupplierManager({ mode, value, onSelect, onDeleted, onClose, onA
               )}
               ListEmptyComponent={
                 <View>
-                  <AppEmptyState compact style={styles.supplierEmptyState} icon="truck" loading={loading} title={loading ? '正在读取供应商' : loadFailed ? '供应商加载失败' : keyword.trim() ? '未找到匹配的供应商' : '暂无供应商'} description={loadFailed ? '请重试，暂时无法选择或维护供应商' : managing ? '可以在上方添加供应商' : '可选择不设置，或进入维护供应商添加'} />
+                  <AppEmptyState compact style={styles.supplierEmptyState} icon="truck" loading={loading} title={loading ? '正在读取供应商' : loadFailed ? '供应商加载失败' : keyword.trim() ? '未找到匹配的供应商' : '暂无供应商'} description={loadFailed ? '请重试，暂时无法选择或维护供应商' : managing ? '可以在上方添加供应商' : '输入完整名称后可新增并选用'} />
                   {loadFailed ? <UiToolbarButton label="重新加载供应商" icon="refresh-cw" variant="secondary" onPress={() => { void refreshSuppliers(); }} /> : null}
                 </View>
               }
-            /></MotionContent>
+            />
           </AppModalCard>}
         </AppModalViewport>
   );
   return (
     <>
       {embedded ? <MotionPresence visible={visible} overlay style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, zIndex: 20 }}>{visible ? content : null}</MotionPresence>
-        : <Modal visible={visible} transparent animationType="fade" onRequestClose={close}>{content}</Modal>}
+        : <Modal visible={visible} transparent animationType="fade" onRequestClose={requestBack}>{content}</Modal>}
       {alert.AlertComponent}
     </>
   );

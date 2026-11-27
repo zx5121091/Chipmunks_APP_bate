@@ -3,7 +3,7 @@ import { FlatList, Keyboard, Text, TextInput, View } from 'react-native';
 import { Feather } from '@expo/vector-icons';
 import { AppPressable } from '@/components/AppPressable';
 import { AppModalCard } from '@/components/AppModalCard';
-import { AppModalActions } from '@/components/AppModalActions';
+import { AppModalFlowActions, createModalFlow } from '@/components/AppModalFlow';
 import { AppEmptyState } from '@/components/AppEmptyState';
 import { UiToolbarButton } from '@/components/UiRedesign';
 import { useTheme } from '@/hooks/useTheme';
@@ -21,6 +21,7 @@ interface Props {
   onReloadSuppliers: () => Promise<void>;
   isActive: () => boolean;
   onBack: () => void;
+  onClose: () => void;
   onAssigned: (bindingId: string, supplierName: string) => void;
 }
 
@@ -28,7 +29,7 @@ const PAGE_SIZE = 10;
 
 /** Replaces the content of the existing supplier modal; never opens another modal. */
 export function UnassignedSupplierBindings({ closeRef, suppliers, suppliersLoading, suppliersFailed,
-  onReloadSuppliers, isActive, onBack, onAssigned }: Props) {
+  onReloadSuppliers, isActive, onBack, onClose, onAssigned }: Props) {
   const { theme } = useTheme();
   const styles = useResponsiveStyles(theme, createStyles);
   const [items, setItems] = useState<InventoryBinding[]>([]);
@@ -43,9 +44,6 @@ export function UnassignedSupplierBindings({ closeRef, suppliers, suppliersLoadi
   const [supplierSearch, setSupplierSearch] = useState('');
   const [supplierId, setSupplierId] = useState('');
   const [saving, setSaving] = useState(false);
-  const [listHeights, setListHeights] = useState<{ materials?: number; suppliers?: number }>({});
-  const [searchHeight, setSearchHeight] = useState(0);
-  const [paginationHeight, setPaginationHeight] = useState(0);
   const mounted = useRef(false);
   const request = useRef(0);
   const savingRef = useRef(false);
@@ -78,19 +76,25 @@ export function UnassignedSupplierBindings({ closeRef, suppliers, suppliersLoadi
     return () => { mounted.current = false; request.current += 1; };
   }, [load, isCurrent]);
 
-  const close = useCallback(() => {
+  const flow = createModalFlow({ onClose, busy: saving });
+  const previous = () => {
     if (savingRef.current) return;
-    Keyboard.dismiss();
     if (binding) {
       setBinding(null); setSupplierId(''); setSupplierSearch(''); setError('');
       // A failed assignment may mean this row was already changed/deleted elsewhere.
       void load(query.current.page, query.current.keyword);
     } else onBack();
-  }, [binding, onBack, load]);
+  };
+  const requestBack = () => {
+    if (!savingRef.current) flow.requestBack(previous);
+  };
+  const requestClose = flow.headerClose ? () => {
+    if (!savingRef.current) flow.headerClose?.();
+  } : undefined;
   useLayoutEffect(() => {
-    closeRef.current = close;
+    closeRef.current = requestBack;
     return () => { closeRef.current = null; };
-  }, [close, closeRef]);
+  });
 
   const chooseBinding = (item: InventoryBinding) => {
     if (loading || savingRef.current || !isCurrent()) return;
@@ -124,30 +128,22 @@ export function UnassignedSupplierBindings({ closeRef, suppliers, suppliersLoadi
   };
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const paginated = !binding && totalPages > 1;
-  const listHeight = binding ? listHeights.suppliers : listHeights.materials;
-  const bodyContentHeight = listHeight === undefined ? undefined
-    : listHeight + searchHeight + styles.unassignedBody.gap +
-      (paginated ? paginationHeight + styles.unassignedBody.gap : 0);
   const searchBindings = () => {
     if (savingRef.current) return;
     Keyboard.dismiss(); setNotice(''); void load(1, search.trim());
   };
 
   return <AppModalCard title={binding ? '分配供应商' : '未绑定供应商的物料'}
-    subtitle={binding ? '选择供应商后保存，仅修改当前物料的供应商' : '可以补充分配，也可以继续保留未绑定'}
-    size="list" bodyContentHeight={bodyContentHeight} stretchBody scrollMode="body" style={styles.modalContent} bodyStyle={styles.unassignedBody}
-    onClose={saving ? undefined : close}
-    footer={<AppModalActions containerStyle={styles.modalActions}
-      primaryLabel={binding ? saving ? '保存中' : '保存分配' : '返回维护'}
-      onPrimaryPress={binding ? () => { void save(); } : close}
-      primaryDisabled={saving || Boolean(binding && (!selectedSupplier || suppliersLoading || suppliersFailed))}
-      secondaryLabel={binding ? '返回物料' : undefined} onSecondaryPress={binding ? close : undefined} secondaryDisabled={saving} />}>
+    subtitle={binding ? selectedSupplier ? `将分配给：${selectedSupplier.name}` : '选择供应商后保存，仅修改当前物料的供应商' : '可以补充分配，也可以继续保留未绑定'}
+    size="list" stableListHeight stretchBody scrollMode="body" style={styles.modalContent} bodyStyle={styles.unassignedBody}
+    onClose={requestClose}
+    footer={<AppModalFlowActions flow={flow} onPrevious={previous} containerStyle={styles.modalActions} backLabel={binding ? '取消' : '上一步'}
+      primary={binding ? { label: saving ? '保存中' : '保存分配', onPress: save } : undefined}
+      primaryDisabled={Boolean(binding && (!selectedSupplier || suppliersLoading || suppliersFailed))} />}>
     {binding ? <>
       <TextInput accessibilityLabel="搜索可分配的供应商" style={styles.input} value={supplierSearch}
-        onLayout={({ nativeEvent }) => setSearchHeight(nativeEvent.layout.height)}
         onChangeText={setSupplierSearch} editable={!saving} placeholder="搜索供应商" placeholderTextColor={theme.textMuted} autoCorrect={false} />
       <FlatList key="supplier-options" testID="unassigned-supplier-options" style={styles.supplierList} data={suppliersLoading || suppliersFailed ? [] : filteredSuppliers}
-        onContentSizeChange={(_width, height) => setListHeights(current => ({ ...current, suppliers: height }))}
         scrollEnabled nestedScrollEnabled showsVerticalScrollIndicator keyboardDismissMode="on-drag"
         keyboardShouldPersistTaps="handled" keyExtractor={item => item.id} initialNumToRender={12}
         ListHeaderComponent={<View style={styles.unassignedSummary}>
@@ -168,8 +164,7 @@ export function UnassignedSupplierBindings({ closeRef, suppliers, suppliersLoadi
           description={suppliersFailed ? '请重新加载后选择' : '可返回维护供应商添加，未选择时不会修改物料'} />
           {suppliersFailed ? <UiToolbarButton label="重新加载供应商" compact onPress={() => { void onReloadSuppliers(); }} /> : null}</View>} />
     </> : <>
-      <View testID="unassigned-search-tools" style={styles.supplierAddRow}
-        onLayout={({ nativeEvent }) => setSearchHeight(nativeEvent.layout.height)}>
+      <View testID="unassigned-search-tools" style={styles.supplierAddRow}>
         <TextInput accessibilityLabel="搜索未绑定供应商的物料" value={search} onChangeText={setSearch}
           style={[styles.input, styles.supplierNameInput]} placeholder="搜索型号、编码、版本号" placeholderTextColor={theme.textMuted}
           autoCorrect={false} returnKeyType="search" onSubmitEditing={searchBindings} />
@@ -177,7 +172,6 @@ export function UnassignedSupplierBindings({ closeRef, suppliers, suppliersLoadi
           style={styles.supplierAddButton} onPress={searchBindings} /></View>
       </View>
       <FlatList key={`unassigned-materials:${page}:${appliedKeyword}`} testID="unassigned-material-list" style={styles.supplierList} data={loading ? [] : items} keyExtractor={item => item.id}
-        onContentSizeChange={(_width, height) => setListHeights(current => ({ ...current, materials: height }))}
         scrollEnabled nestedScrollEnabled showsVerticalScrollIndicator keyboardDismissMode="on-drag"
         keyboardShouldPersistTaps="handled" initialNumToRender={PAGE_SIZE}
         ListHeaderComponent={<View style={styles.unassignedSummary}>
@@ -197,8 +191,7 @@ export function UnassignedSupplierBindings({ closeRef, suppliers, suppliersLoadi
         ListEmptyComponent={<View><AppEmptyState compact icon="layers" loading={loading}
           title={loading ? '正在读取物料' : error ? '物料列表加载失败' : appliedKeyword ? '未找到匹配的物料' : '没有未绑定供应商的物料'} />
           {error ? <UiToolbarButton label="重新加载物料" compact onPress={() => { void load(query.current.page, query.current.keyword); }} /> : null}</View>} />
-      {paginated ? <View testID="unassigned-pagination" style={styles.unassignedPagination}
-        onLayout={({ nativeEvent }) => setPaginationHeight(nativeEvent.layout.height)}>
+      {paginated ? <View testID="unassigned-pagination" style={styles.unassignedPagination}>
         <UiToolbarButton label="上一页" compact disabled={loading || page <= 1} containerStyle={styles.unassignedPageAction}
           style={styles.unassignedPageButton} onPress={() => { void load(page - 1, query.current.keyword); }} />
         <Text style={styles.supplierHint}>{page} / {totalPages}</Text>

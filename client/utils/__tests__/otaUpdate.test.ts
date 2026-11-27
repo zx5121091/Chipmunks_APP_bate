@@ -5,13 +5,14 @@ import { beginOtaSensitiveOperation, lockForOtaApply } from '../otaSafety';
 
 jest.mock('@react-native-async-storage/async-storage', () => jest.requireActual('@react-native-async-storage/async-storage/jest/async-storage-mock'));
 jest.mock('expo-updates', () => ({
-  isEnabled: true, isEmbeddedLaunch: false, updateId: 'release-1', createdAt: null,
+  __esModule: true, isEnabled: true, isEmbeddedLaunch: false, updateId: 'release-1', createdAt: null,
+  runtimeVersion: undefined,
   manifest: { extra: { warehouseUpdate: { notes: 'fix' } } },
   checkForUpdateAsync: jest.fn(), fetchUpdateAsync: jest.fn(), reloadAsync: jest.fn(),
 }));
 
 beforeEach(async () => { jest.clearAllMocks(); await AsyncStorage.clear(); });
-afterEach(() => { jest.restoreAllMocks(); });
+afterEach(() => { jest.restoreAllMocks(); jest.useRealTimers(); });
 
 test('only a running update is recorded and notified once', async () => {
   expect(await recordRunningUpdate()).toMatchObject({ id: 'release-1', notes: 'fix' });
@@ -38,6 +39,53 @@ test('failed downloads can be retried', async () => {
   await expect(downloadOtaUpdate()).rejects.toThrow('offline');
   await downloadOtaUpdate();
   expect(Updates.fetchUpdateAsync).toHaveBeenCalledTimes(1);
+});
+
+test('a stuck native check times out and cannot start a download after a retry', async () => {
+  jest.useFakeTimers();
+  let finishFirst!: (value: Awaited<ReturnType<typeof Updates.checkForUpdateAsync>>) => void;
+  jest.mocked(Updates.checkForUpdateAsync)
+    .mockReturnValueOnce(new Promise(resolve => { finishFirst = resolve; }))
+    .mockResolvedValueOnce({ isAvailable: false } as never);
+
+  const first = downloadOtaUpdate();
+  expect(downloadOtaUpdate()).toBe(first);
+  const timeout = expect(first).rejects.toThrow('检查热更新超时');
+  await jest.advanceTimersByTimeAsync(15_000);
+  await timeout;
+  await expect(downloadOtaUpdate()).resolves.toBe('latest');
+  finishFirst({ isAvailable: true } as never);
+  await jest.advanceTimersByTimeAsync(0);
+  expect(Updates.fetchUpdateAsync).not.toHaveBeenCalled();
+});
+
+test('a stuck native download times out and lets the next check run', async () => {
+  jest.useFakeTimers();
+  jest.mocked(Updates.checkForUpdateAsync)
+    .mockResolvedValueOnce({ isAvailable: true } as never)
+    .mockResolvedValueOnce({ isAvailable: false } as never);
+  jest.mocked(Updates.fetchUpdateAsync).mockReturnValueOnce(new Promise(() => undefined));
+
+  const timeout = expect(downloadOtaUpdate()).rejects.toThrow('下载热更新超时');
+  await jest.advanceTimersByTimeAsync(120_000);
+  await timeout;
+  await expect(downloadOtaUpdate()).resolves.toBe('latest');
+});
+
+test('the status request covers a stalled body and reports an incompatible runtime on retry', async () => {
+  jest.useFakeTimers();
+  jest.replaceProperty(Updates, 'runtimeVersion', 'android-test');
+  jest.mocked(Updates.checkForUpdateAsync).mockResolvedValue({ isAvailable: false } as never);
+  const fetchStatus = jest.spyOn(global, 'fetch')
+    .mockResolvedValueOnce({ ok: true, json: () => new Promise(() => undefined) } as Response)
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ otherRuntime: true }) } as Response);
+
+  const timeout = expect(downloadOtaUpdate()).rejects.toThrow('检查热更新兼容性超时');
+  await jest.advanceTimersByTimeAsync(10_000);
+  await timeout;
+  expect(fetchStatus.mock.calls[0][1]?.signal?.aborted).toBe(true);
+  expect(fetchStatus.mock.calls[0][0]).toEqual(expect.stringContaining('apkBuild='));
+  await expect(downloadOtaUpdate()).rejects.toThrow('适用于其他 APK 运行环境');
 });
 test('active saves or print submissions block applying until finished', () => {
   const finish = beginOtaSensitiveOperation();

@@ -31,7 +31,8 @@ export const buildOutboundExportFileName = (
   sequence: number,
   date = new Date()
 ): string => {
-  return buildExportFileNameWithSequence('出库单', [warehouseName || '未命名仓库'], sequence, date);
+  // Keep the date and reserved sequence within the sync server's filename limit.
+  return buildExportFileNameWithSequence('出库单', [(warehouseName || '未命名仓库').slice(0, 64)], sequence, date);
 };
 
 const OUTBOUND_COLUMNS = [

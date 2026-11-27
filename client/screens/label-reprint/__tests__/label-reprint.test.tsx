@@ -1,5 +1,5 @@
 import TestRenderer, { act } from 'react-test-renderer';
-import { Animated, KeyboardAvoidingView, Modal, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { Animated, KeyboardAvoidingView, Modal, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { AppModalCard } from '@/components/AppModalCard';
 import { Spacing } from '@/constants/theme';
 import {
@@ -8,7 +8,7 @@ import {
 } from '@/utils/internalLabels';
 import LabelReprintScreen from '../index';
 import {
-  applyLabelQuantityCorrection, getLabelCorrectionTraceNo, IgnoredLabelReprintScan,
+  applyLabelQuantityCorrection, IgnoredLabelReprintScan,
   parseLabelCorrectionQuantity, prepareLabelReprint, submitLabelReprint, type LabelReprintTask,
 } from '@/utils/labelReprint';
 
@@ -30,12 +30,12 @@ jest.mock('react-native-safe-area-context', () => ({
 }));
 jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
 jest.mock('@/components/CustomAlert', () => ({ CustomAlert: 'Alert' }));
-jest.mock('@/components/UiRedesign', () => ({ UiToolbarButton: 'Button', UiInput: 'Input' }));
+jest.mock('@/components/UiRedesign', () => ({ UiToolbarButton: 'Button' }));
 jest.mock('@/components/WarehouseScanInput', () => ({ WarehouseScanInput: 'Scanner' }));
 jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon' }));
 jest.mock('@/utils/labelReprint', () => ({
   prepareLabelReprint: jest.fn(), submitLabelReprint: jest.fn(),
-  parseLabelCorrectionQuantity: jest.fn(), getLabelCorrectionTraceNo: jest.fn(), applyLabelQuantityCorrection: jest.fn(),
+  parseLabelCorrectionQuantity: jest.fn(), applyLabelQuantityCorrection: jest.fn(),
   LabelReprintValidationError: class extends Error { title = '无法补打'; },
   IgnoredLabelReprintScan: class extends Error {},
   getLabelPrintCopies: (job: { printedCopies?: number; status: string; internalAction?: string }) => job.printedCopies ?? (job.status === 'submitted' ? 2 : job.internalAction === 'create' ? 1 : 2),
@@ -71,7 +71,7 @@ describe('label reprint page visit', () => {
     jest.clearAllMocks();
     windowDimensionsSpy = jest.spyOn(require('react-native'), 'useWindowDimensions')
       .mockReturnValue({ width: 320, height: 480, scale: 1, fontScale: 1 });
-    jest.mocked(loadInternalLabelTasks).mockResolvedValue([]);
+    jest.mocked(loadInternalLabelTasks).mockResolvedValue({ tasks: [], unreadableIds: [] });
     jest.mocked(findExistingInternalLabelPackage).mockResolvedValue(false);
     jest.mocked(prepareLabelReprint).mockImplementation(async (raw) => task(raw.trim()));
     jest.mocked(submitLabelReprint).mockImplementation(async (prepared) => ({ ...prepared, status: 'submitted', printedCopies: prepared.internalAction === 'create' ? 1 : 2 }));
@@ -80,13 +80,8 @@ describe('label reprint page visit', () => {
       if (!/^\d+$/.test(raw.trim()) || !Number.isSafeInteger(value) || value <= 0) throw new Error('请输入大于 0 的整数');
       return value;
     });
-    jest.mocked(getLabelCorrectionTraceNo).mockImplementation((original, quantity) => {
-      if (quantity === original.quantity || !original.traceNo) return original.traceNo;
-      const suffix = /-(\d+)$/.exec(original.traceNo);
-      return suffix ? original.traceNo.replace(/-\d+$/, `-${Number(suffix[1]) + 1}`) : `${original.traceNo}-1`;
-    });
     jest.mocked(applyLabelQuantityCorrection).mockImplementation(async (original, quantity) => {
-      const traceNo = getLabelCorrectionTraceNo(original, quantity);
+      const traceNo = quantity === original.quantity || !original.traceNo ? original.traceNo : 'TRACE-2';
       const sourceQr = `${original.model},${quantity},${traceNo}`;
       return { ...original, quantity, traceNo, sourceQr,
         record: { ...original.record, quantity, trace_no: traceNo, source_qr: sourceQr } };
@@ -108,7 +103,86 @@ describe('label reprint page visit', () => {
     await act(async () => { scanner().props.onChangeText(raw); });
     await act(async () => { scanner().props.onSubmitEditing({ nativeEvent: { text: raw } }); });
   };
-  const quantityInput = () => root.root.findByType('Input' as unknown as React.ElementType);
+  const numberInput = (label: string) => root.root.findAllByType(TextInput)
+    .find(node => node.props.accessibilityLabel === label)!;
+
+  it('keeps a history read failure visible across a successful scan and recovers the missing jobs on retry', async () => {
+    const history = defer<void>();
+    const submission = defer<LabelReprintTask>();
+    jest.mocked(loadInternalLabelTasks).mockImplementationOnce(async () => {
+      await history.promise;
+      throw new Error('read failed');
+    }).mockResolvedValueOnce({ tasks: [task('SAVED-JOB')], unreadableIds: [] });
+    await act(async () => { mockBlur?.(); mockBlur = mockFocus(); });
+    await act(async () => { buttons('打印任务')[0].props.onPress(); });
+    expect(text()).not.toContain('暂无补打任务');
+    await act(async () => { buttons('稍后')[0].props.onPress(); });
+    jest.mocked(submitLabelReprint).mockReturnValueOnce(submission.promise);
+    await scan('NEW-SCAN');
+    await act(async () => { history.resolve(); });
+    await act(async () => { submission.resolve(task('NEW-SCAN', { status: 'submitted' })); });
+    await act(async () => { buttons('打印任务')[0].props.onPress(); });
+    expect(text()).toContain('内部标签任务未能加载');
+    await act(async () => { buttons('重新加载任务')[0].props.onPress(); });
+    expect(text()).toContain('SAVED-JOB');
+    expect(text()).toContain('NEW-SCAN');
+    expect(text()).not.toContain('内部标签任务未能加载');
+    expect(submitLabelReprint).toHaveBeenCalledTimes(1);
+  });
+
+  it('updates a restored live task on receipt and ignores callbacks belonging to a previous visit', async () => {
+    const live = task('PRINT-IN-FLIGHT', { internalPackageId: 'PACK', internalAction: 'create', status: 'submitting' });
+    const completed = { ...live, status: 'submitted' as const, printedCopies: 1 as const };
+    const history = jest.mocked(loadInternalLabelTasks);
+    history.mockResolvedValue({ tasks: [live], unreadableIds: [] });
+    await act(async () => { mockBlur?.(); mockBlur = mockFocus(); });
+    const previousVisit = history.mock.lastCall![0]!;
+    await act(async () => { mockBlur?.(); mockBlur = mockFocus(); });
+    const currentVisit = history.mock.lastCall![0]!;
+    await act(async () => { previousVisit(completed); });
+    expect(text()).toContain('正在提交');
+    await act(async () => { currentVisit(completed); });
+    expect(text()).toContain('已提交同步助手');
+    expect(text()).not.toContain('正在提交');
+    expect(submitLabelReprint).not.toHaveBeenCalled();
+  });
+
+  it('rechecks ERP stock before printing and requires a new confirmation if the quantity changed', async () => {
+    const stock: InternalLabelStock = { accountKey: 'shanghai-chipmunk', warehouseCode: '001', warehouseName: '无锡总仓',
+      inventoryCode: 'RES.01120042.00', inventoryName: '电阻', specification: '0402', quantity: 100 };
+    const current = { ...stock, quantity: 60 };
+    jest.mocked(queryInternalLabelStock).mockResolvedValueOnce([stock]).mockRejectedValueOnce(new Error('ERP 离线')).mockResolvedValue([current]);
+    jest.mocked(createInternalLabelTasks).mockResolvedValue([]);
+    await act(async () => { buttons('新建内部标签')[0].props.onPress(); });
+    await act(async () => { root.root.findByType(Modal).props.onShow(); });
+    await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: stock.inventoryCode } }); });
+    await act(async () => { buttons('确认打印')[0].props.onPress(); });
+    expect(createInternalLabelTasks).not.toHaveBeenCalled();
+    expect(text()).toContain('ERP 离线');
+    await act(async () => { buttons('确认打印')[0].props.onPress(); });
+    expect(createInternalLabelTasks).not.toHaveBeenCalled();
+    expect(text()).toContain('ERP 现存量：60');
+    await act(async () => { buttons('确认打印')[0].props.onPress(); });
+    expect(createInternalLabelTasks).toHaveBeenCalledWith(current, [60], { allowExistingStock: false });
+  });
+
+  it('shows the newest created receipt while retaining pending-first ordering and identifying damaged tasks', async () => {
+    const older = task('older-pending', { internalPackageId: 'OLD', internalAction: 'create' });
+    const newer = task('newer-submitted', { internalPackageId: 'NEW', internalAction: 'create',
+      status: 'submitted', createdAt: '2026-10-15T08:00:00.000Z' });
+    jest.mocked(loadInternalLabelTasks).mockResolvedValueOnce({ tasks: [older, newer], unreadableIds: ['broken-job'] });
+    await act(async () => { mockBlur?.(); mockBlur = mockFocus?.(); });
+    const receipt = root.root.findByProps({ testID: 'label-reprint-latest-task' });
+    expect(receipt.findAllByType(Text).map(node => node.props.children)).toContain(newer.model);
+    expect(text()).toContain('1 条内部标签任务记录异常');
+    await act(async () => { buttons('打印任务')[0].props.onPress(); });
+    const list = root.root.findByProps({ testID: 'label-reprint-task-list' });
+    const rows = list.findAllByType(Text).map(node => node.props.children);
+    expect(rows).toContain(older.model);
+    expect(rows.indexOf(older.model)).toBeLessThan(rows.indexOf(newer.model));
+    expect(rows.join('')).toContain('编号：broken-job');
+  });
+  const quantityInput = () => numberInput('正确数量');
   const openQuantityDialog = async (raw = 'CORRECT-ME') => {
     await act(async () => { buttons('修改数量')[0].props.onPress(); });
     await scan(raw);
@@ -153,7 +227,7 @@ describe('label reprint page visit', () => {
     expect(stockScanner().props.value).toBe('');
   });
 
-  it('uses the main warehouse directly and prints one task per real package after the allocation balances', async () => {
+  it.each([false, true])('prints the balanced allocation and retries only the failed package (middle package fails=%s)', async middleFails => {
     const stock: InternalLabelStock = { accountKey: 'shanghai-chipmunk', warehouseCode: '001', warehouseName: '无锡总仓',
       inventoryCode: 'RES.01120042.00', inventoryName: '贴片电阻', specification: '12KΩ,±1%,0402', quantity: 477 };
     jest.mocked(queryInternalLabelStock).mockResolvedValue([stock]);
@@ -161,11 +235,14 @@ describe('label reprint page visit', () => {
       quantity, internalPackageId: `P${index}`, internalAction: 'create',
     }));
     jest.mocked(createInternalLabelTasks).mockResolvedValue(created);
+    if (middleFails) {
+      jest.mocked(submitLabelReprint)
+        .mockResolvedValueOnce({ ...created[0], status: 'submitted', printedCopies: 1 })
+        .mockResolvedValueOnce({ ...created[1], status: 'failed', retryAllowed: true, lastError: '连接中断' });
+    }
     await act(async () => { buttons('新建内部标签')[0].props.onPress(); });
     expect(scanner().props.editable).toBe(false);
     await act(async () => { root.root.findByType(Modal).props.onShow(); });
-    const input = (label: string) => root.root.findAllByType('Input' as unknown as React.ElementType)
-      .find((node) => node.props.accessibilityLabel === label)!;
     await act(async () => { stockScanner().props.onChangeText(stock.inventoryCode); });
     await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: stock.inventoryCode } }); });
     expect(queryInternalLabelStock).toHaveBeenCalledWith('shanghai-chipmunk', stock.inventoryCode);
@@ -177,23 +254,62 @@ describe('label reprint page visit', () => {
     expect(stockScanner().props.autoFocus).toBe(false);
     await act(async () => { stockScanner().props.onPressIn(); });
     expect(stockScanner().props.showSoftInputOnFocus).toBe(true);
-    await act(async () => { input('第 1 包数量').props.onFocus(); });
+    const firstPackageQuantity = numberInput('第 1 包数量');
+    expect(firstPackageQuantity.props.keyboardType).toBe('number-pad');
+    await act(async () => { firstPackageQuantity.props.onFocus(); });
     expect(stockScanner().props.autoFocus).toBe(false);
-    await act(async () => { input('第 1 包数量').props.onChangeText('200'); });
+    await act(async () => { firstPackageQuantity.props.onChangeText('200'); });
+    await act(async () => { firstPackageQuantity.props.onChangeText('2 01'); });
+    expect(firstPackageQuantity.props.value).toBe('200');
     expect(text()).toContain('待分配 277');
     expect(buttons('确认打印')[0].props.disabled).toBe(true);
     await act(async () => { buttons('添加一包')[0].props.onPress(); });
     expect(buttons('移除')[0].props.icon).toBeUndefined();
     expect(StyleSheet.flatten(buttons('移除')[0].props.style)).toMatchObject({ width: 'auto', minWidth: 0, height: 32 });
-    await act(async () => { input('第 2 包数量').props.onChangeText('200'); });
+    await act(async () => { numberInput('第 2 包数量').props.onChangeText('200'); });
     await act(async () => { buttons('添加一包')[0].props.onPress(); });
-    await act(async () => { input('第 3 包数量').props.onChangeText('77'); });
+    await act(async () => { numberInput('第 3 包数量').props.onChangeText('77'); });
     expect(text()).toContain('共打印 3 张');
     await act(async () => { buttons('确认打印')[0].props.onPress(); });
     expect(createInternalLabelTasks).toHaveBeenCalledWith(stock, [200, 200, 77], { allowExistingStock: false });
     expect(jest.mocked(submitLabelReprint).mock.calls.map(([job]) => job.id)).toEqual(created.map((job) => job.id));
-    expect(text()).toContain('已提交 3 包、3 张标签');
     expect(root.root.findByType(AppModalCard).props.title).toBe('补打标签任务');
+    if (middleFails) {
+      expect(text()).toContain('已提交 2 包，1 包待处理');
+      expect(buttons('核对后重试')).toHaveLength(1);
+      await act(async () => { buttons('核对后重试')[0].props.onPress(); });
+      await act(async () => {
+        const alert = root.root.findByType('Alert' as unknown as React.ElementType);
+        alert.props.buttons.find((button: { text: string }) => button.text === '核对并提交').onPress();
+      });
+      expect(jest.mocked(submitLabelReprint).mock.calls.map(([job]) => job.id))
+        .toEqual([created[0].id, created[1].id, created[2].id, created[1].id]);
+    } else {
+      expect(text()).toContain('已提交 3 包、3 张标签');
+    }
+  });
+
+  it('restores locally registered packages without starting an abandoned batch after leaving and returning', async () => {
+    const stock: InternalLabelStock = { accountKey: 'shanghai-chipmunk', warehouseCode: '001', warehouseName: '无锡总仓',
+      inventoryCode: 'RES.01120042.00', inventoryName: '贴片电阻', specification: '0402', quantity: 100 };
+    const pending = task('REOPEN-PACK', { internalPackageId: 'PACK', internalAction: 'create', quantity: 100 });
+    const registration = defer<LabelReprintTask[]>();
+    jest.mocked(queryInternalLabelStock).mockResolvedValue([stock]);
+    jest.mocked(createInternalLabelTasks).mockReturnValueOnce(registration.promise);
+    await act(async () => { buttons('新建内部标签')[0].props.onPress(); });
+    await act(async () => { root.root.findByType(Modal).props.onShow(); });
+    await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: stock.inventoryCode } }); });
+    await act(async () => { buttons('确认打印')[0].props.onPress(); });
+    expect(createInternalLabelTasks).toHaveBeenCalledTimes(1);
+    jest.mocked(loadInternalLabelTasks).mockImplementationOnce(async () => ({
+      tasks: await registration.promise, unreadableIds: [],
+    }));
+    await act(async () => { mockBlur?.(); mockBlur = mockFocus(); });
+    await act(async () => { registration.resolve([pending]); });
+    await act(async () => { buttons('打印任务')[0].props.onPress(); });
+    expect(text()).toContain('REOPEN-PACK');
+    expect(buttons('核对后提交')).toHaveLength(1);
+    expect(submitLabelReprint).not.toHaveBeenCalled();
   });
 
   it('uses a plain overlay and preserves a long internal package form through ordinary viewport resizing', async () => {
@@ -206,8 +322,7 @@ describe('label reprint page visit', () => {
     await act(async () => { root.root.findByType(Modal).props.onShow(); });
     await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: stock.inventoryCode } }); });
     await act(async () => { buttons('按包分配')[0].props.onPress(); });
-    const input = (index: number) => root.root.findAllByType('Input' as unknown as React.ElementType)
-      .find(node => node.props.accessibilityLabel === `第 ${index} 包数量`)!;
+    const input = (index: number) => numberInput(`第 ${index} 包数量`);
     for (let index = 1; index <= 12; index += 1) {
       if (index > 1) await act(async () => { buttons('添加一包')[0].props.onPress(); });
       await act(async () => { input(index).props.onChangeText('10'); });
@@ -241,7 +356,7 @@ describe('label reprint page visit', () => {
   it('passes an existing-stock override only after the separate explicit confirmation', async () => {
     const stock: InternalLabelStock = { accountKey: 'shanghai-chipmunk', warehouseCode: '001', warehouseName: '无锡总仓',
       inventoryCode: 'RES.01120042.00', inventoryName: '贴片电阻', specification: '0402', quantity: 100 };
-    jest.mocked(queryInternalLabelStock).mockResolvedValueOnce([stock]);
+    jest.mocked(queryInternalLabelStock).mockResolvedValue([stock]);
     jest.mocked(findExistingInternalLabelPackage).mockResolvedValueOnce(true);
     jest.mocked(createInternalLabelTasks).mockResolvedValueOnce([]);
     await act(async () => { buttons('新建内部标签')[0].props.onPress(); });
@@ -255,6 +370,35 @@ describe('label reprint page visit', () => {
       .toMatchObject({ flex: 0, flexBasis: 'auto', alignSelf: 'stretch', minWidth: 0 });
     await act(async () => { buttons('确认另建并打印')[0].props.onPress(); });
     expect(createInternalLabelTasks).toHaveBeenCalledWith(stock, [100], { allowExistingStock: true });
+  });
+
+  it('keeps package allocations editable and renews the existing-package confirmation after a stock change', async () => {
+    const stock: InternalLabelStock = { accountKey: 'shanghai-chipmunk', warehouseCode: '001', warehouseName: '无锡总仓',
+      inventoryCode: 'RES.01120042.00', inventoryName: '电阻', specification: '0402', quantity: 100 };
+    const current = { ...stock, quantity: 80 };
+    jest.mocked(queryInternalLabelStock).mockResolvedValueOnce([stock]).mockResolvedValue([current]);
+    jest.mocked(findExistingInternalLabelPackage).mockResolvedValue(true);
+    jest.mocked(createInternalLabelTasks).mockResolvedValue([]);
+    await act(async () => { buttons('新建内部标签')[0].props.onPress(); });
+    await act(async () => { root.root.findByType(Modal).props.onShow(); });
+    await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: stock.inventoryCode } }); });
+    await act(async () => { buttons('按包分配')[0].props.onPress(); });
+    await act(async () => { buttons('添加一包')[0].props.onPress(); });
+    await act(async () => {
+      numberInput('第 1 包数量').props.onChangeText('60');
+      numberInput('第 2 包数量').props.onChangeText('40');
+    });
+    await act(async () => { buttons('确认打印')[0].props.onPress(); });
+    await act(async () => { buttons('确认另建并打印')[0].props.onPress(); });
+    expect(createInternalLabelTasks).not.toHaveBeenCalled();
+    expect(buttons('确认打印')[0].props.disabled).toBe(true);
+    expect(numberInput('第 1 包数量').props.value).toBe('60');
+    expect(numberInput('第 2 包数量').props.value).toBe('40');
+    await act(async () => { numberInput('第 2 包数量').props.onChangeText('20'); });
+    await act(async () => { buttons('确认打印')[0].props.onPress(); });
+    expect(createInternalLabelTasks).not.toHaveBeenCalled();
+    await act(async () => { buttons('确认另建并打印')[0].props.onPress(); });
+    expect(createInternalLabelTasks).toHaveBeenCalledWith(current, [60, 20], { allowExistingStock: true });
   });
 
   it('uses full-width footer actions for larger system text without enlarging the modal', async () => {
@@ -315,11 +459,14 @@ describe('label reprint page visit', () => {
   it('waits for quantity confirmation, prints a larger positive integer, then returns to ordinary reprint', async () => {
     await openQuantityDialog();
     expect(quantityInput().props.value).toBe('');
+    expect(quantityInput().props.keyboardType).toBe('number-pad');
     expect(submitLabelReprint).not.toHaveBeenCalled();
     expect(scanner().props.editable).toBe(false);
     expect(scanner().props.autoFocus).toBe(false);
     await act(async () => { quantityInput().props.onChangeText('1000'); });
-    expect(text()).toContain('新追溯码：TRACE-2');
+    await act(async () => { quantityInput().props.onChangeText('10A01'); });
+    expect(quantityInput().props.value).toBe('1000');
+    expect(text()).toContain('新追溯码：提交时分配');
     await act(async () => { buttons('确认打印')[0].props.onPress(); });
     const edited = jest.mocked(submitLabelReprint).mock.calls[0][0];
     expect(edited).toMatchObject({ id: 'CORRECT-ME', quantity: 1000, traceNo: 'TRACE-2',
@@ -657,25 +804,21 @@ describe('label reprint page visit', () => {
     const renderedCard = card.findAllByType(View).find((node) =>
       StyleSheet.flatten(node.props.style)?.overflow === 'hidden');
     expect(renderedCard).toBeDefined();
-    expect(StyleSheet.flatten(renderedCard!.props.style)?.height).toBeCloseTo(393.6);
+    const initialHeight = StyleSheet.flatten(renderedCard!.props.style).height;
+    expect(initialHeight).toBeCloseTo(393.6);
     const taskScroll = card.findByProps({ testID: 'label-reprint-task-list' });
     const header = card.findAllByType(View).find(node => node.props.testID === 'app-modal-card-header')!;
     const footer = card.findAllByType(View).find(node => node.props.testID === 'app-modal-card-footer')!;
-    await act(async () => {
-      header.props.onLayout({ nativeEvent: { layout: { height: 100 } } });
-      footer.props.onLayout({ nativeEvent: { layout: { height: 70 } } });
-      taskScroll.props.onContentSizeChange(280, count === 0 ? 70 : 800);
-    });
-    const sized = StyleSheet.flatten(renderedCard!.props.style);
-    if (count === 0) expect(sized.height).toBeLessThan(300);
-    else expect(sized.height).toBeCloseTo(393.6);
+    expect(header.props.onLayout).toBeUndefined();
+    expect(footer.props.onLayout).toBeUndefined();
+    expect(taskScroll.props.onContentSizeChange).toBeUndefined();
     expect(StyleSheet.flatten(taskScroll.props.style)).toMatchObject({ flex: 1, minHeight: 0 });
     expect(taskScroll.props.showsVerticalScrollIndicator).toBe(true);
     expect(taskScroll.findAllByType('Button' as unknown as React.ElementType)
       .filter((node) => node.props.label === '稍后')).toHaveLength(0);
     expect(card.props.stretchBody).toBe(true);
     expect(card.props.bodyStyle).toMatchObject({ flexShrink: 1, minHeight: 0 });
-    expect(card.props.scrollMode).toBe('body');
+    expect(card.props).toMatchObject({ stableListHeight: true, scrollMode: 'body' });
     expect(card.findAllByType(ScrollView)).toHaveLength(1);
     expect(card.findAllByProps({ testID: 'app-modal-card-scroll' })).toHaveLength(0);
     expect(StyleSheet.flatten(card.findByProps({ testID: 'app-modal-card-body-frame' }).props.style))

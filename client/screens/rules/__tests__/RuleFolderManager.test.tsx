@@ -320,37 +320,48 @@ function assertListOwner() {
   while (ancestor) { expect(ancestor.type).not.toBe(ScrollView); ancestor = ancestor.parent; }
   expect(root.root.findAllByProps({ testID: 'app-modal-card-scroll' })).toHaveLength(0);
 }
-it.each([320, 360, 600, 768, 1024])('bounds long lists, retains the last selectable rule, and shrinks short content at %i dp', async width => {
+it.each([320, 360, 600, 768, 1024])('keeps list pages the same height and retains the last selectable rule at %i dp', async width => {
   Dimensions.set({ window: { width, height: 640, fontScale: 1.3, scale: 1 }, screen: originalScreen });
   const manyRules = Array.from({ length: 60 }, (_, index) => ({ ...rules[0], folderId: undefined, id: `many-${index}`, name: `长型号规则${index}` }));
   const manyFolders = Array.from({ length: 30 }, (_, index) => ({ ...folders[0], id: `folder-${index}`, name: `文件夹${index}` }));
   await render({ rules: manyRules, folders: manyFolders });
   assertListOwner();
-  await act(async () => {
-    list().props.onContentSizeChange(width - 80, 180);
-    root.root.findByProps({ testID: 'app-modal-card-header' }).props.onLayout({ nativeEvent: { layout: { height: 60 } } });
-    root.root.findByProps({ testID: 'app-modal-card-footer' }).props.onLayout({ nativeEvent: { layout: { height: 60 } } });
-  });
-  const shortHeight = StyleSheet.flatten(root.root.findByType('ModalSurface' as React.ElementType).props.style).height;
-  await act(async () => { list().props.onContentSizeChange(width - 80, 3000); });
-  const longStyle = StyleSheet.flatten(root.root.findByType('ModalSurface' as React.ElementType).props.style);
-  expect(shortHeight).toBeLessThan(longStyle.height);
-  expect(longStyle.height).toBeLessThanOrEqual(longStyle.maxHeight);
+  const surfaceStyle = () => StyleSheet.flatten(root.root.findByType('ModalSurface' as React.ElementType).props.style);
+  const height = surfaceStyle().height;
+  expect(height).toBeLessThanOrEqual(surfaceStyle().maxHeight);
+  expect(list().props.onContentSizeChange).toBeUndefined();
   await press('排序文件夹');
   assertListOwner();
+  expect(surfaceStyle().height).toBe(height);
   expect(folderOrder().at(-1)).toBe('folder-29');
   await act(async () => { actions().props.onSecondaryPress(); });
   await tool('批量移动规则');
   assertListOwner();
+  expect(surfaceStyle().height).toBe(height);
   const last = list().props.renderItem({ item: manyRules[59], index: 59, separators: {} });
   await act(async () => { last.props.onPress(); });
   expect(actions().props.primaryLabel).toBe('下一步（1）');
   await primary();
   assertListOwner();
+  expect(surfaceStyle().height).toBe(height);
   const lastFolder = list().props.renderItem({ item: manyFolders[29], index: 29, separators: {} });
   await act(async () => { lastFolder.props.onPress(); });
   await primary();
   expect(database.moveRulesToFolder).toHaveBeenCalledWith(['many-59'], 'folder-29');
+  expect(root.root.findAllByType(Modal)).toHaveLength(1);
+});
+
+it('keeps the previous selection on Back and closes the entire manager with the header X', async () => {
+  await render();
+  await tool('批量移动规则');
+  await press('全选规则');
+  await primary();
+  await act(async () => { actions().props.onSecondaryPress(); });
+  expect(actions().props.primaryLabel).toBe('下一步（1）');
+  await primary();
+  await act(async () => { card().props.onClose(); });
+  expect(onClose).toHaveBeenCalledTimes(1);
+  expect(database.moveRulesToFolder).not.toHaveBeenCalled();
   expect(root.root.findAllByType(Modal)).toHaveLength(1);
 });
 

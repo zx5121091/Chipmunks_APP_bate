@@ -24,6 +24,8 @@ interface AppModalCardProps {
   scrollMode?: 'card' | 'body';
   /** Optional measured scroll-content height for a compact list with default body padding. */
   bodyContentHeight?: number;
+  /** Reserve a responsive viewport for a body-owned list whose content loads or refreshes in place. */
+  stableListHeight?: boolean;
 }
 
 export function AppModalCard({
@@ -38,6 +40,7 @@ export function AppModalCard({
   stretchBody,
   scrollMode = 'card',
   bodyContentHeight,
+  stableListHeight = false,
 }: AppModalCardProps) {
   const { theme } = useTheme();
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
@@ -50,10 +53,14 @@ export function AppModalCard({
 
   const modalWidth = getAppModalWidth(windowWidth);
   const bodyOwnsScroll = scrollMode === 'body';
+  const reserveListViewport = size === 'list' && bodyOwnsScroll && stableListHeight;
   const listHeightLimit = Math.min(windowHeight * 0.82, 680, maxHeight);
-  const measuredListHeight = typeof bodyContentHeight === 'number' && Number.isFinite(bodyContentHeight)
-    ? Math.max(0, bodyContentHeight) + headerHeight + (footer ? footerHeight : 0) + Spacing.md
-    : listHeightLimit;
+  let preferredListHeight = listHeightLimit;
+  if (reserveListViewport) {
+    preferredListHeight = Math.min(Math.max(windowHeight * 0.66, 420), 560);
+  } else if (typeof bodyContentHeight === 'number' && Number.isFinite(bodyContentHeight)) {
+    preferredListHeight = Math.max(0, bodyContentHeight) + headerHeight + (footer ? footerHeight : 0) + Spacing.md;
+  }
 
   const computedSizeStyle: ViewStyle = (() => {
     switch (size) {
@@ -77,7 +84,7 @@ export function AppModalCard({
           width: modalWidth,
           maxHeight: listHeightLimit,
           // A list-owned body needs a definite viewport, not only an outer maximum.
-          ...(bodyOwnsScroll ? { height: Math.min(listHeightLimit, measuredListHeight) } : null),
+          ...(bodyOwnsScroll ? { height: Math.min(listHeightLimit, preferredListHeight) } : null),
         };
       case 'auto':
       default:
@@ -134,7 +141,7 @@ export function AppModalCard({
       >
         <View
           testID="app-modal-card-header"
-          onLayout={({ nativeEvent }) => setHeaderHeight(nativeEvent.layout.height)}
+          onLayout={reserveListViewport ? undefined : ({ nativeEvent }) => setHeaderHeight(nativeEvent.layout.height)}
           style={{
             flexShrink: 0,
             paddingHorizontal: Spacing.md,
@@ -174,7 +181,7 @@ export function AppModalCard({
         {footer ? (
           <View
             testID="app-modal-card-footer"
-            onLayout={({ nativeEvent }) => setFooterHeight(nativeEvent.layout.height)}
+            onLayout={reserveListViewport ? undefined : ({ nativeEvent }) => setFooterHeight(nativeEvent.layout.height)}
             style={{
               flexShrink: 0,
               paddingHorizontal: Spacing.md,

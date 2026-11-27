@@ -148,7 +148,7 @@ describe('shared sync assistant connection monitor', () => {
     monitor.setSyncConnectionActive(true);
     await flushPromises();
     const save = monitor.saveSyncConnectionConfig(SECOND_CONFIG);
-    expect(monitor.getSyncConnectionSnapshot().config).toEqual(SECOND_CONFIG);
+    expect(monitor.getSyncConnectionSnapshot().config).toEqual(FIRST_CONFIG);
     oldProbe.resolve(true);
     await flushPromises();
     expect(monitor.getSyncConnectionSnapshot().status).toBe('testing');
@@ -195,7 +195,7 @@ describe('shared sync assistant connection monitor', () => {
     monitor.setSyncConnectionActive(false);
   });
 
-  it.each([null, 'not json', JSON.stringify({ ip: '', port: '8080' })])(
+  it.each([null, 'not json', JSON.stringify({ ip: '', port: '8080' }), JSON.stringify({ ip: '192.168.1.8', port: '8080', pairingKey: 123 })])(
     'does not send requests with missing or invalid configuration %s', async (saved) => {
       const { monitor, checkHealth, values } = createFixture(null);
       if (saved) values.set(STORAGE_KEYS.SYNC_CONFIG, saved);
@@ -270,6 +270,36 @@ describe('shared sync assistant connection monitor', () => {
     expect(values.get(STORAGE_KEYS.SYNC_CONFIG)).toBe(JSON.stringify(FIRST_CONFIG));
     expect(checkHealth).toHaveBeenCalledWith(FIRST_CONFIG, { force: true });
     expect(monitor.getSyncConnectionSnapshot().status).toBe('success');
+    monitor.setSyncConnectionActive(false);
+  });
+
+  it('keeps the last successful save visible when a second queued pairing fails', async () => {
+    const { monitor, storage, values } = createFixture();
+    const firstWrite = deferred<void>();
+    const originalWrite = storage.setItem.getMockImplementation()!;
+    storage.setItem.mockImplementationOnce(async (key, value) => {
+      await firstWrite.promise;
+      await originalWrite(key, value);
+    }).mockRejectedValueOnce(Error('storage full'));
+    const first = monitor.saveSyncConnectionConfig(FIRST_CONFIG);
+    const second = expect(monitor.saveSyncConnectionConfig(SECOND_CONFIG)).rejects.toThrow('storage full');
+    firstWrite.resolve();
+    await Promise.all([first, second]);
+    expect(monitor.getSyncConnectionSnapshot().config).toEqual(FIRST_CONFIG);
+    expect(JSON.parse(values.get(STORAGE_KEYS.SYNC_CONFIG)!)).toEqual(FIRST_CONFIG);
+    await monitor.saveSyncConnectionConfig(SECOND_CONFIG);
+    expect(monitor.getSyncConnectionSnapshot().config).toEqual(SECOND_CONFIG);
+  });
+
+  it('continues checking the saved computer after a foreground save fails', async () => {
+    const { monitor, storage, checkHealth } = createFixture();
+    monitor.setSyncConnectionActive(true);
+    await flushPromises();
+    storage.setItem.mockRejectedValueOnce(Error('storage full'));
+    await expect(monitor.saveSyncConnectionConfig(SECOND_CONFIG)).rejects.toThrow('storage full');
+    await flushPromises();
+    expect(checkHealth).toHaveBeenLastCalledWith(FIRST_CONFIG, { force: true });
+    expect(monitor.getSyncConnectionSnapshot()).toEqual({ config: FIRST_CONFIG, status: 'success' });
     monitor.setSyncConnectionActive(false);
   });
 

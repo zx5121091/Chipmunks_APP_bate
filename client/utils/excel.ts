@@ -1,4 +1,5 @@
 import { beginOtaSensitiveOperation } from '@/utils/otaSafety';
+import { fetchSyncResponse } from './syncRequest';
 /**
  * Excel 导出工具
  *
@@ -192,8 +193,10 @@ export const parseJsonResponse = async <T>(
   invalidJsonMessage = '服务器返回格式错误',
   validator?: JsonValidator<T>
 ): Promise<T> => {
-  const responseText = await response.text();
+  return parseJsonText(await response.text(), invalidJsonMessage, validator);
+};
 
+function parseJsonText<T>(responseText: string, invalidJsonMessage: string, validator?: JsonValidator<T>): T {
   if (!responseText.trim()) {
     throw new Error(invalidJsonMessage);
   }
@@ -234,7 +237,7 @@ export const parseJsonResponse = async <T>(
     );
     throw new Error(invalidJsonMessage);
   }
-};
+}
 
 /**
  * 同步 Excel 到电脑（支持多 Sheet）
@@ -297,11 +300,9 @@ export const syncExcelToComputer = async (
     const queryString = queryParams.toString();
     const url = queryString ? `${baseUrl}?${queryString}` : baseUrl;
 
-    const controller = new AbortController();
     const finishOtaOperation = beginOtaSensitiveOperation();
-    const timeoutId = setTimeout(() => controller.abort(), EXPORT_CONFIG.TIMEOUT);
     try {
-      const response = await fetch(url, {
+      const { response, responseText } = await fetchSyncResponse(url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -309,11 +310,11 @@ export const syncExcelToComputer = async (
           ...getSyncPairingHeaders(syncConfig),
         },
         body,
-        signal: controller.signal,
-      });
+      }, EXPORT_CONFIG.TIMEOUT, async response => ({
+        response, responseText: response.ok ? await response.text() : await response.text().catch(() => ''),
+      }));
 
       if (!response.ok) {
-        const responseText = await response.text().catch(() => '');
         let serverMessage = '';
         if (responseText.trim()) {
           try {
@@ -341,7 +342,7 @@ export const syncExcelToComputer = async (
         };
       }
 
-      const result = await parseJsonResponse<{
+      const result = parseJsonText<{
         success?: boolean;
         message?: string;
         fileName?: string;
@@ -353,7 +354,7 @@ export const syncExcelToComputer = async (
         nativePrintJobId?: string;
         nativePrintTemplateNames?: string[];
       }>(
-        response,
+        responseText,
         '服务器返回格式错误，请检查同步服务是否正常运行'
       );
 
@@ -390,14 +391,15 @@ export const syncExcelToComputer = async (
       }
     } finally {
       finishOtaOperation();
-      clearTimeout(timeoutId);
     }
   } catch (error: unknown) {
     const errorName = error instanceof Error ? error.name : '';
     const errorMessage = formatUserFacingErrorMessage(error, '请检查同步助手是否运行');
     const errorMsg =
       errorName === 'AbortError'
-        ? '同步超时，请确认电脑端同步助手仍在运行'
+        ? options?.requireNativePrint
+          ? '打印回执超时，请先核对是否出纸，再处理原打印任务'
+          : '同步超时，请核对电脑端是否已收到文件'
         : `同步失败: ${errorMessage}`;
     await setStoredConnectionStatus(syncConfig, 'disconnected');
     onError?.(errorMsg);

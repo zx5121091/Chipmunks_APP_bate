@@ -23,6 +23,28 @@ RATE_LOCK = threading.Lock()
 NEXT_SEND = 0.0
 
 
+def apk_version(value):
+    match = re.fullmatch(r'v?([0-9]{1,9})\.([0-9]{1,9})(?:\.([0-9]{1,9}))?', str(value).strip(), re.IGNORECASE)
+    return tuple(int(part or 0) for part in match.groups()) if match else None
+
+
+def apk_build(value):
+    return int(value) if re.fullmatch(r'[1-9][0-9]{0,9}', str(value)) else None
+
+
+def apk_order(expo_config, installed_version, installed_build):
+    if not isinstance(expo_config, dict):
+        return None
+    android = expo_config.get('android')
+    published_build = apk_build(android.get('versionCode')) if isinstance(android, dict) else None
+    if published_build is not None and installed_build is not None and published_build != installed_build:
+        return 1 if published_build > installed_build else -1
+    published_version = apk_version(expo_config.get('version'))
+    if published_version is not None and installed_version is not None:
+        return (published_version > installed_version) - (published_version < installed_version)
+    return 0 if published_build is not None and published_build == installed_build else None
+
+
 def storage_key(asset):
     value = asset['url'].removeprefix(BASE + '/assets/')
     if not re.fullmatch(r'[a-f0-9]{64}', value) or asset['url'] != BASE + '/assets/' + value:
@@ -110,22 +132,26 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(401)
             return self.reply(200, b'{"ok":true,"service":"warehouse-ota","canPublish":true}')
         if parsed.path == '/status':
-            runtime = parse_qs(parsed.query).get('runtime', [''])[0]
+            params = parse_qs(parsed.query)
+            runtime = params.get('runtime', [''])[0]
             if not re.fullmatch(r'android-[a-f0-9]{32}', runtime):
                 return self.reply(400)
-            supported = (ROOT / 'active' / (runtime + '.json')).exists()
-            installed_version = parse_qs(parsed.query).get('apkVersion', [''])[0]
-            def version(value):
-                if not re.fullmatch(r'\d+\.\d+\.\d+', str(value)):
-                    return (0, 0, 0)
-                return tuple(int(part) for part in value.split('.'))
+            active = ROOT / 'active'
+            if (active / (runtime + '.json')).is_file():
+                return self.reply(200, b'{"requiresApk":false,"otherRuntime":false}')
+            installed_version = apk_version(params.get('apkVersion', [''])[0])
+            installed_build = apk_build(params.get('apkBuild', [''])[0])
             newer_apk = False
-            for entry in (ROOT / 'active').glob('*.json'):
-                release = json.loads(entry.read_bytes())
-                apk_version = release.get('extra', {}).get('expoClient', {}).get('version', '')
-                if version(apk_version) > version(installed_version) and installed_version:
-                    newer_apk = True
-            return self.reply(200, json.dumps({'requiresApk': newer_apk and not supported}).encode())
+            other_runtime = False
+            for entry in active.glob('*.json'):
+                try:
+                    release = json.loads(entry.read_bytes())
+                except FileNotFoundError:
+                    continue  # A concurrent cleanup may retire the release.
+                order = apk_order(release.get('extra', {}).get('expoClient', {}), installed_version, installed_build)
+                newer_apk |= order == 1
+                other_runtime |= order == 0
+            return self.reply(200, json.dumps({'requiresApk': newer_apk, 'otherRuntime': other_runtime}).encode())
         if self.path == '/health':
             return self.reply(200, b'{"ok":true,"service":"warehouse-ota"}')
         if re.fullmatch(r'/assets/[a-f0-9]{64}', self.path):

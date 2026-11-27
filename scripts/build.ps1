@@ -101,7 +101,11 @@ try {
     if (-not [IO.File]::Exists($iconPath)) { throw 'Missing sync application icon: scripts/icon.ico. The previous executable was preserved.' }
     $assetsPath = Assert-SyncDirectory (Join-Path $PSScriptRoot 'assets')
     if (-not [IO.Directory]::Exists($assetsPath)) { throw 'Missing sync label asset directory: scripts/assets.' }
-    foreach ($assetName in @('geehy-logo.png', 'boya-logo.png', 'pb-logo.png', 'union-logo.png', 'esd-warning.png', 'keep-dry.png', 'wch-logo.png', 'dongwei-logo.png', 'rongpai-logo.png', 'linearin-logo.png', 'renmao-logo.png')) {
+    foreach ($assetName in @(
+        'geehy-logo.png', 'boya-logo.png', 'pb-logo.png', 'union-logo.png', 'esd-warning.png', 'keep-dry.png',
+        'wch-logo.png', 'dongwei-logo.png', 'rongpai-logo.png', 'linearin-logo.png', 'renmao-logo.png',
+        'sgmicro-logo.png', 'sgmicro-keep-dry.png', 'sgmicro-china-rohs.png'
+    )) {
         if (-not [IO.File]::Exists((Join-Path $assetsPath $assetName))) { throw "Missing sync label asset: $assetName" }
     }
     $appName = '掌上仓库ERP版同步助手'

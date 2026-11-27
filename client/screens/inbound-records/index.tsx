@@ -1,3 +1,5 @@
+import { useDocumentDetails } from '@/hooks/useDocumentDetails';
+import { receiptWarning, recordAcceptedDocument, repairAcceptedDocument } from '@/utils/documentSyncReceipt';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { MotionPresence } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
@@ -19,6 +21,7 @@ import { useTheme } from '@/hooks/useTheme';
 import { useHardwareBack } from '@/hooks/useHardwareBack';
 import { useDocumentTarget } from '@/hooks/useDocumentTarget';
 import { feedbackDeleted } from '@/utils/feedback';
+import { recordDeletionDetail } from '@/utils/recordDeletionDetail';
 import {
   deleteInboundDocument,
   deleteInboundRecord,
@@ -47,7 +50,6 @@ import {
 } from '@/utils/inboundRecords';
 import { createStyles } from './styles';
 
-type DetailMap = Record<string, InboundRecord[]>;
 type NoticeType = AppPillToastType;
 type InboundDetailGroup = {
   key: string;
@@ -60,6 +62,9 @@ type InboundDetailGroup = {
 
 const getDocumentKey = (item: Pick<InboundDocumentSummary, 'warehouse_id' | 'inbound_no' | 'erp_account_key'>) =>
   `${item.warehouse_id}::${item.inbound_no}${item.erp_account_key ? `::${item.erp_account_key}` : ''}`;
+
+const readDocumentRows = (item: InboundDocumentSummary) =>
+  getInboundRecordsByNo(item.inbound_no, item.warehouse_id, item.erp_account_key ?? '');
 
 const formatQuantity = (value?: number | string | null) => Number(value || 0).toLocaleString('zh-CN');
 
@@ -98,17 +103,7 @@ export default function InboundRecordsScreen() {
   const documentRequestRef = useRef(0);
   const [documents, setDocuments] = useState<InboundDocumentSummary[]>([]);
   const [documentsLoaded, setDocumentsLoaded] = useState(false);
-  const [detailsByKey, setDetailsByKey] = useState<DetailMap>({});
-  const [expandedKeys, setExpandedKeysState] = useState<Set<string>>(new Set());
-  const expandedKeysRef = useRef(new Set<string>());
-  const detailRequestsRef = useRef(new Map<string, number>());
-  const setExpandedKeys = useCallback((update: Set<string> | ((previous: Set<string>) => Set<string>)) => {
-    const next = typeof update === 'function' ? update(expandedKeysRef.current) : update;
-    expandedKeysRef.current = next;
-    setExpandedKeysState(next);
-  }, []);
   const [expandedDetailGroupKeys, setExpandedDetailGroupKeys] = useState<Set<string>>(new Set());
-  const [loadingKeys, setLoadingKeys] = useState<Set<string>>(new Set());
   const [showWarehousePicker, setShowWarehousePicker] = useState(false);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -159,6 +154,10 @@ export default function InboundRecordsScreen() {
       selectedWarehouseRef.current === warehouseId;
   }, []);
 
+  const onDetailReadFailure = useCallback(() => showNotice('明细加载失败，请点击单据重试', 'error'), [showNotice]);
+  const { detailsByKey, expandedKeys, expandedKeysRef, loadingKeys, toggle, refreshDetails, discardPending } =
+    useDocumentDetails(getDocumentKey, readDocumentRows, onDetailReadFailure);
+
   const loadDocuments = useCallback(async (warehouseId: string | null, asRefresh = false, silent = false) => {
     const ownsPage = capturePageOwner(warehouseId);
     if (!ownsPage()) return null;
@@ -173,6 +172,7 @@ export default function InboundRecordsScreen() {
     try {
       const rows = await getInboundDocumentSummaries(warehouseId || undefined);
       if (!isCurrent()) return null;
+      refreshDetails(rows, ownsPage);
       setDocuments(rows);
       setDocumentsLoaded(true);
       return { rows, isCurrent };
@@ -185,7 +185,7 @@ export default function InboundRecordsScreen() {
         setRefreshing(false);
       }
     }
-  }, [capturePageOwner, showNotice]);
+  }, [capturePageOwner, refreshDetails, showNotice]);
 
   const loadWarehouses = useCallback(async () => {
     const ownsPage = capturePageOwner(selectedWarehouseRef.current);
@@ -201,10 +201,7 @@ export default function InboundRecordsScreen() {
     useCallback(() => {
       pageActiveRef.current = true;
       const sessionId = ++pageSessionRef.current;
-      // A request from the previous visit cannot finish this visit's expansion.
-      setExpandedKeys(previous => new Set([...previous].filter(key => !detailRequestsRef.current.has(key))));
-      detailRequestsRef.current.clear();
-      setLoadingKeys(new Set());
+      discardPending();
       setSyncingKeys(new Set(syncingKeysRef.current));
       void Promise.all([loadWarehouses(), loadDocuments(selectedWarehouseId)]);
 
@@ -214,7 +211,7 @@ export default function InboundRecordsScreen() {
         pageSessionRef.current += 1;
         documentRequestRef.current += 1;
       };
-    }, [loadDocuments, loadWarehouses, selectedWarehouseId, setExpandedKeys])
+    }, [loadDocuments, loadWarehouses, selectedWarehouseId, discardPending])
   );
 
   const handleRefresh = useCallback(async () => {
@@ -224,48 +221,9 @@ export default function InboundRecordsScreen() {
     ]);
   }, [loadDocuments, loadWarehouses, selectedWarehouseId]);
 
-  const toggleDocument = useCallback(async (item: InboundDocumentSummary) => {
-    const ownsPage = capturePageOwner(selectedWarehouseRef.current);
-    const key = getDocumentKey(item);
-    const isExpanded = expandedKeysRef.current.has(key);
-
-    if (isExpanded) {
-      setExpandedKeys((prev) => {
-        const next = new Set(prev);
-        next.delete(key);
-        return next;
-      });
-      return;
-    }
-
-    setExpandedKeys((prev) => new Set(prev).add(key));
-
-    if (detailsByKey[key]) {
-      return;
-    }
-
-    const session = pageSessionRef.current;
-    if (detailRequestsRef.current.get(key) === session) return;
-    detailRequestsRef.current.set(key, session);
-    setLoadingKeys((prev) => new Set(prev).add(key));
-    try {
-      const records = await getInboundRecordsByNo(item.inbound_no, item.warehouse_id, item.erp_account_key ?? '');
-      if (!ownsPage()) return;
-      setDetailsByKey((prev) => ({ ...prev, [key]: records }));
-    } catch {
-      if (ownsPage() && expandedKeysRef.current.has(key)) {
-        setExpandedKeys(previous => { const next = new Set(previous); next.delete(key); return next; });
-        showNotice('明细加载失败，请点击单据重试', 'error');
-      }
-    } finally {
-      if (ownsPage() && detailRequestsRef.current.get(key) === session) detailRequestsRef.current.delete(key);
-      if (ownsPage()) setLoadingKeys((prev) => {
-        const next = new Set(prev);
-        next.delete(key);
-        return next;
-      });
-    }
-  }, [capturePageOwner, detailsByKey, setExpandedKeys, showNotice]);
+  const toggleDocument = useCallback((item: InboundDocumentSummary) => {
+    toggle(item, capturePageOwner(selectedWarehouseRef.current));
+  }, [capturePageOwner, toggle]);
 
   const { clearTarget, visibleDocuments } = useDocumentTarget({
     documents, ready: documentsLoaded, getKey: getDocumentKey, accountScoped: true,
@@ -285,52 +243,20 @@ export default function InboundRecordsScreen() {
     }
     setSelectedWarehouseId(warehouseId);
     setShowWarehousePicker(false);
-    setExpandedKeys(new Set());
+    refreshDetails([], capturePageOwner(selectedWarehouseRef.current));
     setExpandedDetailGroupKeys(new Set());
-    setDetailsByKey({});
-  }, [clearTarget, setExpandedKeys]);
+  }, [capturePageOwner, clearTarget, refreshDetails]);
 
-  const reloadAfterDelete = useCallback(async (
-    documentKey?: string,
-    document?: InboundDocumentSummary
-  ) => {
+  const reloadAfterDelete = useCallback(async (documentKey: string) => {
     const result = await loadDocuments(selectedWarehouseId, false, true);
-    if (!result) return false;
-    const { rows: nextDocuments, isCurrent } = result;
-
-    if (!documentKey || !document) {
-      return true;
+    if (!result?.isCurrent()) return false;
+    if (!result.rows.some(item => getDocumentKey(item) === documentKey)) {
+      setExpandedDetailGroupKeys(previous => new Set(
+        [...previous].filter(key => !key.startsWith(`${documentKey}::`))
+      ));
     }
-
-    const stillExists = nextDocuments.some((item) => getDocumentKey(item) === documentKey);
-    if (!stillExists) {
-      setExpandedKeys((prev) => {
-        const next = new Set(prev);
-        next.delete(documentKey);
-        return next;
-      });
-      setExpandedDetailGroupKeys((prev) => {
-        const next = new Set(prev);
-        Array.from(next).forEach((key) => {
-          if (key.startsWith(`${documentKey}::`)) {
-            next.delete(key);
-          }
-        });
-        return next;
-      });
-      setDetailsByKey((prev) => {
-        const next = { ...prev };
-        delete next[documentKey];
-        return next;
-      });
-      return true;
-    }
-
-    const records = await getInboundRecordsByNo(document.inbound_no, document.warehouse_id, document.erp_account_key ?? '');
-    if (!isCurrent()) return false;
-    setDetailsByKey((prev) => ({ ...prev, [documentKey]: records }));
     return true;
-  }, [loadDocuments, selectedWarehouseId, setExpandedKeys]);
+  }, [loadDocuments, selectedWarehouseId]);
 
   const handleDeleteDocument = useCallback((item: InboundDocumentSummary) => {
     const key = getDocumentKey(item);
@@ -342,7 +268,7 @@ export default function InboundRecordsScreen() {
         void (async () => {
           try {
             await deleteInboundDocument(item.inbound_no, item.warehouse_id, item.erp_account_key ?? '');
-            if (!ownsPage() || !await reloadAfterDelete(key, item) || !ownsPage()) return;
+            if (!ownsPage() || !await reloadAfterDelete(key) || !ownsPage()) return;
             showNotice('入库单已删除', 'success');
             void feedbackDeleted();
           } catch {
@@ -362,21 +288,12 @@ export default function InboundRecordsScreen() {
     const ownsPage = capturePageOwner(selectedWarehouseId);
     alert.showConfirm(
       '删除入库明细',
-      `将删除 ${record.scan_model}${formatVersion(record.version)}，数量 ${formatQuantity(record.quantity)}。`,
+      `将删除 ${record.scan_model}${formatVersion(record.version)}，数量 ${formatQuantity(record.quantity)}。\n${recordDeletionDetail(record)}`,
       () => {
         void (async () => {
           try {
             await deleteInboundRecord(record.id);
-            try {
-              await updateInboundDocumentSyncStatus(
-                document.inbound_no,
-                document.warehouse_id,
-                'pending', undefined, undefined, document.erp_account_key ?? ''
-              );
-            } catch {
-              // 明细已删除时，同步状态刷新失败不应反向提示删除失败。
-            }
-            if (!ownsPage() || !await reloadAfterDelete(key, document) || !ownsPage()) return;
+            if (!ownsPage() || !await reloadAfterDelete(key) || !ownsPage()) return;
             showNotice('明细已删除', 'success');
             void feedbackDeleted();
           } catch {
@@ -414,7 +331,28 @@ export default function InboundRecordsScreen() {
     void (async () => {
       setSyncingKeys((prev) => new Set(prev).add(key));
 
+      let computerAccepted = false;
       try {
+        const records = await getInboundRecordsByNo(item.inbound_no, item.warehouse_id, item.erp_account_key ?? '');
+        if (!ownsPage()) return;
+        if (records.length === 0) {
+          showNotice('该入库单没有可同步明细', 'warning');
+          return;
+        }
+        const scope = { type: 'inbound' as const, no: item.inbound_no, warehouseId: item.warehouse_id, accountKey: item.erp_account_key ?? '' };
+        const ids = records.map(record => record.id);
+        const repaired = await repairAcceptedDocument(scope, ids);
+        if (!ownsPage()) return;
+        if (repaired !== 'none') {
+          if (repaired === 'saved') {
+            computerAccepted = true;
+            showNotice('电脑此前已接收文件，本机同步状态已补记', 'success');
+            await refreshDocumentSummaries();
+          } else {
+            showNotice('暂时无法补记或核对本机回执，请稍后重试。本次未重新发送文件。', 'warning');
+          }
+          return;
+        }
         const syncConfig = await getStoredSyncConfig();
         if (!ownsPage()) return;
         if (!syncConfig?.ip) {
@@ -422,12 +360,6 @@ export default function InboundRecordsScreen() {
           return;
         }
 
-        const records = await getInboundRecordsByNo(item.inbound_no, item.warehouse_id, item.erp_account_key ?? '');
-        if (!ownsPage()) return;
-        if (records.length === 0) {
-          showNotice('该入库单没有可同步明细', 'warning');
-          return;
-        }
 
         const sharedFileName = documents.some(document => document.warehouse_id === item.warehouse_id &&
           document.inbound_no === item.inbound_no && document.erp_account_key !== item.erp_account_key);
@@ -445,30 +377,24 @@ export default function InboundRecordsScreen() {
           { warehouse: { id: item.warehouse_id, name: item.warehouse_name } },
         );
 
-        try {
-          await updateInboundDocumentSyncStatus(
-            item.inbound_no,
-            item.warehouse_id,
-            result.success ? 'success' : 'failed',
-            result.fileName || fileName,
-            result.message,
-            item.erp_account_key ?? ''
-          );
-        } catch {
-          // 同步结果已经产生，状态写入失败只影响列表标识，不影响文件同步结果。
-        }
-
-        if (!ownsPage()) return;
+        computerAccepted = result.success;
         if (result.success) {
-          showNotice('入库单已重新同步', 'success');
+          const receipt = await recordAcceptedDocument(scope, ids, result.fileName || fileName);
+          if (!ownsPage()) return;
+          if (receipt === 'saved') showNotice('入库单已重新同步', 'success');
+          else showNotice(receiptWarning(receipt), 'warning');
         } else {
+          await updateInboundDocumentSyncStatus(scope.no, scope.warehouseId, 'failed', undefined, result.message, scope.accountKey);
+          if (!ownsPage()) return;
           showNotice(`同步失败：${formatSyncErrorMessage(result.message)}`, 'warning');
         }
 
-        const refreshed = await refreshDocumentSummaries();
-        if (!ownsPage() || !refreshed?.isCurrent()) return;
-        setDetailsByKey((prev) => ({ ...prev, [key]: records }));
+        await refreshDocumentSummaries();
       } catch (error) {
+        if (computerAccepted) {
+          if (ownsPage()) showNotice('电脑已接收文件，请重新打开记录页核对本机状态', 'warning');
+          return;
+        }
         try {
           await updateInboundDocumentSyncStatus(
             item.inbound_no,

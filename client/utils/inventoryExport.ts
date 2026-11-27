@@ -27,7 +27,7 @@ export interface InventoryExportRecord {
   productionDate?: string;
   traceNo?: string;
   sourceNo?: string;
-  erp_quantity?: number;
+  erp_quantity?: number | null;
 }
 
 type InventorySummaryItem = {
@@ -53,8 +53,19 @@ const toCellText = (value: string | number | null | undefined): string => {
 };
 
 // ERP库存以存货编码为核对单位；同一编码即使历史型号文本有差异，也只生成一条差异记录。
-const getInventorySummaryKey = (record: InventoryExportRecord): string =>
-  toCellText(record.inventory_code).trim().toLocaleLowerCase();
+const getInventorySummaryKey = (record: InventoryExportRecord, index: number): string => {
+  const code = toCellText(record.inventory_code).trim().toLocaleLowerCase();
+  if (code) return JSON.stringify(['code', code]);
+  const model = toCellText(record.scan_model).trim().toUpperCase();
+  const version = toCellText(record.version).trim().toUpperCase();
+  return model ? JSON.stringify(['model', model, version]) : JSON.stringify(['row', index]);
+};
+
+const getSavedErpQuantity = (value: unknown): number | null => {
+  if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return null;
+  const quantity = Number(value);
+  return Number.isFinite(quantity) ? quantity : null;
+};
 
 const createInventorySummaryItem = (
   record: InventoryExportRecord
@@ -63,10 +74,7 @@ const createInventorySummaryItem = (
   model: toCellText(record.scan_model),
   internalSpecification: record.internalSpecification?.trim() || undefined,
   physicalQuantity: 0,
-  erpQuantity:
-    record.erp_quantity !== undefined && Number.isFinite(Number(record.erp_quantity))
-      ? Number(record.erp_quantity)
-      : null,
+  erpQuantity: null,
 });
 
 const buildInventorySummaryRows = (
@@ -116,8 +124,8 @@ export const buildInventoryExportFileNameFromNo = (
 export const buildInventorySheets = (records: InventoryExportRecord[]): ExcelSheet[] => {
   const summaryMap = new Map<string, InventorySummaryItem>();
 
-  records.forEach((record) => {
-    const key = getInventorySummaryKey(record);
+  records.forEach((record, index) => {
+    const key = getInventorySummaryKey(record, index);
 
     if (!summaryMap.has(key)) {
       summaryMap.set(key, createInventorySummaryItem(record));
@@ -126,13 +134,7 @@ export const buildInventorySheets = (records: InventoryExportRecord[]): ExcelShe
     const summary = summaryMap.get(key)!;
     summary.internalSpecification ??= record.internalSpecification?.trim() || undefined;
     summary.physicalQuantity += getEffectiveQuantity(record);
-    if (
-      summary.erpQuantity === null &&
-      record.erp_quantity !== undefined &&
-      Number.isFinite(Number(record.erp_quantity))
-    ) {
-      summary.erpQuantity = Number(record.erp_quantity);
-    }
+    summary.erpQuantity ??= getSavedErpQuantity(record.erp_quantity);
   });
 
   return [

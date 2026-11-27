@@ -1,4 +1,5 @@
 import { NETWORK_CONFIG, type SyncConfig } from '@/constants/config';
+import { fetchSyncResponse } from './syncRequest';
 import {
   getSyncConfigError,
   getSyncPairingHeaders,
@@ -21,16 +22,20 @@ const pairingFailed = () => new DongweiPrintCompatibilityError(
   '同步助手配对失败，请在设置中核对配对密钥。本次未提交打印。', 'SYNC_PAIRING_REQUIRED'
 );
 
-const assertHealth = (value: unknown): void => {
+const assertHealth = (value: unknown, supplier: 'dongwei' | 'rongpai'): void => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw unavailable();
   const health = value as Record<string, unknown>;
   if (health.status !== 'ok' || health.serviceId !== 'palm-warehouse-sync' ||
       (health.pairingRequired !== undefined && typeof health.pairingRequired !== 'boolean') ||
       (health.pairingAuthenticated !== undefined && typeof health.pairingAuthenticated !== 'boolean')) throw unavailable();
   if (health.pairingRequired === true && health.pairingAuthenticated !== true) throw pairingFailed();
-  if (!Array.isArray(health.dongweiLabelFieldCounts) ||
-      !health.dongweiLabelFieldCounts.every(count => typeof count === 'number' && Number.isSafeInteger(count)) ||
-      !health.dongweiLabelFieldCounts.includes(6)) {
+  const counts = supplier === 'dongwei' ? health.dongweiLabelFieldCounts : health.rongpaiLabelFieldCounts;
+  if (!Array.isArray(counts) ||
+      !counts.every(count => typeof count === 'number' && Number.isSafeInteger(count)) ||
+      !counts.includes(supplier === 'dongwei' ? 6 : 8)) {
+    if (supplier === 'rongpai') throw new DongweiPrintCompatibilityError(
+      '请更新电脑端同步助手，当前版本不支持荣湃八段标签。', 'UNSUPPORTED_HELPER'
+    );
     throw new DongweiPrintCompatibilityError(
       '请更新电脑端同步助手，当前版本不支持东微六段无箱号标签。本次未提交打印。', 'UNSUPPORTED_HELPER'
     );
@@ -38,7 +43,8 @@ const assertHealth = (value: unknown): void => {
 };
 
 /** Reprints can reuse the health payload already fetched for the same submission. */
-export const assertDongweiSixPrintSupported = async (
+const assertVariantSupported = async (
+  supplier: 'dongwei' | 'rongpai',
   config: SyncConfig,
   verifiedHealth?: unknown
 ): Promise<void> => {
@@ -49,24 +55,25 @@ export const assertDongweiSixPrintSupported = async (
     );
   }
   if (verifiedHealth !== undefined) {
-    assertHealth(verifiedHealth);
+    assertHealth(verifiedHealth, supplier);
     return;
   }
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), NETWORK_CONFIG.HEARTBEAT_TIMEOUT);
   try {
-    const response = await fetch(`${getSyncServiceBaseUrl(config)}/health`, {
+    const health = await fetchSyncResponse(`${getSyncServiceBaseUrl(config)}/health`, {
       method: 'GET',
       ...(config.pairingKey?.trim() ? { headers: getSyncPairingHeaders(config) } : {}),
-      signal: controller.signal,
+    }, NETWORK_CONFIG.HEARTBEAT_TIMEOUT, async response => {
+      if (response.status === 401 || response.status === 403) throw pairingFailed();
+      if (!response.ok) throw unavailable();
+      return response.json();
     });
-    if (response.status === 401 || response.status === 403) throw pairingFailed();
-    if (!response.ok) throw unavailable();
-    assertHealth(await response.json().catch(() => null));
+    assertHealth(health, supplier);
   } catch (error) {
     if (error instanceof DongweiPrintCompatibilityError) throw error;
     throw unavailable();
-  } finally {
-    clearTimeout(timeout);
   }
 };
+export const assertDongweiSixPrintSupported = (config: SyncConfig, health?: unknown) =>
+  assertVariantSupported('dongwei', config, health);
+export const assertRongpaiEightPrintSupported = (config: SyncConfig, health?: unknown) =>
+  assertVariantSupported('rongpai', config, health);

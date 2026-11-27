@@ -1,5 +1,6 @@
 """Real-worker checks; all desktop callbacks are in-memory test doubles."""
 
+import os
 import threading
 import unittest
 from unittest.mock import patch
@@ -71,6 +72,33 @@ class BusinessNotificationDispatcherTest(unittest.TestCase):
         self.assertEqual(self.deliveries.items[0][:2], (
             '入库记录同步完成', '已完成 2 次同步，共保存 25 条记录。文件：入库单A.xlsx、入库单B.xlsx',
         ))
+
+    def test_document_actions_follow_single_and_merged_archives(self):
+        actions = []
+        signal = threading.Event()
+
+        def document_sender(title, message, file_path, directory):
+            actions.append((title, file_path, directory))
+            if len(actions) == 2:
+                signal.set()
+
+        self.dispatcher.start(self.deliveries, document_sender=document_sender)
+        root = os.path.abspath('archive')
+        first = os.path.join(root, '仓库1', '入库单A.xlsx')
+        second = os.path.join(root, '仓库2', '入库单B.xlsx')
+        outbound = os.path.join(root, '仓库1', '出库单A.xlsx')
+        self.dispatcher.publish('inbound', 'success', document_path=first)
+        self.dispatcher.publish('inbound', 'success', document_path=second)
+        self.dispatcher.publish('outbound', 'success', document_path=outbound)
+        self.dispatcher.publish('order_labels', 'success', document_path=first)
+        self.advance()
+        self.assertTrue(signal.wait(2))
+        self.deliveries.wait()
+        self.assertEqual(actions, [
+            ('入库记录同步完成', '', root),
+            ('出库记录同步完成', outbound, os.path.dirname(outbound)),
+        ])
+        self.assertEqual(self.deliveries.items[0][0], '订单标签同步完成')
 
     def test_outbound_and_inbound_are_separate(self):
         self.start()

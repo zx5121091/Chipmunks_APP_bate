@@ -1,4 +1,5 @@
 import { NETWORK_CONFIG, type SyncConfig } from '@/constants/config';
+import { fetchSyncResponse } from './syncRequest';
 import { getSyncConfigError, getSyncPairingHeaders, getSyncServiceBaseUrl } from '@/utils/heartbeat';
 
 /** Shared wire format for the desktop connection QR. Never treat arbitrary URLs as pairing codes. */
@@ -25,15 +26,14 @@ export function parseSyncPairingCode(raw: string): SyncConfig {
 
 /** Validate a candidate before replacing the working saved connection. */
 export async function verifySyncPairingConnection(config: SyncConfig): Promise<void> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), NETWORK_CONFIG.HEARTBEAT_TIMEOUT);
   try {
-    const response = await fetch(`${getSyncServiceBaseUrl(config)}/health`, {
-      headers: getSyncPairingHeaders(config), signal: controller.signal,
+    const data = await fetchSyncResponse(`${getSyncServiceBaseUrl(config)}/health`, {
+      headers: getSyncPairingHeaders(config),
+    }, NETWORK_CONFIG.HEARTBEAT_TIMEOUT, async response => {
+      if (response.status === 401 || response.status === 403) throw new Error('配对密钥不匹配，请重新扫描电脑端当前的连接二维码');
+      if (!response.ok) throw new Error('电脑同步助手暂时无法响应，请稍后重试');
+      return response.json().catch(() => null);
     });
-    if (response.status === 401 || response.status === 403) throw new Error('配对密钥不匹配，请重新扫描电脑端当前的连接二维码');
-    if (!response.ok) throw new Error('电脑同步助手暂时无法响应，请稍后重试');
-    const data = await response.json().catch(() => null);
     if (!data || data.status !== 'ok' || !(data.serviceId === 'palm-warehouse-sync' ||
       (data.serviceId === undefined && data.service === '掌上仓库同步服务'))) {
       throw new Error('该地址不是掌上仓库同步助手，请核对电脑端服务地址');
@@ -45,5 +45,5 @@ export async function verifySyncPairingConnection(config: SyncConfig): Promise<v
     if (error instanceof Error && error.message.startsWith('配对密钥')) throw error;
     if (error instanceof Error && (error.message.startsWith('该地址') || error.message.startsWith('电脑同步'))) throw error;
     throw new Error('无法连接电脑，请确认同步助手已启动，且手机与电脑在同一网络');
-  } finally { clearTimeout(timer); }
+  }
 }

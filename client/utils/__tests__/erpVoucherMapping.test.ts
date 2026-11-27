@@ -23,6 +23,12 @@ const account: ErpAccountConfig = {
 };
 
 describe('ERP voucher payload mapping', () => {
+  it('rejects a sales document with the requested number returned by another account', async () => {
+    const code = 'IO-2026-07-26-001';
+    jest.mocked(backendJsonRequest).mockResolvedValueOnce({ success: true, accountKey: 'shanghai-chipmunk',
+      data: { code: '0', data: { Code: code, VoucherState: { Code: '00' }, Warehouse: { Name: account.expectedWarehouseName } } } });
+    await expect(fetchSaleDispatchVoucher(account, code)).rejects.toThrow('账套');
+  });
   it('fetches an outbound voucher with its actual warehouse independently of the account default', async () => {
     const code = 'IO-2026-07-26-001';
     jest.mocked(backendJsonRequest).mockResolvedValueOnce({ success: true, data: { code: '0', data: {

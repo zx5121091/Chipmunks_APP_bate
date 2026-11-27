@@ -56,11 +56,6 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       flexBasis: 0,
       minWidth: 0,
     },
-    toolButtonImportWrap: {
-      flex: 1,
-      flexBasis: 0,
-      minWidth: 0,
-    },
     toolButton: {
       width: '100%',
       paddingHorizontal: isCompactScreen ? 4 : 6,

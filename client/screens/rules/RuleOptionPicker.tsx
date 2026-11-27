@@ -5,6 +5,7 @@ import { Feather } from '@expo/vector-icons';
 import { useTheme } from '@/hooks/useTheme';
 import { Screen } from '@/components/Screen';
 import { AppModalHeader } from '@/components/AppModalHeader';
+import { AppModalFlowActions, createModalFlow } from '@/components/AppModalFlow';
 import { Typography } from '@/constants/theme';
 import { MotionContent } from '@/components/AppMotion';
 
@@ -17,11 +18,12 @@ export function RuleOptionPicker({ title, options, value, onSelect, onClose, det
   visible?: boolean;
 }) {
   const { theme, isDark } = useTheme();
+  const flow = createModalFlow({ onClose });
   return (
-    <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
+    <Modal visible={visible} animationType="slide" onRequestClose={() => flow.requestBack(onPrevious)}>
       <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'} safeAreaEdges={['top', 'bottom', 'left', 'right']} disableAutoScroll>
         <View style={{ flex: 1, padding: 16, width: '100%', maxWidth: 640, alignSelf: 'center' }}>
-          <AppModalHeader title={title} onClose={onClose} />
+          <AppModalHeader title={title} onClose={flow.headerClose} />
           <MotionContent contentKey={title} style={{ flex: 1 }}><ScrollView key={title} keyboardShouldPersistTaps="handled">
             {detail !== undefined && <Text selectable style={{ ...Typography.small, color: theme.textPrimary,
               padding: 12, marginBottom: 12, backgroundColor: theme.backgroundDefault, borderRadius: 8,
@@ -38,11 +40,7 @@ export function RuleOptionPicker({ title, options, value, onSelect, onClose, det
               </TouchableOpacity>
             ))}
           </ScrollView></MotionContent>
-          {onPrevious && <TouchableOpacity accessibilityRole="button" accessibilityLabel="上一段" onPress={onPrevious}
-            style={{ minHeight: 48, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            <Feather name="arrow-left" size={18} color={theme.primary} />
-            <Text style={{ ...Typography.smallMedium, color: theme.primary }}>上一段</Text>
-          </TouchableOpacity>}
+          {onPrevious && <AppModalFlowActions flow={flow} onPrevious={onPrevious} />}
         </View>
       </Screen>
     </Modal>

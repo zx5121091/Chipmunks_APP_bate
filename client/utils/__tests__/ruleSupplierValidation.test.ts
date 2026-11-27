@@ -30,6 +30,11 @@ it('uses the live linked name instead of a stale supplier-name snapshot', async 
   expect(getInventoryBindingByCode).not.toHaveBeenCalled();
 });
 
+it('accepts equivalent company parentheses on the rule and independently maintained binding', async () => {
+  jest.mocked(getInventorySupplierById).mockResolvedValue({ id: 'supplier-A', name: '盈力半导体(上海)有限公司', created_at: '' });
+  await expect(assertRuleSupplierForScan({ rule, materialSupplier: '盈力半导体（上海）有限公司' })).resolves.toBe('consistent');
+});
+
 it('rejects a mismatch with both supplier names and never falls back to another rule', async () => {
   jest.mocked(getInventoryBindingByCode).mockResolvedValueOnce({ id: 'binding-A', scan_model: 'APM-1', inventory_code: 'CODE-1', supplier: '领芯', created_at: '' });
   const check = assertRuleSupplierForScan({ rule, inventoryCode: 'CODE-1' });

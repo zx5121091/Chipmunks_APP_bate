@@ -11,6 +11,9 @@ export class RuleSupplierValidationError extends Error {
   }
 }
 
+export const supplierNameKey = (name: string): string =>
+  name.trim().toUpperCase().replace(/（/g, '(').replace(/）/g, ')');
+
 /** Only an explicit supplier link participates; historical supplier notes remain compatible. */
 export const assertRuleSupplierForScan = async ({
   rule,
@@ -33,7 +36,7 @@ export const assertRuleSupplierForScan = async ({
     ? inventoryCode?.trim() ? (await getInventoryBindingByCode(inventoryCode))?.supplier : null
     : materialSupplier;
   if (!actualSupplier?.trim()) return 'unknown';
-  if (actualSupplier.trim().toUpperCase() !== linkedSupplier.name.trim().toUpperCase()) {
+  if (supplierNameKey(actualSupplier) !== supplierNameKey(linkedSupplier.name)) {
     throw new RuleSupplierValidationError(rule.id, '规则与物料供应商不一致',
       `解析规则「${rule.name}」所属供应商：${linkedSupplier.name}\n物料绑定中的供应商：${actualSupplier.trim()}\n\n本次未录入或打印。请核对规则所属供应商、字段顺序和物料绑定；系统不会自动换用其他规则。`);
   }

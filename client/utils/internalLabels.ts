@@ -8,7 +8,7 @@ import {
 import { ERP_ACCOUNTS, type ErpAccountKey } from '@/utils/erpAccounts';
 import { fetchCurrentStockByInventoryCode } from '@/utils/erpCurrentStock';
 import { isInternalInventoryCode, type InternalLabelPackage, type InternalLabelStock } from '@/utils/internalLabelCode';
-import { createInternalLabelReprintTask, isLabelReprintInFlight, type LabelReprintTask } from '@/utils/labelReprint';
+import { createInternalLabelReprintTask, isLabelReprintInFlight, snapshotLabelReprintSubmissions, type LabelReprintTask } from '@/utils/labelReprint';
 
 export type { InternalLabelStock } from '@/utils/internalLabelCode';
 
@@ -63,12 +63,23 @@ export async function createInternalLabelTasks(
   return entries.map(entry => entry.task);
 }
 
-export async function loadInternalLabelTasks(): Promise<LabelReprintTask[]> {
-  const tasks = await readInternalLabelPrintTasks();
-  return tasks.map(task => task.status === 'submitting' ? {
-    ...task, status: 'failed', lastError: '上次打印结果未确认，请核对实际出纸后再重试',
-    retryAllowed: true, resultUnknown: true,
-  } : task);
+export async function loadInternalLabelTasks(onSettled?: (task: LabelReprintTask) => void) {
+  const beforeRead = snapshotLabelReprintSubmissions();
+  const { tasks, unreadableIds } = await readInternalLabelPrintTasks();
+  const afterRead = snapshotLabelReprintSubmissions();
+  const recovered = tasks.map((task): LabelReprintTask => {
+    if (task.status === 'submitted' || task.internalActivated || task.internalCanceled) return task;
+    const active = afterRead.get(task.id) ?? beforeRead.get(task.id);
+    if (active) {
+      if (onSettled) void active.then(onSettled);
+      return { ...task, status: 'submitting', retryAllowed: false };
+    }
+    return task.status === 'submitting' ? {
+      ...task, status: 'failed', lastError: '上次打印结果未确认，请核对实际出纸后再重试',
+      retryAllowed: true, resultUnknown: true,
+    } : task;
+  });
+  return { tasks: recovered, unreadableIds };
 }
 
 export const activateInternalLabelCorrection = (task: LabelReprintTask) => finishInternalLabelCorrection(task.id, true);

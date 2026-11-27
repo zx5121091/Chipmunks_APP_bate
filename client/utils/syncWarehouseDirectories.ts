@@ -1,4 +1,5 @@
 import { NETWORK_CONFIG, type SyncConfig } from '@/constants/config';
+import { fetchSyncResponse } from './syncRequest';
 import { getAllWarehouses } from './database';
 import { getSyncPairingHeaders, getSyncServiceBaseUrl, getWarehouseArchiveSession } from './heartbeat';
 
@@ -21,22 +22,12 @@ export const syncWarehouseDirectories = async (config: SyncConfig, isCurrent: ()
     const signature = JSON.stringify([baseUrl, session, body]);
     if (!warehouses.length || signature === lastPublished || !isCurrent()) return;
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), NETWORK_CONFIG.HEARTBEAT_TIMEOUT);
-    try {
-      const response = await fetch(`${baseUrl}/warehouses`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getSyncPairingHeaders(config) },
-        body,
-        signal: controller.signal,
-      });
-      if (!response.ok || (await response.json()).success !== true) {
-        throw new Error('电脑端仓库目录同步失败');
-      }
-      if (isCurrent()) lastPublished = signature;
-    } finally {
-      clearTimeout(timeout);
-    }
+    const saved = await fetchSyncResponse(`${baseUrl}/warehouses`, {
+      method: 'POST', body,
+      headers: { 'Content-Type': 'application/json', ...getSyncPairingHeaders(config) },
+    }, NETWORK_CONFIG.HEARTBEAT_TIMEOUT, async response => response.ok && (await response.json()).success === true);
+    if (!saved) throw new Error('电脑端仓库目录同步失败');
+    if (isCurrent()) lastPublished = signature;
   } finally {
     publishing = false;
   }

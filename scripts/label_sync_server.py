@@ -30,6 +30,7 @@ from openpyxl.styles import Font, Alignment, Border, Side
 
 try:
     from .sync_notifications import BusinessNotificationDispatcher
+    from .sync_document_notifications import DocumentTrayNotifications, open_saved_document
     from .sync_export_folders import WAREHOUSE_ARCHIVE_API_VERSION, ensure_warehouse_folders, get_document_save_path
     from .sync_connection_qr import ConnectionQrWindow
     from .sync_log_window import LogWindow, RuntimeLogBuffer
@@ -47,6 +48,7 @@ try:
     from .label_templates.dongwei import DONGWEI_LABEL_FIELD_COUNTS, normalize_dongwei_field_count
 except ImportError:
     from sync_notifications import BusinessNotificationDispatcher
+    from sync_document_notifications import DocumentTrayNotifications, open_saved_document
     from sync_export_folders import WAREHOUSE_ARCHIVE_API_VERSION, ensure_warehouse_folders, get_document_save_path
     from sync_connection_qr import ConnectionQrWindow
     from sync_log_window import LogWindow, RuntimeLogBuffer
@@ -72,6 +74,7 @@ SYNC_VERSION = 'V1.0'
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 MAX_WAREHOUSE_ROSTER_BYTES = 64 * 1024
 MAX_FILE_NAME_LENGTH = 120
+OUTBOUND_HISTORY_FILE_NAME = re.compile(r'(出库单_.+_[0-9]{8}_)([0-9]{2,16})\.xlsx', re.IGNORECASE)
 DIRECT_PRINT_PRINTER_NAME = (
     os.environ.get('PALM_WAREHOUSE_PRINTER_NAME', '').strip()
     or 'TSC TTP-244 Pro'
@@ -817,7 +820,7 @@ def validate_reprint_characters(text, field_name, allow_non_ascii=False, allow_l
 def get_safe_reprint_template_error(error):
     """Return only recognized diagnostics; never echo arbitrary payload/errors."""
     message = str(error)
-    fields = r'(?:型号|数量|批次|生产日期|封装|追溯码|箱号|版本号|产地|Code NO|P/N|标题|标签文字|标签字段)'
+    fields = r'(?:型号|数量|批次|生产日期|封装|追溯码|箱号|包装编号|版本号|产地|Code NO|P/N|标题|标签文字|标签字段)'
     if isinstance(error, ValueError):
         patterns = (
             fields + r'(?:文字|条码)宽度\d+点，模板可用\d+(?:\.\d+)?点，无法完整打印',
@@ -839,6 +842,9 @@ def get_safe_reprint_template_error(error):
             r'贝岭标签(?:批次和箱号|' + fields + r')文字超出模板宽度，请核对该字段内容和解析规则',
             r'贝岭标签缺少' + fields,
             r'贝岭原始二维码' + fields + r'与解析结果不一致，请核对该字段和解析规则',
+            r'圣邦微标签' + fields + r'含无法安全完整打印的字符',
+            r'圣邦微标签缺少' + fields,
+            r'圣邦微原始二维码' + fields + r'与解析结果不一致，请核对该字段和解析规则',
             r'内部标签(?:存货编码|存货名称|规格型号|数量)内容过长，无法完整打印',
         )
         if any(re.fullmatch(pattern, message) for pattern in patterns):
@@ -860,7 +866,7 @@ def get_safe_reprint_template_error(error):
             '先积原始二维码须包含完整的六个字段（支持换行或逗号分隔）',
             '先积标签数量须为有效的正整数',
             '先积标签缺少型号',
-            '荣湃原始二维码须包含完整的十个字段',
+            '荣湃原始二维码与八个或十个字段的规则不一致',
             '荣湃原始二维码第6段固定标识应为A',
             '荣湃原始二维码第9段固定标识应为1',
             '荣湃标签数量须为有效的正整数',
@@ -872,6 +878,8 @@ def get_safe_reprint_template_error(error):
             '贝岭原始二维码须包含完整的七个双竖线分隔字段',
             '贝岭标签数量须为有效的正整数',
             '贝岭标签生产周须为有效的 YYWW 格式，请核对二维码生产日期',
+            '圣邦微原始二维码须包含由竖线分隔的五个完整字段',
+            '圣邦微标签数量须为有效的正整数',
         }
         if message in known_messages or re.fullmatch(
             r'原始二维码内容过长：当前\d+个字符，本模板最多支持\d+个字符，无法完整打印', message,
@@ -898,6 +906,9 @@ def get_safe_reprint_template_error(error):
                 'renmao-logo.png': '仁懋Logo',
                 'pb-logo.png': '环保标识', 'esd-warning.png': '静电警告标识',
                 'keep-dry.png': '防潮标识',
+                'sgmicro-logo.png': '圣邦微字标',
+                'sgmicro-keep-dry.png': '圣邦微防潮标识',
+                'sgmicro-china-rohs.png': '圣邦微 China RoHS 标识',
             }
             image_name = image_names.get(filename, '模板图片')
             return f'同步助手缺少{image_name}资源，请更新或重新安装同步助手，确认模板资源完整后重试。'
@@ -972,6 +983,8 @@ def normalize_reprint_record(record):
     # TSPL commands. CR/LF are valid payload bytes, not instruction separators.
     validate_reprint_characters(source_qr, '原始二维码', allow_line_breaks=True)
     normalized['source_qr'] = source_qr
+    if normalized['supplier'].strip().replace('（', '(').replace('）', ')') == '荣湃半导体(上海)有限公司' and 'qr_field_count' in record:
+        normalized['qr_field_count'] = record['qr_field_count']
     if normalized['supplier'].strip() == '苏州东微半导体股份有限公司':
         field_count = normalize_dongwei_field_count(record.get('qr_field_count'))
         if field_count is not None:
@@ -1145,14 +1158,48 @@ def build_temp_excel_path(save_path):
     return f'{base_name}_{uuid.uuid4().hex}.tmp.xlsx'
 
 
-def save_workbook_atomically(workbook, save_path):
-    """先完整写入同目录临时文件，再替换最终文件，避免留下半个 Excel。"""
+def save_workbook_atomically(workbook, save_path, *, replace=True):
+    """先完整写入同目录临时文件，再发布最终文件，避免留下半个 Excel。"""
     output_temp_path = build_temp_excel_path(save_path)
     try:
         workbook.save(output_temp_path)
-        os.replace(output_temp_path, save_path)
+        if replace:
+            os.replace(output_temp_path, save_path)
+        elif os.name == 'nt':
+            os.rename(output_temp_path, save_path)
+        else:
+            os.link(output_temp_path, save_path)
     finally:
         remove_file_silent(output_temp_path)
+
+
+def save_outbound_history_snapshot(workbook, save_path, request_bytes, history_name):
+    marker = 'palm-warehouse-history:' + hashlib.sha256(request_bytes).hexdigest()
+    workbook.properties.identifier = marker
+    directory = os.path.dirname(save_path)
+    prefix, sequence = history_name.groups()
+    base = int(sequence)
+    for index in range(base, base + 10000):
+        filename = f'{prefix}{index:0{len(sequence)}d}.xlsx'
+        candidate = os.path.join(directory, filename)
+        if not os.path.lexists(candidate):
+            try:
+                save_workbook_atomically(workbook, candidate, replace=False)
+                return candidate, False
+            except FileExistsError:
+                pass
+        if os.path.isfile(candidate) and not os.path.islink(candidate):
+            try:
+                existing = load_workbook(candidate, read_only=True)
+                try:
+                    if existing.properties.identifier == marker:
+                        return candidate, True
+                finally:
+                    existing.close()
+            except (OSError, ValueError, KeyError, SyntaxError, BadZipFile):
+                # An unrelated or damaged file still owns this filename.
+                pass
+    raise OSError('找不到可用的出库历史导出序号')
 
 
 def read_excel_request_body():
@@ -1325,6 +1372,7 @@ class Health:
             'labelReprintInternal': True,
             'labelReprintInternalCreateSingle': True,
             'dongweiLabelFieldCounts': list(DONGWEI_LABEL_FIELD_COUNTS),
+            'rongpaiLabelFieldCounts': [8, 10],
             'warehouseArchiveApiVersion': WAREHOUSE_ARCHIVE_API_VERSION,
             'labelReprintSuppliers': sorted(NATIVE_LABEL_TEMPLATE_BY_SUPPLIER),
             'maxUploadBytes': MAX_UPLOAD_BYTES,
@@ -1430,7 +1478,7 @@ class Inbound:
                 remove_file_silent(temp_file)
             
             log(f"已保存入库单: {save_path} ({len(workbook.sheetnames)}个Sheet, 共{total_rows}条记录)")
-            publish_business_notification('inbound', 'success', count=total_rows, file_name=filename)
+            publish_business_notification('inbound', 'success', count=total_rows, file_name=filename, document_path=save_path)
             
             return json_response({'success': True, 'message': '保存成功', 'fileName': filename, 'path': save_path, 'count': total_rows})
         except Exception as e:
@@ -1475,6 +1523,7 @@ class Outbound:
             else:
                 filename = f'出库单_{today}.xlsx'
             save_path = get_document_save_path(DATA_ROOT, filename, 'outbound', warehouse_name)
+            history_name = OUTBOUND_HISTORY_FILE_NAME.fullmatch(filename) if exact_file_name else None
             
             temp_file = build_temp_excel_path(save_path)
             with EXCEL_WRITE_LOCK:
@@ -1487,11 +1536,17 @@ class Outbound:
                     sheet = workbook[sheet_name]
                     apply_excel_styles(sheet)
                     total_rows += sheet.max_row - 1
-                save_workbook_atomically(workbook, save_path)
+                if history_name:
+                    save_path, already_saved = save_outbound_history_snapshot(workbook, save_path, file_content, history_name)
+                    filename = os.path.basename(save_path)
+                else:
+                    save_workbook_atomically(workbook, save_path)
+                    already_saved = False
                 remove_file_silent(temp_file)
             
             log(f"已保存出库单: {save_path} ({len(workbook.sheetnames)}个Sheet, 共{total_rows}条记录)")
-            publish_business_notification('outbound', 'success', count=total_rows, file_name=filename)
+            if not already_saved:
+                publish_business_notification('outbound', 'success', count=total_rows, file_name=filename, document_path=save_path)
             
             return json_response({'success': True, 'message': '保存成功', 'fileName': filename, 'path': save_path, 'count': total_rows})
         except Exception as e:
@@ -1558,7 +1613,10 @@ class Inventory:
             
             row_count = sum(max(sheet.max_row - 1, 0) for sheet in workbook.worksheets)
             log(f"已保存盘点单: {save_path} ({len(workbook.sheetnames)}个Sheet, 共{row_count}条记录)")
-            publish_business_notification(notification_category, 'success', count=row_count, file_name=filename)
+            if notification_category == 'inventory':
+                publish_business_notification('inventory', 'success', count=row_count, file_name=filename, document_path=save_path)
+            else:
+                publish_business_notification(notification_category, 'success', count=row_count, file_name=filename)
             
             return json_response({'success': True, 'message': '保存成功', 'fileName': filename, 'path': save_path, 'count': row_count})
         except Exception as e:
@@ -1795,6 +1853,7 @@ class Materials:
 class TrayIcon:
     def __init__(self):
         self.icon = None
+        self.document_notifications = None
         self.running = True
         self.ip_address = get_lan_ip()
         self.address_monitor = NetworkAddressMonitor(self.ip_address)
@@ -1889,6 +1948,23 @@ class TrayIcon:
         except Exception:
             # Do not persist reprint information even when the OS rejects a notification.
             pass
+
+    def open_notification_document(self, document_path, directory):
+        try:
+            open_saved_document(document_path, directory, DATA_ROOT, os.startfile)
+        except (OSError, ValueError, RuntimeError) as error:
+            log(f'无法打开通知对应的文件或目录: {error}')
+
+    def notify_document(self, title, message, document_path, directory):
+        notifier = self.document_notifications
+        if notifier is not None:
+            try:
+                if notifier.send(title, message, document_path, directory):
+                    log(f'{title}: {message}')
+                    return
+            except Exception as error:
+                log(f'可点击通知发送失败: {error}')
+        self.notify(title, message)
 
     def get_service_address_text(self, _item=None):
         """让 pystray 每次展开菜单时读取最新的服务地址。"""
@@ -1989,12 +2065,21 @@ class TrayIcon:
             
             # 创建托盘图标
             self.icon = pystray.Icon("label_sync_erp", icon_image, SYNC_DISPLAY_NAME, menu)
-            BUSINESS_NOTIFICATIONS.start(self.notify, ephemeral_sender=self.notify_ephemeral)
+            if sys.platform == 'win32' and isinstance(getattr(self.icon, '_message_handlers', None), dict):
+                try:
+                    from pystray._util import win32
+                    self.document_notifications = DocumentTrayNotifications(self.icon, win32, self.open_notification_document)
+                except (ImportError, AttributeError, KeyError) as error:
+                    log(f'可点击通知初始化失败: {error}')
+            BUSINESS_NOTIFICATIONS.start(self.notify, ephemeral_sender=self.notify_ephemeral, document_sender=self.notify_document)
             try:
                 self.address_monitor.start(self.refresh_network_address)
                 self.icon.run()
             finally:
                 BUSINESS_NOTIFICATIONS.stop()
+                if self.document_notifications is not None:
+                    self.document_notifications.close()
+                    self.document_notifications = None
                 self.address_monitor.stop()
             
         except ImportError:

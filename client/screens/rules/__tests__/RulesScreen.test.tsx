@@ -36,7 +36,7 @@ jest.mock('expo-router/react-navigation', () => ({ usePreventRemove: jest.fn() }
 jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }));
 jest.mock('@/hooks/useSafeRouter', () => ({ useSafeRouter: () => mockRouter, useSafeSearchParams: () => mockRouteParams }));
 jest.mock('@/screens/inventory-binding/SupplierManager', () => ({ SupplierManager: 'SupplierPanel' }));
-jest.mock('@/hooks/useTheme', () => ({ useTheme: () => ({ theme: {}, isDark: false }) }));
+jest.mock('@/hooks/useTheme', () => ({ useTheme: () => ({ theme: require('@/constants/theme').Colors.light, isDark: false }) }));
 jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
 jest.mock('@/components/AppEmptyState', () => ({ AppEmptyState: 'Empty' }));
 jest.mock('@/components/AppModalHeader', () => ({ AppModalHeader: 'Header' }));
@@ -64,6 +64,11 @@ const input = async (label: string, value: string) => {
   await act(async () => { root.root.findAllByType(TextInput).find(item => item.props.accessibilityLabel === label)!.props.onChangeText(value); });
 };
 const sample = () => root.root.findByType(RuleSamplePanel);
+const finishSection = () => act(async () => {
+  const actions = root.root.findByType(AppModalActions);
+  expect(actions.props.primaryLabel).toBe('完成');
+  actions.props.onPrimaryPress();
+});
 beforeEach(async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   jest.clearAllMocks();
@@ -266,7 +271,7 @@ it('keeps low-frequency controls secondary and saves new-rule prefixes with the 
   await press('字段前缀');
   expect(root.root.findAllByType(RuleSamplePanel)).toHaveLength(0);
   await input('第1段前缀', 'PN:');
-  await press('完成设置');
+  await finishSection();
   expect(sample().props.sample).toBe('PN:A;100');
   expect(sample().props.rule.fieldPrefixes).toEqual({ model: 'PN:' });
   await press('选择规则供应商');
@@ -276,7 +281,7 @@ it('keeps low-frequency controls secondary and saves new-rule prefixes with the 
   await act(async () => { root.root.findByType(RuleOptionPicker).props.onSelect('1'); });
   await input('识别条件关键字', 'PN:');
   await press('添加识别条件');
-  await press('返回规则');
+  await finishSection();
   expect(sample().props.rule.matchConditions).toEqual([{ fieldIndex: 0, keyword: 'PN:', operator: 'contains' }]);
   await act(async () => { await root.root.findByType(AppModalActions).props.onPrimaryPress(); });
   expect(database.addRule).toHaveBeenCalledWith(expect.objectContaining({
@@ -609,6 +614,11 @@ it('preserves existing ignored prefixes and remaps conditions when moving fields
   await press('手动字段顺序');
   await press('上移第2段');
   await act(async () => { root.root.findAllByType(Modal).find(item => item.props.visible)!.props.onRequestClose(); });
+  expect(sample().props.rule.fieldOrder).toEqual(rule.fieldOrder);
+  expect(sample().props.rule.matchConditions).toEqual(rule.matchConditions);
+  await press('手动字段顺序');
+  await press('上移第2段');
+  await finishSection();
   expect(sample().props.rule.fieldOrder).toEqual(['ignore:3', 'model', 'quantity']);
   expect(sample().props.rule.matchConditions[0].fieldIndex).toBe(0);
   expect(sample().props.rule.fieldPrefixes).toEqual({ 'ignore:3': 'PO:' });
@@ -646,7 +656,7 @@ it('lets the operator choose the fields already defined by this rule for package
   expect(button('箱号').props.accessibilityState.checked).toBe(true);
   await press('型号');
   await press('批次');
-  await press('完成设置');
+  await finishSection();
   await act(async () => { await root.root.findByType(AppModalActions).props.onPrimaryPress(); });
   expect(database.updateRule).toHaveBeenCalledWith('packaging', expect.objectContaining({
     packagingFields: ['sourceNo', 'model', 'batch'],
@@ -662,7 +672,7 @@ it('saves SF and OS alternatives from the real editor and matches only the model
   await selectConditionOption('选择条件关系', 'any');
   await addPrefixCondition('SF');
   await addPrefixCondition('OS');
-  await press('返回规则');
+  await finishSection();
   const draft = sample().props.rule as database.QRCodeRule;
   expect(draft.conditionMode).toBe('any');
   for (const model of ['SF1234', 'OS5678', 'sf1234']) {
@@ -691,7 +701,7 @@ it('keeps old conditions mandatory while adding SF or OS in the mixed alternativ
   await selectConditionOption('选择条件关系', 'mixed');
   await addPrefixCondition('SF');
   await addPrefixCondition('OS');
-  await press('返回规则');
+  await finishSection();
   const draft = sample().props.rule as database.QRCodeRule;
   expect(draft.conditionMode).toBe('mixed');
   expect(draft.matchConditions?.slice(1).map(condition => condition.group)).toEqual(['any', 'any']);
@@ -712,10 +722,10 @@ it('reopens mixed groups and keeps group membership when moving fields or cancel
   await press('识别条件');
   await press('将条件1移到必须组');
   await press('将条件1移到任选组');
-  await press('返回规则');
+  await finishSection();
   await press('手动字段顺序');
   await press('下移第1段');
-  await press('返回规则');
+  await finishSection();
   expect(sample().props.rule.matchConditions).toEqual([{ ...rule.matchConditions![0], fieldIndex: 1 }]);
   await act(async () => { root.root.findByType(AppModalActions).props.onSecondaryPress(); });
   expect(database.updateRule).not.toHaveBeenCalled();
@@ -729,7 +739,7 @@ it('can put a new condition into the mandatory group without losing the chosen m
   await selectConditionOption('选择条件关系', 'mixed');
   await selectConditionOption('选择新增条件分组', 'all');
   await addPrefixCondition('SF');
-  await press('返回规则');
+  await finishSection();
   expect(sample().props.rule).toEqual(expect.objectContaining({
     conditionMode: 'mixed', matchConditions: [{ fieldIndex: 0, keyword: 'SF', operator: 'startsWith', group: 'all' }],
   }));
@@ -743,7 +753,7 @@ it('retains OR alternatives when switching an existing any rule to mixed mode', 
   await editSavedRule(rule);
   await press('识别条件');
   await selectConditionOption('选择条件关系', 'mixed');
-  await press('返回规则');
+  await finishSection();
   const draft = sample().props.rule as database.QRCodeRule;
   expect(draft.matchConditions?.map(condition => condition.group)).toEqual(['any', 'any']);
   expect(database.inspectQRCodeRule('SF1234/100', draft).matched).toBe(true);
@@ -912,6 +922,14 @@ it('moves a rule from inside a folder and can return it to the ungrouped list', 
   await press('管理规则B');
   await press('移动到文件夹');
   const actions = () => root.root.findByType(RuleRowActions);
+  await act(async () => { actions().findByType(AppModalActions).props.onPrimaryPress(); });
+  expect(actions().props.title).toBe('管理规则');
+  await press('移动到文件夹');
+  await act(async () => { actions().props.onClose(); });
+  expect(actions().props.visible).toBe(false);
+  expect(database.moveRulesToFolder).not.toHaveBeenCalled();
+  await press('管理规则B');
+  await press('移动到文件夹');
   expect(actions().props.options.map((item: { value: string }) => item.value)).toEqual(['', secondFolder.id]);
   const choose = (value: string) => act(async () => {
     await actions().props.options.find((item: { value: string }) => item.value === value).onPress();

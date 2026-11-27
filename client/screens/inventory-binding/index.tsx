@@ -37,10 +37,11 @@ import {
 } from '@/utils/database';
 import { formatDate } from '@/utils/time';
 import { getBindingVersions, normalizeBindingVersions } from '@/utils/bindingVersions';
-import { writeBindingWorkbook } from '@/utils/bindingVersionExcel';
+import { readBindingIdentifier, writeBindingWorkbook } from '@/utils/bindingVersionExcel';
 
 const FileSystem = FileSystemLegacy;
 const PAGE_SIZE = 10;
+type ExcelAction = 'import' | 'export' | 'template';
 const normalizeBindingMatchKey = (value?: string): string =>
   (value || '').trim().toUpperCase();
 
@@ -67,7 +68,8 @@ export default function InventoryBindingScreen() {
   });
   const nextVersionInputId = useRef(1);
   const [versionInputs, setVersionInputs] = useState([{ id: 0, value: '' }]);
-  const [importing, setImporting] = useState(false);
+  const [excelAction, setExcelAction] = useState<ExcelAction | null>(null);
+  const excelBusy = useRef(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [searchInput, setSearchInput] = useState('');
@@ -276,8 +278,6 @@ export default function InventoryBindingScreen() {
 
   // 从Excel导入
   const handleImportFromExcel = async () => {
-    if (importing) return;
-
     try {
       const pickerResult = await DocumentPicker.getDocumentAsync({
         type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -289,17 +289,17 @@ export default function InventoryBindingScreen() {
       }
 
       const fileUri = pickerResult.assets[0].uri;
-      setImporting(true);
 
       // 读取Excel文件
       const fileContent = await FileSystem.readAsStringAsync(fileUri, {
         encoding: FileSystem.EncodingType.Base64,
       });
 
-      const workbook = XLSX.read(fileContent, { type: 'base64' });
+      const workbook = XLSX.read(fileContent, { type: 'base64', cellNF: true });
       const firstSheetName = workbook.SheetNames[0];
       const worksheet = workbook.Sheets[firstSheetName];
-      const jsonData = XLSX.utils.sheet_to_json<unknown[]>(worksheet, { header: 1 });
+      const start = XLSX.utils.decode_range(worksheet['!ref'] || 'A1').s;
+      const jsonData = XLSX.utils.sheet_to_json<unknown[]>(worksheet, { header: 1, blankrows: true });
       const headers = (jsonData[0] || []).map((value) => String(value ?? '')
         .replace(/\s+/g, '')
         .replace(/[（(](?:可选|选填|必填)[）)]$/, '')
@@ -330,26 +330,25 @@ export default function InventoryBindingScreen() {
       const orderedVersionColumns = [...versionColumns].sort(([a], [b]) => a - b).map(([, column]) => column);
 
       // 跳过表头，从第二行开始
-      const bindingsToImport: Array<{
-        scan_model: string;
-        version?: string;
-        versions?: string[];
-        inventory_code: string;
-        supplier?: string;
-        description?: string;
-      }> = [];
+      const bindingsToImport: Parameters<typeof importInventoryBindings>[0] = [];
+      const missingFields: string[] = [];
 
       for (let i = 1; i < jsonData.length; i++) {
         const row = jsonData[i];
-        if (!row) continue;
+        if (!row?.some(value => String(value ?? '').trim())) continue;
+        const rowNumber = start.r + i + 1;
         const readCell = (column: number) => String(row[column] ?? '').trim();
-        const scanModel = readCell(modelColumn);
-        const inventoryCode = readCell(codeColumn);
+        const identifier = (column: number) => readBindingIdentifier(
+          worksheet[XLSX.utils.encode_cell({ r: rowNumber - 1, c: start.c + column })]
+        );
+        const scanModel = identifier(modelColumn);
+        const inventoryCode = identifier(codeColumn);
         if (scanModel && inventoryCode) {
           const versions = normalizeBindingVersions(
-            orderedVersionColumns.flatMap((column) => readCell(column).split(/\r\n?|\n/))
+            orderedVersionColumns.flatMap((column) => identifier(column).split(/\r\n?|\n/))
           );
           bindingsToImport.push({
+            excelRow: rowNumber,
             scan_model: scanModel,
             inventory_code: inventoryCode,
             supplier: readCell(supplierColumn) || undefined,
@@ -357,12 +356,16 @@ export default function InventoryBindingScreen() {
             versions,
             description: readCell(descriptionColumn) || undefined,
           });
+        } else {
+          const missing = [!scanModel && '型号', !inventoryCode && '存货编码'].filter(Boolean);
+          missingFields.push(`第 ${rowNumber} 行：缺少${missing.join('、')}`);
         }
       }
 
       if (bindingsToImport.length === 0) {
-        alert.showWarning('未找到有效的绑定数据\n\n请确保Excel格式正确');
-        setImporting(false);
+        alert.showWarning(missingFields.length
+          ? `没有可导入的绑定，跳过 ${missingFields.length} 行\n\n${missingFields.join('\n')}`
+          : '未找到有效的绑定数据\n\n请确保Excel格式正确');
         return;
       }
 
@@ -373,17 +376,14 @@ export default function InventoryBindingScreen() {
         `\n更新版本/供应商/描述 ${importResult.updated} 条` +
         `\n内容未变化 ${importResult.unchanged} 条`;
 
-      if (importResult.conflicts.length > 0) {
-        const conflictList = importResult.conflicts.slice(0, 5).join('\n');
-        message +=
-          `\n\n跳过 ${importResult.conflicts.length} 条对应关系冲突：\n${conflictList}` +
-          `${importResult.conflicts.length > 5 ? '\n...' : ''}`;
-      }
+      if (missingFields.length) message += `\n\n缺少必填字段，跳过 ${missingFields.length} 行\n${missingFields.join('\n')}`;
+      if (importResult.conflicts.length) message +=
+        `\n\n对应关系冲突，跳过 ${importResult.conflicts.length} 行\n${importResult.conflicts.join('\n')}`;
 
-      if (processedCount > 0) {
-        alert.showSuccess(message);
-      } else if (importResult.conflicts.length > 0) {
+      if (missingFields.length || importResult.conflicts.length) {
         alert.showWarning(message);
+      } else if (processedCount > 0) {
+        alert.showSuccess(`导入完成：新增 ${importResult.inserted}，更新 ${importResult.updated}，未变 ${importResult.unchanged}`);
       } else {
         alert.showWarning('导入文件中的绑定与现有数据完全一致，无需更新');
       }
@@ -391,20 +391,17 @@ export default function InventoryBindingScreen() {
     } catch (error) {
       logger.error('导入失败:', error);
       alert.showError(error instanceof Error ? error.message : '导入失败，请检查文件格式');
-    } finally {
-      setImporting(false);
     }
   };
 
   // 导出为Excel
   const handleExportToExcel = async () => {
-    const exportBindings = await getAllInventoryBindings();
-    if (exportBindings.length === 0) {
-      alert.showWarning('暂无数据可导出');
-      return;
-    }
-
     try {
+      const exportBindings = await getAllInventoryBindings();
+      if (exportBindings.length === 0) {
+        alert.showWarning('暂无数据可导出');
+        return;
+      }
       const headers = ['扫描型号', '存货编码', '供应商', '版本号', '描述', '创建时间'];
       const rows = exportBindings.map((b) => [
         b.scan_model,
@@ -442,7 +439,9 @@ export default function InventoryBindingScreen() {
           mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
           dialogTitle: '导出物料绑定',
         });
-        alert.showSuccess(`已导出 ${exportBindings.length} 条绑定数据`);
+        alert.showSuccess(`已生成绑定文件，共 ${exportBindings.length} 条`);
+      } else {
+        alert.showError('当前设备不支持文件分享，未能导出绑定');
       }
     } catch (error) {
       logger.error('导出失败:', error);
@@ -477,13 +476,28 @@ export default function InventoryBindingScreen() {
           mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
           dialogTitle: '导出导入模板',
         });
-        alert.showSuccess('模板已导出\n\n多个版本号可在同一单元格内换行填写，每行一个版本。');
+        alert.showSuccess('导入模板文件已生成');
       } else {
         alert.showError('当前设备不支持文件分享，未能导出模板');
       }
     } catch (error) {
       logger.error('导出模板失败:', error);
       alert.showError('导出失败，请重试');
+    }
+  };
+
+  const runExcelAction = async (action: ExcelAction) => {
+    if (excelBusy.current) return;
+    excelBusy.current = true;
+    setExcelAction(action);
+    setDataToolsVisible(false);
+    Keyboard.dismiss();
+    try {
+      const handlers = { import: handleImportFromExcel, export: handleExportToExcel, template: handleExportTemplate };
+      await handlers[action]();
+    } finally {
+      excelBusy.current = false;
+      setExcelAction(null);
     }
   };
 
@@ -700,7 +714,12 @@ export default function InventoryBindingScreen() {
                         compact
                         variant="secondary"
                         style={styles.toolButton}
-                        onPress={() => setDataToolsVisible(true)}
+                        disabled={excelAction !== null}
+                        onPress={() => {
+                          if (excelBusy.current) return;
+                          Keyboard.dismiss();
+                          setDataToolsVisible(true);
+                        }}
                       />
                     </View>
                   </View>
@@ -922,12 +941,8 @@ export default function InventoryBindingScreen() {
            visible={Boolean(supplierModalMode)} />}
       </> : null}</Modal>}
 
-      <Modal
-        visible={dataToolsVisible}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setDataToolsVisible(false)}
-      >
+      <Modal visible={dataToolsVisible} transparent animationType="fade"
+        onRequestClose={() => setDataToolsVisible(false)}>
         <AppModalViewport style={styles.modalOverlay}>
           <AppModalCard
             title="物料绑定数据工具"
@@ -937,35 +952,12 @@ export default function InventoryBindingScreen() {
             bodyStyle={styles.dataToolsBody}
             size="auto"
           >
-            <UiToolbarButton
-              label="下载导入模板"
-              icon="download"
-              variant="secondary"
-              onPress={() => {
-                setDataToolsVisible(false);
-                void handleExportTemplate();
-              }}
-            />
-            <UiToolbarButton
-              label={importing ? '导入中' : '从 Excel 导入'}
-              icon="upload"
-              variant="primary"
-              loading={importing}
-              disabled={importing}
-              onPress={() => {
-                setDataToolsVisible(false);
-                void handleImportFromExcel();
-              }}
-            />
-            <UiToolbarButton
-              label="导出全部绑定"
-              icon="share"
-              variant="secondary"
-              onPress={() => {
-                setDataToolsVisible(false);
-                void handleExportToExcel();
-              }}
-            />
+            <UiToolbarButton label="下载导入模板" icon="download" variant="secondary"
+              onPress={() => { void runExcelAction('template'); }} />
+            <UiToolbarButton label="从 Excel 导入" icon="upload" variant="primary"
+              onPress={() => { void runExcelAction('import'); }} />
+            <UiToolbarButton label="导出全部绑定" icon="share" variant="secondary"
+              onPress={() => { void runExcelAction('export'); }} />
           </AppModalCard>
         </AppModalViewport>
       </Modal>

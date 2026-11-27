@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { Keyboard, ScrollView, Text, View, useWindowDimensions, type ViewStyle } from 'react-native';
 import { AppModal } from '@/components/AppModal';
 import { AppModalCard } from '@/components/AppModalCard';
-import { UiInput, UiToolbarButton } from '@/components/UiRedesign';
+import { IntegerInput } from '@/components/IntegerInput';
+import { UiToolbarButton } from '@/components/UiRedesign';
 import { WarehouseScanInput } from '@/components/WarehouseScanInput';
 import { ERP_ACCOUNTS, isErpAccountAvailable, type ErpAccountKey } from '@/utils/erpAccounts';
 import { findExistingInternalLabelPackage, queryInternalLabelStock, type InternalLabelStock } from '@/utils/internalLabels';
@@ -38,7 +39,6 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, onClose
   const [error, setError] = useState('');
   const [existing, setExisting] = useState(false);
   const [viewportHeight, setViewportHeight] = useState(0);
-  const [contentHeight, setContentHeight] = useState<number>();
   const mountedRef = useRef(true);
   const queryingRef = useRef(false);
   const printingRef = useRef(false);
@@ -70,6 +70,13 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, onClose
     selectStock(null);
   }
 
+  async function readStock(code: string) {
+    const result = await queryInternalLabelStock(accountKey, code);
+    if (result.length > 1) throw new Error('ERP 主仓现存量不唯一，无法确认建标数量');
+    if (!result.length) throw new Error('该存货编码没有可用的主仓现存量记录');
+    return result[0];
+  }
+
   async function query(code: string) {
     const requestedCode = code.trim();
     if (!scannerReady || !requestedCode || queryingRef.current || printingRef.current) return;
@@ -80,11 +87,8 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, onClose
     clearQuery();
     Keyboard.dismiss();
     try {
-      const result = await queryInternalLabelStock(accountKey, requestedCode);
-      if (!mountedRef.current) return;
-      if (result.length > 1) throw new Error('ERP 主仓现存量不唯一，无法确认建标数量');
-      if (result.length === 1) selectStock(result[0]);
-      if (result.length === 0) setError('该存货编码没有可用的主仓现存量记录');
+      const result = await readStock(requestedCode);
+      if (mountedRef.current) selectStock(result);
     } catch (cause) {
       if (mountedRef.current) setError(cause instanceof Error ? cause.message : '查询 ERP 现存量失败');
     } finally {
@@ -103,7 +107,18 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, onClose
         if (mountedRef.current) setExisting(true);
         return;
       }
-      if (mountedRef.current) await onPrint(stock, quantities, existing);
+      if (!mountedRef.current) return;
+      const current = await readStock(stock.inventoryCode);
+      if (!mountedRef.current) return;
+      if (current.warehouseCode !== stock.warehouseCode || current.inventoryName !== stock.inventoryName ||
+          current.specification !== stock.specification || current.warehouseName !== stock.warehouseName ||
+          current.quantity !== stock.quantity) {
+        setStock(current);
+        setExisting(false);
+        setError('ERP 库存或物料信息已变化，请核对当前信息和分配数量后再打印');
+        return;
+      }
+      await onPrint(current, quantities, existing);
     } catch (cause) {
       if (mountedRef.current) setError(cause instanceof Error ? cause.message : '内部标签建标失败');
     } finally {
@@ -125,8 +140,8 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, onClose
         <View style={styles.modalViewport} testID="internal-label-viewport" onLayout={({ nativeEvent }) => {
           if (nativeEvent.layout.height > 0) setViewportHeight(nativeEvent.layout.height);
         }}>
-          <AppModalCard title="新建内部标签" size="list" stretchBody scrollMode="body" bodyStyle={styles.modalBody}
-            bodyContentHeight={contentHeight} style={{ maxHeight: Math.min(modalHeight, viewportHeight || modalHeight) }}
+          <AppModalCard title="新建内部标签" size="list" stableListHeight stretchBody scrollMode="body" bodyStyle={styles.modalBody}
+            style={{ maxHeight: Math.min(modalHeight, viewportHeight || modalHeight) }}
             onClose={printing ? undefined : close}
             footer={<View style={[styles.correctionActions, stackFooterActions && styles.stackedCorrectionActions]}>
               <UiToolbarButton label="取消" disabled={printing} onPress={close}
@@ -136,7 +151,6 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, onClose
                 containerStyle={footerActionStyle} style={styles.boundedAction} />
             </View>}>
             <ScrollView style={styles.taskScroll} contentContainerStyle={styles.correctionContent}
-              onContentSizeChange={(_width, height) => setContentHeight(height)}
               testID="internal-label-form" keyboardShouldPersistTaps="handled" scrollEnabled
               showsVerticalScrollIndicator keyboardDismissMode="on-drag">
               <Text style={styles.formLabel}>ERP 账套</Text>
@@ -187,9 +201,9 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, onClose
                   {byPackage ? <>
                     {packages.map((item, index) => (
                       <View key={item.id} style={styles.packageRow}>
-                        <UiInput value={item.quantity} placeholder={`第 ${index + 1} 包数量`}
-                          accessibilityLabel={`第 ${index + 1} 包数量`} keyboardType="number-pad" editable={!printing}
-                          containerStyle={styles.packageQuantity}
+                        <IntegerInput value={item.quantity} placeholder={`第 ${index + 1} 包数量`}
+                          accessibilityLabel={`第 ${index + 1} 包数量`} editable={!printing}
+                          style={styles.packageQuantity}
                           onFocus={() => setManualEntry(false)}
                           onChangeText={(quantity) => {
                             setPackages((current) => current.map((row) => row.id === item.id ? { ...row, quantity } : row));

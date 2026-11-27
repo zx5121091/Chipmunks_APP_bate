@@ -106,6 +106,7 @@ jest.mock('@/utils/erpPurchaseReceive', () => ({
 jest.mock('@/utils/database', () => ({
   initDatabase: jest.fn(),
   getAllWarehouses: jest.fn(), getInboundRecordsByNo: jest.fn(), getInboundDocumentSummaries: jest.fn(),
+  checkInboundTraceNoExists: jest.fn(),
   getInventoryCodeByModel: jest.fn(), addInboundRecordsBatch: jest.fn(),
   getInventorySupplierById: jest.fn(), getInventoryBindingByCode: jest.fn(),
   getActiveRules: jest.fn(), detectRule: jest.fn(), parseWithRule: jest.fn(),
@@ -113,6 +114,7 @@ jest.mock('@/utils/database', () => ({
   QRCodeRuleConflictError: jest.requireActual('@/utils/database').QRCodeRuleConflictError,
   generateId: jest.fn(), updateInboundDocumentSyncStatus: jest.fn(),
   generateCheckNo: jest.fn(), addInventoryCheckRecordsBatch: jest.fn(), updateInventoryCheckDocumentSyncStatus: jest.fn(),
+  getExistingInventoryCheckRecordIds: jest.fn(async () => new Set()),
 }));
 jest.mock('@/utils/inventoryReconciliation', () => ({
   ...jest.requireActual('@/utils/inventoryReconciliation'), reconcileInventoryRecords: jest.fn(),
@@ -167,6 +169,7 @@ beforeEach(async () => {
   await AsyncStorage.clear();
   jest.mocked(database.getAllWarehouses).mockResolvedValue([warehouse]);
   jest.mocked(database.getInboundRecordsByNo).mockResolvedValue([]);
+  jest.mocked(database.checkInboundTraceNoExists).mockReset().mockResolvedValue(false);
   jest.mocked(database.getActiveRules).mockResolvedValue([]);
   jest.mocked(buildRuleConflictDiagnostic).mockReset();
   jest.mocked(formatRuleConflictDiagnostic).mockReset().mockReturnValue('规则冲突诊断');
@@ -334,6 +337,24 @@ it.each(['不在ERP采购入库单', '超出本单数量', '已扫过此追溯�
   expect(mockShowScanRejection).toHaveBeenCalledTimes(1);
   expect(useToast().showToast).toHaveBeenCalledWith(expect.stringContaining(message), expect.any(String));
   expect(feedbackSuccess).toHaveBeenCalledTimes(duplicate ? 1 : 0);
+});
+
+it('checks historical receipts before accepting a package and distinguishes a failed lookup from a duplicate', async () => {
+  await mount();
+  jest.mocked(database.parseWithRule).mockReturnValue({
+    standardFields: { model: 'Model A', quantity: '100', traceNo: ' trace-1 ' }, customFields: {},
+  });
+  jest.mocked(database.checkInboundTraceNoExists).mockResolvedValueOnce(true)
+    .mockRejectedValueOnce(new Error('历史入库追溯码核对失败，请重试'));
+  await scan('Model A/T1/100');
+  expect(database.checkInboundTraceNoExists).toHaveBeenCalledWith('trace-1');
+  expect(useToast().showToast).toHaveBeenCalledWith('已扫过此追溯码', 'warning');
+  await scan('Model A/T2/100');
+  expect(useToast().showToast).toHaveBeenCalledWith(expect.stringContaining('历史入库追溯码核对失败'), 'error');
+  expect(feedbackSuccess).not.toHaveBeenCalled();
+  expect(await AsyncStorage.getAllKeys()).not.toEqual(expect.arrayContaining([expect.stringContaining('inbound_scan_records')]));
+  await scan('Model A/T2/100');
+  expect(feedbackSuccess).toHaveBeenCalledTimes(1);
 });
 
 it('shows a read-only diagnostic for a true rule conflict without saving inbound data', async () => {
@@ -692,6 +713,28 @@ describe('inbound rule supplier validation', () => {
     expect(diagnose).toBeDefined();
     await act(async () => { diagnose?.onPress?.(); });
     expect(useSafeRouter().push).toHaveBeenCalledWith('/rule-diagnostics', { expectedRuleId: rule.id });
+  });
+
+  it('rejects only the mismatched supplier label and resumes the following two in scan order', async () => {
+    jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(500));
+    jest.mocked(database.detectRule).mockResolvedValue(rule);
+    let resolveSupplier!: (value: typeof supplier) => void;
+    jest.mocked(database.getInventorySupplierById).mockResolvedValue(supplier)
+      .mockImplementationOnce(() => new Promise(resolve => { resolveSupplier = resolve; }));
+    jest.mocked(database.getInventoryBindingByCode).mockResolvedValue(binding)
+      .mockResolvedValueOnce({ ...binding, supplier: '其他供应商' });
+    await mount();
+    const codes = ['Model A/BAD/100', 'Model A/NEXT/100', 'Model A/LAST/100'];
+    for (const code of codes) await scan(code);
+    await act(async () => { resolveSupplier(supplier); });
+    await tick();
+    expect(scanner().props.placeholder).toBe('待处理 2 条，点右侧继续');
+    expect(feedbackSuccess).not.toHaveBeenCalled();
+    await act(async () => { scanner().props.onActionPress(); });
+    await tick();
+    expect(jest.mocked(database.detectRule).mock.calls.map(([raw]) => raw)).toEqual(codes);
+    const draft = JSON.parse((await AsyncStorage.getItem(draftKey))!) as { rawContent: string }[];
+    expect(draft.map(record => record.rawContent)).toEqual([codes[2], codes[1]]);
   });
 
   it('retains compatibility for a legacy supplier note without a formal supplier link', async () => {
@@ -1364,6 +1407,18 @@ it('resumes saved quantity, exports the full cumulative receipt and only saves n
   const exported = JSON.stringify(jest.mocked(syncExcelToComputer).mock.calls.at(-1)![0]);
   expect(exported).toContain('PREVIOUS-TRACE');
   expect(exported).toContain('NEW-TRACE');
+});
+
+it('warns about local receipt failure after a completed inbound file reached the computer', async () => {
+  jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(100));
+  await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1' }));
+  jest.mocked(syncExcelToComputer).mockResolvedValueOnce({ success: true, fileName: 'accepted.xlsx' });
+  jest.mocked(database.updateInboundDocumentSyncStatus).mockRejectedValueOnce(new Error('storage busy'));
+  await mount();
+  await scan();
+  await act(async () => { await complete().props.onPress(); });
+  expect(database.addInboundRecordsBatch).toHaveBeenCalledTimes(1);
+  expect(useCustomAlert().showAlert).toHaveBeenCalledWith('入库已保存', expect.stringContaining('电脑已接收文件'), expect.any(Array), 'warning');
 });
 
 it('does not announce success or leave when partial persistence fails', async () => {

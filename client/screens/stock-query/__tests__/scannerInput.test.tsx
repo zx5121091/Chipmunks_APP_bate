@@ -1,7 +1,7 @@
 import TestRenderer, { act, type ReactTestRendererJSON } from 'react-test-renderer';
 import StockQueryScreen from '../index';
 import { detectRule, getActiveRules, getAllWarehouses, getInventoryCodeByModel, initDatabase, type QRCodeRule } from '@/utils/database';
-import { shouldWaitForQRCodeContinuation } from '@/utils/qrcodeParser';
+import { isQRCode, shouldWaitForQRCodeContinuation } from '@/utils/qrcodeParser';
 import { fetchCurrentStockByInventoryCode, type CurrentStockQueryResult } from '@/utils/erpCurrentStock';
 import { clearStockQuerySession } from '@/utils/stockQuerySession';
 
@@ -23,7 +23,7 @@ jest.mock('@/components/AppEmptyState', () => ({ AppEmptyState: 'Empty' }));
 jest.mock('@/components/UiRedesign', () => ({ UiPageHeader: 'Header', UiWorkflowSummary: 'Summary' }));
 jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon' }));
 jest.mock('@/utils/logger', () => ({ logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
-jest.mock('@/utils/qrcodeParser', () => ({ isQRCode: () => true, shouldWaitForQRCodeContinuation: jest.fn(() => false) }));
+jest.mock('@/utils/qrcodeParser', () => ({ isQRCode: jest.fn(() => true), shouldWaitForQRCodeContinuation: jest.fn(() => false) }));
 jest.mock('@/utils/feedback', () => ({ feedbackNotBound: jest.fn(), feedbackQueryFailed: jest.fn(), feedbackQuerySuccess: jest.fn() }));
 jest.mock('@/utils/database', () => ({
   initDatabase: jest.fn(async () => undefined), getActiveRules: jest.fn(async () => []),
@@ -105,6 +105,7 @@ beforeEach(async () => {
   jest.mocked(getActiveRules).mockResolvedValue([]);
   jest.mocked(getAllWarehouses).mockReset().mockResolvedValue([]);
   jest.mocked(getInventoryCodeByModel).mockReset().mockResolvedValue('INV');
+  jest.mocked(isQRCode).mockReturnValue(true);
   jest.mocked(shouldWaitForQRCodeContinuation).mockReturnValue(false);
   await act(async () => { root = TestRenderer.create(<StockQueryScreen />); });
 });
@@ -396,6 +397,22 @@ it('accepts the next hardware scan before the previous ERP query finishes', asyn
   expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledTimes(2);
   expect(visibleScreen()).toContain('LATEST-STOCK规格');
   expect(visibleScreen()).not.toContain('OUTDATED-STOCK规格');
+});
+
+it('keeps a valid ERP query in flight when the next scan is an ignored one-dimensional barcode', async () => {
+  const response = deferred<CurrentStockQueryResult>();
+  jest.mocked(fetchCurrentStockByInventoryCode).mockReturnValueOnce(response.promise);
+  jest.mocked(isQRCode).mockImplementation(code => code !== '81121310001');
+
+  await scan('MODEL/10/VALID');
+  expect(input().props.processing).toBe(true);
+  await scan('81121310001');
+  expect(input().props.processing).toBe(true);
+  expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledTimes(1);
+
+  await act(async () => { response.resolve(stockResult('VALID-STOCK')); });
+  expect(visibleScreen()).toContain('VALID-STOCK');
+  expect(input().props.processing).toBe(false);
 });
 
 it('ignores an earlier route response after switching account and completing a new query', async () => {

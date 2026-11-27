@@ -1,6 +1,7 @@
 import { backendJsonRequest, buildErpProxyPath } from '@/utils/backendApi';
 import {
   ErpAccountConfig,
+  assertErpResponseAccount,
   requireErpAccountBackend,
 } from '@/utils/erpAccounts';
 import { formatUserFacingErrorMessage } from '@/utils/userFacingError';
@@ -224,6 +225,7 @@ export const fetchSaleDispatchVoucher = async (
       erpCacheMode: options.bypassCache ? 'bypass' : 'default',
     }
   );
+  assertErpResponseAccount(response, account);
   const { errorMessage, payload } = extractVoucherPayload(response);
 
   if (errorMessage) {

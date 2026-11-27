@@ -1,3 +1,4 @@
+import { receiptWarning, recordAcceptedDocument } from '@/utils/documentSyncReceipt';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { MotionChevron } from '@/components/AppMotion';
 import { MotionCollapse } from '@/components/AppMotion';
@@ -35,6 +36,7 @@ import {
   FIELD_LABELS,
   assertPackageIsNotSplit,
   checkInboundPackageExists,
+  checkInboundTraceNoExists,
   matchesLegacyPackage,
   QRCodeRuleConflictError,
   getInventoryCodeByModel,
@@ -64,7 +66,7 @@ import {
 import { useToast } from '@/utils/toast';
 import { useScannerSession } from '@/hooks/useScannerSession';
 import { Str } from '@/resources/strings';
-import { formatDateTime, formatDate, getISODateTime } from '@/utils/time';
+import { formatDate, getISODateTime } from '@/utils/time';
 import { STORAGE_KEYS } from '@/constants/config';
 
 import { formatSyncErrorMessage, syncExcelToComputer } from '@/utils/excel';
@@ -138,7 +140,7 @@ type PendingInboundScan = {
 
 const savedRecordToScan = (record: InboundRecord): ScanRecord => ({
   id: record.id, model: record.scan_model, inventoryCode: record.inventory_code,
-  batch: record.batch || '', quantity: record.quantity, scanTime: record.created_at,
+  batch: record.batch || '', quantity: record.quantity, scanTime: record.scanned_at || '',
   rawContent: record.rawContent || '', version: record.version, package: record.package,
   productionDate: record.productionDate, traceNo: record.traceNo, sourceNo: record.sourceNo,
   ruleId: record.rule_id, ruleName: record.rule_name, customFields: record.customFields,
@@ -241,7 +243,7 @@ export default function InboundScreen() {
   const pausedScanScopeRef = useRef<{
     draftScope: string;
     warehouseId: string;
-    reason: 'rule-conflict' | 'draft-write';
+    reason: 'rule-validation' | 'draft-write';
   } | null>(null);
   const [pausedScanCount, setPausedScanCount] = useState(0);
   const inboundDraftScope = `${selectedAccountKey || ''}:${selectedVoucherCode}`;
@@ -668,7 +670,7 @@ export default function InboundScreen() {
   }, [blockBackDuringWork]));
 
   useEffect(() => {
-    if (leaveAfterSave && !saving && !scanBusy) {
+    if (leaveAfterSave && !saving && !scanBusy && !alert.visible) {
       setLeaveAfterSave(false);
       try {
         router.back();
@@ -677,7 +679,7 @@ export default function InboundScreen() {
         showToast('入库已保存，但界面返回失败，请手动返回', 'warning');
       }
     }
-  }, [leaveAfterSave, saving, scanBusy, router, showToast]);
+  }, [alert.visible, leaveAfterSave, saving, scanBusy, router, showToast]);
 
   const assertPurchaseReceiveUnaudited = useCallback(
     async (account: ErpAccountConfig, voucherCode: string, forceRefresh = false) => {
@@ -1062,7 +1064,7 @@ export default function InboundScreen() {
             pausedScanScopeRef.current = {
               draftScope: inboundDraftScope,
               warehouseId: currentWarehouse.id,
-              reason: 'rule-conflict',
+              reason: 'rule-validation',
             };
             // 这条已经恢复出实际标签内容，重新解析时不再剥离上一包的前缀。
             scanQueueRef.current.unshift({ code, confirmedNativePrefix: null });
@@ -1193,16 +1195,16 @@ export default function InboundScreen() {
         const packageKey = parsedRecord.package_key;
         const currentRecords = [...savedInboundRecordsRef.current, ...scanRecordsRef.current];
         if (packageKey) await assertPackageIsNotSplit(packageKey);
-        const isDuplicate = packageKey
-          ? currentRecords.some(record => packageKeysMatch(record.package_key, packageKey) ||
+        const duplicatePackage = packageKey && (currentRecords.some(record => packageKeysMatch(record.package_key, packageKey) ||
             (!record.package_key && selectedRule && 'ruleId' in record && record.ruleId === selectedRule.id &&
-              matchesLegacyPackage(packageKey, selectedRule, record.rawContent))) || await checkInboundPackageExists(packageKey)
-          : hasMatchingTraceNo(currentRecords, traceNo);
+              matchesLegacyPackage(packageKey, selectedRule, record.rawContent))) || await checkInboundPackageExists(packageKey));
+        const duplicateTrace = !duplicatePackage && traceNo &&
+          (hasMatchingTraceNo(currentRecords, traceNo) || await checkInboundTraceNoExists(traceNo));
         if (!isSessionActive(sessionId)) return;
 
-        if (isDuplicate) {
+        if (duplicatePackage || duplicateTrace) {
           inputRef.current?.showRejection();
-          showToast(packageKey ? '此包装已入库或已扫过' : '已扫过此追溯码', 'warning');
+          showToast(duplicatePackage ? '此包装已入库或已扫过' : '已扫过此追溯码', 'warning');
           feedbackDuplicate();
           return;
         }
@@ -1213,7 +1215,7 @@ export default function InboundScreen() {
           model: normalizedModel,
           batch: parsedRecord.batch,
           quantity,
-          scanTime: formatDateTime(new Date().toISOString()),
+          scanTime: new Date().toISOString(),
           rawContent: code,
           inventoryCode: normalizedInventoryCode || undefined,
           supplier: activeErpVoucher.partnerName || undefined,
@@ -1235,8 +1237,17 @@ export default function InboundScreen() {
         if (!isSessionActive(sessionId)) return;
         if (e instanceof RuleSupplierValidationError) {
           scannerFocusBlockedRef.current = true;
-          scanQueueRef.current = [];
-          alertRef.current.showAlert(e.title, e.message, [
+          const waiting = scanQueueRef.current.length;
+          if (waiting && currentWarehouse) {
+            pausedScanScopeRef.current = {
+              draftScope: inboundDraftScope, warehouseId: currentWarehouse.id, reason: 'rule-validation',
+            };
+            setPausedScanCount(waiting);
+          }
+          const message = waiting
+            ? `${e.message}\n当前包请核对后重扫。后续 ${waiting} 条已暂停，可继续处理。`
+            : e.message;
+          alertRef.current.showAlert(e.title, message, [
             { text: '知道了', style: 'cancel' },
             { text: '解析诊断', onPress: () => routerRef.current.push('/rule-diagnostics', { expectedRuleId: e.ruleId }) },
           ], 'warning');
@@ -1302,7 +1313,7 @@ export default function InboundScreen() {
       clearPendingScans();
       return;
     }
-    if (pausedScope.reason === 'rule-conflict') {
+    if (pausedScope.reason === 'rule-validation') {
       scanQueueRef.current.shift();
       pausedScanScopeRef.current = null;
       setPausedScanCount(0);
@@ -1477,6 +1488,7 @@ export default function InboundScreen() {
         const base = {
           id: record.id,
           inbound_no: inboundNo,
+          scanned_at: record.scanTime || null,
           warehouse_id: currentWarehouse.id,
           warehouse_name: currentWarehouse.name,
           erp_account_key: selectedAccountKey,
@@ -1501,6 +1513,7 @@ export default function InboundScreen() {
         exportRecords.push({ ...base, created_at: createdAt });
       }
       const savedCount = recordsToSave.length;
+      const syncedRecordIds = [...savedInboundRecordsRef.current, ...recordsSnapshot].map(record => record.id);
 
       logger.log('[handleSaveInbound] 开始批量保存入库记录:', {
         count: savedCount,
@@ -1541,17 +1554,23 @@ export default function InboundScreen() {
           message: syncError instanceof Error ? syncError.message : String(syncError),
         };
       }
-      try {
-        await updateInboundDocumentSyncStatus(
-          inboundNo,
-          currentWarehouse.id,
-          syncResult.success ? 'success' : syncResult.skipped ? 'pending' : 'failed',
-          syncResult.fileName,
-          syncResult.message,
-          selectedAccountKey
-        );
-      } catch (statusError) {
-        logger.warn('[handleSaveInbound] 入库单同步状态更新失败:', statusError);
+      const receipt = syncResult.success
+        ? await recordAcceptedDocument({ type: 'inbound' as const, no: inboundNo, warehouseId: currentWarehouse.id, accountKey: selectedAccountKey },
+          syncedRecordIds, syncResult.fileName)
+        : null;
+      if (!syncResult.success) {
+        try {
+          await updateInboundDocumentSyncStatus(
+            inboundNo,
+            currentWarehouse.id,
+            syncResult.skipped ? 'pending' : 'failed',
+            syncResult.fileName,
+            syncResult.message,
+            selectedAccountKey
+          );
+        } catch (statusError) {
+          logger.warn('[handleSaveInbound] 入库单同步状态更新失败:', statusError);
+        }
       }
 
       if (!isSessionActive(sessionId)) return;
@@ -1561,7 +1580,11 @@ export default function InboundScreen() {
       setExpandedGroups(new Set());
       setConfirmedGroups(new Set());
 
-      if (syncResult.success) {
+      const statusWarning = receipt && receipt !== 'saved' ? receiptWarning(receipt) : '';
+      if (statusWarning) {
+        alert.showAlert('入库已保存', [statusWarning, draftCleared ? '' : '本机草稿未能清理，请勿重复提交本单。'].filter(Boolean).join('\n'),
+          [{ text: '知道了' }], 'warning');
+      } else if (syncResult.success) {
         showToast(
           syncResult.fileName
             ? `入库已保存并同步\n${syncResult.fileName}`
@@ -1576,7 +1599,7 @@ export default function InboundScreen() {
       } else {
         showToast(`入库已保存，共 ${savedCount} 条`, 'success');
       }
-      if (!draftCleared) {
+      if (!draftCleared && !statusWarning) {
         showToast('入库已保存，但本机草稿未能清理；请勿重复提交本单', 'warning');
       }
       void feedbackInboundComplete(fullyComplete);

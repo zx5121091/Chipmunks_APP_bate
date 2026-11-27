@@ -2,6 +2,7 @@
  * 同步服务连接检测工具
  */
 import { NETWORK_CONFIG, SyncConfig } from '@/constants/config';
+import { fetchSyncResponse } from './syncRequest';
 
 const SYNC_SERVICE_ID = 'palm-warehouse-sync';
 const HEALTH_SUCCESS_CACHE_TTL_MS = 30_000;
@@ -101,18 +102,12 @@ export const testConnection = async (
 
   const cacheGeneration = healthCacheGenerations.get(cacheKey) || 0;
   const checkTask = (async () => {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), NETWORK_CONFIG.HEARTBEAT_TIMEOUT);
     let healthy = false;
     try {
-      const response = await fetch(`${baseUrl}/health`, {
+      const payload: SyncHealthResponse | null = await fetchSyncResponse(`${baseUrl}/health`, {
         method: 'GET',
         ...(config.pairingKey?.trim() ? { headers: getSyncPairingHeaders(config) } : {}),
-        signal: controller.signal,
-      });
-      if (!response.ok) return false;
-
-      const payload = (await response.json().catch(() => null)) as SyncHealthResponse | null;
+      }, NETWORK_CONFIG.HEARTBEAT_TIMEOUT, async response => response.ok ? response.json() : null);
       healthy = Boolean(
         payload &&
           (healthCacheGenerations.get(cacheKey) || 0) === cacheGeneration &&
@@ -133,7 +128,6 @@ export const testConnection = async (
     } catch {
       return false;
     } finally {
-      clearTimeout(timeoutId);
       if (!healthy) successfulHealthChecks.delete(cacheKey);
     }
   })();

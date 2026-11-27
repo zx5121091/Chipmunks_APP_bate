@@ -18,8 +18,12 @@ import { STORAGE_KEYS } from '@/constants/config';
 
 // Render the real settings update branch, dialog and route helper. Native I/O,
 // navigation focus work and the separately tested file transport are isolated.
-const mockNavigation = { addListener: () => () => undefined };
-const mockAlert = { showError: jest.fn(), showWarning: jest.fn(), showSuccess: jest.fn(), showConfirm: jest.fn(), AlertComponent: null };
+let mockBlur: (() => void) | undefined;
+const mockNavigation = { addListener: (_event: string, fn: () => void) => {
+  mockBlur = fn;
+  return () => { mockBlur = undefined; };
+} };
+const mockAlert = { showError: jest.fn(), showWarning: jest.fn(), showSuccess: jest.fn(), showConfirm: jest.fn(), close: jest.fn(), AlertComponent: null };
 jest.mock('expo-router', () => ({ useFocusEffect: jest.fn(), useNavigation: () => mockNavigation }));
 jest.mock('expo-router/react-navigation', () => ({ useIsFocused: () => true }));
 jest.mock('@/hooks/useSafeRouter', () => ({ useSafeRouter: () => ({ push: jest.fn(), back: jest.fn() }) }));
@@ -35,7 +39,7 @@ jest.mock('@/components/AppModal', () => ({
 }));
 jest.mock('@/components/CustomAlert', () => ({ useCustomAlert: () => mockAlert }));
 jest.mock('@/utils/toast', () => ({ useToast: () => ({ ToastContainer: () => null }) }));
-jest.mock('@/utils/feedback', () => ({ initSoundSetting: jest.fn(), setSoundEnabled: jest.fn(), feedbackConfirm: jest.fn(), feedbackCancel: jest.fn() }));
+jest.mock('@/utils/feedback', () => ({ initSoundSetting: jest.fn(), setSoundEnabled: jest.fn(), isSoundEnabled: () => true, subscribeSoundSetting: () => () => undefined, feedbackConfirm: jest.fn(), feedbackCancel: jest.fn() }));
 jest.mock('@/utils/logger', () => ({ logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
 jest.mock('@/utils/database', () => ({ STORAGE_KEYS: {} }));
 jest.mock('@/utils/workDraftIsolation', () => ({}));
@@ -131,8 +135,29 @@ const checkHandler = () => checkButton().props.onPress as () => Promise<void>;
 const dialog = () => root!.root.findByType(ApkUpdateDialog);
 const downloadHandler = () => dialog().props.onDownload as () => Promise<void>;
 const downloadLabel = () => dialog().findByType(AppModalActions).props.primaryLabel;
+const dialogError = () => dialog().findAllByType(Text).find(text => text.props.accessibilityRole === 'alert')?.props.children;
 async function mount() { await act(async () => { root = TestRenderer.create(<SettingsScreen updatesOnly />); }); }
 async function check() { await act(async () => { await checkHandler()(); }); }
+
+it('ignores an old APK check after leaving and returning while a newer check is running', async () => {
+  let finishOld!: (value: Response) => void;
+  let finishNew!: (value: Response) => void;
+  fetchMock.mockImplementationOnce(() => new Promise<Response>(resolve => { finishOld = resolve; }))
+    .mockImplementationOnce(() => new Promise<Response>(resolve => { finishNew = resolve; }));
+  await mount();
+  let old!: Promise<void>;
+  let current!: Promise<void>;
+  await act(async () => { old = checkHandler()(); });
+  await act(async () => { mockBlur!(); });
+  await act(async () => { current = checkHandler()(); });
+  await act(async () => { finishOld(response()); await old; });
+  expect(root!.root.findAllByType(ApkUpdateDialog)).toHaveLength(0);
+  expect(checkButton().props.disabled).toBe(true);
+  await act(async () => { finishNew(response()); await current; });
+  expect(dialog().props.info.version).toBe('1.01');
+  await act(async () => { mockBlur!(); });
+  expect(root!.root.findAllByType(ApkUpdateDialog)).toHaveLength(0);
+});
 
 async function expectBackupDestinationUnchanged() {
   expect(update.saveUpdateServer).not.toHaveBeenCalled();
@@ -249,7 +274,7 @@ it('never opens the installer after pre-install NAS backup fails and permits an 
   await act(async () => { await downloadHandler()(); });
   expect(IntentLauncher.startActivityAsync).not.toHaveBeenCalled();
   expect(FileSystem.getContentUriAsync).not.toHaveBeenCalled();
-  expect(mockAlert.showError).toHaveBeenCalledWith(expect.stringContaining('安装前 NAS 数据库备份失败'));
+  expect(dialogError()).toContain('安装前 NAS 数据库备份失败');
   expect(dialog().props.downloading).toBe(false);
   expect(dialog().props.cachedReady).toBe(true);
   expect(downloadLabel()).toBe('继续安装');
@@ -257,6 +282,7 @@ it('never opens the installer after pre-install NAS backup fails and permits an 
   expect(downloadApkFromRoutes).toHaveBeenCalledTimes(1);
   expect(createRealtimeDatabaseBackupToNas).toHaveBeenCalledTimes(2);
   expect(IntentLauncher.startActivityAsync).toHaveBeenCalledTimes(1);
+  expect(dialogError()).toBeUndefined();
   await expectBackupDestinationUnchanged();
 });
 
@@ -399,7 +425,7 @@ it('keeps completed cache after the installer fails to launch and retries instal
   await mount();
   await check();
   await act(async () => { await downloadHandler()(); });
-  expect(mockAlert.showError).toHaveBeenCalledWith(expect.stringContaining('安装程序打开失败'));
+  expect(dialogError()).toContain('安装程序打开失败');
   expect(downloadLabel()).toBe('继续安装');
   await act(async () => { await downloadHandler()(); });
   expect(downloadApkFromRoutes).toHaveBeenCalledTimes(1);
@@ -495,7 +521,7 @@ it('blocks installation when the completed APK fails the cache integrity validat
   expect(createRealtimeDatabaseBackupToNas).not.toHaveBeenCalled();
   expect(IntentLauncher.startActivityAsync).not.toHaveBeenCalled();
   expect(dialog().props.cachedReady).toBe(false);
-  expect(mockAlert.showError).toHaveBeenCalled();
+  expect(dialogError()).toContain('完整性校验失败');
 });
 
 it('displays safe transport errors without invoking backup or installation', async () => {
@@ -504,7 +530,7 @@ it('displays safe transport errors without invoking backup or installation', asy
   await mount();
   await check();
   await act(async () => { await downloadHandler()(); });
-  expect(mockAlert.showError).toHaveBeenCalledWith(failure.message);
+  expect(dialogError()).toBe(failure.message);
   expect(createRealtimeDatabaseBackupToNas).not.toHaveBeenCalled();
   expect(IntentLauncher.startActivityAsync).not.toHaveBeenCalled();
   expect(dialog().props.downloading).toBe(false);

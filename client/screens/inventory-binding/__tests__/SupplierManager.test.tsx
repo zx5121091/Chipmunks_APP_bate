@@ -18,7 +18,10 @@ jest.mock('react-native/Libraries/Components/ScrollView/ScrollView', () => {
 jest.mock('@/hooks/useTheme', () => ({ useTheme: () => ({ theme: {}, isDark: false }) }));
 jest.mock('../styles', () => ({ createStyles: () => ({}) }));
 jest.mock('@/components/AppEmptyState', () => ({ AppEmptyState: 'Empty' }));
-jest.mock('@/components/AppModalCard', () => ({ AppModalCard: 'Card' }));
+jest.mock('@/components/AppModalCard', () => ({
+  AppModalCard: (props: { children?: React.ReactNode; footer?: React.ReactNode }) =>
+    require('react').createElement('Card', props, props.children, props.footer),
+}));
 jest.mock('@/components/AppModalActions', () => ({ AppModalActions: 'Actions' }));
 jest.mock('@/components/AppFormField', () => ({ AppFormField: 'Field' }));
 jest.mock('@/components/UiRedesign', () => ({ UiToolbarButton: 'Tool' }));
@@ -30,6 +33,7 @@ jest.mock('@/components/CustomAlert', () => {
 });
 jest.mock('@/utils/database', () => ({
   getInventorySuppliers: jest.fn(), addInventorySupplier: jest.fn(), deleteInventorySupplier: jest.fn(),
+  getInventorySupplierById: jest.fn(),
   getInventoryBindingsPage: jest.fn(), assignInventoryBindingSupplier: jest.fn(),
 }));
 
@@ -38,18 +42,15 @@ const suppliers: database.InventorySupplier[] = [
   { id: 'supplier-2', name: 'BOYA Microelectronics', binding_count: 0, created_at: '2026-10-16 10:00:00' },
 ];
 
-it('shares the parent modal and routes Back through the supplier maintenance level', async () => {
+it('shares the parent modal and returns directly to the form', async () => {
   const closeRef = { current: null as (() => void) | null };
   await act(async () => {
     root = TestRenderer.create(<SupplierManager embedded closeRef={closeRef} mode="select" value=""
       onSelect={onSelect} onDeleted={onDeleted} onClose={onClose} />);
   });
   expect(root!.root.findAllByType(Modal)).toHaveLength(0);
-  await pressFooter('onSecondaryPress');
-  expect(card().props.title).toBe('维护供应商');
-  await act(async () => { closeRef.current?.(); });
   expect(card().props.title).toBe('选择供应商');
-  expect(onClose).not.toHaveBeenCalled();
+  expect(footer().props.secondaryLabel).toBeUndefined();
   await act(async () => { closeRef.current?.(); });
   expect(onClose).toHaveBeenCalledTimes(1);
 });
@@ -70,7 +71,7 @@ async function mount(mode: 'manage' | 'select' = 'select', value = '') {
   });
 }
 const card = () => root!.root.findByType(AppModalCard);
-const footer = () => card().props.footer as React.ReactElement<React.ComponentProps<typeof AppModalActions>>;
+const footer = () => card().findByType(AppModalActions);
 const input = (label: string) => root!.root.findAllByType(TextInput).find(item => item.props.accessibilityLabel === label)!;
 const button = (label: string) => root!.root.findAllByType(TouchableOpacity).find(item => item.props.accessibilityLabel === label)!;
 const tool = (label: string) => root!.root.findAllByType(UiToolbarButton).find(item => item.props.label === label)!;
@@ -112,27 +113,24 @@ async function openUnassigned() {
   expect(card().props.title).toBe('未绑定供应商的物料');
 }
 
-it('opens unassigned materials and returns through every level within the same parent modal', async () => {
+it('keeps the standalone supplier maintenance draft while returning from unassigned materials', async () => {
   mockUnassignedRows();
   const closeRef = { current: null as (() => void) | null };
   await act(async () => {
-    root = TestRenderer.create(<SupplierManager embedded closeRef={closeRef} mode="select" value="原表单供应商"
+    root = TestRenderer.create(<SupplierManager closeRef={closeRef} mode="manage" value=""
       onSelect={onSelect} onDeleted={onDeleted} onClose={onClose} />);
   });
-  await pressFooter('onSecondaryPress');
   await type('供应商名称', '尚未添加的草稿');
   await openUnassigned();
   expect(database.getInventoryBindingsPage).toHaveBeenLastCalledWith(expect.objectContaining({ supplierStatus: 'unassigned', page: 1 }));
   await press(`分配供应商 ${unassignedBinding.inventory_code}`);
   expect(card().props.title).toBe('分配供应商');
-  expect(root!.root.findAllByType(Modal)).toHaveLength(0);
+  expect(root!.root.findAllByType(Modal)).toHaveLength(1);
   await act(async () => { closeRef.current?.(); });
   expect(card().props.title).toBe('未绑定供应商的物料');
   await act(async () => { closeRef.current?.(); });
   expect(card().props.title).toBe('维护供应商');
   expect(input('供应商名称').props.value).toBe('尚未添加的草稿');
-  await act(async () => { closeRef.current?.(); });
-  expect(card().props.title).toBe('选择供应商');
   expect(onClose).not.toHaveBeenCalled();
   expect(onSelect).not.toHaveBeenCalled();
   expect(database.assignInventoryBindingSupplier).not.toHaveBeenCalled();
@@ -166,13 +164,24 @@ it('assigns only after confirmation, refreshes the unassigned list and notifies 
   expect(card().props.title).toBe('维护供应商');
 });
 
+it('closes all supplier maintenance steps with X without assigning the current choice', async () => {
+  mockUnassignedRows();
+  await mount('manage');
+  await openUnassigned();
+  await press(`分配供应商 ${unassignedBinding.inventory_code}`);
+  await press(`分配给供应商 ${suppliers[0].name}`);
+  await act(async () => { card().props.onClose(); });
+  expect(onClose).toHaveBeenCalledTimes(1);
+  expect(database.assignInventoryBindingSupplier).not.toHaveBeenCalled();
+});
+
 it('lets an intentionally unassigned material remain unchanged when backing out of supplier choice', async () => {
   mockUnassignedRows();
   await mount('manage');
   await openUnassigned();
   await press(`分配供应商 ${unassignedBinding.inventory_code}`);
   await press(`分配给供应商 ${suppliers[0].name}`);
-  expect(footer().props.secondaryLabel).toBe('返回物料');
+  expect(footer().props.secondaryLabel).toBe('取消');
   await pressFooter('onSecondaryPress');
   expect(card().props.title).toBe('未绑定供应商的物料');
   expect(button(`分配供应商 ${unassignedBinding.inventory_code}`)).toBeDefined();
@@ -311,7 +320,7 @@ it('does not restore a late old material list after leaving and reopening that l
   });
   await mount('manage');
   await openUnassigned();
-  await act(async () => { card().props.onClose(); });
+  await pressFooter('onPrimaryPress');
   expect(card().props.title).toBe('维护供应商');
   await openUnassigned();
   expect(button('分配供应商 IC.CURRENT')).toBeDefined();
@@ -320,18 +329,16 @@ it('does not restore a late old material list after leaving and reopening that l
   expect(button(`分配供应商 ${unassignedBinding.inventory_code}`)).toBeUndefined();
 });
 
-it('loads only when mounted and does not reload for search or switching between select and manage', async () => {
+it('filters locally and keeps catalogue maintenance out of the selection form', async () => {
   expect(database.getInventorySuppliers).not.toHaveBeenCalled();
   await mount();
   expect(database.getInventorySuppliers).toHaveBeenCalledTimes(1);
   expect(card().props.title).toBe('选择供应商');
   expect(renderedOptions()).toHaveLength(2);
   await type('搜索供应商', '极海');
-  await pressFooter('onSecondaryPress');
-  expect(card().props.title).toBe('维护供应商');
-  expect(input('搜索供应商').props.value).toBe('');
-  expect(footer().props.primaryLabel).toBe('返回选择');
-  await pressFooter('onPrimaryPress');
+  expect(renderedOptions()).toHaveLength(1);
+  await type('搜索供应商', '');
+  expect(footer().props.secondaryLabel).toBeUndefined();
   expect(card().props.title).toBe('选择供应商');
   expect(renderedOptions()).toHaveLength(2);
   expect(onClose).not.toHaveBeenCalled();
@@ -362,22 +369,15 @@ it('allows an empty supplier and closes select or standalone management with the
   expect(onClose).toHaveBeenCalledTimes(2);
 });
 
-it.each(['hardware', 'header'] as const)('returns from nested management to selection before closing with %s back', async closeRoute => {
+it.each(['hardware', 'header'] as const)('cancels a new supplier search directly with %s back', async closeRoute => {
   await mount('select', suppliers[0].name);
-  await pressFooter('onSecondaryPress');
-  await type('供应商名称', '尚未添加的供应商');
+  await type('搜索供应商', '尚未添加的供应商');
   const closeCurrent = () => closeRoute === 'hardware'
     ? root!.root.findByType(Modal).props.onRequestClose()
     : card().props.onClose();
   await act(async () => { closeCurrent(); });
-  expect(card().props.title).toBe('选择供应商');
-  expect(onClose).not.toHaveBeenCalled();
   expect(database.addInventorySupplier).not.toHaveBeenCalled();
-  // Going back one layer must preserve a draft, not silently save or discard it.
-  await pressFooter('onSecondaryPress');
-  expect(input('供应商名称').props.value).toBe('尚未添加的供应商');
-  await act(async () => { closeCurrent(); });
-  await act(async () => { closeCurrent(); });
+  expect(onSelect).not.toHaveBeenCalled();
   expect(onClose).toHaveBeenCalledTimes(1);
 });
 
@@ -391,28 +391,55 @@ it.each(['hardware', 'header'] as const)('closes standalone management directly 
   expect(card().props.title).toBe('维护供应商');
 });
 
-it('keeps nested management open during a save, then returns to selection with its newly saved supplier', async () => {
+it('creates and selects once, returning the stored spelling and ID directly to the caller', async () => {
   const pending = deferred<string>();
   jest.mocked(database.addInventorySupplier).mockReturnValueOnce(pending.promise);
   await mount();
-  await pressFooter('onSecondaryPress');
-  await type('供应商名称', '新供应商');
-  await pressTool('添加');
+  await type('搜索供应商', '  new supplier  ');
+  expect(footer().props.primaryLabel).toBe('新增并选用');
+  await pressFooter('onPrimaryPress');
   await act(async () => {
     root!.root.findByType(Modal).props.onRequestClose();
     footer().props.onPrimaryPress();
   });
-  expect(card().props.title).toBe('维护供应商');
-  expect(onClose).not.toHaveBeenCalled();
-  jest.mocked(database.getInventorySuppliers).mockResolvedValueOnce([...suppliers, {
-    id: 'supplier-3', name: '新供应商', binding_count: 0, created_at: '',
-  }]);
-  await act(async () => { pending.resolve('supplier-3'); });
-  await act(async () => { root!.root.findByType(Modal).props.onRequestClose(); });
   expect(card().props.title).toBe('选择供应商');
-  await press('选择供应商 新供应商');
-  expect(onSelect).toHaveBeenCalledWith('新供应商', 'supplier-3');
   expect(onClose).not.toHaveBeenCalled();
+  expect(database.addInventorySupplier).toHaveBeenCalledTimes(1);
+  expect(database.addInventorySupplier).toHaveBeenCalledWith('new supplier');
+  jest.mocked(database.getInventorySupplierById).mockResolvedValueOnce({
+    id: 'supplier-3', name: 'New Supplier', created_at: '',
+  });
+  await act(async () => { pending.resolve('supplier-3'); });
+  expect(onSelect).toHaveBeenCalledWith('New Supplier', 'supplier-3');
+  expect(onSelect).toHaveBeenCalledTimes(1);
+  expect(onClose).not.toHaveBeenCalled();
+});
+
+it('does not offer creation for an existing full name, or select a failed creation', async () => {
+  await mount();
+  await type('搜索供应商', '  boya microelectronics  ');
+  expect(footer().props.primaryLabel).toBe('取消');
+  await type('搜索供应商', '新公司');
+  jest.mocked(database.addInventorySupplier).mockRejectedValueOnce(new Error('保存失败'));
+  await pressFooter('onPrimaryPress');
+  expect(onSelect).not.toHaveBeenCalled();
+  expect(input('搜索供应商').props.value).toBe('新公司');
+  expect(footer().props.primaryDisabled).toBe(false);
+  expect(useCustomAlert().showError).toHaveBeenCalledWith('保存失败');
+});
+
+it('ignores a pending selection after the picker is closed and reopened for another form', async () => {
+  const lookup = deferred<Awaited<ReturnType<typeof database.getInventorySupplierById>>>();
+  jest.mocked(database.getInventorySupplierById).mockReturnValueOnce(lookup.promise);
+  const props = { mode: 'select' as const, value: '', onSelect, onDeleted, onClose };
+  await act(async () => { root = TestRenderer.create(<SupplierManager {...props} visible />); });
+  await type('搜索供应商', '旧表单供应商');
+  await pressFooter('onPrimaryPress');
+  await act(async () => { root!.update(<SupplierManager {...props} visible={false} />); });
+  await act(async () => { root!.update(<SupplierManager {...props} visible />); });
+  await act(async () => { lookup.resolve({ id: 'old', name: '旧表单供应商', created_at: '' }); });
+  expect(input('搜索供应商').props.value).toBe('');
+  expect(onSelect).not.toHaveBeenCalled();
 });
 
 it('shows loading and prevents mutation or selection until the supplier list has loaded', async () => {
@@ -420,6 +447,8 @@ it('shows loading and prevents mutation or selection until the supplier list has
   jest.mocked(database.getInventorySuppliers).mockReturnValueOnce(pending.promise);
   await mount('manage');
   expect(root!.root.findByType(AppEmptyState).props).toMatchObject({ loading: true, title: '正在读取供应商' });
+  expect(card().props).toMatchObject({ size: 'list', stableListHeight: true, scrollMode: 'body' });
+  expect(card().props.bodyContentHeight).toBeUndefined();
   expect(tool('添加').props.disabled).toBe(true);
   await type('供应商名称', '新供应商');
   await pressTool('添加');

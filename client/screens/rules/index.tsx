@@ -65,6 +65,7 @@ import { moveRuleForDrag } from './ruleListDrag';
 import { RuleCardContent, RuleListItem, RuleFolderCard } from './RuleListItem';
 import { RuleFolderManager } from './RuleFolderManager';
 import { RuleRowActions } from './RuleRowActions';
+import { AppModalFlowActions, createModalFlow } from '@/components/AppModalFlow';
 import { SupplierManager } from '@/screens/inventory-binding/SupplierManager';
 
 const SEPARATOR_VALUES: Record<string, string> = {
@@ -184,10 +185,7 @@ export default function RulesScreen() {
   const [editingRule, setEditingRule] = useState<QRCodeRule | null>(null);
   const [editorSection, setEditorSection] = useState<keyof typeof EDITOR_SECTIONS>('main');
   const [draftPrefixes, setDraftPrefixes] = useState<Record<string, string>>({});
-  const openSection = (section: keyof typeof EDITOR_SECTIONS) => {
-    Keyboard.dismiss();
-    setEditorSection(section);
-  };
+  const revertSection = useRef<(() => void) | null>(null);
   const finishEditor = () => {
     if (diagnosticEditor) {
       if (returningToDiagnosticsRef.current) return;
@@ -201,15 +199,21 @@ export default function RulesScreen() {
     }
     setModalVisible(false);
   };
-  const closeEditor = () => {
-    if (saving) return;
-    if (editorSection !== 'main') openSection('main');
-    else finishEditor();
+  const finishSection = () => {
+    Keyboard.dismiss();
+    revertSection.current = null;
+    setEditorSection('main');
   };
+  const editorFlow = createModalFlow({ onClose: finishEditor, busy: saving });
+  const editorPrevious = editorSection === 'main' ? undefined : () => {
+    revertSection.current?.();
+    finishSection();
+  };
+  const requestEditorBack = () => editorFlow.requestBack(editorPrevious);
 
   useHardwareBack(() => {
     if (diagnosticEditor) {
-      closeEditor();
+      requestEditorBack();
       return true;
     }
     if (managerVisible || ruleMenu || modalVisible) return false;
@@ -256,6 +260,20 @@ export default function RulesScreen() {
   const [newConditionOperator, setNewConditionOperator] = useState<ConditionOperator>('contains');
   const [conditionPicker, setConditionPicker] = useState<'field' | 'operator' | 'logic' | 'group' | null>(null);
   const [sample, setSample] = useState('');
+  const openSection = (section: keyof typeof EDITOR_SECTIONS) => {
+    // Field reordering also remaps conditions and prefixes. Cancel restores the
+    // draft as it stood on entry without undoing earlier completed sections.
+    revertSection.current = () => {
+      setRuleSeparator(ruleSeparator); setCustomSeparator(customSeparator);
+      setCustomLeftBracket(customLeftBracket); setCustomRightBracket(customRightBracket);
+      setRuleTerminator(ruleTerminator); setTerminatorMode(terminatorMode);
+      setSelectedFields(selectedFields); setDraftPrefixes(draftPrefixes); setPackagingFields(packagingFields);
+      setMatchConditions(matchConditions); setConditionMode(conditionMode); setNewConditionGroup(newConditionGroup);
+      setNewConditionIndex(newConditionIndex); setNewConditionKeyword(newConditionKeyword); setNewConditionOperator(newConditionOperator);
+    };
+    Keyboard.dismiss();
+    setEditorSection(section);
+  };
   const finalEditorSeparator =
     ruleSeparator === 'custom'
       ? customSeparator.trim()
@@ -1279,16 +1297,6 @@ export default function RulesScreen() {
     >
       <View style={styles.ruleEditorScreen}>
         <View style={styles.ruleEditorHeader}>
-          {editorSection !== 'main' && (
-            <TouchableOpacity
-              accessibilityRole="button"
-              accessibilityLabel="返回规则"
-              style={styles.backButton}
-              onPress={() => openSection('main')}
-            >
-              <Feather name="arrow-left" size={20} color={theme.textPrimary} />
-            </TouchableOpacity>
-          )}
           <View style={{ flex: 1 }}>
             <AppModalHeader
               title={
@@ -1298,7 +1306,7 @@ export default function RulesScreen() {
                     : '添加规则'
                   : EDITOR_SECTIONS[editorSection]
               }
-              onClose={saving || editorSection !== 'main' ? undefined : closeEditor}
+              onClose={editorFlow.headerClose}
             />
           </View>
         </View>
@@ -1375,6 +1383,7 @@ export default function RulesScreen() {
                 fieldLabel={getFieldDisplayName}
                 onAssign={assignSampleField}
                 onSeparatorSelect={selectSuggestedSeparator}
+                onCloseFlow={editorFlow.headerClose}
               />
 
               <Text style={styles.sectionTitle}>规则设置</Text>
@@ -1930,22 +1939,15 @@ export default function RulesScreen() {
             <AppModalActions
               containerStyle={styles.ruleEditorActions}
               secondaryLabel="取消"
-              onSecondaryPress={closeEditor}
+              onSecondaryPress={() => editorFlow.back()}
               secondaryDisabled={saving}
               primaryLabel={saving ? '保存中...' : '保存'}
               onPrimaryPress={handleSaveRule}
               primaryDisabled={saving}
             />
           ) : (
-            <TouchableOpacity
-              accessibilityRole="button"
-              accessibilityLabel="完成设置"
-              style={styles.doneButton}
-              onPress={() => openSection('main')}
-            >
-              <Feather name="check" size={18} color={theme.buttonPrimaryText} />
-              <Text style={styles.addButtonText}>完成</Text>
-            </TouchableOpacity>
+            <AppModalFlowActions flow={editorFlow} onPrevious={editorPrevious} containerStyle={styles.ruleEditorActions} backLabel="取消"
+              primary={{ label: '完成', onPress: finishSection }} />
           )}
         </View>
       </View>
@@ -1976,7 +1978,7 @@ export default function RulesScreen() {
           <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}
             safeAreaEdges={['top', 'left', 'right']} disableAutoScroll>
             <View style={styles.ruleEditorHeader}>
-              <AppModalHeader title="编辑规则" onClose={closeEditor} />
+              <AppModalHeader title="编辑规则" onClose={editorFlow.headerClose} />
             </View>
             <View style={styles.emptyContainer}>
               {loading ? <ActivityIndicator accessibilityLabel="正在加载解析规则" color={theme.primary} /> : null}
@@ -2130,7 +2132,7 @@ export default function RulesScreen() {
         visible={Boolean(modalVisible)}
         animationType="slide"
         presentationStyle="fullScreen"
-        onRequestClose={closeEditor}
+        onRequestClose={requestEditorBack}
       >{modalVisible ? <>
         {editorContent}
       </> : null}</Modal>}
@@ -2141,6 +2143,9 @@ export default function RulesScreen() {
         onClose={() => setManagerVisible(false)} onMoveRules={moveRuleMembership} onChanged={refreshOrganization} onSortRules={enterSortMode} />
       <RuleRowActions visible={Boolean(ruleMenu)} title={ruleMenu?.stage === 'move' ? '移动到文件夹' : '管理规则'}
         detail={ruleMenu?.rule.name} onClose={closeRuleMenu}
+        busy={ruleMenuBusy} onPrevious={ruleMenu?.stage === 'move' ? () => {
+          if (!ruleMenuBusyRef.current) setRuleMenu({ ...ruleMenu, stage: 'actions' });
+        } : undefined}
         options={ruleMenu?.stage === 'move' ? [
           ...(ruleMenuFolderId ? [{ value: '', label: '移回未分组' }] : []),
           ...folders.filter(folder => folder.id !== ruleMenuFolderId).map(folder => ({ value: folder.id, label: folder.name })),

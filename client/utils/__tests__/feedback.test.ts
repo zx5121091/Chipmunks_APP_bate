@@ -1,5 +1,6 @@
 import * as Haptics from 'expo-haptics';
 import * as Speech from 'expo-speech';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   feedbackInboundStart,
   feedbackInboundComplete,
@@ -23,6 +24,9 @@ import {
   feedbackCancel,
   feedbackDeleted,
   setSoundEnabled,
+  initSoundSetting,
+  isSoundEnabled,
+  subscribeSoundSetting,
 } from '@/utils/feedback';
 
 jest.mock('expo-haptics', () => ({
@@ -59,6 +63,29 @@ describe('feedback speech scheduling', () => {
     jest.clearAllMocks();
     setSoundEnabled(true);
     jest.clearAllMocks();
+  });
+
+  it('keeps a manual toggle when an earlier settings read finishes later', async () => {
+    let finish!: (value: string) => void;
+    jest.mocked(AsyncStorage.getItem).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const subscriber = jest.fn();
+    const unsubscribe = subscribeSoundSetting(subscriber);
+    try {
+      const loading = initSoundSetting();
+      setSoundEnabled(false);
+      finish('true');
+      await loading;
+      expect(isSoundEnabled()).toBe(false);
+      expect(subscriber).toHaveBeenCalledTimes(1);
+      expect(AsyncStorage.setItem).toHaveBeenCalledTimes(1);
+    } finally { unsubscribe(); }
+  });
+
+  it('retains a muted setting after a storage read failure', async () => {
+    setSoundEnabled(false);
+    jest.mocked(AsyncStorage.getItem).mockRejectedValueOnce(Error('unavailable'));
+    await initSoundSetting();
+    expect(isSoundEnabled()).toBe(false);
   });
 
   it('keeps normal scan speech smooth and replaces it for inbound navigation', async () => {

@@ -6,7 +6,7 @@ import * as FileSystem from 'expo-file-system/legacy';
 import * as DocumentPicker from 'expo-document-picker';
 import { Base64 } from 'js-base64';
 import { STORAGE_KEYS, ExportType, SyncConfig } from '@/constants/config';
-import { getISODateTime, getTodayLocal } from './time';
+import { formatDate, getISODateTime, getToday, getTodayLocal } from './time';
 import { parseQuantity } from './quantity';
 import { getTraceIdentity } from './scannerInput';
 import { normalizeOrderBatch } from './orderMaterialGroups';
@@ -23,6 +23,7 @@ import {
 } from './ruleConditions';
 import { migrateLegacyRuleFields } from './legacyRuleFields';
 import { DONGWEI_SUPPLIER, DONGWEI_SIX_RULE_ID, createDongweiSixFallbackRule, getDongweiRuleFieldCount } from './dongweiLabel';
+import { isRongpaiSupplier, getRongpaiFieldCount, buildRongpaiChildQr } from './rongpaiLabel';
 import { safeJsonParseNullable } from './json';
 import { logger } from './logger';
 import { bindingMatchesVersion, getBindingVersions, normalizeBindingVersions } from './bindingVersions';
@@ -76,6 +77,7 @@ const DATABASE_TABLE_NAMES = {
   materials: '出库明细',
   unpack_records: '拆包记录',
   unpack_print_tasks: '拆包打印任务',
+  label_trace_reservations: '补打追溯码登记',
   internal_label_packages: '内部标签包装',
   internal_label_print_jobs: '内部标签打印任务',
   sales_return_records: '销售退货记录',
@@ -101,6 +103,7 @@ const DATABASE_BACKUP_TABLE_CLASSIFICATION = {
   materials: 'business',
   unpack_records: 'business',
   unpack_print_tasks: 'supporting',
+  label_trace_reservations: 'business',
   internal_label_packages: 'business',
   internal_label_print_jobs: 'supporting',
   sales_return_records: 'business',
@@ -508,6 +511,7 @@ export interface InventoryBindingImportResult {
 export type InboundCompletionStatus = 'partial' | 'complete';
 
 export interface InboundRecord {
+  scanned_at?: string | null;
   completion_status?: InboundCompletionStatus;
   id: string;
   inbound_no: string; // 入库单号（RK+日期+序号）
@@ -570,6 +574,7 @@ export interface InboundExportSummaryRow {
 
 // 盘点记录接口
 export interface InventoryCheckRecord {
+  scanned_at?: string | null;
   id: string;
   check_no: string; // 盘点单号（PD+日期+序号）
   warehouse_id: string; // 仓库ID
@@ -599,7 +604,7 @@ export interface InventoryCheckRecord {
   sync_message?: string;
   erp_account_key?: string;
   erp_account_name?: string;
-  erp_quantity?: number;
+  erp_quantity?: number | null;
 }
 
 export interface InventoryCheckDocumentSummary {
@@ -673,7 +678,7 @@ export interface UnpackRecord {
   root_package_key?: string | null;
   package_supplier?: string | null;
   source_qr?: string | null;
-  qr_field_count?: 6 | 7 | null;
+  qr_field_count?: 6 | 7 | 8 | 10 | null;
   inventory_name?: string | null;
   specification?: string | null;
   // 标签类型：shipped=发货标签（拆出的部分），remaining=剩余标签（剩余的部分）
@@ -1426,34 +1431,6 @@ const assertUniqueTraceNosInBatch = (
   }
 };
 
-const assertInboundTraceNosNotAlreadySaved = async (
-  database: SQLite.SQLiteDatabase,
-  records: Array<{ id?: string | null; traceNo?: string | null; warehouse_id?: string | null }>
-) => {
-  const checked = new Set<string>();
-
-  for (const record of records) {
-    const traceNo = normalizeTraceNo(record.traceNo);
-    if (!traceNo) {
-      continue;
-    }
-
-    if (checked.has(traceNo)) {
-      continue;
-    }
-
-    const existing = await database.getFirstAsync<{ id: string }>(
-      'SELECT id FROM inbound_records WHERE UPPER(TRIM(traceNo)) = ? LIMIT 1',
-      [traceNo]
-    );
-    if (existing && existing.id !== record.id?.trim()) {
-      throw new Error(`追踪码已入库，不能重复保存：${traceNo}`);
-    }
-
-    checked.add(traceNo);
-  }
-};
-
 type ExistingInboundRecordIdentity = {
   id: string;
   inbound_no: string;
@@ -1490,35 +1467,48 @@ const isEquivalentInboundRecord = (
   normalizeComparableText(existing.package_key) === normalizeComparableText(record.package_key) &&
   normalizeComparableText(existing.traceNo) === normalizeComparableText(record.traceNo);
 
+const findTraceNoConflict = async (
+  database: SQLite.SQLiteDatabase,
+  newTraceNo: string,
+  materialId?: string
+): Promise<string | null> => {
+  const trimmedNewTraceNo = getTraceIdentity(newTraceNo);
+  if (!trimmedNewTraceNo) return null;
+
+  const existingMaterial = await database.getFirstAsync<{ id: string }>(
+    `SELECT id FROM materials WHERE UPPER(TRIM(traceNo)) = ?${materialId ? ' AND id != ?' : ''} LIMIT 1`,
+    materialId ? [trimmedNewTraceNo, materialId] : [trimmedNewTraceNo]
+  );
+  if (existingMaterial) {
+    return `新追踪码已被其他物料使用：${trimmedNewTraceNo}`;
+  }
+
+  const existingUnpack = await database.getFirstAsync<{ pair_id: string }>(
+    `SELECT pair_id FROM unpack_records WHERE UPPER(TRIM(new_traceNo)) = ?
+      OR UPPER(TRIM(traceNo)) = ? LIMIT 1`,
+    [trimmedNewTraceNo, trimmedNewTraceNo]
+  );
+  if (existingUnpack) {
+    return `新追踪码已存在拆包记录：${trimmedNewTraceNo}`;
+  }
+  if (await database.getFirstAsync('SELECT id FROM sales_return_records WHERE UPPER(TRIM(traceNo)) = ? LIMIT 1',
+    [trimmedNewTraceNo])) {
+    return `新追踪码已存在销售退货记录：${trimmedNewTraceNo}`;
+  }
+  if (await database.getFirstAsync('SELECT source_trace FROM label_trace_reservations WHERE trace_identity = ? LIMIT 1',
+    [trimmedNewTraceNo])) {
+    return `新追溯码已被标签补打登记：${trimmedNewTraceNo}`;
+  }
+  return null;
+};
+
 const assertUnpackTraceNoAvailable = async (
   database: SQLite.SQLiteDatabase,
   newTraceNo: string,
   materialId: string
-) => {
-  const trimmedNewTraceNo = getTraceIdentity(newTraceNo);
-  if (!trimmedNewTraceNo) {
-    return;
-  }
-
-  const existingMaterial = await database.getFirstAsync<{ id: string }>(
-    'SELECT id FROM materials WHERE UPPER(TRIM(traceNo)) = ? AND id != ? LIMIT 1',
-    [trimmedNewTraceNo, materialId]
-  );
-  if (existingMaterial) {
-    throw new Error(`新追踪码已被其他物料使用：${trimmedNewTraceNo}`);
-  }
-
-  const existingUnpack = await database.getFirstAsync<{ pair_id: string }>(
-    'SELECT pair_id FROM unpack_records WHERE UPPER(TRIM(new_traceNo)) = ? LIMIT 1',
-    [trimmedNewTraceNo]
-  );
-  if (existingUnpack) {
-    throw new Error(`新追踪码已存在拆包记录：${trimmedNewTraceNo}`);
-  }
-  if (await database.getFirstAsync('SELECT id FROM sales_return_records WHERE UPPER(TRIM(traceNo)) = ? LIMIT 1',
-    [trimmedNewTraceNo])) {
-    throw new Error(`新追踪码已存在销售退货记录：${trimmedNewTraceNo}`);
-  }
+): Promise<void> => {
+  const conflict = await findTraceNoConflict(database, newTraceNo, materialId);
+  if (conflict) throw new Error(conflict);
 };
 
 const getBaseUnpackTraceNo = (traceNo?: string | null): string => {
@@ -1702,6 +1692,7 @@ const mockTables: Record<string, MockRow[]> = {
   inventory_check_records: [],
   unpack_records: [],
   unpack_print_tasks: [],
+  label_trace_reservations: [],
   internal_label_packages: [],
   internal_label_print_jobs: [],
   sales_return_records: [],
@@ -3201,6 +3192,12 @@ const performDatabaseInitialization = async (
         updated_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS label_trace_reservations (
+        source_trace TEXT NOT NULL PRIMARY KEY,
+        traceNo TEXT NOT NULL,
+        trace_identity TEXT NOT NULL UNIQUE
+      );
+
       -- 实收退货数量独立保存，不能混进正数出库统计和导出。
       CREATE TABLE IF NOT EXISTS internal_label_packages (
         id TEXT PRIMARY KEY,
@@ -3415,6 +3412,10 @@ const performDatabaseInitialization = async (
   }
   for (const table of ['materials', 'unpack_records', 'inbound_records', 'inventory_check_records', 'sales_return_records']) {
     const columns = await db.getAllAsync<{ name: string }>(`PRAGMA table_info(${table})`);
+    if ((table === 'inbound_records' || table === 'inventory_check_records') &&
+        !columns.some(column => column.name === 'scanned_at')) {
+      await db.execAsync(`ALTER TABLE ${table} ADD COLUMN scanned_at TEXT`);
+    }
     if (!columns.some(column => column.name === 'package_key')) {
       await db.execAsync(`ALTER TABLE ${table} ADD COLUMN package_key TEXT`);
     }
@@ -3928,38 +3929,6 @@ export const getRecentDocumentSummaries = async (
 export type OrderTimeFilter = 'today' | 'all';
 export type OrderSearchType = 'order' | 'customer' | 'batch' | 'trace';
 
-const toDateKeys = (date: Date) => {
-  const year = date.getFullYear();
-  const month = padDatePart(date.getMonth() + 1);
-  const day = padDatePart(date.getDate());
-
-  return {
-    local: `${year}/${month}/${day}`,
-    legacyLocal: `${year}/${Number(month)}/${Number(day)}`,
-    order: `${year}-${month}-${day}`,
-  };
-};
-
-const getDateKeysForFilter = (
-  filter: OrderTimeFilter
-): Array<{ local: string; legacyLocal: string; order: string }> => {
-  if (filter === 'all') return [];
-
-  return [toDateKeys(new Date())];
-};
-
-const getCreatedAtDatePrefixesForFilter = (filter: OrderTimeFilter): string[] => {
-  return [
-    ...new Set(
-      getDateKeysForFilter(filter).flatMap((item) => [
-        item.local,
-        item.legacyLocal,
-        item.order,
-      ])
-    ),
-  ];
-};
-
 const ORDER_NO_SORT_PATTERN = /^IO-(\d{4})-(\d{2})-(\d{2})-(\d+)$/i;
 
 const getOrderNoSortMeta = (orderNo?: string | null) => {
@@ -4055,23 +4024,23 @@ const appendCreatedAtDateWhere = (
   params: SQLite.SQLiteBindValue[],
   filter: OrderTimeFilter
 ) => {
-  const createdAtPrefixes = getCreatedAtDatePrefixesForFilter(filter);
-  if (createdAtPrefixes.length === 0) {
-    return;
-  }
-
-  conditions.push(`(${createdAtPrefixes.map(() => `created_at LIKE ?`).join(' OR ')})`);
-  createdAtPrefixes.forEach((prefix) => params.push(`${prefix}%`));
+  if (filter === 'all') return;
+  const today = getToday();
+  const [year, month, day] = today.split('-');
+  const localDates = [...new Set([month, String(Number(month))].flatMap(m =>
+    [day, String(Number(day))].map(d => `${year}-${m}-${d}`)))];
+  // Legacy stamps are local calendar dates. Only explicit offsets need conversion.
+  conditions.push(`(CASE WHEN UPPER(TRIM(created_at)) LIKE '%Z'
+      OR INSTR(SUBSTR(created_at, 11), '+') > 0 OR INSTR(SUBSTR(created_at, 11), '-') > 0
+    THEN date(created_at, 'localtime') = ?
+    ELSE REPLACE(SUBSTR(REPLACE(TRIM(created_at), 'T', ' '), 1,
+      INSTR(REPLACE(TRIM(created_at), 'T', ' ') || ' ', ' ') - 1), '/', '-') IN (${localDates.map(() => '?').join(',')})
+    END)`);
+  params.push(today, ...localDates);
 };
 
 const matchesCreatedAtDateFilter = (createdAt: string | undefined, filter: OrderTimeFilter): boolean => {
-  const prefixes = getCreatedAtDatePrefixesForFilter(filter);
-  if (prefixes.length === 0) {
-    return true;
-  }
-
-  const normalizedCreatedAt = (createdAt || '').trim();
-  return prefixes.some((prefix) => normalizedCreatedAt.startsWith(prefix));
+  return filter === 'all' || formatDate(createdAt?.trim()) === getToday();
 };
 
 const filterOrdersInMemory = (
@@ -4301,12 +4270,19 @@ export const deleteOrder = async (orderNo: string, warehouseId?: string | null):
         `SELECT id FROM sales_return_records WHERE order_no = ?${warehouseClause}`, params);
       for (const row of returns) await deleteSalesReturnWithDatabase(transactionDatabase, row.id);
       const rows = await transactionDatabase.getAllAsync<{ id: string }>(`SELECT id FROM materials WHERE order_no = ?${warehouseClause}`, params);
-      await deleteMaterialsWithDatabase(transactionDatabase, rows.map(row => row.id));
-      // 删除关联的拆包记录，避免留下孤儿数据
-      await transactionDatabase.runAsync(`DELETE FROM unpack_records WHERE order_no = ?${warehouseClause}`, params);
-
-      // 删除关联的物料记录
-      await transactionDatabase.runAsync(`DELETE FROM materials WHERE order_no = ?${warehouseClause}`, params);
+      const labels = await transactionDatabase.getAllAsync<{ id: string; original_material_id: string }>(
+        `SELECT id, original_material_id FROM unpack_records WHERE order_no = ?${warehouseClause}`, params);
+      const sourceIds = new Set(rows.map(row => row.id));
+      for (const label of labels) {
+        const parent = label.original_material_id;
+        if (sourceIds.has(parent)) continue;
+        if (!parent?.trim() || await transactionDatabase.getFirstAsync('SELECT id FROM materials WHERE id = ?', [parent])) {
+          throw new Error('拆包记录与当前单据或仓库归属不一致，请核对后再删除');
+        }
+        // Retained labels still own a print task and may have downstream users.
+        sourceIds.add(parent);
+      }
+      await deleteMaterialsWithDatabase(transactionDatabase, [...sourceIds], new Set(labels.map(row => row.id)));
 
       // 最后删除订单
       await transactionDatabase.runAsync(`DELETE FROM orders WHERE order_no = ?${warehouseClause}`, params);
@@ -4374,6 +4350,7 @@ const checkSalesReturnSourceWithDatabase = async (
   const code = normalizeComparableText(params.inventoryCode).toUpperCase();
   const codeMatches = (row: { inventory_code?: string }) =>
     !row.inventory_code?.trim() || row.inventory_code.trim().toUpperCase() === code;
+  const unshippedRemainderMessage = '此余料标签尚无后续发货记录，请扫描客户实际收到的标签';
   let history: Array<{ id: string; customer_name?: string; inventory_code?: string; erp_account_key?: string }>;
   if (params.packageKey) {
     const key = params.packageKey;
@@ -4388,11 +4365,23 @@ const checkSalesReturnSourceWithDatabase = async (
     const last = direct || (label && {
       id: label.original_material_id, customer_name: label.customer_name, inventory_code: label.inventory_code,
     }) || (isInternalLabelPackageKey(key) ? undefined : await findLegacyPackage<MaterialRecordRow>(database, 'materials', key));
+    if (!last && await database.getFirstAsync(
+      `SELECT id FROM unpack_records WHERE (${packageIdentitySql('package_key')}) = ? AND label_type = 'remaining' LIMIT 1`, [identity])) {
+      throw new SalesReturnScanRejectionError(unshippedRemainderMessage);
+    }
     history = last ? [last] : [];
     if (last && (!last.inventory_code?.trim() || !codeMatches(last))) {
       throw new Error('此包装的历史存货编码与当前退货不符或缺失，本次未录入');
     }
   } else if (traceNo) {
+    const splitShipment = await database.getFirstAsync<{ new_traceNo: string }>(
+      `SELECT new_traceNo FROM unpack_records WHERE label_type = 'shipped' AND UPPER(TRIM(traceNo)) = ?
+        AND UPPER(TRIM(new_traceNo)) != '' AND UPPER(TRIM(new_traceNo)) != ? LIMIT 1`,
+      [traceNo, traceNo]
+    );
+    if (splitShipment) {
+      throw new SalesReturnScanRejectionError(`原标签 ${traceNo} 已拆包，请扫描实际发货子标签后验收退货`);
+    }
     type ShipmentSource = { id: string; customer_name?: string; inventory_code?: string;
       shipment_at?: string; shipment_rowid?: number };
     const direct = await database.getAllAsync<ShipmentSource>(
@@ -4414,7 +4403,13 @@ const checkSalesReturnSourceWithDatabase = async (
        WHERE u.label_type = 'shipped' AND (UPPER(TRIM(u.traceNo)) = ? OR UPPER(TRIM(u.new_traceNo)) = ?)
        ORDER BY u.unpacked_at DESC, u.rowid DESC LIMIT 1`, [traceNo, traceNo]);
     const timeKey = (row: ShipmentSource) => (row.shipment_at ?? '').replace(/\//g, '-').replace('T', ' ');
-    history = [...direct, ...labels]
+    // The split parent keeps the remainder's trace for subsequent scanning.
+    // Only a different outbound row or an actual shipped label proves dispatch.
+    const remainder = await database.getFirstAsync<{ original_material_id: string }>(
+      "SELECT original_material_id FROM unpack_records WHERE label_type = 'remaining' AND UPPER(TRIM(new_traceNo)) = ? LIMIT 1", [traceNo]);
+    const shipments = [...direct.filter(row => row.id !== remainder?.original_material_id), ...labels];
+    if (remainder && !shipments.length) throw new SalesReturnScanRejectionError(unshippedRemainderMessage);
+    history = shipments
       .sort((left, right) => timeKey(right).localeCompare(timeKey(left)) ||
         (right.shipment_rowid ?? 0) - (left.shipment_rowid ?? 0))
       .slice(0, 1);
@@ -4451,7 +4446,7 @@ const checkSalesReturnSourceWithDatabase = async (
 };
 
 export const checkSalesReturnSource = async (params: {
-  traceNo?: string; batch?: string; inventoryCode: string; customerName: string; accountKey?: string
+  traceNo?: string; packageKey?: string; batch?: string; inventoryCode: string; customerName: string; accountKey?: string
 }): Promise<SalesReturnSourceResult> => runDatabaseReadWithRetry('checkSalesReturnSource', () =>
   checkSalesReturnSourceWithDatabase(getDb(), params));
 
@@ -5414,18 +5409,57 @@ const insertInternalLabelJob = (database: SQLite.SQLiteDatabase, task: LabelRepr
   database.runAsync('INSERT INTO internal_label_print_jobs (id, task_json, created_at) VALUES (?, ?, ?)',
     [task.id, JSON.stringify(task), task.createdAt]);
 
+function decodeInternalLabelJob(id: string, json: string): LabelReprintTask | null {
+  let task: unknown;
+  try { task = JSON.parse(json); } catch { return null; }
+  if (!isPlainObject(task) || task.id !== id || !isPlainObject(task.record)) return null;
+  const record = task.record;
+  if (typeof task.status !== 'string' || !['pending', 'submitting', 'submitted', 'failed'].includes(task.status) ||
+      (task.internalAction !== 'create' && task.internalAction !== 'correction') ||
+      typeof task.internalPackageId !== 'string' || !task.internalPackageId ||
+      typeof task.sourceQr !== 'string' || !task.sourceQr || task.sourceQr !== record.source_qr ||
+      typeof task.quantity !== 'number' || !Number.isSafeInteger(task.quantity) || task.quantity <= 0 || task.quantity !== record.quantity ||
+      typeof task.createdAt !== 'string' || !Number.isFinite(Date.parse(task.createdAt)) ||
+      !Number.isSafeInteger(task.attemptCount)) return null;
+  if (!['model', 'version', 'batch', 'traceNo', 'boxNo', 'supplier', 'lastError', 'lastMessage', 'updatedAt']
+    .every(key => typeof task[key] === 'string') ||
+      !['model', 'version', 'batch', 'trace_no', 'source_no', 'supplier', 'package', 'production_date']
+    .every(key => typeof record[key] === 'string') ||
+      !['inventory_code', 'inventory_name', 'specification'].every(key => record[key] === undefined || typeof record[key] === 'string') ||
+      (task.inventoryCode !== undefined && typeof task.inventoryCode !== 'string') ||
+      !['retryAllowed', 'resultUnknown', 'internalActivated', 'internalCanceled']
+    .every(key => task[key] === undefined || typeof task[key] === 'boolean')) return null;
+  return task as unknown as LabelReprintTask;
+}
+
 const getInternalLabelJob = async (database: SQLite.SQLiteDatabase, id: string) => {
   const row = await database.getFirstAsync<{ task_json: string }>(
     'SELECT task_json FROM internal_label_print_jobs WHERE id = ?', [id]);
-  return row ? JSON.parse(row.task_json) as LabelReprintTask : null;
+  if (!row) return null;
+  const task = decodeInternalLabelJob(id, row.task_json);
+  if (!task) throw new Error('内部标签任务记录异常，请核对原任务');
+  return task;
 };
+
+// A returning page must see locally staged jobs and completed handovers, even
+// while the originating page is gone. Printer/network requests are independent.
+const pendingInternalLabelChanges = new Set<Promise<unknown>>();
+
+async function writeInternalLabelChange<T>(context: string, change: (db: SQLite.SQLiteDatabase) => Promise<T>): Promise<T> {
+  const operation = initDatabase().then(() => runExclusiveWriteTransaction(getDb(), context, change));
+  pendingInternalLabelChanges.add(operation);
+  try {
+    return await operation;
+  } finally {
+    pendingInternalLabelChanges.delete(operation);
+  }
+}
 
 export const registerInternalLabelPackages = async (
   entries: readonly { label: InternalLabelPackage; task: LabelReprintTask }[],
   options: { allowExistingStock?: boolean } = {},
 ): Promise<void> => {
-  await initDatabase();
-  await runExclusiveWriteTransaction(getDb(), 'registerInternalLabelPackages', async database => {
+  await writeInternalLabelChange('registerInternalLabelPackages', async database => {
     // Check once per stock before inserting the batch: multiple physical packs
     // in this batch are intentional. A concurrent second batch must confirm it.
     if (!options.allowExistingStock) {
@@ -5475,8 +5509,7 @@ export const stageInternalLabelCorrection = async (
   quantity: number,
   createTask: (label: InternalLabelPackage) => LabelReprintTask,
 ): Promise<LabelReprintTask> => {
-  await initDatabase();
-  return runExclusiveWriteTransaction(getDb(), 'stageInternalLabelCorrection', async database => {
+  return writeInternalLabelChange('stageInternalLabelCorrection', async database => {
     const { label, row } = await requireInternalLabelWithDatabase(database, originalQr);
     await assertInternalLabelSourcePrintSubmitted(database, label);
     if (row.pending_job_id) throw new Error('该包已有待换贴的标签，请在打印任务中处理');
@@ -5489,16 +5522,24 @@ export const stageInternalLabelCorrection = async (
   });
 };
 
-export const readInternalLabelPrintTasks = async (): Promise<LabelReprintTask[]> => {
+export const readInternalLabelPrintTasks = async () => {
+  // A rolled-back change still leaves a valid, readable history.
+  await Promise.allSettled(pendingInternalLabelChanges);
   await initDatabase();
   return runDatabaseReadWithRetry('readInternalLabelPrintTasks', async () => {
-    const rows = await getDb().getAllAsync<{ task_json: string }>(
-      'SELECT task_json FROM internal_label_print_jobs ORDER BY created_at DESC');
-    const tasks = rows.map(row => JSON.parse(row.task_json) as LabelReprintTask);
+    const rows = await getDb().getAllAsync<{ id: string; task_json: string }>(
+      'SELECT id, task_json FROM internal_label_print_jobs ORDER BY created_at DESC, rowid DESC');
+    const tasks: LabelReprintTask[] = [];
+    const unreadableIds: string[] = [];
+    for (const row of rows) {
+      const task = decodeInternalLabelJob(row.id, row.task_json);
+      if (task) tasks.push(task);
+      else unreadableIds.push(row.id);
+    }
     const isPending = (task: LabelReprintTask) => task.status === 'pending' || task.status === 'submitting' ||
       (task.status === 'failed' && task.retryAllowed !== false) ||
       (task.internalAction === 'correction' && !task.internalActivated && !task.internalCanceled);
-    return [...tasks.filter(isPending), ...tasks.filter(task => !isPending(task)).slice(0, 30)];
+    return { tasks: [...tasks.filter(isPending), ...tasks.filter(task => !isPending(task)).slice(0, 30)], unreadableIds };
   });
 };
 
@@ -5519,18 +5560,20 @@ export const checkInternalLabelPrint = async (task: LabelReprintTask): Promise<v
   });
 };
 
-export const storeInternalLabelPrintTask = async (task: LabelReprintTask): Promise<void> => {
+export const storeInternalLabelPrintTask = async (task: LabelReprintTask): Promise<LabelReprintTask | void> => {
   if (!task.internalAction) return;
-  await runExclusiveWriteTransaction(getDb(), 'storeInternalLabelPrintTask', async database => {
+  return runExclusiveWriteTransaction(getDb(), 'storeInternalLabelPrintTask', async database => {
     const existing = await getInternalLabelJob(database, task.id);
-    if (!existing || existing.internalActivated || existing.internalCanceled) return;
+    if (!existing || existing.sourceQr !== task.sourceQr || existing.internalPackageId !== task.internalPackageId) {
+      throw new Error('内部标签打印任务已失效，请重新加载任务');
+    }
+    if (existing.status === 'submitted' || existing.internalActivated || existing.internalCanceled) return existing;
     await database.runAsync('UPDATE internal_label_print_jobs SET task_json = ? WHERE id = ?', [JSON.stringify(task), task.id]);
   });
 };
 
 export const finishInternalLabelCorrection = async (taskId: string, activate: boolean): Promise<void> => {
-  await initDatabase();
-  await runExclusiveWriteTransaction(getDb(), 'finishInternalLabelCorrection', async database => {
+  await writeInternalLabelChange('finishInternalLabelCorrection', async database => {
     const task = await getInternalLabelJob(database, taskId);
     if (!task?.internalPackageId || task.internalAction !== 'correction' || task.internalCanceled || task.internalActivated) {
       throw new Error('这项修改任务已结束');
@@ -5968,7 +6011,8 @@ export const searchMaterials = async (params: {
 // 删除任一拆包标签时撤销整次拆包，不能只留下成对标签中的一张。
 const deleteMaterialsWithDatabase = async (
   transactionDatabase: SQLite.SQLiteDatabase,
-  ids: string[]
+  ids: string[],
+  orderLabelIds?: ReadonlySet<string>
 ): Promise<void> => {
   const deleting = new Set(ids);
   const returnedSources = await transactionDatabase.getAllAsync<{ source_material_ids: string }>(
@@ -5991,12 +6035,13 @@ const deleteMaterialsWithDatabase = async (
        WHERE m.id != ? AND EXISTS (
          SELECT 1 FROM unpack_records u
          WHERE u.original_material_id = ? AND (
-           m.package_key = u.package_key OR (
+           (TRIM(COALESCE(u.package_key, '')) != '' AND
+            (${packageIdentitySql('m.package_key')}) = (${packageIdentitySql('u.package_key')})) OR (
              TRIM(COALESCE(u.new_traceNo, '')) != ''
              AND COALESCE(m.warehouse_id, '') = COALESCE(u.warehouse_id, '')
-             AND (TRIM(m.traceNo) = TRIM(u.new_traceNo) OR EXISTS (
+             AND (UPPER(TRIM(m.traceNo)) = UPPER(TRIM(u.new_traceNo)) OR EXISTS (
                SELECT 1 FROM unpack_records next
-               WHERE next.original_material_id = m.id AND TRIM(next.traceNo) = TRIM(u.new_traceNo)
+               WHERE next.original_material_id = m.id AND UPPER(TRIM(next.traceNo)) = UPPER(TRIM(u.new_traceNo))
              ))
            )
          )
@@ -6006,10 +6051,11 @@ const deleteMaterialsWithDatabase = async (
       throw new Error('拆包后的标签已有后续出库记录，请先撤销后续出库，再删除原拆包');
     }
     const labels = await transactionDatabase.getAllAsync<{ package_key: string }>(
-      'SELECT package_key FROM unpack_records WHERE original_material_id = ? AND package_key IS NOT NULL', [id]);
+      "SELECT package_key FROM unpack_records WHERE original_material_id = ? AND TRIM(COALESCE(package_key, '')) != ''", [id]);
     for (const label of labels) {
-      if (await transactionDatabase.getFirstAsync('SELECT id FROM inbound_records WHERE package_key = ? LIMIT 1', [label.package_key]) ||
-          await transactionDatabase.getFirstAsync('SELECT id FROM inventory_check_records WHERE package_key = ? LIMIT 1', [label.package_key])) {
+      const identity = getPackageMatchKey(label.package_key);
+      if (await transactionDatabase.getFirstAsync(`SELECT id FROM inbound_records WHERE (${packageIdentitySql('package_key')}) = ? LIMIT 1`, [identity]) ||
+          await transactionDatabase.getFirstAsync(`SELECT id FROM inventory_check_records WHERE (${packageIdentitySql('package_key')}) = ? LIMIT 1`, [identity])) {
         throw new Error('拆包后的标签已有入库或盘点记录，请先撤销对应记录，再删除原拆包');
       }
     }
@@ -6019,8 +6065,11 @@ const deleteMaterialsWithDatabase = async (
       order_no: string | null;
       warehouse_id: string | null;
     }>('SELECT order_no, warehouse_id FROM materials WHERE id = ?', [trimmedId]);
-    const unpackPairs = await transactionDatabase.getAllAsync<{ pair_id: string }>(
-      'SELECT pair_id FROM unpack_records WHERE original_material_id = ?', [trimmedId]);
+    const unpackPairs = await transactionDatabase.getAllAsync<{ id: string; pair_id: string }>(
+      'SELECT id, pair_id FROM unpack_records WHERE original_material_id = ?', [trimmedId]);
+    if (orderLabelIds && unpackPairs.some(label => !orderLabelIds.has(label.id))) {
+      throw new Error('拆包记录与当前单据或仓库归属不一致，请核对后再删除');
+    }
     for (const pair of unpackPairs) {
       await transactionDatabase.runAsync('DELETE FROM unpack_print_tasks WHERE pair_id = ?', [pair.pair_id]);
     }
@@ -6434,7 +6483,7 @@ type UnpackRecordInsert = {
   root_package_key?: string;
   package_supplier?: string;
   source_qr?: string;
-  qr_field_count?: 6 | 7;
+  qr_field_count?: 6 | 7 | 8 | 10;
   inventory_name?: string;
   specification?: string;
   label_type: 'shipped' | 'remaining';
@@ -6878,6 +6927,40 @@ export const saveUnpackOperation = async (params: {
         };
         const shippedDongwei = await dongweiChild(shippedQuantity, splitLabels?.shipped.new_sourceNo);
         const remainingDongwei = await dongweiChild(remainingQuantity, splitLabels?.remaining.new_sourceNo);
+        let rongpaiCount: 8 | 10 | undefined;
+        let shippedRongpaiQr: string | undefined;
+        let remainingRongpaiQr: string | undefined;
+        if (!internalPackage && isRongpaiSupplier(packageSupplier)) {
+          const rules = (await transactionDatabase.getAllAsync<RuleRecordRow>('SELECT * FROM qr_code_rules'))
+            .map(normalizeRuleRecord).filter(rule => rule.isActive);
+          const raw = currentMaterial.raw_content;
+          const rule = currentMaterial.rule_id ? rules.find(r => r.id === currentMaterial.rule_id) : await detectRule(raw, rules);
+          if (!rule || rule.separator !== ';' || !inspectQRCodeRule(raw, rule).matched) {
+            throw new Error('荣湃原解析规则已变化，请重新扫码后拆包');
+          }
+          rongpaiCount = getRongpaiFieldCount(getQRCodeRuleSegmentCount(rule), raw);
+          const fields = raw.split(';').map(value => value.trim());
+          const expected = [currentMaterial.model, currentMaterial.batch, currentMaterial.productionDate,
+            currentMaterial.traceNo, currentMaterial.version, currentMaterial.sourceNo];
+          if ([0, 1, 2, 4, 6, 7].some((index, i) => fields[index] !== (expected[i] || '').trim()) ||
+              (rongpaiCount === 10 && fields[9] !== (currentMaterial.package || '').trim())) {
+            throw new Error('荣湃二维码与拆包物料字段不一致，请核对原标签');
+          }
+          const childQr = async (quantity: number, trace: string, box?: string) => {
+            const child = buildRongpaiChildQr(raw, quantity, trace, box);
+            const selected = await detectRule(child, rules);
+            const parsed = parseWithRule(child, rule).standardFields;
+            if (selected?.id !== rule.id || parseQuantity(parsed.quantity) !== quantity ||
+                parsed.traceNo !== trace || (parsed.sourceNo || '') !== (box ?? currentMaterial.sourceNo ?? '')) {
+              throw new Error('荣湃拆包后的二维码无法按原规则识别，请核对识别条件');
+            }
+            return child;
+          };
+          shippedRongpaiQr = await childQr(shippedQuantity, shippedTraceNo, splitLabels?.shipped.new_sourceNo);
+          if (remainingQuantity > 0) {
+            remainingRongpaiQr = await childQr(remainingQuantity, remainingRecordTraceNo, splitLabels?.remaining.new_sourceNo);
+          }
+        }
 
         const baseRecord = {
           original_material_id: params.material.id,
@@ -6893,8 +6976,10 @@ export const saveUnpackOperation = async (params: {
           original_quantity: splitOriginalQuantity,
           productionDate: currentMaterial.productionDate || '',
           sourceNo: currentMaterial.sourceNo || '',
+          package_supplier: packageSupplier || undefined,
           ...splitLabels?.shared,
-          ...(dongwei ? { qr_field_count: dongwei.fieldCount, package_supplier: DONGWEI_SUPPLIER } : {}),
+          ...(dongwei ? { qr_field_count: dongwei.fieldCount } : {}),
+          ...(rongpaiCount ? { qr_field_count: rongpaiCount } : {}),
           pair_id: pairId,
           status: 'pending' as const,
           notes,
@@ -6907,6 +6992,7 @@ export const saveUnpackOperation = async (params: {
             ...baseRecord,
             ...splitLabels?.shipped,
             ...shippedDongwei,
+            ...(shippedRongpaiQr ? { source_qr: shippedRongpaiQr } : {}),
             traceNo: sourceTraceNo,
             new_traceNo: shippedTraceNo,
             new_quantity: shippedQuantity.toString(),
@@ -6925,6 +7011,7 @@ export const saveUnpackOperation = async (params: {
             ...baseRecord,
             ...splitLabels?.remaining,
             ...remainingDongwei,
+            ...(remainingRongpaiQr ? { source_qr: remainingRongpaiQr } : {}),
             traceNo: remainingRecordTraceNo,
             new_traceNo: remainingTraceNo,
             new_quantity: remainingQuantity.toString(),
@@ -7242,7 +7329,7 @@ export const getUnpackHistoryByTraceNo = async (traceNo: string): Promise<Unpack
         ON TRIM(ib.scan_model) COLLATE NOCASE = TRIM(u.model) COLLATE NOCASE
         AND COALESCE(TRIM(ib.version), '') COLLATE NOCASE =
           COALESCE(TRIM(u.version), '') COLLATE NOCASE
-      WHERE (u.traceNo = ? OR u.new_traceNo = ?) AND u.label_type = 'shipped'
+      WHERE (UPPER(TRIM(u.traceNo)) = ? OR UPPER(TRIM(u.new_traceNo)) = ?) AND u.label_type = 'shipped'
       ORDER BY u.unpacked_at DESC`,
       [getTraceIdentity(traceNo), getTraceIdentity(traceNo)]
     );
@@ -7266,15 +7353,21 @@ const readNextUnpackIndex = async (database: SQLite.SQLiteDatabase, traceNo: str
     const children = await database.getAllAsync<{ traceNo: string }>(
       'SELECT new_traceNo AS traceNo FROM unpack_records WHERE UPPER(TRIM(new_traceNo)) >= ? AND UPPER(TRIM(new_traceNo)) < ?', range
     );
+    const unpackSources = await database.getAllAsync<{ traceNo: string }>(
+      'SELECT traceNo FROM unpack_records WHERE UPPER(TRIM(traceNo)) >= ? AND UPPER(TRIM(traceNo)) < ?', range
+    );
     const returns = await database.getAllAsync<{ traceNo: string }>(
       'SELECT traceNo FROM sales_return_records WHERE UPPER(TRIM(traceNo)) >= ? AND UPPER(TRIM(traceNo)) < ?', range
+    );
+    const corrections = await database.getAllAsync<{ traceNo: string }>(
+      'SELECT traceNo FROM label_trace_reservations WHERE trace_identity >= ? AND trace_identity < ?', range
     );
     const getIndex = (value: string) => {
       const identity = getTraceIdentity(value);
       const suffix = identity.startsWith(prefix) ? identity.slice(prefix.length) : '';
       return /^\d+$/.test(suffix) ? Number(suffix) : 0;
     };
-    const nextIndex = [...materials, ...children, ...returns].reduce(
+    const nextIndex = [...materials, ...children, ...unpackSources, ...returns, ...corrections].reduce(
       (maxIndex, row) => Math.max(maxIndex, getIndex(row.traceNo)), getIndex(traceNo)
     ) + 1;
     if (!Number.isSafeInteger(nextIndex)) throw new Error('拆包追溯码序号超出范围');
@@ -7296,16 +7389,42 @@ export const getNextUnpackIndex = async (traceNo: string): Promise<number> => {
   }
 };
 
-export const isTraceNoShippedAsUnpackSource = async (traceNo: string): Promise<boolean> => {
-  if (!traceNo || typeof traceNo !== 'string' || !traceNo.trim()) return false;
+/** Validate the actual corrected label before committing its persistent trace registration. */
+export const reserveLabelCorrectionTraceNo = async <T>(
+  sourceTraceNo: string,
+  preferredTraceNo: string,
+  buildCorrectedLabel: (traceNo: string, detectCurrentRule: (content: string) => Promise<QRCodeRule | null>) => Promise<T>,
+): Promise<T | null> => {
   if (!db) await initDatabase();
-  const row = await runDatabaseReadWithRetry('isTraceNoShippedAsUnpackSource', () =>
-    getDb().getFirstAsync<{ id: string }>(
-      `SELECT id FROM unpack_records WHERE UPPER(TRIM(traceNo)) = ? AND label_type = 'shipped' LIMIT 1`,
-      [traceNo.trim().toUpperCase()]
-    )
-  );
-  return !!row;
+  const sourceIdentity = getTraceIdentity(sourceTraceNo);
+  return runExclusiveWriteTransaction(getDb(), 'reserveLabelCorrectionTraceNo', async (database) => {
+    const detectCurrentRule = (content: string) => detectRule(content, undefined, database);
+    const existing = await database.getFirstAsync<{ traceNo: string }>(
+      'SELECT traceNo FROM label_trace_reservations WHERE source_trace = ?', [sourceIdentity]
+    );
+    const splitSource = await database.getFirstAsync<{ id: string }>(
+      `SELECT id FROM unpack_records WHERE label_type = 'shipped'
+        AND UPPER(TRIM(traceNo)) IN (?, ?) LIMIT 1`,
+      [sourceIdentity, getTraceIdentity(existing?.traceNo) || sourceIdentity]
+    );
+    if (splitSource) return null;
+    if (existing) return buildCorrectedLabel(existing.traceNo, detectCurrentRule);
+
+    let traceNo = preferredTraceNo;
+    if (await findTraceNoConflict(database, traceNo)) {
+      const nextIndex = await readNextUnpackIndex(database, sourceTraceNo);
+      const previousWidth = /-(\d+)$/.exec(preferredTraceNo)?.[1].length ?? 1;
+      traceNo = `${getBaseUnpackTraceNo(sourceTraceNo)}-${String(nextIndex).padStart(previousWidth, '0')}`;
+      const conflict = await findTraceNoConflict(database, traceNo);
+      if (conflict) throw new Error(conflict);
+    }
+    const corrected = await buildCorrectedLabel(traceNo, detectCurrentRule);
+    await database.runAsync(
+      'INSERT INTO label_trace_reservations (source_trace, traceNo, trace_identity) VALUES (?, ?, ?)',
+      [sourceIdentity, traceNo, getTraceIdentity(traceNo)]
+    );
+    return corrected;
+  });
 };
 
 // ========== 仓库相关函数 ==========
@@ -8127,8 +8246,13 @@ const getInventoryBindingsForModel = async (
   model: string,
 ): Promise<InventoryBinding[]> => hydrateInventoryBindingVersions(database,
   await database.getAllAsync<InventoryBinding>(
-    'SELECT * FROM inventory_bindings WHERE TRIM(scan_model) = ? COLLATE NOCASE', [model.trim()],
+    'SELECT * FROM inventory_bindings WHERE TRIM(scan_model) = ? COLLATE NOCASE ORDER BY created_at DESC', [model.trim()],
   ));
+
+export const getInventoryBindingsByModel = async (model: string): Promise<InventoryBinding[]> => {
+  if (!model.trim()) return [];
+  return runDatabaseReadWithRetry('getInventoryBindingsByModel', () => getInventoryBindingsForModel(getDb(), model));
+};
 
 const findBindingVersionConflict = (
   bindings: InventoryBinding[],
@@ -8270,6 +8394,7 @@ export const deleteInventoryBinding = async (id: string): Promise<void> => {
 // Import adds explicit versions to the same identity; conflicts skip the complete row.
 export const importInventoryBindings = async (
   bindings: Array<{
+    excelRow?: number;
     scan_model: string;
     version?: string;
     versions?: string[];
@@ -8299,7 +8424,8 @@ export const importInventoryBindings = async (
         await getInventoryBindingsForModel(database, model), versions, existing?.id,
       );
       if (!sameIdentity || !sameMode || conflict !== undefined) {
-        result.conflicts.push(`${model}${incomingVersions.length ? '/' + incomingVersions.join('、') : ''}（${code}）` +
+        const location = binding.excelRow ? `第 ${binding.excelRow} 行：` : '';
+        result.conflicts.push(`${location}${model}${incomingVersions.length ? '/' + incomingVersions.join('、') : ''}（${code}）` +
           (conflict !== undefined ? `：版本「${conflict}」已被其他绑定使用` : '：与已有绑定的型号或版本设置不同'));
         continue;
       }
@@ -8545,6 +8671,7 @@ export const getInboundRecordsByNo = async (
       i.notes,
       i.raw_content AS rawContent,
       i.created_at,
+      i.scanned_at,
       i.package,
       i.version,
       i.productionDate,
@@ -8591,34 +8718,30 @@ export const getInboundRecordsByNo = async (
  * @param traceNo 追踪码
  * @returns 存在返回 true，否则 false
  */
-export const checkInboundTraceNoExists = async (
+const inboundTraceNoExists = async (
+  database: SQLite.SQLiteDatabase,
   traceNo: string,
-  _warehouseId?: string,
   excludedRecordIds: string[] = []
 ): Promise<boolean> => {
+  const identity = getTraceIdentity(traceNo);
+  if (!identity) return false;
+  const excluded = excludedRecordIds.map(id => id.trim()).filter(Boolean);
+  const exclusion = excluded.length ? ` AND id NOT IN (${excluded.map(() => '?').join(', ')})` : '';
+  const row = await database.getFirstAsync<{ id: string }>(
+    `SELECT id FROM inbound_records WHERE UPPER(TRIM(traceNo)) = ?${exclusion} LIMIT 1`, [identity, ...excluded]
+  );
+  return !!row;
+};
+
+export const checkInboundTraceNoExists = async (
+  traceNo: string, _warehouseId?: string, excludedRecordIds: string[] = []
+): Promise<boolean> => {
+  if (!traceNo.trim()) return false;
   try {
-    const trimmedTraceNo = getTraceIdentity(traceNo);
-    if (!trimmedTraceNo) {
-      return false;
-    }
-
-    const database = getDb();
-    const normalizedExcludedIds = excludedRecordIds.map((id) => id.trim()).filter(Boolean);
-    let sql = 'SELECT 1 FROM inbound_records WHERE UPPER(TRIM(traceNo)) = ?';
-    const params: SQLite.SQLiteBindValue[] = [trimmedTraceNo];
-
-    if (normalizedExcludedIds.length > 0) {
-      sql += ` AND id NOT IN (${normalizedExcludedIds.map(() => '?').join(', ')})`;
-      params.push(...normalizedExcludedIds);
-    }
-
-    sql += ' LIMIT 1';
-
-    const row = await database.getFirstAsync<{ id: string }>(sql, params);
-    return !!row;
+    return await inboundTraceNoExists(getDb(), traceNo, excludedRecordIds);
   } catch (error) {
     logger.error('[checkInboundTraceNoExists] 查询追踪码失败:', error);
-    return true;
+    throw new Error('历史入库追溯码核对失败，请重试');
   }
 };
 
@@ -8648,6 +8771,9 @@ const insertInboundRecord = async (
     throw new Error('入库型号不能为空');
   }
 
+  if (record.traceNo && await inboundTraceNoExists(database, record.traceNo)) {
+    throw new Error(`追踪码已入库，不能重复保存：${record.traceNo}`);
+  }
   if (record.package_key) {
     await assertPackageIsNotSplitWithDatabase(database, record.package_key);
     if (await findInboundPackage(database, record.package_key)) throw new Error('此包装已入库，不能重复保存');
@@ -8657,8 +8783,8 @@ const insertInboundRecord = async (
       id, inbound_no, warehouse_id, warehouse_name, inventory_code, scan_model, batch,
       quantity, in_date, notes, raw_content, created_at, package, version,
       productionDate, traceNo, sourceNo, package_key, customFields, rule_id, rule_name, sync_status,
-      sync_file_name, synced_at, sync_message
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      sync_file_name, synced_at, sync_message, scanned_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       record.inbound_no,
@@ -8685,6 +8811,7 @@ const insertInboundRecord = async (
       record.sync_file_name || null,
       record.synced_at || null,
       record.sync_message || null,
+      record.scanned_at || null,
     ]
   );
 
@@ -8779,8 +8906,6 @@ export const addInboundRecordsBatch = async (
           throw new Error('本单已保存记录发生变化，请返回后重新进入再确认');
         }
       }
-      await assertInboundTraceNosNotAlreadySaved(transactionDatabase, records);
-
       for (const record of recordsToInsert) {
         ids.push(await insertInboundRecord(transactionDatabase, record));
       }
@@ -8798,13 +8923,53 @@ export const addInboundRecordsBatch = async (
   }
 };
 
+function assertSyncReceiptMatches(rows: { id: string }[], expectedIds: readonly string[]) {
+  const ids = new Set(expectedIds);
+  if (!rows.length || rows.length !== ids.size || rows.some(row => !ids.has(row.id))) {
+    throw new Error('单据明细已变化，请重新核对同步回执');
+  }
+}
+
+type InboundSyncScope = Pick<InboundRecord, 'inbound_no' | 'warehouse_id' | 'erp_account_key'>;
+type InventorySyncScope = Pick<InventoryCheckRecord, 'check_no' | 'warehouse_id'>;
+
+async function writeDocumentSyncStatus(
+  transaction: SQLite.SQLiteDatabase,
+  scope: InboundSyncScope | InventorySyncScope,
+  status: DocumentSyncStatus,
+  fileName?: string,
+  message?: string,
+  expectedIds?: readonly string[],
+): Promise<void> {
+  const inbound = 'inbound_no' in scope;
+  const table = inbound ? 'inbound_records' : 'inventory_check_records';
+  const where = inbound
+    ? "inbound_no = ? AND warehouse_id = ? AND COALESCE(TRIM(erp_account_key), '') = ?"
+    : 'check_no = ? AND warehouse_id = ?';
+  const params = inbound
+    ? [scope.inbound_no, scope.warehouse_id, scope.erp_account_key?.trim() || '']
+    : [scope.check_no, scope.warehouse_id];
+  if (expectedIds) {
+    const rows = await transaction.getAllAsync<{ id: string }>(
+      `SELECT id FROM ${table} WHERE ${where}`, params,
+    );
+    assertSyncReceiptMatches(rows, expectedIds);
+  }
+  await transaction.runAsync(
+    `UPDATE ${table} SET sync_status = ?, sync_file_name = ?, synced_at = ?, sync_message = ? WHERE ${where}`,
+    [status, status === 'success' ? fileName || null : null, status === 'success' ? getISODateTime() : null,
+      status === 'failed' ? message || null : null, ...params],
+  );
+}
+
 export const updateInboundDocumentSyncStatus = async (
   inboundNo: string,
   warehouseId: string,
   status: DocumentSyncStatus,
   fileName?: string,
   message?: string,
-  accountKey = ''
+  accountKey = '',
+  expectedIds?: readonly string[],
 ): Promise<void> => {
   const trimmedInboundNo = inboundNo.trim();
   const trimmedWarehouseId = warehouseId.trim();
@@ -8815,22 +8980,9 @@ export const updateInboundDocumentSyncStatus = async (
   try {
     const database = getDb();
     await runExclusiveWriteTransaction(database, 'updateInboundDocumentSyncStatus', async (transactionDatabase) => {
-      await transactionDatabase.runAsync(
-        `UPDATE inbound_records
-         SET sync_status = ?,
-             sync_file_name = ?,
-             synced_at = ?,
-             sync_message = ?
-         WHERE inbound_no = ? AND warehouse_id = ? AND COALESCE(TRIM(erp_account_key), '') = ?`,
-        [
-          status,
-          status === 'success' ? fileName || null : null,
-          status === 'success' ? getISODateTime() : null,
-          status === 'failed' ? message || null : null,
-          trimmedInboundNo,
-          trimmedWarehouseId,
-          accountKey.trim(),
-        ]
+      await writeDocumentSyncStatus(transactionDatabase,
+        { inbound_no: trimmedInboundNo, warehouse_id: trimmedWarehouseId, erp_account_key: accountKey },
+        status, fileName, message, expectedIds,
       );
     });
   } catch (error) {
@@ -8852,7 +9004,12 @@ export const deleteInboundRecord = async (id: string): Promise<void> => {
     const trimmedId = id.trim();
 
     await runExclusiveWriteTransaction(database, 'deleteInboundRecord', async (transactionDatabase) => {
+      const scope = await transactionDatabase.getFirstAsync<InboundSyncScope>(
+        'SELECT inbound_no, warehouse_id, erp_account_key FROM inbound_records WHERE id = ?', [trimmedId],
+      );
+      if (!scope) return;
       await transactionDatabase.runAsync('DELETE FROM inbound_records WHERE id = ?', [trimmedId]);
+      await writeDocumentSyncStatus(transactionDatabase, scope, 'pending');
     });
   } catch (error) {
     logger.error('[deleteInboundRecord] 删除入库记录失败:', error);
@@ -9119,6 +9276,7 @@ export const getInventoryCheckRecordsByNo = async (
       c.check_date,
       c.notes,
       c.created_at,
+      c.scanned_at,
       c.package,
       c.version,
       c.productionDate,
@@ -9247,12 +9405,12 @@ const isEquivalentInventoryCheckRecord = (
     normalizeComparableText(record.version).toLocaleLowerCase() &&
   Number(existing.quantity) === Number(record.quantity) &&
   normalizeComparableText(existing.check_type) === normalizeComparableText(record.check_type) &&
-  Number(existing.actual_quantity ?? 0) === Number(record.actual_quantity ?? 0) &&
+  Number(existing.actual_quantity ?? existing.quantity) === Number(record.actual_quantity ?? record.quantity) &&
   normalizeComparableText(existing.package_key) === normalizeComparableText(record.package_key) &&
   normalizeComparableText(existing.traceNo) === normalizeComparableText(record.traceNo) &&
   normalizeComparableText(existing.erp_account_key) ===
     normalizeComparableText(record.erp_account_key) &&
-  Number(existing.erp_quantity ?? 0) === Number(record.erp_quantity ?? 0);
+  (existing.erp_quantity ?? null) === (record.erp_quantity ?? null);
 
 export type InventoryCheckBatchSaveResult = {
   ids: string[];
@@ -9307,8 +9465,8 @@ const insertInventoryCheckRecord = async (
       id, check_no, warehouse_id, warehouse_name, inventory_code, scan_model, batch,
       quantity, check_type, actual_quantity, check_date, notes, created_at, package,
       version, productionDate, traceNo, sourceNo, package_key, customFields, rule_id, rule_name, sync_status,
-      sync_file_name, synced_at, sync_message, erp_account_key, erp_account_name, erp_quantity
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      sync_file_name, synced_at, sync_message, erp_account_key, erp_account_name, erp_quantity, scanned_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       record.check_no,
@@ -9339,6 +9497,7 @@ const insertInventoryCheckRecord = async (
       record.erp_account_key || null,
       record.erp_account_name || null,
       record.erp_quantity ?? null,
+      record.scanned_at || null,
     ]
   );
 
@@ -9445,7 +9604,8 @@ export const updateInventoryCheckDocumentSyncStatus = async (
   warehouseId: string,
   status: DocumentSyncStatus,
   fileName?: string,
-  message?: string
+  message?: string,
+  expectedIds?: readonly string[],
 ): Promise<void> => {
   const trimmedCheckNo = checkNo.trim();
   const trimmedWarehouseId = warehouseId.trim();
@@ -9456,21 +9616,9 @@ export const updateInventoryCheckDocumentSyncStatus = async (
   try {
     const database = getDb();
     await runExclusiveWriteTransaction(database, 'updateInventoryCheckDocumentSyncStatus', async (transactionDatabase) => {
-      await transactionDatabase.runAsync(
-        `UPDATE inventory_check_records
-         SET sync_status = ?,
-             sync_file_name = ?,
-             synced_at = ?,
-             sync_message = ?
-         WHERE check_no = ? AND warehouse_id = ?`,
-        [
-          status,
-          status === 'success' ? fileName || null : null,
-          status === 'success' ? getISODateTime() : null,
-          status === 'failed' ? message || null : null,
-          trimmedCheckNo,
-          trimmedWarehouseId,
-        ]
+      await writeDocumentSyncStatus(transactionDatabase,
+        { check_no: trimmedCheckNo, warehouse_id: trimmedWarehouseId },
+        status, fileName, message, expectedIds,
       );
     });
   } catch (error) {
@@ -9490,7 +9638,12 @@ export const deleteInventoryCheckRecord = async (id: string): Promise<void> => {
 
     const database = getDb();
     await runExclusiveWriteTransaction(database, 'deleteInventoryCheckRecord', async (transactionDatabase) => {
+      const scope = await transactionDatabase.getFirstAsync<InventorySyncScope>(
+        'SELECT check_no, warehouse_id FROM inventory_check_records WHERE id = ?', [id.trim()],
+      );
+      if (!scope) return;
       await transactionDatabase.runAsync('DELETE FROM inventory_check_records WHERE id = ?', [id.trim()]);
+      await writeDocumentSyncStatus(transactionDatabase, scope, 'pending');
     });
   } catch (error) {
     logger.error('[deleteInventoryCheckRecord] 删除盘点记录失败:', error);
@@ -10113,7 +10266,9 @@ const isLikelyDateValue = (value: string): boolean => {
   return false;
 };
 
-const normalizeSplitPartsForRule = (parts: string[], rule: QRCodeRule): string[] => {
+type QRCodeSplitRule = Pick<QRCodeRule, 'separator' | 'fieldOrder' | 'fieldPrefixes' | 'terminator'>;
+
+const normalizeSplitPartsForRule = (parts: string[], rule: QRCodeSplitRule): string[] => {
   const fieldOrder = rule.fieldOrder || [];
   const expectedCount = fieldOrder.length;
 
@@ -10180,7 +10335,7 @@ const normalizeSplitPartsForRule = (parts: string[], rule: QRCodeRule): string[]
   return buildParts(0, 0, []) || effectiveParts;
 };
 
-const splitContentByRule = (content: string, rule: QRCodeRule): string[] => {
+export const splitContentByRule = (content: string, rule: QRCodeSplitRule): string[] => {
   // 结束符和分隔符相同时按字段数处理，保留规则要求的空字段。
   const terminator = rule.terminator === rule.separator ? undefined : rule.terminator;
   const normalizedContent = stripRuleTerminator(content, terminator).content.trim();
@@ -10512,10 +10667,15 @@ export const analyzeQRCodeRuleDetection = (
 // 根据二维码内容自动识别规则
 export const detectRule = async (
   content: string,
-  activeRules?: readonly QRCodeRule[]
+  activeRules?: readonly QRCodeRule[],
+  transactionDatabase?: SQLite.SQLiteDatabase,
 ): Promise<QRCodeRule | null> => {
   try {
-    const rules = (activeRules ?? await getActiveRules()).map(migrateLegacyRuleFields);
+    // Use the writer's own connection when validating a label inside a transaction.
+    const rules = (activeRules ?? (transactionDatabase
+      ? sortRulesForDisplay((await transactionDatabase.getAllAsync<RuleRecordRow>('SELECT * FROM qr_code_rules'))
+        .map(normalizeRuleRecord)).filter(rule => rule.isActive)
+      : await getActiveRules())).map(migrateLegacyRuleFields);
     const analysis = analyzeQRCodeRuleDetection(content, rules);
     if (analysis.conflictingRules.length > 1) {
       throw new QRCodeRuleConflictError(analysis.conflictingRules.map((rule) => rule.name));
@@ -10526,7 +10686,7 @@ export const detectRule = async (
     const fallback = createDongweiSixFallbackRule(content);
     if (!fallback || (!isWebPlatform && !db)) return null;
     const fields = parseWithRule(content, fallback).standardFields;
-    const bindings = await getInventoryBindingsForModel(getDb(), fields.model);
+    const bindings = await getInventoryBindingsForModel(transactionDatabase ?? getDb(), fields.model);
     const exact = bindings.filter(binding => bindingMatchesVersion(binding, fields.version));
     const matching = exact.length ? exact : bindings.filter(binding => getBindingVersions(binding).length === 0);
     const codes = new Set(matching.map(binding => binding.inventory_code.trim().toUpperCase()));
@@ -11021,49 +11181,28 @@ export const getConfigStats = async (): Promise<{
 
 // ========== 导出统计相关函数 ==========
 
-export const getTodayExportCount = async (type: ExportType): Promise<number> => {
+export const reserveExportSequence = async (type: ExportType, date: Date): Promise<number> => {
   try {
-    // SQLite 中使用 system_config 表存储统计
-    const database = getDb();
-    const today = getLocalDateString();
-    const key = `export_count_${type}_${today}`;
-
-    const result = await database.getFirstAsync<{ value: string }>(
-      'SELECT value FROM system_config WHERE key = ?',
-      [key]
-    );
-
-    return result ? parseInt(result.value, 10) : 0;
-  } catch (error) {
-    logger.error('获取导出统计失败:', error);
-    return 0;
-  }
-};
-
-export const incrementExportCount = async (type: ExportType): Promise<number> => {
-  try {
-    const database = getDb();
-    const today = getLocalDateString();
-    const key = `export_count_${type}_${today}`;
-    let nextCount = 0;
-
-    await runExclusiveWriteTransaction(database, 'incrementExportCount', async (transactionDatabase) => {
+    const key = `export_count_${type}_${getLocalDateString(date)}`;
+    return await runExclusiveWriteTransaction(getDb(), 'reserveExportSequence', async (transactionDatabase) => {
       const result = await transactionDatabase.getFirstAsync<{ value: string }>(
         'SELECT value FROM system_config WHERE key = ?',
         [key]
       );
-      const current = result ? parseInt(result.value, 10) : 0;
-      nextCount = (Number.isFinite(current) ? current : 0) + 1;
+      const currentValue = result?.value ?? '0';
+      const nextCount = Number(currentValue) + 1;
+      if (!/^\d+$/.test(currentValue) || !Number.isSafeInteger(nextCount) || nextCount < 1) {
+        throw new Error('导出序号无效');
+      }
       await transactionDatabase.runAsync('INSERT OR REPLACE INTO system_config (key, value) VALUES (?, ?)', [
         key,
         nextCount.toString(),
       ]);
+      return nextCount;
     });
-
-    return nextCount;
   } catch (error) {
-    logger.error('更新导出统计失败:', error);
-    return 0;
+    logger.error('保存导出序号失败:', error);
+    throw new Error('无法保存导出序号，请检查本机存储后重试');
   }
 };
 
@@ -11082,6 +11221,7 @@ const RESTORE_SCHEMA_REQUIREMENTS: Record<string, string[]> = {
   inventory_suppliers: ['id', 'name', 'created_at'],
   internal_label_packages: ['id', 'account_key', 'warehouse_code', 'inventory_code', 'label_json', 'state', 'issued_revision', 'pending_job_id'],
   internal_label_print_jobs: ['id', 'task_json', 'created_at'],
+  label_trace_reservations: ['source_trace', 'traceNo', 'trace_identity'],
   unpack_records: ['id', 'original_material_id', 'new_quantity', 'pair_id', 'unpacked_at'],
   unpack_print_tasks: [
     'pair_id', 'order_no', 'warehouse_id', 'warehouse_name', 'shipment_record_id',
@@ -11119,6 +11259,7 @@ const RESTORE_REQUIRED_TABLES = new Set(
     ![
       'unpack_print_tasks', 'sales_return_records', 'sales_return_allocations', 'inventory_suppliers',
       'inventory_binding_versions', 'internal_label_packages', 'internal_label_print_jobs', 'qr_rule_folders',
+      'label_trace_reservations',
     ].includes(tableName))
 );
 const INTERNAL_LABEL_REFERENCE_TABLES = new Set(['materials', 'inbound_records', 'unpack_records', 'inventory_check_records', 'sales_return_records']);

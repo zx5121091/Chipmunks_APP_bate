@@ -3,8 +3,7 @@ import { UiPageHeader } from '@/components/UiRedesign';
 import { MotionCollapse } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { AppModal as Modal } from '@/components/AppModal';
-import { useState, useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { AppState, View, Text, useWindowDimensions, Platform, Linking, InteractionManager, ScrollView } from 'react-native';
 import { useFocusEffect, useNavigation } from 'expo-router';
 import { useIsFocused } from 'expo-router/react-navigation';
@@ -20,7 +19,6 @@ import {
   importDatabaseFile,
   BackupData,
   isBackupDataShape,
-  STORAGE_KEYS,
 } from '@/utils/database';
 import { formatDateTimeExport } from '@/utils/time';
 import { useTheme } from '@/hooks/useTheme';
@@ -49,17 +47,14 @@ import {
   ICP_FILING_URL,
   SELF_UPDATE_ENABLED,
 } from '@/constants/version';
-import { setSoundEnabled as setSoundEnabledFn, initSoundSetting } from '@/utils/feedback';
+import { initSoundSetting, isSoundEnabled, setSoundEnabled, subscribeSoundSetting } from '@/utils/feedback';
 import { safeJsonParseNullable } from '@/utils/json';
-import {
-  getSyncConfigError,
-} from '@/utils/heartbeat';
 import {
   getSyncConnectionSnapshot,
   refreshSyncConnection,
   subscribeSyncConnection,
 } from '@/utils/syncConnection';
-import { NETWORK_CONFIG, SyncConfig } from '@/constants/config';
+import { NETWORK_CONFIG } from '@/constants/config';
 import { compareVersions, getUpdateServer } from '@/utils/update';
 import { ApkUpdateManifestError, fetchApkUpdateManifest, resolveApkDownloadUrls } from '@/utils/apkUpdateRoutes';
 import { ApkDownloadError, downloadApkFromRoutes } from '@/utils/apkUpdateDownload';
@@ -88,16 +83,6 @@ import {
 import { formatUserFacingErrorMessage } from '@/utils/userFacingError';
 
 const FileSystem = FileSystemLegacy;
-
-const isSyncConfig = (value: unknown): value is SyncConfig => {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    typeof (value as SyncConfig).ip === 'string' &&
-    typeof (value as SyncConfig).port === 'string' &&
-    ((value as SyncConfig).pairingKey === undefined || typeof (value as SyncConfig).pairingKey === 'string')
-  );
-};
 
 type SettingsGroupId = 'system' | 'erp' | 'rules' | 'backup' | 'about';
 
@@ -188,28 +173,18 @@ const getNextDatedFileName = async (
   }
 };
 
-export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: boolean }) {
+export default function SettingsScreen({ updatesOnly = false, tabSelected = true }: { updatesOnly?: boolean; tabSelected?: boolean }) {
   const { theme, isDark } = useTheme();
   const isFocused = useIsFocused();
   const navigation = useNavigation();
   const router = useSafeRouter();
   const alert = useCustomAlert();
   const showSettingsLoadError = alert.showError;
+  const closeAlert = alert.close;
   const { ToastContainer } = useToast();
 
   // 窗口及像素密度变化都必须使包含响应式 token 的样式快照失效。
   const { width: screenWidth, height: screenHeight, scale: screenScale } = useWindowDimensions();
-
-  useEffect(() => {
-    // 延迟初始化声音设置，避免阻塞页面渲染
-    const timer = setTimeout(() => {
-      initSoundSetting();
-    }, 100); // 延迟 100ms，先完成页面渲染
-
-    return () => {
-      clearTimeout(timer); // 清理定时器
-    };
-  }, []);
 
   // 根据屏幕尺寸动态创建样式
   const styles = useMemo(
@@ -231,10 +206,31 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
   const [dbBackupLoading, setDbBackupLoading] = useState(false);
   const [dbRestoreLoading, setDbRestoreLoading] = useState(false);
   const [backupDiagnostic, setBackupDiagnostic] = useState<BackupDiagnostic | null>(null);
+  const [backupDiagnosticFailed, setBackupDiagnosticFailed] = useState(false);
+  const diagnosticRequest = useRef(0);
   const [expandedSettingsGroup, setExpandedSettingsGroup] = useState<SettingsGroupId | null>(null);
-  useEffect(() => navigation.addListener('blur', () => {
-    setExpandedSettingsGroup(null);
-  }), [navigation]);
+  const settingsScroll = useRef<ScrollView>(null);
+  const scrollOffset = useRef(0);
+  const resumeOffset = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    if (updatesOnly) return;
+    if (!tabSelected) {
+      scrollOffset.current = 0;
+      resumeOffset.current = 0;
+      settingsScroll.current?.scrollTo({ y: 0, animated: false });
+      queueMicrotask(() => setExpandedSettingsGroup(null));
+    } else if (!isFocused) {
+      // A pushed route covers the settings tab without changing the selected tab.
+      resumeOffset.current = scrollOffset.current;
+    } else if (resumeOffset.current !== null) {
+      const y = resumeOffset.current;
+      const frame = requestAnimationFrame(() => {
+        settingsScroll.current?.scrollTo({ y, animated: false });
+        resumeOffset.current = null;
+      });
+      return () => cancelAnimationFrame(frame);
+    }
+  }, [tabSelected, isFocused, updatesOnly]);
   const [erpConnectionStates, setErpConnectionStates] = useState<
     Record<ErpAccountKey, ErpConnectionState>
   >(() =>
@@ -242,7 +238,7 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
       ERP_ACCOUNTS.map((account) => [
         account.key,
         isErpAccountAvailable(account)
-          ? { message: '正在检测后端', status: 'checking' as const }
+          ? { message: '尚未检测后端', status: 'idle' as const }
           : { message: '账套尚未开放', status: 'unavailable' as const },
       ])
     ) as Record<ErpAccountKey, ErpConnectionState>
@@ -252,6 +248,7 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
   // 数据库恢复后的重启提示弹窗
   const [showRestartModal, setShowRestartModal] = useState(false);
   const [restartMessage, setRestartMessage] = useState('数据库已恢复到备份状态，需要立即重启应用后才能继续安全使用。');
+  const [draftError, setDraftError] = useState('');
   const [draftArchives, setDraftArchives] = useState<IsolatedWorkDraft[]>([]);
   const [draftArchiveModalVisible, setDraftArchiveModalVisible] = useState(false);
   const [selectedDraftArchiveId, setSelectedDraftArchiveId] = useState<string | null>(null);
@@ -267,7 +264,7 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
   const syncConfig = syncConnection.config || { ip: '', port: NETWORK_CONFIG.DEFAULT_PORT };
 
   // 声音开关
-  const [soundEnabled, setSoundEnabled] = useState(true);
+  const soundEnabled = useSyncExternalStore(subscribeSoundSetting, isSoundEnabled, isSoundEnabled);
 
   // 各数据类型的同步状态
 
@@ -275,9 +272,25 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
   const [updateModalVisible, setUpdateModalVisible] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const checkingUpdateRef = useRef(false);
+  const updateVisit = useRef(0);
   const [downloadProgress, setDownloadProgress] = useState(0);
   const [downloading, setDownloading] = useState(false);
   const downloadingRef = useRef(false);
+  useEffect(() => {
+    const unsubscribe = navigation.addListener('blur', () => {
+      updateVisit.current += 1;
+      checkingUpdateRef.current = false;
+      setCheckingUpdate(false);
+      if (!downloadingRef.current) setUpdateModalVisible(false);
+      setDraftArchiveModalVisible(false);
+      closeAlert();
+    });
+    return () => {
+      updateVisit.current += 1;
+      unsubscribe();
+    };
+  }, [closeAlert, navigation]);
+  const [apkError, setApkError] = useState('');
   const [cachedApkReady, setCachedApkReady] = useState(false);
   const [apkInstallStage, setApkInstallStage] = useState<ApkInstallStage>('checking');
   const [updateInfo, setUpdateInfo] = useState<{
@@ -293,42 +306,26 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
     await listIsolatedWorkDrafts().then(setDraftArchives).catch(error => {
       logger.warn('[设置] 读取恢复前作业副本失败:', error);
     });
-    const [stats, savedSyncConfig, savedSoundEnabled] = await Promise.all([
+    const [stats] = await Promise.all([
       getConfigStats(),
-      AsyncStorage.getItem(STORAGE_KEYS.SYNC_CONFIG),
-      AsyncStorage.getItem(STORAGE_KEYS.SOUND_ENABLED),
+      initSoundSetting(),
     ]);
     setConfigStats(stats);
-
-    const nextSoundEnabled = savedSoundEnabled !== 'false';
-    setSoundEnabled(nextSoundEnabled);
-    setSoundEnabledFn(nextSoundEnabled);
-
-    if (!savedSyncConfig) {
-      await refreshSyncConnection();
-      return;
-    }
-
-    const config = safeJsonParseNullable<SyncConfig>(
-      savedSyncConfig,
-      'settings.syncConfig',
-      isSyncConfig
-    );
-    if (!config || getSyncConfigError(config)) {
-      await Promise.all([
-        AsyncStorage.removeItem(STORAGE_KEYS.SYNC_CONFIG),
-        AsyncStorage.removeItem(STORAGE_KEYS.CONNECTION_STATUS),
-      ]);
-      await refreshSyncConnection();
-      return;
-    }
-
-    // 检查真实服务状态；历史失败状态不阻止重连。
     await refreshSyncConnection();
   }, []);
 
   const loadAutoBackupStatus = useCallback(async () => {
-    setBackupDiagnostic(await readBackupDiagnostic());
+    const request = ++diagnosticRequest.current;
+    try {
+      const diagnostic = await readBackupDiagnostic();
+      if (diagnosticRequest.current !== request) return;
+      setBackupDiagnostic(diagnostic);
+      setBackupDiagnosticFailed(false);
+    } catch (error) {
+      if (diagnosticRequest.current !== request) return;
+      logger.warn('[设置] 加载自动备份状态失败:', error);
+      setBackupDiagnosticFailed(true);
+    }
   }, []);
 
   const checkErpConnections = useCallback(
@@ -370,7 +367,6 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
               method: 'GET',
               signal: controller.signal,
               timeoutMs: ERP_HEALTH_CHECK_TIMEOUT_MS,
-              settleOnAbort: true,
             });
             if (health.accountKey && health.accountKey !== account.key) {
               throw new Error(
@@ -491,13 +487,19 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
             ];
           }
         };
-        const entries = await Promise.all(ERP_ACCOUNTS.map(checkAccount));
+        const entries = await Promise.all(ERP_ACCOUNTS.map(async (account) => {
+          const entry = await checkAccount(account);
+          if (erpCheckController.current === controller && !controller.signal.aborted) {
+            const [key, state] = entry;
+            setErpConnectionStates((previous) => ({ ...previous, [key]: state }));
+          }
+          return entry;
+        }));
 
         if (erpCheckController.current !== controller || controller.signal.aborted) return;
         const nextStates = Object.fromEntries(entries) as ErpConnectionStates;
         cachedErpConnectionStates = nextStates;
         lastErpConnectionCheckAt = Date.now();
-        setErpConnectionStates(nextStates);
       } finally {
         if (erpCheckController.current === controller) erpCheckController.current = null;
       }
@@ -515,6 +517,15 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
     };
     let lastAppState = AppState.currentState ?? 'active';
     if (lastAppState === 'active') void checkErpConnections();
+    else {
+      setErpConnectionStates((previous) => Object.fromEntries(
+        ERP_ACCOUNTS.map(({ key }) => [
+          key, previous[key].status === 'checking'
+            ? { message: '尚未检测后端', status: 'idle' }
+            : previous[key],
+        ])
+      ) as ErpConnectionStates);
+    }
     const subscription = AppState.addEventListener('change', nextState => {
       const resumed = nextState === 'active' && lastAppState !== 'active';
       lastAppState = nextState;
@@ -526,29 +537,23 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
     };
   }, [checkErpConnections, updatesOnly]));
 
-  // 切换声音开关
-  const toggleSound = useCallback((value: boolean) => {
-    setSoundEnabled(value);
-    setSoundEnabledFn(value);
-  }, []);
-
   useFocusEffect(
     useCallback(() => {
+      if (updatesOnly) return;
       let active = true;
       const task = InteractionManager.runAfterInteractions(() => {
         void loadData().catch((error) => {
           logger.error('[设置] 加载设置数据失败:', error);
           if (active) showSettingsLoadError('设置数据加载失败，请重新进入页面');
         });
-        void loadAutoBackupStatus().catch((error) => {
-          logger.error('[设置] 加载自动备份状态失败:', error);
-        });
+        void loadAutoBackupStatus();
       });
       return () => {
         active = false;
+        diagnosticRequest.current += 1;
         task.cancel();
       };
-    }, [loadAutoBackupStatus, loadData, showSettingsLoadError])
+    }, [loadAutoBackupStatus, loadData, showSettingsLoadError, updatesOnly])
   );
 
   // ==================== 在线更新功能 ====================
@@ -562,6 +567,7 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
   const checkForUpdate = async () => {
     if (checkingUpdateRef.current || downloadingRef.current) return;
     checkingUpdateRef.current = true;
+    const visit = updateVisit.current;
     setCheckingUpdate(true);
     setDownloadProgress(0);
     try {
@@ -569,6 +575,7 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
       // Keep the persistent NAS backup destination unchanged; APK routing is read-only.
       const baseUrl = (await getUpdateServer()).trim().replace(/\/+$/, '');
       const { data, manifestBaseUrl } = await fetchApkUpdateManifest(baseUrl, { androidPackage: ANDROID_PACKAGE });
+      if (visit !== updateVisit.current) return;
 
       // 比较版本号
       const currentVersion = APP_VERSION.replace(/^V/, '');
@@ -603,6 +610,7 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
         // A transient HEAD failure preserves the cache registry; it cannot
         // establish that a previously downloaded file is still the same APK.
         const cachedApk = artifact ? await readCachedApk(cacheTarget).catch(() => null) : null;
+        if (visit !== updateVisit.current) return;
         setCachedApkReady(Boolean(cachedApk));
         setUpdateInfo({
           version: latestVersion,
@@ -611,11 +619,13 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
           forceUpdate: data.forceUpdate === true,
           cacheTarget,
         });
+        setApkError('');
         setUpdateModalVisible(true);
       } else {
         alert.showSuccess(`当前已是最新版本 (${APP_VERSION})`);
       }
     } catch (error) {
+      if (visit !== updateVisit.current) return;
       if (error instanceof ApkUpdateManifestError && error.failures.every(failure => failure.reason === 'package')) {
         alert.showWarning('NAS 上的更新清单不是当前正式版。请先上传包含正确包名的 version.json 和对应 APK，再检查更新。');
       } else {
@@ -624,8 +634,10 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
         alert.showError(`检查更新失败：${errorMessage}。请确认网络可访问更新服务器。`);
       }
     } finally {
-      checkingUpdateRef.current = false;
-      setCheckingUpdate(false);
+      if (visit === updateVisit.current) {
+        checkingUpdateRef.current = false;
+        setCheckingUpdate(false);
+      }
     }
   };
 
@@ -633,9 +645,10 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
   const downloadAndInstall = async () => {
     if (!updateInfo || downloadingRef.current || checkingUpdateRef.current) return;
 
+    setApkError('');
     // Android 平台检查
     if (Platform.OS !== 'android') {
-      alert.showError('目前仅支持 Android 系统更新');
+      setApkError('目前仅支持 Android 系统更新');
       return;
     }
 
@@ -687,7 +700,7 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
         await backupDatabaseToNasForUpdate('安装前');
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error || '未知错误');
-        alert.showError(
+        setApkError(
           `安装前 NAS 数据库备份失败：${message}。请稍后再试，避免覆盖安装时丢失当前出库数据。`
         );
         return;
@@ -709,18 +722,18 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
       if (await reconcileInstalledApk()) setCachedApkReady(false);
     } catch (error) {
       if (error instanceof ApkDownloadError) {
-        alert.showError(error.message);
+        setApkError(error.message);
         return;
       }
       if (!openingInstaller) {
         logger.warn('[update] 安装包准备或完整性校验失败');
-        alert.showError('安装包准备或完整性校验失败，请重新检查更新后重试，并确认存储空间充足。');
+        setApkError('安装包准备或完整性校验失败，请重新检查更新后重试，并确认存储空间充足。');
         return;
       }
       logger.error('安装程序打开失败:', getUpdateRequestErrorMessage(error));
       const message = error instanceof Error ? error.message : String(error || '');
       const installHint = message ? `\n原因：${message}` : '';
-      alert.showError(`安装程序打开失败，请确认已允许本应用安装未知来源应用${installHint}`);
+      setApkError(`安装程序打开失败，请确认已允许本应用安装未知来源应用${installHint}`);
     } finally {
       downloadingRef.current = false;
       setDownloading(false);
@@ -977,6 +990,7 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
     alert.showConfirm('核对后恢复未完成作业',
       `副本时间：${formatDateTimeExport(archive.createdAt)}\n对应恢复文件：${archive.databaseFileName}\n\n这份作业可能晚于当前数据库备份。请核对原单、实物和数量。恢复后仍需在作业页按现行规则处理，不会直接生成正式业务记录。`,
       async () => {
+        setDraftError('');
         setRestoringDraftArchive(true);
         try {
           await restoreIsolatedWorkDraft(archive.id);
@@ -985,7 +999,7 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
           setRestartMessage('未完成作业副本已恢复。请先重启应用，清除旧页面和待核对队列的内存状态，再进入原作业页核对后继续。');
           setShowRestartModal(true);
         } catch (error) {
-          alert.showError(error instanceof Error ? error.message : '恢复作业副本失败，原副本仍保留');
+          setDraftError(error instanceof Error && error.message ? error.message : '恢复作业副本失败，原副本仍保留');
         } finally { setRestoringDraftArchive(false); }
       }, false, '确认恢复');
   };
@@ -1041,6 +1055,9 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
     }
     if (availableAccounts.length === 0) {
       return '尚未开放ERP账套';
+    }
+    if (availableAccounts.every((account) => erpConnectionStates[account.key].status === 'idle')) {
+      return '尚未检测ERP后端';
     }
     return `${connectedCount}/${availableAccounts.length} 套已就绪`;
   }, [erpConnectionStates, erpChecking]);
@@ -1164,7 +1181,10 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
           </View>
           <OtaUpdatePanel />
         </ScrollView>
-      </> :       <ScrollView keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag"
+      </> :       <ScrollView ref={settingsScroll} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag"
+        onScroll={({ nativeEvent }) => {
+          if (tabSelected && isFocused && resumeOffset.current === null) scrollOffset.current = Math.max(0, nativeEvent.contentOffset.y);
+        }}
         style={styles.container}
         contentContainerStyle={[{ flexGrow: 1 }, styles.scrollContent]}
         scrollEventThrottle={16} // 控制滚动事件频率（16ms ≈ 60fps）
@@ -1201,7 +1221,7 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
                 'radio',
                 theme.primary,
                 soundEnabled,
-                toggleSound
+                setSoundEnabled
               )}
             </View>
           )}</MotionCollapse>}
@@ -1322,15 +1342,9 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
                 false,
                 restoreLoading
               )}
-              {renderMenuCard(
-                '备份数据库',
-                '导出完整数据库，含内部包号和打印任务',
-                'database',
-                theme.success,
-                handleDatabaseBackup,
-                false,
-                dbBackupLoading
-              )}
+              <UiListItem title="备份数据库" subtitle="导出完整数据库，含内部包号和打印任务"
+                icon="database" color={theme.success} compact onPress={handleDatabaseBackup}
+                disabled={dbBackupLoading} loading={dbBackupLoading} />
               {renderMenuCard(
                 '恢复数据库',
                 '用数据库备份替换当前数据',
@@ -1345,6 +1359,7 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
                 `${draftArchives.length} 份副本，核对后恢复未完成作业`,
                 'archive', theme.warning,
                 () => {
+                  setDraftError('');
                   setSelectedDraftArchiveId(draftArchives[0]?.id || null);
                   setDraftArchiveModalVisible(true);
                 }
@@ -1352,7 +1367,7 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
               {renderMenuCard(
                 'NAS 备份诊断', '', 'activity', theme.primary,
                 () => router.push('/settings-tools', { section: 'nas' }), false, false,
-                backupDiagnostic ? describeBackupDiagnostic(backupDiagnostic).label : '读取中'
+                backupDiagnosticFailed ? '读取失败' : backupDiagnostic ? describeBackupDiagnostic(backupDiagnostic).label : '读取中'
               )}
               {renderMenuCard(
                 '电池优化与后台权限', '电池优化与后台运行设置', 'battery-charging', theme.primary,
@@ -1510,8 +1525,8 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
       <Modal visible={draftArchiveModalVisible && isFocused} transparent animationType="fade"
         onRequestClose={() => !restoringDraftArchive && setDraftArchiveModalVisible(false)}>
         <DraftArchiveDialog styles={styles} archives={draftArchives} selectedId={selectedDraftArchiveId}
-          restoring={restoringDraftArchive} onClose={() => setDraftArchiveModalVisible(false)}
-          onSelect={setSelectedDraftArchiveId} onRestore={handleRestoreDraftArchive} />
+          restoring={restoringDraftArchive} error={draftError} onClose={() => setDraftArchiveModalVisible(false)}
+          onSelect={id => { setSelectedDraftArchiveId(id); setDraftError(''); }} onRestore={handleRestoreDraftArchive} />
       </Modal>
       <Modal
         visible={updateModalVisible && (isFocused || downloading)}
@@ -1520,7 +1535,7 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
         onRequestClose={() => !downloading && setUpdateModalVisible(false)}
       >
         <ApkUpdateDialog styles={styles} downloading={downloading} info={updateInfo} progress={downloadProgress}
-          cachedReady={cachedApkReady} installStage={apkInstallStage}
+          cachedReady={cachedApkReady} error={apkError} installStage={apkInstallStage}
           onClose={() => setUpdateModalVisible(false)} onDownload={downloadAndInstall} />
       </Modal>
 
@@ -1553,7 +1568,7 @@ export default function SettingsScreen({ updatesOnly = false }: { updatesOnly?: 
                     await Updates.reloadAsync();
                   } catch (error) {
                     logger.error('重启应用失败:', error);
-                    alert.showError('重启失败，请手动关闭应用后重新打开');
+                    setRestartMessage('自动重启失败。请从最近任务中关闭掌上仓库，再重新打开。');
                   }
                 }}
               />

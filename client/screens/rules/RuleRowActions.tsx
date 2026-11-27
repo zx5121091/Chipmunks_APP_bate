@@ -5,20 +5,25 @@ import { AppPressable } from '@/components/AppPressable';
 import { AppModal } from '@/components/AppModal';
 import { AppModalViewport } from '@/components/AppModalViewport';
 import { AppModalCard } from '@/components/AppModalCard';
+import { AppModalFlowActions, createModalFlow } from '@/components/AppModalFlow';
 import { useTheme } from '@/hooks/useTheme';
 import { Spacing, Typography } from '@/constants/theme';
 
-export function RuleRowActions({ visible, title, detail, options, onClose }: {
+export function RuleRowActions({ visible, title, detail, options, onClose, onPrevious, busy }: {
   visible: boolean; title: string; detail?: string;
   options: { value: string; label: string; selected?: boolean; danger?: boolean; disabled?: boolean; onPress: () => void }[];
   onClose: () => void;
+  onPrevious?: () => void;
+  busy?: boolean;
 }) {
   const { theme } = useTheme();
   const insets = useSafeAreaInsets();
-  return <AppModal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+  const flow = createModalFlow({ onClose, busy });
+  return <AppModal visible={visible} transparent animationType="fade" onRequestClose={() => flow.requestBack(onPrevious)}>
     <AppModalViewport style={{ paddingHorizontal: Spacing.md, paddingTop: insets.top + Spacing.md,
       paddingBottom: insets.bottom + Spacing.md, backgroundColor: theme.overlay }}>
-      <AppModalCard size="auto" title={title} onClose={onClose}>
+      <AppModalCard size="auto" title={title} onClose={flow.headerClose}
+        footer={onPrevious ? <AppModalFlowActions flow={flow} onPrevious={onPrevious} /> : undefined}>
         <View style={{ gap: Spacing.sm }}>
           {!!detail && <Text style={{ ...Typography.caption, color: theme.textSecondary }}>{detail}</Text>}
           {options.map(option => <AppPressable key={option.value} accessibilityRole="button"

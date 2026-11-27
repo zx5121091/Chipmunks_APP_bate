@@ -1,6 +1,6 @@
 ﻿import { Dimensions, StyleSheet } from 'react-native';
 import { withAlpha } from '@/utils/colors';
-import { Spacing, BorderRadius, Theme, BorderWidth } from '@/constants/theme';
+import { Spacing, BorderRadius, Theme, BorderWidth, Typography } from '@/constants/theme';
 import { APP_MODAL_MAX_WIDTH } from '@/constants/modal';
 import { scaleControlSize, rf } from '@/utils/responsive';
 
@@ -1074,16 +1074,17 @@ const getBaseStyles = (theme: Theme) => StyleSheet.create({
       color: theme.textPrimary,
       marginBottom: Spacing.sm,
     },
+    dialogError: {
+      ...Typography.body,
+      color: theme.error,
+      marginBottom: Spacing.sm,
+    },
     updateChangelogText: {
       fontSize: rf(14),
       color: theme.textSecondary,
       lineHeight: 22,
     },
     // 下载进度
-    downloadProgress: {
-      marginTop: Spacing.lg,
-      alignItems: 'center',
-    },
     progressBarContainer: {
       width: '100%',
       height: 8,
@@ -1096,11 +1097,17 @@ const getBaseStyles = (theme: Theme) => StyleSheet.create({
       backgroundColor: theme.success,
       borderRadius: 4,
     },
-    progressText: {
+    updateProgressStatus: {
       marginTop: Spacing.sm,
+    },
+    updateProgressHidden: {
+      opacity: 0,
+    },
+    progressText: {
       fontSize: rf(14),
       color: theme.textPrimary,
       fontWeight: '500',
+      textAlign: 'center',
     },
     updateButtons: {
       flexDirection: 'row',

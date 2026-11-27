@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from scripts import label_sync_server as server
 from scripts import label_templates
-from scripts.label_templates import apm, belling, boya, dongwei, linearin, renmao, rongpai, union, wch
+from scripts.label_templates import apm, belling, boya, dongwei, linearin, renmao, rongpai, sgmicro, union, wch
 from scripts.test_label_code128 import decode_manual_content
 
 
@@ -33,6 +33,7 @@ def fixture(key):
         'rongpai': '荣湃半导体(上海)有限公司',
         'renmao': '广东仁懋电子有限公司',
         'belling': '上海贝岭股份有限公司',
+        'sgmicro': '圣邦微电子（北京）股份有限公司',
     }
     record = dict(
         supplier=suppliers[key], model='APM32F103RBT6', batch='NYORY',
@@ -86,6 +87,11 @@ def fixture(key):
         record.update(model='BL0942', package='SSOP-10L', quantity='3000', production_date='2642',
                       batch='D85637ABPP', source_no='FPD85004SLC', trace_no='HY111426R00218')
         raw = 'BL0942||SSOP-10L||3000||2642||D85637ABPP||FPD85004SLC||HY111426R00218'
+    elif key == 'sgmicro':
+        record.update(model='VCE2755Q104', batch='FFUW65.1JX1', quantity='5',
+                      production_date='2609S', trace_no='A-1',
+                      package='', version='', source_no='')
+        raw = 'VCE2755Q104|FFUW65.1JX1|5|2609S|A-1'
     else:
         record.update(model='Pai8485E-W1R', batch='A552588.1', production_date='2528HE',
                       trace_no='2507260140109-1', version='LEVEL2',
@@ -108,6 +114,8 @@ def quantity_token(key, quantity):
         return f' {quantity} '
     if key in ('union', 'dongwei', 'rongpai'):
         return f';{quantity};'
+    if key == 'sgmicro':
+        return f'|{quantity}|'
     return f'/{quantity}/'
 
 
@@ -130,9 +138,10 @@ def corrected_record(key, quantity, suffix=2):
 
 MODULES = {'geehy': apm, 'leadcore': apm, 'boya': boya, 'union': union,
            'wch': wch, 'dongwei': dongwei, 'linearin': linearin, 'rongpai': rongpai,
-           'renmao': renmao, 'belling': belling}
+           'renmao': renmao, 'belling': belling, 'sgmicro': sgmicro}
 BARCODE_COUNTS = {'geehy': 8, 'leadcore': 8, 'boya': 0, 'union': 7,
-                  'wch': 0, 'dongwei': 0, 'linearin': 0, 'rongpai': 5, 'renmao': 5}
+                  'wch': 0, 'dongwei': 0, 'linearin': 0, 'rongpai': 5, 'renmao': 5,
+                  'sgmicro': 5}
 
 
 class SupplierPrintParityTest(unittest.TestCase):
@@ -224,8 +233,10 @@ class CorrectedReprintCompatibilityTest(unittest.TestCase):
         displayed = [item[2] for item in text.call_args.args[0]]
         self.assertIn(record['quantity'] + (' PCS' if key == 'renmao' else ''), displayed)
         self.assertIn(record['model'], displayed)
-        if record['trace_no']:
-            self.assertIn(record['trace_no'], displayed)
+        trace = record['trace_no']
+        displayed_trace = record['batch'] + '-' + trace if key == 'sgmicro' else trace
+        if displayed_trace:
+            self.assertIn(displayed_trace, displayed)
         # Read commands after the actual raster; binary pixels cannot mimic bars.
         marker = b'BITMAP 0,0,100,400,0,'
         after_bitmap = commands[commands.index(marker) + len(marker) + 40000:].decode('ascii')
@@ -237,17 +248,17 @@ class CorrectedReprintCompatibilityTest(unittest.TestCase):
         if bars:
             self.assertIn(record['quantity'], decoded)
             self.assertIn(record['model'], decoded)
-            if record['trace_no']:
-                self.assertIn(record['trace_no'], decoded)
+            if displayed_trace:
+                self.assertIn(displayed_trace, decoded)
         if key == 'rongpai':
             self.assertCountEqual(decoded, [record[field] for field in (
                 'model', 'batch', 'production_date', 'quantity', 'trace_no',
             )])
         return receipt, commands, displayed
 
-    def assert_supplier_corrections(self, key):
+    def assert_supplier_corrections(self, key, quantities=(100, 5000)):
         original = fixture(key)
-        for quantity in (100, 5000):
+        for quantity in quantities:
             with self.subTest(quantity=quantity):
                 corrected = corrected_record(key, quantity)
                 receipt, commands, _displayed = self.capture_submit(key, corrected, f'{key}-{quantity}')
@@ -293,6 +304,9 @@ class CorrectedReprintCompatibilityTest(unittest.TestCase):
 
     def test_renmao_lower_and_higher_quantities_without_a_trace(self):
         self.assert_supplier_corrections('renmao')
+
+    def test_sgmicro_lower_and_higher_quantities(self):
+        self.assert_supplier_corrections('sgmicro', quantities=(2, 5000))
 
     def test_linearin_prefixes_and_line_endings_survive_quantity_correction(self):
         expected_lines = [

@@ -1,3 +1,5 @@
+import { useDocumentDetails } from '@/hooks/useDocumentDetails';
+import { receiptWarning, recordAcceptedDocument, repairAcceptedDocument } from '@/utils/documentSyncReceipt';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { MotionPresence } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
@@ -18,6 +20,7 @@ import { useTheme } from '@/hooks/useTheme';
 import { useHardwareBack } from '@/hooks/useHardwareBack';
 import { useDocumentTarget } from '@/hooks/useDocumentTarget';
 import { feedbackDeleted } from '@/utils/feedback';
+import { recordDeletionDetail } from '@/utils/recordDeletionDetail';
 import {
   deleteInventoryCheckDocument,
   deleteInventoryCheckRecord,
@@ -45,7 +48,6 @@ import { safeJsonParseNullable } from '@/utils/json';
 import { isInternalLabelPackageKey } from '@/utils/internalLabelCode';
 import { createStyles } from './styles';
 
-type DetailMap = Record<string, InventoryCheckRecord[]>;
 type NoticeType = AppPillToastType;
 type InventoryDetailGroup = {
   key: string;
@@ -59,6 +61,9 @@ type InventoryDetailGroup = {
 const getDocumentKey = (
   item: Pick<InventoryCheckDocumentSummary, 'warehouse_id' | 'check_no'>
 ) => `${item.warehouse_id}::${item.check_no}`;
+
+const readDocumentRows = (item: InventoryCheckDocumentSummary) =>
+  getInventoryCheckRecordsByNo(item.check_no, item.warehouse_id);
 
 const formatQuantity = (value?: number | string | null) => Number(value || 0).toLocaleString('zh-CN');
 
@@ -103,17 +108,7 @@ export default function InventoryRecordsScreen() {
   const documentRequestRef = useRef(0);
   const [documents, setDocuments] = useState<InventoryCheckDocumentSummary[]>([]);
   const [documentsLoaded, setDocumentsLoaded] = useState(false);
-  const [detailsByKey, setDetailsByKey] = useState<DetailMap>({});
-  const [expandedKeys, setExpandedKeysState] = useState<Set<string>>(new Set());
-  const expandedKeysRef = useRef(new Set<string>());
-  const detailRequestsRef = useRef(new Map<string, number>());
-  const setExpandedKeys = useCallback((update: Set<string> | ((previous: Set<string>) => Set<string>)) => {
-    const next = typeof update === 'function' ? update(expandedKeysRef.current) : update;
-    expandedKeysRef.current = next;
-    setExpandedKeysState(next);
-  }, []);
   const [expandedDetailGroupKeys, setExpandedDetailGroupKeys] = useState<Set<string>>(new Set());
-  const [loadingKeys, setLoadingKeys] = useState<Set<string>>(new Set());
   const [showAccountPicker, setShowAccountPicker] = useState(false);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -164,6 +159,10 @@ export default function InventoryRecordsScreen() {
       selectedAccountRef.current === accountKey;
   }, []);
 
+  const onDetailReadFailure = useCallback(() => showNotice('明细加载失败，请点击单据重试', 'error'), [showNotice]);
+  const { detailsByKey, expandedKeys, expandedKeysRef, loadingKeys, toggle, refreshDetails, discardPending } =
+    useDocumentDetails(getDocumentKey, readDocumentRows, onDetailReadFailure);
+
   const loadDocuments = useCallback(async (accountKey: ErpAccountKey | null, asRefresh = false, silent = false) => {
     const ownsPage = capturePageOwner(accountKey);
     if (!ownsPage()) return null;
@@ -178,6 +177,7 @@ export default function InventoryRecordsScreen() {
     try {
       const rows = await getInventoryCheckDocumentSummaries(undefined, accountKey || undefined);
       if (!isCurrent()) return null;
+      refreshDetails(rows, ownsPage);
       setDocuments(rows);
       setDocumentsLoaded(true);
       return { rows, isCurrent };
@@ -190,16 +190,13 @@ export default function InventoryRecordsScreen() {
         setRefreshing(false);
       }
     }
-  }, [capturePageOwner, showNotice]);
+  }, [capturePageOwner, refreshDetails, showNotice]);
 
   useFocusEffect(
     useCallback(() => {
       pageActiveRef.current = true;
       const sessionId = ++pageSessionRef.current;
-      // A request from the previous visit cannot finish this visit's expansion.
-      setExpandedKeys(previous => new Set([...previous].filter(key => !detailRequestsRef.current.has(key))));
-      detailRequestsRef.current.clear();
-      setLoadingKeys(new Set());
+      discardPending();
       setSyncingKeys(new Set(syncingKeysRef.current));
       void loadDocuments(selectedAccountKey);
 
@@ -209,55 +206,16 @@ export default function InventoryRecordsScreen() {
         pageSessionRef.current += 1;
         documentRequestRef.current += 1;
       };
-    }, [loadDocuments, selectedAccountKey, setExpandedKeys])
+    }, [loadDocuments, selectedAccountKey, discardPending])
   );
 
   const handleRefresh = useCallback(async () => {
     await loadDocuments(selectedAccountKey, true);
   }, [loadDocuments, selectedAccountKey]);
 
-  const toggleDocument = useCallback(async (item: InventoryCheckDocumentSummary) => {
-    const ownsPage = capturePageOwner(selectedAccountRef.current);
-    const key = getDocumentKey(item);
-    const isExpanded = expandedKeysRef.current.has(key);
-
-    if (isExpanded) {
-      setExpandedKeys((prev) => {
-        const next = new Set(prev);
-        next.delete(key);
-        return next;
-      });
-      return;
-    }
-
-    setExpandedKeys((prev) => new Set(prev).add(key));
-
-    if (detailsByKey[key]) {
-      return;
-    }
-
-    const session = pageSessionRef.current;
-    if (detailRequestsRef.current.get(key) === session) return;
-    detailRequestsRef.current.set(key, session);
-    setLoadingKeys((prev) => new Set(prev).add(key));
-    try {
-      const records = await getInventoryCheckRecordsByNo(item.check_no, item.warehouse_id);
-      if (!ownsPage()) return;
-      setDetailsByKey((prev) => ({ ...prev, [key]: records }));
-    } catch {
-      if (ownsPage() && expandedKeysRef.current.has(key)) {
-        setExpandedKeys(previous => { const next = new Set(previous); next.delete(key); return next; });
-        showNotice('明细加载失败，请点击单据重试', 'error');
-      }
-    } finally {
-      if (ownsPage() && detailRequestsRef.current.get(key) === session) detailRequestsRef.current.delete(key);
-      if (ownsPage()) setLoadingKeys((prev) => {
-        const next = new Set(prev);
-        next.delete(key);
-        return next;
-      });
-    }
-  }, [capturePageOwner, detailsByKey, setExpandedKeys, showNotice]);
+  const toggleDocument = useCallback((item: InventoryCheckDocumentSummary) => {
+    toggle(item, capturePageOwner(selectedAccountRef.current));
+  }, [capturePageOwner, toggle]);
 
   const { clearTarget, visibleDocuments } = useDocumentTarget({
     documents, ready: documentsLoaded, getKey: getDocumentKey,
@@ -277,52 +235,20 @@ export default function InventoryRecordsScreen() {
     }
     setSelectedAccountKey(accountKey);
     setShowAccountPicker(false);
-    setExpandedKeys(new Set());
+    refreshDetails([], capturePageOwner(selectedAccountRef.current));
     setExpandedDetailGroupKeys(new Set());
-    setDetailsByKey({});
-  }, [clearTarget, setExpandedKeys]);
+  }, [capturePageOwner, clearTarget, refreshDetails]);
 
-  const reloadAfterDelete = useCallback(async (
-    documentKey?: string,
-    document?: InventoryCheckDocumentSummary
-  ) => {
+  const reloadAfterDelete = useCallback(async (documentKey: string) => {
     const result = await loadDocuments(selectedAccountKey, false, true);
-    if (!result) return false;
-    const { rows: nextDocuments, isCurrent } = result;
-
-    if (!documentKey || !document) {
-      return true;
+    if (!result?.isCurrent()) return false;
+    if (!result.rows.some(item => getDocumentKey(item) === documentKey)) {
+      setExpandedDetailGroupKeys(previous => new Set(
+        [...previous].filter(key => !key.startsWith(`${documentKey}::`))
+      ));
     }
-
-    const stillExists = nextDocuments.some((item) => getDocumentKey(item) === documentKey);
-    if (!stillExists) {
-      setExpandedKeys((prev) => {
-        const next = new Set(prev);
-        next.delete(documentKey);
-        return next;
-      });
-      setExpandedDetailGroupKeys((prev) => {
-        const next = new Set(prev);
-        Array.from(next).forEach((key) => {
-          if (key.startsWith(`${documentKey}::`)) {
-            next.delete(key);
-          }
-        });
-        return next;
-      });
-      setDetailsByKey((prev) => {
-        const next = { ...prev };
-        delete next[documentKey];
-        return next;
-      });
-      return true;
-    }
-
-    const records = await getInventoryCheckRecordsByNo(document.check_no, document.warehouse_id);
-    if (!isCurrent()) return false;
-    setDetailsByKey((prev) => ({ ...prev, [documentKey]: records }));
     return true;
-  }, [loadDocuments, selectedAccountKey, setExpandedKeys]);
+  }, [loadDocuments, selectedAccountKey]);
 
   const handleDeleteDocument = useCallback((item: InventoryCheckDocumentSummary) => {
     const key = getDocumentKey(item);
@@ -334,7 +260,7 @@ export default function InventoryRecordsScreen() {
         void (async () => {
           try {
             await deleteInventoryCheckDocument(item.check_no, item.warehouse_id);
-            if (!ownsPage() || !await reloadAfterDelete(key, item) || !ownsPage()) return;
+            if (!ownsPage() || !await reloadAfterDelete(key) || !ownsPage()) return;
             showNotice('盘点单已删除', 'success');
             void feedbackDeleted();
           } catch {
@@ -354,21 +280,12 @@ export default function InventoryRecordsScreen() {
     const ownsPage = capturePageOwner(selectedAccountKey);
     alert.showConfirm(
       '删除盘点明细',
-      `将删除 ${record.scan_model}${formatVersion(record.version)}，实盘 ${formatQuantity(getEffectiveQuantity(record))}。`,
+      `将删除 ${record.scan_model}${formatVersion(record.version)}，实盘 ${formatQuantity(getEffectiveQuantity(record))}。\n${recordDeletionDetail(record)}`,
       () => {
         void (async () => {
           try {
             await deleteInventoryCheckRecord(record.id);
-            try {
-              await updateInventoryCheckDocumentSyncStatus(
-                document.check_no,
-                document.warehouse_id,
-                'pending'
-              );
-            } catch {
-              // 明细已删除时，同步状态刷新失败不应反向提示删除失败。
-            }
-            if (!ownsPage() || !await reloadAfterDelete(key, document) || !ownsPage()) return;
+            if (!ownsPage() || !await reloadAfterDelete(key) || !ownsPage()) return;
             showNotice('明细已删除', 'success');
             void feedbackDeleted();
           } catch {
@@ -406,7 +323,28 @@ export default function InventoryRecordsScreen() {
     void (async () => {
       setSyncingKeys((prev) => new Set(prev).add(key));
 
+      let computerAccepted = false;
       try {
+        const records = await getInventoryCheckRecordsByNo(item.check_no, item.warehouse_id);
+        if (!ownsPage()) return;
+        if (records.length === 0) {
+          showNotice('该盘点单没有可同步明细', 'warning');
+          return;
+        }
+        const scope = { type: 'inventory' as const, no: item.check_no, warehouseId: item.warehouse_id };
+        const ids = records.map(record => record.id);
+        const repaired = await repairAcceptedDocument(scope, ids);
+        if (!ownsPage()) return;
+        if (repaired !== 'none') {
+          if (repaired === 'saved') {
+            computerAccepted = true;
+            showNotice('电脑此前已接收文件，本机同步状态已补记', 'success');
+            await refreshDocumentSummaries();
+          } else {
+            showNotice('暂时无法补记或核对本机回执，请稍后重试。本次未重新发送文件。', 'warning');
+          }
+          return;
+        }
         const syncConfig = await getStoredSyncConfig();
         if (!ownsPage()) return;
         if (!syncConfig?.ip) {
@@ -414,12 +352,6 @@ export default function InventoryRecordsScreen() {
           return;
         }
 
-        const records = await getInventoryCheckRecordsByNo(item.check_no, item.warehouse_id);
-        if (!ownsPage()) return;
-        if (records.length === 0) {
-          showNotice('该盘点单没有可同步明细', 'warning');
-          return;
-        }
         const packageKeys = records.map((record) => record.package_key).filter(isInternalLabelPackageKey);
         const specifications = packageKeys.length ? await getInternalLabelSpecifications(packageKeys) : undefined;
         if (!ownsPage()) return;
@@ -445,29 +377,24 @@ export default function InventoryRecordsScreen() {
           { warehouse: { id: item.warehouse_id, name: item.warehouse_name } },
         );
 
-        try {
-          await updateInventoryCheckDocumentSyncStatus(
-            item.check_no,
-            item.warehouse_id,
-            result.success ? 'success' : 'failed',
-            result.fileName || fileName,
-            result.message
-          );
-        } catch {
-          // 同步结果已经产生，状态写入失败只影响列表标识，不影响文件同步结果。
-        }
-
-        if (!ownsPage()) return;
+        computerAccepted = result.success;
         if (result.success) {
-          showNotice('盘点单已重新同步', 'success');
+          const receipt = await recordAcceptedDocument(scope, ids, result.fileName || fileName);
+          if (!ownsPage()) return;
+          if (receipt === 'saved') showNotice('盘点单已重新同步', 'success');
+          else showNotice(receiptWarning(receipt), 'warning');
         } else {
+          await updateInventoryCheckDocumentSyncStatus(scope.no, scope.warehouseId, 'failed', undefined, result.message);
+          if (!ownsPage()) return;
           showNotice(`同步失败：${formatSyncErrorMessage(result.message)}`, 'warning');
         }
 
-        const refreshed = await refreshDocumentSummaries();
-        if (!ownsPage() || !refreshed?.isCurrent()) return;
-        setDetailsByKey((prev) => ({ ...prev, [key]: records }));
+        await refreshDocumentSummaries();
       } catch (error) {
+        if (computerAccepted) {
+          if (ownsPage()) showNotice('电脑已接收文件，请重新打开记录页核对本机状态', 'warning');
+          return;
+        }
         try {
           await updateInventoryCheckDocumentSyncStatus(
             item.check_no,

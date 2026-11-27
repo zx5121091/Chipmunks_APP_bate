@@ -1,6 +1,7 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { backendJsonRequest } from '../backendApi';
 import { ERP_ACCOUNTS } from '../erpAccounts';
-import { fetchAllPendingPurchaseReceives, fetchPurchaseReceiveVoucher, getPurchaseReceiveBindingLines, mapPurchaseReceiveVoucher } from '../erpPurchaseReceive';
+import { fetchAllPendingPurchaseReceives, fetchPurchaseReceiveVoucher, fetchPurchaseReceiveVoucherStatuses, getPurchaseReceiveBindingLines, loadCachedPurchaseReceiveVoucher, mapPurchaseReceiveVoucher } from '../erpPurchaseReceive';
 import { buildOutboundProgress } from '../outboundProgress';
 
 jest.mock('@react-native-async-storage/async-storage', () =>
@@ -14,6 +15,32 @@ const page = (rows: string[][], total = 168) => ({ success: true, data: { code: 
   Rows: rows, TotalCount: total, TotalPageNum: Math.ceil(total / 100),
 } } });
 beforeEach(() => request.mockReset());
+
+it('requires the selected account, document, warehouse and pending state when restoring a cached receipt', async () => {
+  const [account, other] = ERP_ACCOUNTS;
+  const code = 'II-TEST';
+  const voucher = mapPurchaseReceiveVoucher(account, { Code: code, VoucherState: { Code: '00' }, Warehouse: { Name: account.expectedWarehouseName } });
+  const key = `erp_purchase_receive_v2:detail:${account.key}:${code}`;
+  for (const override of [{ accountKey: other.key }, { code: 'II-OTHER' }, { warehouseName: '' }, { stateCode: '01' }]) {
+    await AsyncStorage.setItem(key, JSON.stringify({ cachedAt: new Date().toISOString(), data: { ...voucher, ...override } }));
+    expect(await loadCachedPurchaseReceiveVoucher(account.key, code)).toBeNull();
+  }
+  await AsyncStorage.setItem(key, JSON.stringify({ cachedAt: new Date().toISOString(), data: voucher }));
+  expect((await loadCachedPurchaseReceiveVoucher(account.key, code))?.data).toEqual(voucher);
+});
+
+it('rejects a wrong-account receipt and distinguishes missing audit statuses from an empty result', async () => {
+  const [account, other] = ERP_ACCOUNTS;
+  request.mockResolvedValueOnce({ ...page([]), accountKey: other.key });
+  await expect(fetchAllPendingPurchaseReceives(account)).rejects.toThrow('账套');
+  request.mockResolvedValueOnce({ success: true, accountKey: other.key, data: { code: '0', data: {
+    Code: 'II-TEST', VoucherState: { Code: '00' }, Warehouse: { Name: account.expectedWarehouseName },
+  } } });
+  await expect(fetchPurchaseReceiveVoucher(account, 'II-TEST')).rejects.toThrow('账套');
+  request.mockResolvedValueOnce({ success: true }).mockResolvedValueOnce({ success: true, statuses: [] });
+  await expect(fetchPurchaseReceiveVoucherStatuses(account)).rejects.toThrow('审核状态列表');
+  await expect(fetchPurchaseReceiveVoucherStatuses(account)).resolves.toEqual([]);
+});
 
 it.each(['珠海极海半导体有限公司', '珠海领芯科技有限公司'])(
   'matches Shanghai inbound aliases for %s without changing ERP data or quantities', supplier => {

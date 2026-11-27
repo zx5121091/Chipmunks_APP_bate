@@ -84,7 +84,7 @@ class ExtraNotificationWiringTest(unittest.TestCase):
         result = self.post(server.Inventory(), file_name='checked.xlsx')
         self.assertTrue(result['success'])
         self.assertEqual(result['count'], 3)
-        self.assert_event('inventory', 'success', count=3, file_name='checked.xlsx')
+        self.assert_event('inventory', 'success', count=3, file_name='checked.xlsx', document_path=result['path'])
         self.spool.assert_not_called()
 
     def test_inventory_legacy_label_export_is_reported_as_labels_and_never_prints(self):

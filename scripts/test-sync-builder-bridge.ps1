@@ -31,7 +31,11 @@ function New-SyncFixture {
     [IO.File]::Copy((Join-Path $PSScriptRoot 'icon.ico'), (Join-Path $project 'scripts/icon.ico'))
     [IO.File]::WriteAllText((Join-Path $project 'scripts/label_sync_server.py'), "SYNC_VERSION = 'V1.0'`r`n", $utf8)
     [IO.File]::WriteAllText((Join-Path $project "scripts/dist/$appName.exe"), 'previous verified helper - never run', $utf8)
-    foreach ($asset in @('geehy-logo.png','boya-logo.png','pb-logo.png','union-logo.png','esd-warning.png','keep-dry.png','wch-logo.png','dongwei-logo.png','rongpai-logo.png','linearin-logo.png','renmao-logo.png')) {
+    foreach ($asset in @(
+        'geehy-logo.png', 'boya-logo.png', 'pb-logo.png', 'union-logo.png', 'esd-warning.png', 'keep-dry.png',
+        'wch-logo.png', 'dongwei-logo.png', 'rongpai-logo.png', 'linearin-logo.png', 'renmao-logo.png',
+        'sgmicro-logo.png', 'sgmicro-keep-dry.png', 'sgmicro-china-rohs.png'
+    )) {
         [IO.File]::WriteAllText((Join-Path $project "scripts/assets/$asset"), 'fixture')
     }
     $environment = @'
@@ -293,9 +297,9 @@ try {
         $retry = Invoke-SyncFixture $p '-PrepareOnly'; Assert-SyncTest ($retry.exitCode -eq 0) 'Failure retained build lock.'
     }
     Test-SyncBridge 'Missing resources and unreadable version fail without packaging' {
-        foreach ($case in @('asset','version','icon')) {
+        foreach ($case in @('dongwei-logo.png', 'sgmicro-logo.png', 'sgmicro-keep-dry.png', 'sgmicro-china-rohs.png', 'version', 'icon')) {
             $p = New-SyncFixture ('input-' + $case)
-            if ($case -eq 'asset') { [IO.File]::Delete((Join-Path $p 'scripts/assets/dongwei-logo.png')) }
+            if ($case.EndsWith('.png')) { [IO.File]::Delete((Join-Path $p "scripts/assets/$case")) }
             elseif ($case -eq 'icon') { [IO.File]::Delete((Join-Path $p 'scripts/icon.ico')) }
             else { [IO.File]::WriteAllText((Join-Path $p 'scripts/label_sync_server.py'),'# no version') }
             $r = Invoke-SyncFixture $p

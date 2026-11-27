@@ -16,6 +16,40 @@ const getCell = (
 ) => row[headers.indexOf(header)];
 
 describe('business Excel schemas', () => {
+  it('leaves unknown ERP snapshots blank and preserves actual zero and saved quantities', () => {
+    const base = { check_type: 'whole' as const, scan_model: 'A', quantity: 8 };
+    const [summary] = buildInventorySheets([
+      { ...base, inventory_code: 'UNKNOWN', erp_quantity: null },
+      { ...base, inventory_code: 'ZERO', erp_quantity: 0 },
+      { ...base, inventory_code: 'KNOWN' },
+      { ...base, inventory_code: 'KNOWN', erp_quantity: 20 },
+    ]);
+    expect(summary.rows).toEqual([
+      ['KNOWN', 'A', 16, 20, -4],
+      ['UNKNOWN', 'A', 8, '', ''],
+      ['ZERO', 'A', 8, 0, 8],
+    ]);
+    const workbook = XLSX.read(generateExcelBase64([summary]), { type: 'base64' });
+    const sheet = workbook.Sheets[summary.name];
+    expect([sheet.D3?.v ?? '', sheet.E3?.v ?? '']).toEqual(['', '']);
+    expect([sheet.D4.v, sheet.E4.v]).toEqual([0, 8]);
+  });
+
+  it('groups uncoded historical packages by model and version separately from stock codes', () => {
+    const base = { check_type: 'whole' as const, inventory_code: '', scan_model: 'A', version: 'V1', quantity: 8 };
+    const [summary, detail] = buildInventorySheets([
+      base,
+      { ...base, inventory_code: ' ', scan_model: ' a ', version: 'v1', quantity: 2 },
+      { ...base, version: 'V2', quantity: 1 },
+      { ...base, scan_model: 'B', quantity: 12 },
+      { ...base, inventory_code: 'A', quantity: 3 },
+    ]);
+    expect(summary.rows).toEqual([
+      ['', 'A', 10, '', ''], ['', 'A', 1, '', ''], ['', 'B', 12, '', ''], ['A', 'A', 3, '', ''],
+    ]);
+    expect(detail.rows).toHaveLength(5);
+  });
+
   it('keeps the full internal label specification in fixed-width model cells', () => {
     const specification = '川土微,CA-IS2062VW,集成隔离电源,CAN隔离器,独立逻辑电源,封装:SOIC16-WB';
     const inventoryCode = 'IC.00000226.00';

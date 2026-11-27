@@ -231,3 +231,51 @@ it('keeps short list dialogs compact while capping long content to the available
   await layout(240);
   expect(cardStyle()).toMatchObject({ height: 240, maxHeight: 240 });
 });
+
+it('keeps the stable list frame sized to the window throughout loading and refresh', async () => {
+  const suppliers = Array.from({ length: 18 }, (_, index) => `供应商${index + 1}`);
+  const dialog = (status: string, rows: string[], measuredHeight?: number) => (
+    <AppModalViewport style={{ flex: 1 }}>
+      <AppModalCard title="维护供应商" subtitle={status || undefined} size="list" stableListHeight scrollMode="body"
+        bodyContentHeight={measuredHeight} footer={<Text>完成</Text>}>
+        <FlatList data={rows} style={{ flex: 1, minHeight: 0 }}
+          ListEmptyComponent={<Text>{status}</Text>}
+          renderItem={({ item }) => <Text>{item}</Text>} />
+      </AppModalCard>
+    </AppModalViewport>
+  );
+
+  await act(async () => { root = TestRenderer.create(dialog('正在读取供应商', [])); });
+  const initialHeight = cardStyle().height;
+  const list = root!.root.findByType(FlatList);
+  expect(initialHeight).toBeCloseTo(422.4);
+
+  await act(async () => { root!.update(dialog('正在读取供应商', [], 180)); });
+  expect(cardStyle().height).toBe(initialHeight);
+  for (const testID of ['app-modal-card-header', 'app-modal-card-footer']) {
+    const section = root!.root.findAllByType(View).find(node => node.props.testID === testID)!;
+    expect(section.props.onLayout).toBeUndefined();
+  }
+
+  await act(async () => { root!.update(dialog('', suppliers, 900)); });
+  expect(cardStyle().height).toBe(initialHeight);
+  expect(list.props.data).toHaveLength(18);
+  await act(async () => { root!.update(dialog('供应商加载失败', [], 90)); });
+  expect(cardStyle().height).toBe(initialHeight);
+  await act(async () => { root!.update(dialog('', suppliers.slice(0, 1), 120)); });
+  expect(cardStyle().height).toBe(initialHeight);
+
+  await layout(240);
+  expect(cardStyle()).toMatchObject({ height: 240, maxHeight: 240 });
+  expect(root!.root.findByType(FlatList)).toBe(list);
+  for (let ancestor = list.parent; ancestor; ancestor = ancestor.parent) {
+    expect(ancestor.type).not.toBe(ScrollView);
+  }
+  expect(root!.root.findAllByProps({ testID: 'app-modal-card-scroll' })).toHaveLength(0);
+  expect(root!.root.findAllByType(Text).some(node => node.props.children === '完成')).toBe(true);
+
+  dimensions = { ...dimensions, width: 1024, height: 1366 };
+  await act(async () => { root!.update(dialog('', suppliers.slice(0, 1), 120)); });
+  await layout(1300);
+  expect(cardStyle()).toMatchObject({ width: 400, height: 560 });
+});

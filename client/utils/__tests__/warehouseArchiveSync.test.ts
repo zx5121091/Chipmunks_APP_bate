@@ -2,6 +2,8 @@ import { getAllWarehouses } from '../database';
 import { syncExcelToComputer } from '../excel';
 import { invalidateSuccessfulHealthCheck, testConnection } from '../heartbeat';
 import { syncWarehouseDirectories } from '../syncWarehouseDirectories';
+import { lockForOtaApply } from '../otaSafety';
+import { InteractionManager } from 'react-native';
 
 jest.mock('../database', () => ({ getAllWarehouses: jest.fn() }));
 jest.mock('../syncConnection', () => ({ reportSyncConnectionResult: jest.fn() }));
@@ -38,6 +40,30 @@ it.each([true, false])('passes the warehouse only to helpers supporting archives
   expect(url.searchParams.get('file_name')).toBe('盘点.xlsx');
   expect(url.searchParams.get('warehouse_name')).toBe(supported ? warehouse.name : null);
   expect(url.searchParams.get('warehouse_id')).toBe(supported ? warehouse.id : null);
+});
+
+it('releases the OTA lock and ignores a late print receipt once an upload times out', async () => {
+  jest.useFakeTimers();
+  const idle = jest.spyOn(InteractionManager, 'runAfterInteractions');
+  idle.mockImplementation(callback => { if (typeof callback === 'function') callback(); return { cancel: jest.fn() } as ReturnType<typeof InteractionManager.runAfterInteractions>; });
+  try {
+    let finish!: (body: string) => void;
+    fetchMock.mockResolvedValueOnce(reply(health)).mockResolvedValueOnce({
+      ok: true, text: () => new Promise(resolve => { finish = resolve; }),
+    });
+    const accepted = jest.fn(), failed = jest.fn();
+    const request = syncExcelToComputer(sheets, '/labels', config, undefined, accepted, failed, undefined, { requireNativePrint: true });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(() => lockForOtaApply()).toThrow();
+    await jest.advanceTimersByTimeAsync(30_001);
+    expect(failed).toHaveBeenCalledWith(expect.stringContaining('核对是否出纸'));
+    expect(await request).toMatchObject({ success: false });
+    lockForOtaApply()();
+    finish(JSON.stringify({ success: true, nativePrint: true }));
+    await jest.advanceTimersByTimeAsync(0);
+    expect(accepted).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  } finally { idle.mockRestore(); jest.useRealTimers(); }
 });
 
 it('precreates the changed roster and resends it after a helper restart', async () => {

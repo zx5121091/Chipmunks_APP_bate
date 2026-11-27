@@ -1,4 +1,4 @@
-"""Rongpai's 100 x 50 mm label, including the supplier's ten-field QR."""
+"""Rongpai's 100 x 50 mm label for eight- and ten-field QR formats."""
 
 from decimal import Decimal, InvalidOperation
 
@@ -19,6 +19,7 @@ from .common import (
 
 _LARGE_FONT = round(10 * NATIVE_LABEL_DPI / 72)
 _TITLE_FONT = round(12 * NATIVE_LABEL_DPI / 72)
+_BARCODE_HEIGHT = 32  # 4 mm at 8 dots/mm
 _QR_FIELDS = (
     'model', 'batch', 'production_date', 'quantity', 'trace_no',
     None, 'version', 'source_no', None, 'package',
@@ -61,7 +62,7 @@ def _quantity(value):
     return quantity
 
 
-def _field_values(record, source_qr=None):
+def _field_values(record, count, source_qr=None):
     values = {key: _safe_field(record.get(key), name) for key, name in _FIELD_NAMES.items()}
     for key in ('model', 'trace_no'):
         if not values[key]:
@@ -73,12 +74,12 @@ def _field_values(record, source_qr=None):
 
     source = get_native_qr_payload('', source_qr)
     segments = source.split(';')
-    if len(segments) == 11 and not segments[-1].strip():
+    if len(segments) == count + 1 and not segments[-1].strip():
         segments.pop()
-    if len(segments) != 10:
-        raise ValueError('荣湃原始二维码须包含完整的十个字段')
-    original = {}
-    for index, key in enumerate(_QR_FIELDS):
+    if len(segments) != count:
+        raise ValueError('荣湃原始二维码与八个或十个字段的规则不一致')
+    original = values.copy()
+    for index, key in enumerate(_QR_FIELDS[:count]):
         if key is None:
             if segments[index].strip() != _FIXED_FIELDS[index]:
                 raise ValueError(f'荣湃原始二维码第{index + 1}段固定标识应为{_FIXED_FIELDS[index]}')
@@ -94,11 +95,18 @@ def _field_values(record, source_qr=None):
 
 
 def build_native_rongpai_label(record, _template=None, copies=NATIVE_LABEL_COPIES, source_qr=None):
-    values = _field_values(record, source_qr)
+    # Historical jobs without a rule snapshot used the ten-field template.
+    count_text = str(record.get('qr_field_count', 10))
+    if count_text not in ('8', '10'):
+        raise ValueError('荣湃原始二维码与八个或十个字段的规则不一致')
+    count = int(count_text)
+    if source_qr is None:
+        source_qr = record.get('source_qr') or None
+    values = _field_values(record, count, source_qr)
     payload = ';'.join(
         _FIXED_FIELDS[index] if key is None else values[key]
-        for index, key in enumerate(_QR_FIELDS)
-    ) + ';'
+        for index, key in enumerate(_QR_FIELDS[:count])
+    ) + (';' if count == 10 else '')
     payload = get_native_qr_payload(payload, source_qr)
 
     title_size = fit_native_text_size(
@@ -108,7 +116,7 @@ def build_native_rongpai_label(record, _template=None, copies=NATIVE_LABEL_COPIE
     text_items = [(24, 18, values['model'], True, title_size)]
     barcode_commands = []
     for index, (key, caption, bold, size) in enumerate(_VISIBLE_ROWS):
-        y = 60 + index * 64
+        y = 58 + index * 67
         value = values[key] or '-'
         field_name = _FIELD_NAMES[key]
         size = fit_native_text_size(value, 540 - 180, size_pixels=size, field_name=field_name, bold=bold)
@@ -121,18 +129,25 @@ def build_native_rongpai_label(record, _template=None, copies=NATIVE_LABEL_COPIE
                 get_native_arial_font(bold=bold, size_pixels=size).getbbox(value, anchor='lt')[3],
             )
             barcode_commands.append(build_fitted_reprint_barcode_command(
-                values[key], 24, y + text_height + 4, 24, 540, field_name,
+                values[key], 24, y + text_height + 4, _BARCODE_HEIGHT, 540, field_name,
             ))
 
+    qr = build_reprint_qr_image(payload, 164, (552, 152, 792, 344), 610, 166, center_x=688)
+    right = qr.symbol_x + qr.symbol_size
     msl = 'MSL: ' + (values['version'] or '-')
-    msl_size = fit_native_text_size(msl, 240, field_name='版本号', bold=True)
-    text_items.extend(((632, 86, 'RoHS', False), (552, 120, msl, True, msl_size),
-                       (610, 360, '2Pai Semi', True, _LARGE_FONT)))
-    qr = build_reprint_qr_image(payload, 164, (552, 152, 792, 344), 594, 166, center_x=672)
+    msl_size = fit_native_text_size(msl, right - 548, min_size_pixels=13, field_name='版本号', bold=True)
+    for caption, y, bold, size in (('RoHS', 86, False, NATIVE_LABEL_FONT_SIZE_PIXELS),
+                                   (msl, 120, True, msl_size)):
+        font = get_native_arial_font(bold=bold, size_pixels=size)
+        mask, offset = font.getmask2(caption, mode='1', anchor='lt')
+        ink_right = offset[0] + mask.getbbox()[2]
+        text_items.append((right - ink_right, y, caption, bold, size))
+    text_items.append((626, 360, '2Pai Semi', True, _LARGE_FONT))
+    pb = get_native_image_mask('pb-logo.png', 64, 64)
     images = (
-        (get_native_image_mask('pb-logo.png', 64, 64), (638, 12)),
+        (pb, (right - pb.getbbox()[2], 12)),
         (qr.image, (qr.x, qr.y)),
-        (get_native_image_mask('rongpai-logo.png', 42, 42), (558, 350)),
+        (get_native_image_mask('rongpai-logo.png', 42, 42), (574, 350)),
     )
     setup = b'SIZE 100 mm,50 mm\r\nGAP 3 mm,0 mm\r\nDIRECTION 1\r\nCLS\r\n'
     commands = '\r\n'.join((*barcode_commands, f'PRINT 1,{copies}', '')).encode('ascii')

@@ -4,7 +4,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Feather } from '@expo/vector-icons';
 import { AppModal as Modal } from '@/components/AppModal';
 import { AppPressable } from '@/components/AppPressable';
-import { AppModalActions } from '@/components/AppModalActions';
+import { AppModalFlowActions, createModalFlow, useModalSteps } from '@/components/AppModalFlow';
 import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalViewport } from '@/components/AppModalViewport';
 import { UiInput, UiListItem } from '@/components/UiRedesign';
@@ -36,7 +36,8 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
   const { theme } = useTheme();
   const styles = useResponsiveStyles(theme, createStyles);
   const insets = useSafeAreaInsets();
-  const [page, setPage] = useState<Page>('home');
+  const steps = useModalSteps<Page>('home');
+  const page = steps.current;
   const [name, setName] = useState('');
   const [editingFolder, setEditingFolder] = useState<QRCodeRuleFolder | null>(null);
   const [draftFolderOrder, setDraftFolderOrder] = useState<string[]>([]);
@@ -45,7 +46,6 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
-  const [contentHeight, setContentHeight] = useState<number>();
   const [wasVisible, setWasVisible] = useState(visible);
   const [homeStartOffset, setHomeStartOffset] = useState(0);
   const homeScrollOffset = useRef(0);
@@ -68,8 +68,8 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
   if (wasVisible !== visible) {
     setWasVisible(visible);
     if (visible) {
-      setPage('home'); setName(''); setEditingFolder(null); setSelectedIds([]);
-      setTargetId(undefined); setError(''); setNotice(''); setContentHeight(undefined);
+      steps.reset(); setName(''); setEditingFolder(null); setSelectedIds([]);
+      setTargetId(undefined); setError(''); setNotice('');
       setDraftFolderOrder([]); setHomeStartOffset(0);
     }
   }
@@ -102,23 +102,26 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
   const restoreHome = () => {
     setHomeStartOffset(homeScrollOffset.current);
     setDraftFolderOrder([]);
-    setPage('home');
+    steps.reset();
   };
   const go = (next: Page, folder: QRCodeRuleFolder | null = null) => {
     if (busyRef.current) return;
-    Keyboard.dismiss(); setError(''); setNotice(''); setContentHeight(undefined);
+    Keyboard.dismiss(); setError(''); setNotice('');
     setEditingFolder(folder); setName(folder?.name ?? '');
-    if (next === 'home') restoreHome();
-    else setPage(next);
+    steps.push(next);
   };
-  const closeOrBack = () => {
-    if (busyRef.current) return;
-    Keyboard.dismiss();
-    if (page === 'home') onClose();
-    else if (page === 'destination') go('rules');
-    else if (page === 'rename' || page === 'remove') go('folder-menu', editingFolder);
-    else go('home');
+  const previous = steps.previous ? () => {
+    setError(''); setNotice('');
+    if (steps.previous === 'home') restoreHome();
+    else steps.pop();
+  } : undefined;
+  const flow = createModalFlow({ onClose, busy });
+  const requestBack = () => {
+    if (!busyRef.current) flow.requestBack(previous);
   };
+  const closeFlow = flow.headerClose ? () => {
+    if (!busyRef.current) flow.headerClose?.();
+  } : undefined;
   const run = async (action: () => Promise<unknown>, message: string) => {
     if (busyRef.current) return;
     busyRef.current = true; setBusy(true); setError(''); setNotice(''); Keyboard.dismiss();
@@ -130,12 +133,12 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
       await onChanged();
       if (!activeRef.current || !visibleRef.current || session !== sessionRef.current) return;
       restoreHome(); setEditingFolder(null); setName(''); setSelectedIds([]);
-      setTargetId(undefined); setContentHeight(undefined); setNotice(message);
+      setTargetId(undefined); setNotice(message);
     } catch (cause) {
       logger.error('规则文件夹操作失败:', cause);
       if (!activeRef.current || !visibleRef.current || session !== sessionRef.current) return;
       if (committed) {
-        restoreHome(); setContentHeight(undefined);
+        restoreHome();
         setError('操作已保存，但列表刷新失败，请关闭管理后重新进入查看。');
       } else setError(cause instanceof Error ? cause.message : '操作失败，请重试');
     } finally {
@@ -182,7 +185,6 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
   };
   const submit = () => {
     if (page === 'create') void run(() => addRuleFolder(trimmedName), '文件夹已创建');
-    else if (page === 'folder-menu') closeOrBack();
     else if (page === 'rename') {
       if (!editingFolder || renameError || trimmedName === editingFolder.name) return;
       void run(() => renameRuleFolder(editingFolder.id, trimmedName), '文件夹名称已保存');
@@ -199,17 +201,17 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
       void run(() => onMoveRules(selectedUngroupedIds, targetId), `已将 ${selectedCount} 条规则移入${folderName(targetId)}`);
     } else onClose();
   };
-  const primaryLabel = busy ? '保存中' : page === 'home' ? '完成' : page === 'folder-menu' ? '返回'
+  const primaryLabel = busy ? '保存中' : page === 'home' ? '完成'
     : page === 'rules' ? `下一步（${selectedCount}）` : page === 'destination' ? '确认移动'
       : page === 'remove' ? '解散文件夹' : '保存';
   const primaryDisabled = busy || (page === 'create' && !trimmedName)
     || (page === 'rename' && (!!renameError || trimmedName === editingFolder?.name))
     || (page === 'sort-folders' && !orderChanged)
     || (page === 'rules' && (!selectedCount || !canBatchMove)) || (page === 'destination' && (!selectedCount || !validTarget));
-  const footer = <AppModalActions primaryLabel={primaryLabel} onPrimaryPress={submit} primaryDisabled={primaryDisabled}
+  const footer = <AppModalFlowActions flow={flow} onPrevious={previous}
+    primary={page === 'folder-menu' ? undefined : { label: primaryLabel, onPress: submit }} primaryDisabled={primaryDisabled}
     primaryVariant={page === 'remove' ? 'danger' : 'primary'}
-    secondaryLabel={page === 'home' || page === 'folder-menu' ? undefined : page === 'destination' ? '上一步' : '取消'}
-    onSecondaryPress={closeOrBack} secondaryDisabled={busy} containerStyle={styles.actions} />;
+    backLabel={page === 'destination' || page === 'folder-menu' ? '上一步' : '取消'} containerStyle={styles.actions} />;
 
   const folderIdentity = (folder: QRCodeRuleFolder) => (
     <>
@@ -230,7 +232,6 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
     contentOffset={{ x: 0, y: homeStartOffset }}
     initialNumToRender={Math.min(folders.length, Math.ceil(homeStartOffset / MIN_TOUCH_TARGET) + 10)}
     scrollEventThrottle={16} onScroll={({ nativeEvent }) => { homeScrollOffset.current = Math.max(0, nativeEvent.contentOffset.y); }}
-    onContentSizeChange={(_width, height) => setContentHeight(height)}
     ListHeaderComponent={<View>
       {messages}
       <UiListItem title="新建文件夹" icon="folder-plus" color={theme.primary} compact disabled={busy} onPress={() => go('create')} />
@@ -257,7 +258,6 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
   const folderSortList = <FlatList key="folder-sort" testID="rule-folder-sort-list" data={sortedFolders}
     keyExtractor={item => item.id} style={styles.list} scrollEnabled nestedScrollEnabled showsVerticalScrollIndicator
     keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag"
-    onContentSizeChange={(_width, height) => setContentHeight(height)}
     renderItem={({ item, index }) => <View style={styles.folderRow}>
       {folderIdentity(item)}
       <View style={styles.sortActions}>
@@ -268,7 +268,6 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
   const rulesList = <FlatList key="rules" testID="rule-folder-select-rules" data={ungroupedRules}
     keyExtractor={item => item.id} style={styles.list} scrollEnabled nestedScrollEnabled showsVerticalScrollIndicator
     keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag"
-    onContentSizeChange={(_width, height) => setContentHeight(height)}
     ListHeaderComponent={<View>{messages}<AppPressable accessibilityRole="checkbox" accessibilityLabel="全选规则"
       accessibilityState={{ checked: allSelected, disabled: busy || ungroupedIds.length === 0 }}
       disabled={busy || ungroupedIds.length === 0} onPress={() => setSelectedIds(allSelected ? [] : ungroupedIds)}
@@ -288,7 +287,6 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
   const destinationList = <FlatList key="destinations" testID="rule-folder-destinations" data={folders}
     keyExtractor={item => item.id} style={styles.list} scrollEnabled nestedScrollEnabled showsVerticalScrollIndicator
     keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag"
-    onContentSizeChange={(_width, height) => setContentHeight(height)}
     ListHeaderComponent={<View>{messages}<Text style={styles.caption}>将选中的 {selectedCount} 条规则移到</Text></View>}
     renderItem={({ item }) => <AppPressable accessibilityRole="radio" accessibilityLabel={`移入${item.name}`}
       accessibilityState={{ checked: targetId === item.id, disabled: busy }} disabled={busy}
@@ -299,16 +297,16 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
       <Text numberOfLines={2} style={[styles.rowTitle, styles.ruleText]}>{item.name}</Text>
     </AppPressable>} />;
   const listPage = page === 'home' || page === 'sort-folders' || page === 'rules' || page === 'destination';
-  return <Modal visible={visible} transparent animationType="fade" onRequestClose={closeOrBack}>
+  return <Modal visible={visible} transparent animationType="fade" onRequestClose={requestBack}>
     <AppModalViewport style={[styles.overlay, { paddingTop: insets.top + Spacing.md, paddingBottom: insets.bottom + Spacing.md }]}>
-      {listPage ? <AppModalCard title={titles[page]} onClose={busy ? undefined : closeOrBack} size="list" scrollMode="body"
-        bodyContentHeight={contentHeight} bodyStyle={styles.listBody}
+      {listPage ? <AppModalCard title={titles[page]} onClose={closeFlow} size="list" stableListHeight
+        scrollMode="body" bodyStyle={styles.listBody}
         footer={page === 'sort-folders' && sortError ? <View>
           <Text accessibilityRole="alert" style={styles.error}>{sortError}</Text>
           {footer}
         </View> : footer}>
         {page === 'home' ? folderList : page === 'sort-folders' ? folderSortList : page === 'rules' ? rulesList : destinationList}
-      </AppModalCard> : <AppModalCard title={titles[page]} onClose={busy ? undefined : closeOrBack} size="auto" footer={footer}>
+      </AppModalCard> : <AppModalCard title={titles[page]} onClose={closeFlow} size="auto" footer={footer}>
         {page === 'folder-menu' ? <View style={styles.formFields}>
           <UiListItem title="重命名" icon="edit-2" color={theme.primary} disabled={!folderMenuAvailable} onPress={() => go('rename', editingFolder)} />
           <UiListItem title="解散文件夹" icon="trash-2" color={theme.error} danger disabled={!folderMenuAvailable}

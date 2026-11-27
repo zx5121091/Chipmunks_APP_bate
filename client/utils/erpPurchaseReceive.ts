@@ -3,6 +3,7 @@ import { backendJsonRequest, buildErpProxyPath } from '@/utils/backendApi';
 import {
   type ErpAccountConfig,
   type ErpAccountKey,
+  assertErpResponseAccount,
   getErpAccountByKey,
   requireErpAccountBackend,
 } from '@/utils/erpAccounts';
@@ -317,11 +318,11 @@ export const loadCachedPurchaseReceiveVoucher = async (
   }
 
   const account = getErpAccountByKey(accountKey);
-  if (
-    account &&
-    !isPurchaseReceiveWarehouseAllowed(account, cached.data.warehouseName)
-  ) {
-    await AsyncStorage.removeItem(cacheKey);
+  const voucher = cached.data;
+  if (!account || voucher?.accountKey !== accountKey ||
+      asText(voucher.code).toUpperCase() !== voucherCode.trim().toUpperCase() ||
+      voucher.warehouseName !== account.expectedWarehouseName ||
+      voucher.stateCode !== '00' || !Array.isArray(voucher.lines)) {
     return null;
   }
 
@@ -364,7 +365,9 @@ export const fetchPurchaseReceiveVoucherStatuses = async (
       );
     }
 
-    const statuses = Array.isArray(response.statuses) ? response.statuses : [];
+    assertErpResponseAccount(response, account);
+    if (!Array.isArray(response.statuses)) throw new Error('ERP未返回采购入库审核状态列表，请重新查询');
+    const statuses = response.statuses;
     return statuses
       .map((value): PurchaseReceiveVoucherStatus | null => {
         const status = asRecord(value);
@@ -444,6 +447,7 @@ export const fetchPendingPurchaseReceives = async (
       erpAccountKey: account.key,
       erpCacheMode: options.bypassCache ? 'bypass' : 'default',
     });
+    assertErpResponseAccount(response, account);
     const payload = extractChanjetPayload(response);
     const data = asRecord(payload.data);
     const columns = Array.isArray(data.Columns) ? data.Columns.map(asText) : [];
@@ -598,6 +602,7 @@ export const fetchPurchaseReceiveVoucher = async (
     erpAccountKey: account.key,
     erpCacheMode: options.bypassCache ? 'bypass' : 'default',
   });
+  assertErpResponseAccount(response, account);
   const payload = extractChanjetPayload(response);
   const voucher = mapPurchaseReceiveVoucher(account, asRecord(payload.data));
 
@@ -612,7 +617,7 @@ export const fetchPurchaseReceiveVoucher = async (
   if (voucher.stateCode !== '00') {
     throw new Error(`${voucher.code} 当前状态为${voucher.stateName || voucher.stateCode}，不再允许扫码入库`);
   }
-  if (voucher.warehouseName && voucher.warehouseName !== account.expectedWarehouseName) {
+  if (voucher.warehouseName !== account.expectedWarehouseName) {
     throw new Error(
       `${account.name} 单据仓库应为 ${account.expectedWarehouseName}，实际为 ${voucher.warehouseName}`
     );

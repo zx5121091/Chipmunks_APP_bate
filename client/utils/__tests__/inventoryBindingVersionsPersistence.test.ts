@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module';
 import type { SQLiteDatabase } from 'expo-sqlite';
 import { Platform } from 'react-native';
+import { buildInventorySheets } from '../inventoryExport';
 
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'));
@@ -74,6 +75,29 @@ it('matches any whole configured version and keeps exact matches ahead of a gene
   expect(await database.getInventoryCodeByModel('OR-MODEL')).toBe('OR-GENERIC');
   expect(await database.getSupplierForInventoryBinding({ scanModel: 'OR-MODEL', version: 'V2' }))
     .toBe('两个版本的供应商');
+});
+
+it('keeps version aliases on count details while summaries follow the two inventory codes', async () => {
+  const model = 'COUNT-MODEL-A';
+  const id = await database.addInventoryBinding({ scan_model: model, inventory_code: '001.00', version: '001' });
+  await database.addInventoryBinding({ scan_model: model, inventory_code: '002.00', version: '002' });
+  expect(await database.getInventoryCodeByModel(model, '001.01')).toBeNull();
+  expect(await database.getInventoryBindingMatchByModel(model, '001.01')).toMatchObject({ matchKind: 'none' });
+  await database.updateInventoryBinding(id, { versions: ['001', '001.01'] });
+  for (const [version, code, quantity] of [['001', '001.00', 4], ['001.01', '001.00', 3], ['002', '002.00', 5]] as const) {
+    const boundCode = await database.getInventoryCodeByModel(model, version);
+    expect(boundCode).toBe(code);
+    expect(await database.getInventoryBindingMatchByModel(model, version)).toEqual({ inventoryCode: code, matchKind: 'exact' });
+    await database.addInventoryCheckRecord({ check_no: 'COUNT-VERSIONS', warehouse_id: 'COUNT-W', warehouse_name: '盘点仓',
+      scan_model: model, version, inventory_code: boundCode!, batch: 'B', check_type: 'whole', check_date: '2026-11-27', quantity });
+  }
+  expect(await database.getInventoryCheckDocumentSummaries('COUNT-W')).toEqual([
+    expect.objectContaining({ model_count: 2, record_count: 3, total_quantity: 12 }),
+  ]);
+  const details = await database.getInventoryCheckRecordsByNo('COUNT-VERSIONS', 'COUNT-W');
+  const [summarySheet, detailSheet] = buildInventorySheets(details);
+  expect(summarySheet.rows.map(row => row.slice(0, 3))).toEqual([['001.00', model, 7], ['002.00', model, 5]]);
+  expect(detailSheet.rows.map(row => row[detailSheet.headers.indexOf('版本号')]).sort()).toEqual(['001', '001.01', '002']);
 });
 
 it('hydrates all versions in lists, pagination, and searches for a non-primary version', async () => {
@@ -174,9 +198,10 @@ it('skips a whole conflicting import row without adopting its other free version
   await database.addInventoryBinding({ scan_model: 'IMPORT-CONFLICT', inventory_code: 'IMPORT-OWNER', versions: ['OWNED'] });
   const id = await database.addInventoryBinding({ scan_model: 'IMPORT-CONFLICT', inventory_code: 'IMPORT-OTHER', versions: ['ORIGINAL'] });
   const result = await database.importInventoryBindings([{
-    scan_model: 'IMPORT-CONFLICT', inventory_code: 'IMPORT-OTHER', versions: ['NEW', 'OWNED'], description: '不应保存',
+    excelRow: 7, scan_model: 'IMPORT-CONFLICT', inventory_code: 'IMPORT-OTHER', versions: ['NEW', 'OWNED'], description: '不应保存',
   }]);
   expect(result.conflicts).toHaveLength(1);
+  expect(result.conflicts[0]).toContain('第 7 行');
   expect(result.updated).toBe(0);
   expect(await database.getInventoryBindingByCode('IMPORT-OTHER')).toMatchObject({ id, versions: ['ORIGINAL'] });
   expect(await database.getExactInventoryCodeByModelVersion('IMPORT-CONFLICT', 'NEW')).toBeNull();

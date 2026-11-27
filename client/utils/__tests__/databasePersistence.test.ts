@@ -3,6 +3,7 @@ import type { SQLiteDatabase } from 'expo-sqlite';
 import { Platform } from 'react-native';
 import { buildUnpackLabelSheet } from '../labelExport';
 import { buildPackageKey } from '../packageRecognition';
+import { recordDeletionDetail } from '../recordDeletionDetail';
 import { internalLabelPackageKey, parseInternalLabel } from '../internalLabelCode';
 
 jest.mock('@react-native-async-storage/async-storage', () =>
@@ -80,6 +81,39 @@ afterAll(() => {
   if (originalPlatform) Object.defineProperty(Platform, 'OS', originalPlatform);
 });
 
+it('identifies inbound and count details by package or the original scan time after saving', async () => {
+  // Reopen a populated pre-scan-time schema. This suite uses SQLite :memory: only.
+  const legacy = 'LEGACY-DETAIL-TIME';
+  await database.addInboundRecord({ ...receipt, id: legacy, inbound_no: legacy, traceNo: '' });
+  await database.addInventoryCheckRecord({ ...common, id: legacy, scan_model: 'M', check_no: legacy,
+    check_type: 'whole', check_date: '2026-11-26' });
+  sqlite.exec('ALTER TABLE [入库记录] DROP COLUMN scanned_at');
+  sqlite.exec('ALTER TABLE [盘点记录] DROP COLUMN scanned_at');
+  await database.reinitializeDatabase();
+  const [[oldInbound], [oldCount]] = await Promise.all([
+    database.getInboundRecordsByNo(legacy, warehouse.id), database.getInventoryCheckRecordsByNo(legacy, warehouse.id),
+  ]);
+  for (const row of [oldInbound, oldCount]) {
+    expect(row).toMatchObject({ id: legacy, quantity: common.quantity, scanned_at: null });
+    expect(recordDeletionDetail(row)).toContain('记录保存时间：');
+  }
+  const time = '2026-11-26T11:12:37.000Z';
+  const id = 'DETAIL-TIME';
+  await database.addInboundRecord({ ...receipt, id, inbound_no: id, traceNo: '', scanned_at: time });
+  await database.addInventoryCheckRecord({ ...common, id, scan_model: 'M', check_no: id,
+    check_type: 'whole', check_date: '2026-11-26', scanned_at: time });
+  const [[inbound], [count]] = await Promise.all([
+    database.getInboundRecordsByNo(id, warehouse.id), database.getInventoryCheckRecordsByNo(id, warehouse.id),
+  ]);
+  for (const row of [inbound, count]) {
+    expect(row.scanned_at).toBe(time);
+    expect(recordDeletionDetail(row)).toMatch(/扫码时间：.*:37\n记录编号：DETAIL-TIME/);
+    expect(recordDeletionDetail({ ...row, traceNo: 'T', sourceNo: 'BOX' })).toBe('追溯码：T');
+    expect(recordDeletionDetail({ ...row, traceNo: '—', sourceNo: 'BOX' })).toBe('箱号：BOX');
+    expect(recordDeletionDetail({ ...row, scanned_at: null })).toMatch(/^记录保存时间：/);
+  }
+});
+
 it('initializes new databases without the retired placeholder definitions and still reports configuration counts', async () => {
   expect(retiredPlaceholderTables()).toEqual([]);
   const stats = await database.getConfigStats();
@@ -125,7 +159,7 @@ it('persists internal labels, checks their revision and keeps equal-quantity pac
   const other = { id: 'HLS-OTHER-W', name: '其他仓' };
   await expect(database.addMaterialWithOrder(scan(first, 'HLS-OUT-2', other), '客户 B', other)).rejects.toThrow('已出库');
   await database.addMaterialWithOrder(scan(second, 'HLS-OUT-3', other), '客户 B', other);
-  expect((await labels.loadInternalLabelTasks()).some(task => task.id === correction.id && task.internalActivated)).toBe(true);
+  expect((await labels.loadInternalLabelTasks()).tasks.some(task => task.id === correction.id && task.internalActivated)).toBe(true);
 
   const packageKey = internalLabelPackageKey(third.internalPackageId!);
   const checkNo = 'HLS-COUNT-SPEC';
@@ -143,7 +177,28 @@ it('persists internal labels, checks their revision and keeps equal-quantity pac
   expect(JSON.stringify(configBackup)).not.toContain(third.internalPackageId);
   await expect(database.importBackupData(configBackup)).resolves.toMatchObject({ success: true });
   await expect(database.requireActiveInternalLabel(correction.sourceQr)).resolves.toMatchObject({ quantity: 70 });
-  expect((await labels.loadInternalLabelTasks()).some(task => task.id === correction.id && task.internalActivated)).toBe(true);
+  expect((await labels.loadInternalLabelTasks()).tasks.some(task => task.id === correction.id && task.internalActivated)).toBe(true);
+});
+
+it('restores good internal jobs independently and preserves unreadable rows byte for byte', async () => {
+  const labels: typeof import('../internalLabels') = require('../internalLabels');
+  const [valid] = await labels.createInternalLabelTasks({ accountKey: account, warehouseName: warehouse.name,
+    warehouseCode: '001', inventoryCode: 'RES.01120042.01', inventoryName: '电阻', specification: '0402', quantity: 3 }, [3]);
+  const insert = sqlite.prepare('INSERT INTO [内部标签打印任务] (id, task_json, created_at) VALUES (?, ?, ?)');
+  const invalid: [string, string][] = [
+    ['broken-json', '{'], ['null-job', 'null'], ['mismatched-job', JSON.stringify(valid)],
+    ['broken-fields', JSON.stringify({ ...valid, id: 'broken-fields', record: { ...valid.record, specification: 12 } })],
+  ];
+  for (const [id, raw] of invalid) insert.run(id, raw, valid.createdAt);
+  try {
+    const { tasks, unreadableIds } = await labels.loadInternalLabelTasks();
+    expect(tasks).toContainEqual(valid);
+    expect(unreadableIds.sort()).toEqual(invalid.map(([id]) => id).sort());
+    const read = sqlite.prepare('SELECT task_json FROM [内部标签打印任务] WHERE id = ?');
+    for (const [id, raw] of invalid) expect(read.get(id)?.task_json).toBe(raw);
+  } finally {
+    for (const [id] of invalid) sqlite.prepare('DELETE FROM [内部标签打印任务] WHERE id = ?').run(id);
+  }
 });
 
 it('keeps registered internal stock codes independent of ordinary bindings with the same name', async () => {
@@ -263,6 +318,9 @@ it('splits one registered internal package into two durable print labels with tr
   await expect(applyLabelQuantityCorrection(correctionInput, 276)).rejects.toThrow('原拆包打印任务尚未提交成功');
   const childScan = { ...params.material, id: 'HLS-SPLIT-AGAIN', order_no: 'HLS-SPLIT-AGAIN-ORDER',
     raw_content: remainingQr, package_key: internalLabelPackageKey(remaining.packageId), quantity: 277 };
+  await expect(database.saveSalesReturnWithOrder({ material: { ...childScan, customer_name: '客户 A' }, requiredQuantity: 277 }))
+    .rejects.toThrow('余料标签');
+  expect(await database.getSalesReturnById(childScan.id)).toBeNull();
   const childParams = { ...params, operationId: 'HLS-SPLIT-AGAIN-PAIR', material: childScan,
     createMaterial: { ...params.createMaterial, material: childScan }, shippedQuantity: 100, remainingQuantity: 177 };
   await expect(database.saveUnpackOperation(childParams)).rejects.toThrow('原拆包打印任务尚未提交成功');
@@ -292,6 +350,74 @@ it('keeps ERP outbound history and exports in the recorded warehouse and detects
   expect(await database.getOutboundExportRows(actualWarehouse.id))
     .toEqual(expect.arrayContaining([expect.objectContaining({ order_no: scan.order_no, warehouse_name: actualWarehouse.name })]));
   expect(await database.getOutboundExportRows(otherWarehouse.id)).toEqual([]);
+});
+
+it('filters order history by the local calendar day across a month boundary and legacy date formats', async () => {
+  const scope = 'HISTORY-DATE';
+  const insert = sqlite.prepare('INSERT INTO [出库单] (id, order_no, warehouse_id, created_at) VALUES (?, ?, ?, ?)');
+  const stamp = (id: string, date: string, wh = scope) => insert.run(id, id, wh, date);
+  stamp('HIST-LEGACY', '2026/11/1 00:00');
+  stamp('HIST-TENTH', '2026/11/10 09:00');
+  stamp('HIST-BEFORE', new Date(2026, 9, 31, 23, 59, 59).toISOString());
+  stamp('HIST-AFTER', new Date(2026, 10, 1, 0, 0, 1).toISOString());
+  stamp('HIST-OTHER', '2026/11/01 15:01', 'HISTORY-OTHER');
+  jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+  try {
+    jest.setSystemTime(new Date(2026, 10, 1, 12));
+    const today = await database.getQueryFilteredOrders({ warehouseId: scope, timeFilter: 'today' });
+    expect(today.map(row => row.order_no).sort()).toEqual(['HIST-AFTER', 'HIST-LEGACY']);
+    expect(await database.getFilteredOrders({ warehouseId: scope, timeFilter: 'all' })).toHaveLength(4);
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+it('reads saved outbound fields for order detail and warehouse export after changing the scan rule', async () => {
+  const wh = { id: 'HISTORY-RULE', name: '历史验证仓' };
+  const id = await database.addRule({ name: '历史字段验证', description: '', separator: '~',
+    fieldOrder: ['model', 'batch', 'quantity'], isActive: true });
+  const rule = (await database.getAllRules()).find(row => row.id === id)!;
+  const raw = 'HISTORY-MODEL~LOT-OLD~17';
+  const fields = database.parseWithRule(raw, rule).standardFields;
+  const record = { ...material, id: 'HIST-SCAN', order_no: 'HIST-ORDER', rule_id: id, raw_content: raw,
+    model: fields.model, batch: fields.batch, quantity: Number(fields.quantity),
+    warehouse_id: wh.id, warehouse_name: wh.name };
+  await database.addMaterialWithOrder(record, '历史客户', wh);
+  await database.updateRule(id, { fieldOrder: ['batch', 'model', 'quantity'] });
+  const expected = { model: 'HISTORY-MODEL', batch: 'LOT-OLD', quantity: 17 };
+  expect(await database.getQueryMaterialsByOrder(record.order_no, wh.id)).toEqual([expect.objectContaining(expected)]);
+  expect(await database.getOutboundExportRows(wh.id)).toEqual([expect.objectContaining(expected)]);
+});
+
+it.each([
+  ['Pai8301E-W5R;KD20683R1;2642HD;5;N611121460014;A;LEVEL3;3001-260915019', 8],
+  ['Pai 122U31;FGN695.1;2633TC;4000;2608260410102;A;LEVEL2;3001-260826006;1;01-A0031;', 10],
+] as const)('retains the matched Rongpai format after splitting %s and disabling its rule', async (raw, count) => {
+  const [model, batch, productionDate, qty, traceNo, , version, sourceNo, , pkg] = raw.split(';');
+  const fieldOrder = ['model', 'batch', 'productionDate', 'quantity', 'traceNo', 'ignore:1', 'version', 'sourceNo'];
+  if (count === 10) fieldOrder.push('ignore:2', 'package');
+  const ruleId = await database.addRule({ name: `荣湃测试${count}`, separator: ';', description: '',
+    isActive: true, fieldOrder, matchConditions: [{ fieldIndex: 0, operator: 'equals', keyword: model }] });
+  const inventoryCode = `RP-${count}`;
+  await database.addInventoryBinding({ scan_model: model, inventory_code: inventoryCode, version, supplier: '荣湃半导体(上海)有限公司' });
+  const { prepareLabelReprint }: typeof import('../labelReprint') = require('../labelReprint');
+  expect((await prepareLabelReprint(raw)).record).toMatchObject({ source_qr: raw, qr_field_count: count });
+  const input = { ...material, model, batch, productionDate, quantity: Number(qty), traceNo, version, sourceNo,
+    package: pkg || '', inventory_code: inventoryCode, id: inventoryCode, rule_id: ruleId, raw_content: raw };
+  const split = await database.saveUnpackOperation({ material: input, createMaterial: { material: input, customerName: '测试', warehouse },
+    shippedQuantity: 2, remainingQuantity: Number(qty) - 2, newTraceNo: '' });
+  await database.updateRule(ruleId, { isActive: false });
+  const records = await database.getUnpackPrintTaskRecords(split.pairId);
+  expect(records).toHaveLength(2);
+  const sheet = buildUnpackLabelSheet(records);
+  for (const rec of records) {
+    const child = raw.split(';');
+    child[3] = String(rec.new_quantity);
+    child[4] = rec.new_traceNo!;
+    expect(rec).toMatchObject({ qr_field_count: count, source_qr: child.join(';') });
+    expect(sheet.rows.some(row => row[sheet.headers.indexOf('原始二维码')] === child.join(';') &&
+      row[sheet.headers.indexOf('二维码段数')] === count)).toBe(true);
+  }
 });
 
 it('persists and updates a custom rule terminator in native SQLite and configuration backup', async () => {
@@ -346,7 +472,14 @@ it('keeps an opt-in box identity through backup, racing scans, two splits and th
   expect(await duplicate(makeScan('COMBO-SHIPPED', '0005-1', 2000))).toMatchObject({ canRescan: false, material: { id: original.id } });
 
   const remaining = makeScan('COMBO-REMAINING', '0005-2', 3000);
+  remaining.package_key = buildPackageKey(equivalentRule,
+    database.parseWithRule(remaining.raw_content, rule).standardFields, database.FIELD_LABELS);
   expect(await duplicate(remaining)).toMatchObject({ material: null });
+  await expect(database.checkSalesReturnSource({ packageKey: remaining.package_key,
+    customerName: remaining.customer_name, inventoryCode: remaining.inventory_code })).rejects.toThrow('余料标签');
+  await expect(database.saveSalesReturnWithOrder({ material: remaining, requiredQuantity: 3000 }))
+    .rejects.toThrow('余料标签');
+  expect(await database.getSalesReturnById(remaining.id)).toBeNull();
   const second = await split(remaining, 1000, 2000);
   expect([second.shippedRecord.new_sourceNo, second.remainingRecord.new_sourceNo]).toEqual(['0005-3', '0005-4']);
   await expect(duplicate(remaining)).rejects.toThrow('已拆包');
@@ -374,6 +507,15 @@ it('keeps an opt-in box identity through backup, racing scans, two splits and th
   await expect(database.addInventoryCheckRecord({ ...count, id: 'COMBO-COUNT-REPEAT' })).rejects.toThrow('本盘点单');
   await database.addInventoryCheckRecord({ ...count, id: 'COMBO-COUNT-NEXT', check_no: 'COMBO-COUNT-NEXT' });
 
+  const shelfPack = makeScan('COMBO-SHELF', '0005-4', 2000);
+  const shelfKey = buildPackageKey(equivalentRule, database.parseWithRule(shelfPack.raw_content, rule).standardFields, database.FIELD_LABELS);
+  await database.addInventoryCheckRecord({ ...count, id: 'COMBO-SHELF-COUNT', package_key: shelfKey });
+  await expect(database.deleteUnpackRecord(second.shippedRecord.id)).rejects.toThrow('入库或盘点记录');
+  await database.addMaterialWithOrder({ ...shelfPack, package_key: shelfKey, customer_name: '客户 B' }, '客户 B', warehouse);
+  await expect(database.saveSalesReturnWithOrder({ material: { ...shelfPack, id: 'COMBO-SHELF-RETURN',
+    order_no: 'COMBO-SHELF-RETURN', customer_name: '客户 B' }, requiredQuantity: 2000 }))
+    .resolves.toMatchObject({ source_material_ids: [shelfPack.id] });
+
   const returned = { ...anotherBatch, id: 'COMBO-RETURN', order_no: 'COMBO-RETURN' };
   await expect(database.saveSalesReturnWithOrder({ material: { ...returned, customer_name: '客户 B' }, requiredQuantity: 5000 }))
     .rejects.toThrow('客户 A');
@@ -381,6 +523,20 @@ it('keeps an opt-in box identity through backup, racing scans, two splits and th
   expect(await duplicate(anotherBatch)).toMatchObject({ canRescan: true });
   await save({ ...anotherBatch, id: 'COMBO-RESOLD', order_no: 'COMBO-RESOLD' });
   expect(await duplicate(anotherBatch)).toMatchObject({ canRescan: false });
+});
+
+it('keeps the supplier for both trace-label print rows when the binding changes before retry', async () => {
+  const supplier = '盈力半导体（上海）有限公司';
+  const scan = { ...material, model: 'TRACE-SUPPLIER-MODEL', id: 'TRACE-SUPPLIER-MATERIAL',
+    traceNo: 'TRACE-SUPPLIER-ORIGINAL', inventory_code: 'TRACE-SUPPLIER-CODE' };
+  const bindingId = await database.addInventoryBinding({ scan_model: scan.model, inventory_code: scan.inventory_code, supplier });
+  const { pairId } = await database.saveUnpackOperation({ material: scan, createMaterial: { material: scan, warehouse },
+    shippedQuantity: 500, remainingQuantity: scan.quantity - 500 });
+  await database.updateInventoryBinding(bindingId, { supplier: '更名后的供应商' });
+  const records = await database.getUnpackPrintTaskRecords(pairId);
+  expect(records.map(row => row.package_supplier)).toEqual([supplier, supplier]);
+  const sheet = buildUnpackLabelSheet(records);
+  expect(sheet.rows.map(row => row[sheet.headers.indexOf('供应商')])).toEqual([supplier, supplier]);
 });
 
 it('reads the split supplier after acquiring the write snapshot and rolls back an unsupported template', async () => {
@@ -1002,6 +1158,57 @@ it('allocates trace pairs from the locked snapshot and reuses the committed pair
   });
 });
 
+it('shares trace registration across label correction and unpack and reuses the correction after reinitializing', async () => {
+  const scan = { ...material, id: 'LABEL-TRACE-SPLIT', order_no: 'IO-LABEL-TRACE-SPLIT', traceNo: 'LABEL-TRACE' };
+  const ruleId = await database.addRule({ name: '改量追溯码测试', description: '', separator: '&', isActive: true,
+    fieldOrder: ['model', 'quantity', 'traceNo'] });
+  const build = async (traceNo: string, detect: typeof database.detectRule) => {
+    expect((await detect(`TRACE-TEST&25&${traceNo}`))?.id).toBe(ruleId);
+    return traceNo;
+  };
+  const split = await database.saveUnpackOperation({
+    material: scan, createMaterial: { material: scan, warehouse },
+    shippedQuantity: 1500, remainingQuantity: 1000,
+  });
+  const shippedTraceNo = split.shippedRecord.new_traceNo!;
+  const remainderTraceNo = split.remainingRecord.new_traceNo!;
+  expect(remainderTraceNo).toBe('LABEL-TRACE-2');
+  await expect(database.reserveLabelCorrectionTraceNo(scan.traceNo, shippedTraceNo, build)).resolves.toBeNull();
+  await expect(database.reserveLabelCorrectionTraceNo(shippedTraceNo, remainderTraceNo, async () => {
+    throw new Error('invalid corrected QR');
+  })).rejects.toThrow('invalid corrected QR');
+  expect(await database.getNextUnpackIndex(scan.traceNo)).toBe(3);
+  await expect(database.reserveLabelCorrectionTraceNo(shippedTraceNo, remainderTraceNo, build))
+    .resolves.toBe('LABEL-TRACE-3');
+  await database.reinitializeDatabase();
+  await expect(database.reserveLabelCorrectionTraceNo(shippedTraceNo, remainderTraceNo, build))
+    .resolves.toBe('LABEL-TRACE-3');
+
+  const other = { ...material, id: 'LABEL-TRACE-NEXT', order_no: 'IO-LABEL-TRACE-NEXT', traceNo: 'LABEL-TRACE-0' };
+  const next = { material: other, createMaterial: { material: other, warehouse },
+    shippedQuantity: 1500, remainingQuantity: 1000 };
+  await expect(database.saveUnpackOperation({ ...next, newTraceNo: 'LABEL-TRACE-3' }))
+    .rejects.toThrow('标签补打登记');
+  await expect(database.saveUnpackOperation(next)).resolves.toMatchObject({
+    shippedRecord: { new_traceNo: 'LABEL-TRACE-4' },
+    remainingRecord: { new_traceNo: 'LABEL-TRACE-5' },
+  });
+});
+
+it('validates the correction trace table when present and still accepts backups from before it existed', async () => {
+  const adapter = mockAdapter as unknown as SQLiteDatabase;
+  sqlite.exec('ALTER TABLE [补打追溯码登记] RENAME TO [测试保留的补打追溯码登记]');
+  try {
+    await expect(database.validateRestoredDatabaseSchema(adapter)).resolves.toBeUndefined();
+    sqlite.exec('CREATE TABLE [补打追溯码登记] (source_trace TEXT NOT NULL PRIMARY KEY)');
+    await expect(database.validateRestoredDatabaseSchema(adapter))
+      .rejects.toThrow('数据库表 补打追溯码登记 缺少字段');
+  } finally {
+    sqlite.exec('DROP TABLE IF EXISTS [补打追溯码登记]');
+    sqlite.exec('ALTER TABLE [测试保留的补打追溯码登记] RENAME TO [补打追溯码登记]');
+  }
+});
+
 it('rolls back a failed sequence lookup, retries a busy database and generates only a shipped trace for a full split', async () => {
   const scan = { ...material, id: 'TRACE-LOOKUP-RETRY', order_no: 'IO-TRACE-RETRY', traceNo: 'TRACE-RETRY-7' };
   const params = { operationId: 'TRACE-RETRY-PAIR', material: scan, createMaterial: { material: scan, warehouse },
@@ -1031,6 +1238,16 @@ it('rolls back a failed sequence lookup, retries a busy database and generates o
   } finally {
     lookup.mockRestore();
   }
+});
+
+it('keeps the last piece on the remaining label in the durable print payload', async () => {
+  const scan = { ...material, id: 'LAST-PIECE', order_no: 'LAST-PIECE-OUT', traceNo: 'LAST-PIECE-T', quantity: 6 };
+  const split = await database.saveUnpackOperation({
+    material: scan, createMaterial: { material: scan, warehouse }, shippedQuantity: 5, remainingQuantity: 1,
+  });
+  const sheet = buildUnpackLabelSheet(await database.getUnpackPrintTaskRecords(split.pairId));
+  const quantities = sheet.rows.map(row => [row[sheet.headers.indexOf('标签类型')], row[sheet.headers.indexOf('标签数量')]]);
+  expect(quantities).toEqual([['发货标签', 5], ['剩余标签', 1]]);
 });
 
 it('rolls back the material and both unpack labels if durable print task creation fails', async () => {
@@ -1123,6 +1340,114 @@ const returnMaterial = (id: string, traceNo: string, quantity = 100, customer = 
   inventory_code: `RETURN-CODE-${traceNo || id}`, traceNo, quantity,
 });
 
+it('rejects a split source trace for a sales return and accepts the actual shipped child', async () => {
+  const source = returnMaterial('RETURN-SPLIT-SOURCE', 'RETURN-SPLIT-LABEL', 100);
+  const split = await database.saveUnpackOperation({
+    material: source, createMaterial: { material: source, customerName: source.customer_name, warehouse },
+    shippedQuantity: 40, remainingQuantity: 60,
+  });
+  const incoming = { ...source, id: 'RETURN-SPLIT-OLD', order_no: 'RETURN-SPLIT-TEST' };
+  await expect(database.checkSalesReturnSource({
+    traceNo: source.traceNo, inventoryCode: source.inventory_code, customerName: source.customer_name,
+  })).rejects.toThrow('扫描实际发货子标签');
+  await expect(database.saveSalesReturnWithOrder({ material: incoming, requiredQuantity: 150 }))
+    .rejects.toThrow('扫描实际发货子标签');
+  await expect(database.saveSalesReturnWithOrder({
+    material: { ...incoming, id: 'RETURN-SPLIT-CHILD', traceNo: split.shippedRecord.new_traceNo, quantity: 40 },
+    requiredQuantity: 150,
+  })).resolves.toMatchObject({ quantity: 40, source_kind: 'trace_matched', source_material_ids: [source.id] });
+  expect(await database.getSalesReturnById(incoming.id)).toBeNull();
+});
+
+it('accepts a split remainder for return only after a separate shipment to its actual customer', async () => {
+  const source = returnMaterial('REMAINDER-PARENT', 'REMAINDER-ORIGINAL', 100);
+  const split = await database.saveUnpackOperation({
+    material: source, createMaterial: { material: source, customerName: source.customer_name, warehouse },
+    shippedQuantity: 40, remainingQuantity: 60,
+  });
+  const traceNo = split.remainingRecord.new_traceNo.toLowerCase();
+  const returned = { ...source, traceNo, quantity: 60, id: 'REMAINDER-RETURN', order_no: 'REMAINDER-RETURN' };
+  const lookup = { traceNo, inventoryCode: source.inventory_code, customerName: source.customer_name };
+  await expect(database.checkSalesReturnSource(lookup)).rejects.toThrow('余料标签');
+  await expect(database.saveSalesReturnWithOrder({ material: returned, requiredQuantity: 100 })).rejects.toThrow('余料标签');
+  expect(await database.getSalesReturnById(returned.id)).toBeNull();
+  const sale = { ...returned, id: 'REMAINDER-SOLD', order_no: 'REMAINDER-SOLD', customer_name: '客户 B' };
+  await database.addMaterialWithOrder(sale, sale.customer_name, warehouse);
+  await expect(database.checkSalesReturnSource(lookup)).rejects.toThrow('对应客户 客户 B');
+  await expect(database.saveSalesReturnWithOrder({
+    material: { ...returned, customer_name: sale.customer_name }, requiredQuantity: 100,
+  })).resolves.toMatchObject({ source_kind: 'trace_matched', source_material_ids: [sale.id] });
+});
+
+it('keeps the original split when a subsequent outbound used a case variant of its remaining trace', async () => {
+  const source = returnMaterial('DEPENDENCY-SOURCE', 'DEPENDENCY-TRACE', 100);
+  const split = await database.saveUnpackOperation({
+    material: source, createMaterial: { material: source, customerName: source.customer_name, warehouse },
+    shippedQuantity: 40, remainingQuantity: 60,
+  });
+  const sale = { ...source, id: 'DEPENDENCY-RESALE', order_no: 'DEPENDENCY-RESALE', quantity: 60,
+    traceNo: split.remainingRecord.new_traceNo.toLowerCase() };
+  await database.addMaterialWithOrder(sale, sale.customer_name, warehouse);
+  await expect(database.deleteUnpackRecord(split.shippedRecord.id)).rejects.toThrow('后续出库');
+  await expect(database.deleteOrder(source.order_no, warehouse.id)).rejects.toThrow('后续出库');
+  expect(await database.getUnpackPrintTask(split.pairId)).not.toBeNull();
+  await database.deleteMaterial(sale.id);
+  await database.deleteUnpackRecord(split.shippedRecord.id);
+  expect(await database.getMaterial(source.id)).toBeNull();
+});
+
+it('protects retained split labels on whole-order deletion and removes the print job only after dependencies are gone', async () => {
+  const source = returnMaterial('RETAINED-PARENT', 'MIXED-PARENT', 100);
+  const split = await database.saveUnpackOperation({
+    material: source, createMaterial: { material: source, customerName: source.customer_name, warehouse },
+    shippedQuantity: 40, remainingQuantity: 60,
+  });
+  const later = { ...source, id: 'RETAINED-LATER', order_no: 'RETAINED-LATER', quantity: 60,
+    traceNo: split.remainingRecord.new_traceNo.toLowerCase() };
+  await database.addMaterialWithOrder(later, later.customer_name, warehouse);
+  // Older data can retain the label pair and print task without the source detail.
+  sqlite.prepare('DELETE FROM [出库明细] WHERE id = ?').run(source.id);
+  await expect(database.deleteOrder(source.order_no, warehouse.id)).rejects.toThrow('后续出库');
+  expect(await database.getUnpackPrintTaskRecords(split.pairId)).toHaveLength(2);
+  expect(await database.getUnpackPrintTask(split.pairId)).not.toBeNull();
+  expect(await database.getMaterial(later.id)).not.toBeNull();
+  await database.deleteMaterial(later.id);
+  // An inconsistent legacy pair must not let one warehouse erase the other's label.
+  sqlite.prepare('UPDATE [拆包记录] SET warehouse_id = ? WHERE id = ?').run('OTHER-W', split.remainingRecord.id);
+  await expect(database.deleteOrder(source.order_no, warehouse.id)).rejects.toThrow('归属不一致');
+  expect(await database.getUnpackPrintTask(split.pairId)).not.toBeNull();
+  expect(await database.getUnpackHistoryByMaterialId(source.id)).toHaveLength(1);
+  sqlite.prepare('UPDATE [拆包记录] SET warehouse_id = ? WHERE id = ?').run(warehouse.id, split.remainingRecord.id);
+  await database.deleteOrder(source.order_no, warehouse.id);
+  expect(await database.getUnpackHistoryByMaterialId(source.id)).toHaveLength(0);
+  expect(await database.getUnpackPrintTask(split.pairId)).toBeNull();
+});
+
+it('finds retained mixed-case shipment history by either the original trace or the printed trace', async () => {
+  const source = returnMaterial('CASE-HISTORY', 'Case-History', 100);
+  const split = await database.saveUnpackOperation({
+    material: source, createMaterial: { material: source, customerName: source.customer_name, warehouse },
+    shippedQuantity: 40, remainingQuantity: 60,
+  });
+  sqlite.prepare('UPDATE [拆包记录] SET traceNo = ?, new_traceNo = ? WHERE id = ?')
+    .run(' Case-History ', ' Case-History-1 ', split.shippedRecord.id);
+  for (const trace of ['CASE-HISTORY', 'case-history-1']) {
+    expect((await database.getUnpackHistoryByTraceNo(trace)).map(row => row.id)).toEqual([split.shippedRecord.id]);
+  }
+});
+
+it('accepts a legacy shipment trace when its split record has no separate shipped child code', async () => {
+  const source = returnMaterial('RETURN-LEGACY-SOURCE', 'RETURN-LEGACY-SPLIT', 100);
+  const split = await database.saveUnpackOperation({
+    material: source, createMaterial: { material: source, customerName: source.customer_name, warehouse },
+    shippedQuantity: 40, remainingQuantity: 60,
+  });
+  sqlite.prepare("UPDATE [拆包记录] SET new_traceNo = '' WHERE id = ?").run(split.shippedRecord.id);
+  const incoming = { ...source, id: 'RETURN-LEGACY-OLD', order_no: 'RETURN-LEGACY-TEST', quantity: 40 };
+  await expect(database.saveSalesReturnWithOrder({ material: incoming, requiredQuantity: 150 }))
+    .resolves.toMatchObject({ quantity: 40, source_kind: 'trace_matched' });
+});
+
 it('immediately makes 8000 of a 10000 return available and leaves sales exports unchanged', async () => {
   const source = returnMaterial('PARTIAL-SOURCE', 'PARTIAL-TRACE', 8000);
   await database.addMaterialWithOrder(source, source.customer_name, warehouse);
@@ -1140,6 +1465,29 @@ it('immediately makes 8000 of a 10000 return available and leaves sales exports 
     .toEqual([expect.objectContaining({ order_no: incoming.order_no, operation_type: 'sales_return' })]);
   expect(await database.getMaterial(saved.id)).toEqual(saved);
   await expect(database.deleteMaterial(source.id)).rejects.toThrow('已关联销售退货');
+});
+
+it('credits separate returned packs against one 10-piece line and consumes each allowance once', async () => {
+  const inventoryCode = 'RETURN-TEN-CODE';
+  for (const [index, pcs] of [4, 3, 3].entries()) {
+    const source = { ...returnMaterial('TEN-' + index, 'TEN-TRACE-' + index, pcs),
+      inventory_code: inventoryCode, order_no: 'TEN-OUT' };
+    await database.addMaterialWithOrder(source, source.customer_name, warehouse);
+    if (index === 2) continue;
+    const received = { ...source, order_no: 'TEN-RETURN', id: 'TEN-RETURN-' + index };
+    await database.saveSalesReturnWithOrder({ material: received, requiredQuantity: 10 });
+  }
+  const records = await database.getSalesReturnsByOrder('TEN-RETURN', warehouse.id);
+  expect(records.reduce((sum, row) => sum + Number(row.quantity), 0)).toBe(7);
+  for (const row of records) {
+    const resale = { ...material, id: 'RESALE-' + row.id, inventory_code: inventoryCode,
+      traceNo: row.traceNo!, order_no: 'TEN-RESALE', quantity: Number(row.quantity) };
+    expect((await database.getReturnedTraceAllowance(resale.traceNo, inventoryCode, warehouse.id)).quantity).toBe(resale.quantity);
+    await database.addMaterialWithOrder(resale, '客户 B', warehouse);
+    await database.addMaterialWithOrder(resale, '客户 B', warehouse);
+    expect((await database.getReturnedTraceAllowance(resale.traceNo, inventoryCode, warehouse.id)).quantity).toBe(0);
+    await expect(database.addMaterialWithOrder({ ...resale, id: 'EXTRA-' + row.id, order_no: 'TEN-EXTRA' }, '客户 B', warehouse)).rejects.toThrow();
+  }
 });
 
 it('checks the whole trace history by customer and inventory while allowing unknown traces', async () => {
@@ -1203,6 +1551,20 @@ it('records unknown evidence honestly when a received label contains neither a t
   await database.updateSalesReturnNotes(received.id, '外包装缺失');
   expect((await database.getSalesReturnById(received.id))?.notes).toContain('外包装缺失');
   expect((await database.getSalesReturnById(received.id))?.notes).not.toContain('按批次核对');
+});
+
+it('compares effective counts on retry and keeps an unknown ERP snapshot distinct from zero', async () => {
+  const record = { ...common, id: 'COUNT-RETRY-NULL', check_no: 'COUNT-NULL', scan_model: 'X',
+    check_type: 'whole' as const, check_date: '2026-11-27', quantity: 5 };
+  await database.addInventoryCheckRecordsBatch([record]);
+  await expect(database.addInventoryCheckRecordsBatch([{ ...record, actual_quantity: 0 }]))
+    .rejects.toThrow('不同盘点内容');
+  await expect(database.addInventoryCheckRecordsBatch([{ ...record, actual_quantity: 5 }]))
+    .resolves.toMatchObject({ reusedExisting: true });
+  await expect(database.addInventoryCheckRecordsBatch([{ ...record, erp_quantity: 0 }]))
+    .rejects.toThrow('不同盘点内容');
+  expect(await database.getInventoryCheckRecordsByNo(record.check_no, record.warehouse_id))
+    .toEqual([expect.objectContaining({ id: record.id, quantity: 5, actual_quantity: null, erp_quantity: null })]);
 });
 
 it('deducts returned trace quantity atomically on normal resale, does not deduct retries and releases deletion', async () => {
@@ -1552,6 +1914,18 @@ it.each(['source', 'resale'] as const)('protects %s links even when the return l
 });
 
 
+it('rejects a trace saved after the scan precheck and rolls back the whole receipt', async () => {
+  const original = { ...receipt, id: 'PRECHECK-OLD', inbound_no: 'PRECHECK-OTHER', traceNo: 'Precheck-Trace' };
+  expect(await database.checkInboundTraceNoExists(original.traceNo)).toBe(false);
+  await database.addInboundRecord(original);
+  expect(await database.checkInboundTraceNoExists(' precheck-trace ')).toBe(true);
+  const good = { ...receipt, id: 'PRECHECK-NEW', inbound_no: 'PRECHECK-CURRENT', traceNo: 'PRECHECK-GOOD' };
+  const duplicate = { ...good, id: 'PRECHECK-DUPLICATE', traceNo: ' precheck-trace ' };
+  await expect(database.addInboundRecordsBatch([good, duplicate])).rejects.toThrow('已入库');
+  expect(await database.getInboundRecordsByNo(good.inbound_no)).toHaveLength(0);
+  expect(await database.getInboundRecordsByNo(original.inbound_no)).toEqual([expect.objectContaining({ id: original.id })]);
+});
+
 it('keeps equal inbound numbers at the same warehouse separate by account', async () => {
   const first = { ...receipt, id: 'IN-SCOPE-A', inbound_no: 'IN-SHARED-SCOPE', traceNo: 'IN-TRACE-A',
     erp_account_key: 'shanghai-chipmunk', inventory_code: 'IC.A' };
@@ -1776,4 +2150,97 @@ it('serializes competing assignments so exactly one supplier wins without overwr
   expect(results.filter(item => item.status === 'fulfilled')).toHaveLength(1);
   expect(results.filter(item => item.status === 'rejected')).toHaveLength(1);
   expect((await database.getInventoryBindingByCode('SUPPLIER-RACE-CODE'))?.supplier).toBe('Supplier race A');
+});
+
+it('loads every version of only the scanned model for reprints', async () => {
+  const model = 'REPRINT-SCOPE';
+  const ids: string[] = [];
+  try {
+    ids.push(await database.addInventoryBinding({ scan_model: model, version: 'A', versions: ['A', 'B'], inventory_code: 'SCOPE-1' }));
+    ids.push(await database.addInventoryBinding({ scan_model: model, version: 'C', inventory_code: 'SCOPE-2' }));
+    ids.push(await database.addInventoryBinding({ scan_model: model + 'X', version: 'A', inventory_code: 'SCOPE-3' }));
+    const read = jest.spyOn(mockAdapter, 'getAllAsync');
+    try {
+      const result = await database.getInventoryBindingsByModel(' reprint-scope ');
+      expect(result.map(row => row.inventory_code).sort()).toEqual(['SCOPE-1', 'SCOPE-2']);
+      expect(result.find(row => row.inventory_code === 'SCOPE-1')?.versions).toEqual(['A', 'B']);
+      const lookup = read.mock.calls.find(([sql]) => sql.includes('TRIM(scan_model)'))!;
+      const plan = sqlite.prepare('EXPLAIN QUERY PLAN ' + lookup[0]).all(...(lookup[1] || []));
+      expect(plan.some(row => String(row.detail).includes('idx_inventory_bindings_model_version'))).toBe(true);
+      expect(read.mock.calls.some(([, args]) => args?.includes(ids[2]))).toBe(false);
+    } finally {
+      read.mockRestore();
+    }
+  } finally {
+    for (const id of ids) await database.deleteInventoryBinding(id);
+  }
+});
+
+it.each(['inbound', 'inventory'] as const)('atomically deletes a %s detail and invalidates only its document receipt', async kind => {
+  const inbound = kind === 'inbound';
+  const no = 'DELETE-DETAIL-SYNC';
+  const table = inbound ? '[入库记录]' : '[盘点记录]';
+  const remove = inbound ? database.deleteInboundRecord : database.deleteInventoryCheckRecord;
+  const scopes = [
+    { id: 'A', warehouse_id: warehouse.id, erp_account_key: account },
+    { id: 'B', warehouse_id: warehouse.id, erp_account_key: account },
+    { id: 'OTHER-W', warehouse_id: 'OTHER-W', erp_account_key: account },
+  ];
+  if (inbound) scopes.push({ id: 'OTHER-ACCOUNT', warehouse_id: warehouse.id, erp_account_key: 'wuxi-duneng' });
+  for (const scope of scopes) {
+    const id = no + scope.id;
+    if (inbound) {
+      await database.addInboundRecordsBatch([{ ...receipt, ...scope, id, inbound_no: no, traceNo: id }]);
+      await database.updateInboundDocumentSyncStatus(no, scope.warehouse_id, 'success', 'old.xlsx', undefined, scope.erp_account_key);
+    } else {
+      await database.addInventoryCheckRecordsBatch([{ ...common, ...scope, id, check_no: no, scan_model: 'X',
+        check_type: 'whole', check_date: '2026-11-26', erp_quantity: 2 }]);
+      await database.updateInventoryCheckDocumentSyncStatus(no, scope.warehouse_id, 'success', 'old.xlsx');
+    }
+  }
+  const state = (suffix: string) => sqlite.prepare(
+    `SELECT sync_status, sync_file_name, synced_at, sync_message FROM ${table} WHERE id = ?`,
+  ).get(no + suffix);
+  const original = state('A');
+  sqlite.exec(`CREATE TEMP TRIGGER fail_detail_status BEFORE UPDATE OF sync_status ON ${table}
+    BEGIN SELECT RAISE(ABORT, 'simulated status failure'); END`);
+  try {
+    await expect(remove(no + 'B')).rejects.toThrow('simulated status failure');
+    expect(state('B')).toMatchObject({ sync_status: 'success', sync_file_name: 'old.xlsx' });
+    expect(state('A')).toEqual(original);
+  } finally {
+    sqlite.exec('DROP TRIGGER fail_detail_status');
+  }
+  await remove(no + 'B');
+  expect(state('B')).toBeUndefined();
+  expect(state('A')).toEqual({ sync_status: 'pending', sync_file_name: null, synced_at: null, sync_message: null });
+  expect(state('OTHER-W')).toMatchObject({ sync_status: 'success', sync_file_name: 'old.xlsx' });
+  if (inbound) expect(state('OTHER-ACCOUNT')).toMatchObject({ sync_status: 'success', sync_file_name: 'old.xlsx' });
+  await remove(no + 'B');
+  await remove(no + 'A');
+  expect(state('A')).toBeUndefined();
+});
+
+it('applies accepted sync status only to the exact set of saved document rows', async () => {
+  const no = 'RECEIPT-SNAPSHOT';
+  const row = { ...receipt, inbound_no: no, id: 'RECEIPT-IN', traceNo: 'UNIQUE-RECEIPT-IN' };
+  await database.addInboundRecordsBatch([row]);
+  await database.addInventoryCheckRecordsBatch([{ ...common, id: 'RECEIPT-COUNT', check_no: no,
+    scan_model: 'MODEL', check_type: 'whole', actual_quantity: 1, quantity: 1,
+    check_date: '2026-11-26', erp_quantity: 1 }]);
+  try {
+    const inboundStatus = (ids: string[]) => database.updateInboundDocumentSyncStatus(no, warehouse.id, 'success', 'in.xlsx', undefined, account, ids);
+    const countStatus = (ids: string[]) => database.updateInventoryCheckDocumentSyncStatus(no, warehouse.id, 'success', 'count.xlsx', undefined, ids);
+    await expect(inboundStatus(['OTHER'])).rejects.toThrow('单据明细已变化');
+    await expect(countStatus(['RECEIPT-COUNT', 'REMOVED'])).rejects.toThrow('单据明细已变化');
+    expect((await database.getInboundRecordsByNo(no, warehouse.id, account))[0].sync_status).not.toBe('success');
+    expect((await database.getInventoryCheckRecordsByNo(no, warehouse.id))[0].sync_status).not.toBe('success');
+    await inboundStatus([row.id]);
+    await countStatus(['RECEIPT-COUNT']);
+    expect((await database.getInboundRecordsByNo(no, warehouse.id, account))[0].sync_file_name).toBe('in.xlsx');
+    expect((await database.getInventoryCheckRecordsByNo(no, warehouse.id))[0].sync_file_name).toBe('count.xlsx');
+  } finally {
+    await database.deleteInboundDocument(no, warehouse.id, account);
+    await database.deleteInventoryCheckDocument(no, warehouse.id);
+  }
 });

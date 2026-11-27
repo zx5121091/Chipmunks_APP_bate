@@ -1,4 +1,5 @@
 import { beginOtaSensitiveOperation } from '@/utils/otaSafety';
+import { fetchSyncResponse } from './syncRequest';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NETWORK_CONFIG, STORAGE_KEYS, type SyncConfig } from '@/constants/config';
 import {
@@ -6,10 +7,11 @@ import {
   detectRule,
   generateId,
   getActiveRules,
-  getAllInventoryBindings,
-  isTraceNoShippedAsUnpackSource,
+  getQRCodeRuleSegmentCount,
+  getInventoryBindingsByModel,
   parseWithRule,
   requireActiveInternalLabel,
+  reserveLabelCorrectionTraceNo,
   stageInternalLabelCorrection,
   storeInternalLabelPrintTask,
   type InventoryBinding,
@@ -23,12 +25,13 @@ import {
 } from '@/utils/heartbeat';
 import { parseQuantity } from '@/utils/quantity';
 import { isQRCode } from '@/utils/qrcodeParser';
-import { assertRuleSupplierForScan, RuleSupplierValidationError } from '@/utils/ruleSupplierValidation';
+import { assertRuleSupplierForScan, RuleSupplierValidationError, supplierNameKey } from '@/utils/ruleSupplierValidation';
 import { nextLabelTraceNo, rewriteLabelQrQuantity } from '@/utils/labelQrQuantity';
 import { buildInternalLabel, isInternalLabelInput, type InternalLabelPackage } from '@/utils/internalLabelCode';
 import { logger } from '@/utils/logger';
 import { DONGWEI_SUPPLIER, getDongweiRuleFieldCount } from '@/utils/dongweiLabel';
-import { assertDongweiSixPrintSupported, DongweiPrintCompatibilityError } from '@/utils/dongweiPrintCompatibility';
+import { isRongpaiSupplier, getRongpaiFieldCount } from '@/utils/rongpaiLabel';
+import { assertDongweiSixPrintSupported, assertRongpaiEightPrintSupported, DongweiPrintCompatibilityError } from '@/utils/dongweiPrintCompatibility';
 import { resolveInboundInventoryCodeFromBindings } from '@/utils/inboundRecords';
 
 export interface LabelReprintRecord {
@@ -42,7 +45,7 @@ export interface LabelReprintRecord {
   supplier: string;
   package: string;
   source_qr: string;
-  qr_field_count?: 6 | 7;
+  qr_field_count?: 6 | 7 | 8 | 10;
   inventory_code?: string;
   inventory_name?: string;
   specification?: string;
@@ -150,7 +153,7 @@ export const resolveLabelReprintSupplier = (
   for (const binding of bindings) {
     if (binding.scan_model.trim().toLowerCase() !== key) continue;
     const supplier = binding.supplier?.trim();
-    if (supplier) suppliers.set(supplier.toLowerCase(), supplier);
+    if (supplier) suppliers.set(supplierNameKey(supplier), supplier);
   }
   if (suppliers.size === 0) {
     throw new LabelReprintValidationError(
@@ -219,12 +222,13 @@ export const prepareLabelReprint = async (raw: string): Promise<LabelReprintTask
       '未读到有效的型号或数量，本次未打印。请核对二维码。'
     );
   }
-  const bindings = await getAllInventoryBindings();
+  const bindings = await getInventoryBindingsByModel(model);
   const supplier = resolveLabelReprintSupplier(model, bindings);
   const inventoryCode = resolveInboundInventoryCodeFromBindings(bindings, model, fields.version) || undefined;
   // The Geehy and Leadcore templates use the same P/N fallback for both operations.
   const usesInventoryPartNumber = supplier === '珠海极海半导体有限公司' || supplier === '珠海领芯科技有限公司';
   const dongweiFieldCount = supplier === DONGWEI_SUPPLIER ? getDongweiRuleFieldCount(rule) : undefined;
+  const rongpaiCount = isRongpaiSupplier(supplier) ? getRongpaiFieldCount(getQRCodeRuleSegmentCount(rule), raw) : undefined;
   if (supplier === DONGWEI_SUPPLIER && dongweiFieldCount === undefined) {
     throw new LabelReprintValidationError(
       '东微标签格式不支持',
@@ -253,6 +257,7 @@ export const prepareLabelReprint = async (raw: string): Promise<LabelReprintTask
     // Reprinting preserves the actual scanned QR, including its separator/endings.
     source_qr: raw,
     ...(dongweiFieldCount === undefined ? {} : { qr_field_count: dongweiFieldCount }),
+    ...(rongpaiCount ? { qr_field_count: rongpaiCount } : {}),
   });
   const now = new Date().toISOString();
   return {
@@ -293,36 +298,18 @@ export const parseLabelCorrectionQuantity = (input: string): number => {
   return quantity;
 };
 
-export const getLabelCorrectionTraceNo = (original: LabelReprintTask, newQuantity: number): string => {
-  if (!Number.isSafeInteger(newQuantity) || newQuantity <= 0) {
-    throw new LabelReprintValidationError('数量无效', '请输入大于 0 的整数，不允许 0、负数或小数。');
-  }
-  return newQuantity === original.quantity ? original.traceNo : nextLabelTraceNo(original.traceNo);
-};
-
 /** Freeze one corrected payload before submission; retry always uses that same task. */
 export const applyLabelQuantityCorrection = async (
   original: LabelReprintTask,
   newQuantity: number
 ): Promise<LabelReprintTask> => {
-  const traceNo = getLabelCorrectionTraceNo(original, newQuantity);
+  if (!Number.isSafeInteger(newQuantity) || newQuantity <= 0) {
+    throw new LabelReprintValidationError('数量无效', '请输入大于 0 的整数，不允许 0、负数或小数。');
+  }
   if (original.status !== 'pending' || original.attemptCount !== 0 || original.quantityCorrection) {
     throw new LabelReprintValidationError('请重新扫码', '这张标签已处理过，请重新扫码后修改数量。');
   }
   if (newQuantity === original.quantity) return original;
-  // A supplier label whose trace number was already split as the shipped pack
-  // has had its remainder assigned a new suffix by the unpack workflow. Issuing
-  // a further correction from the original label would generate the same suffix
-  // again and collide with the unpack record. The operator must scan the
-  // remaining label produced by the unpack instead.
-  if (!original.internalPackageId && original.traceNo && newQuantity !== original.quantity) {
-    if (await isTraceNoShippedAsUnpackSource(original.traceNo)) {
-      throw new LabelReprintValidationError(
-        '此标签已拆包发货',
-        '此原标签已拆包发货，修改余料数量请扫拆包生成的剩余标签。'
-      );
-    }
-  }
   if (original.internalPackageId) {
     return stageInternalLabelCorrection(original.sourceQr, newQuantity, label => ({
       ...createInternalLabelReprintTask(label, 'correction'),
@@ -333,13 +320,16 @@ export const applyLabelQuantityCorrection = async (
   if (!context) {
     throw new LabelReprintValidationError('请重新扫码', '缺少本次标签的解析规则，请重新扫码后修改数量。');
   }
-  try {
-    const rewritten = rewriteLabelQrQuantity(original.sourceQr, context.rule, newQuantity);
+  const buildCorrectedLabel = async (
+    traceNo: string,
+    detectCurrentRule: (content: string) => Promise<QRCodeRule | null>,
+  ): Promise<LabelReprintTask> => {
+    const rewritten = rewriteLabelQrQuantity(original.sourceQr, context.rule, newQuantity, traceNo);
     if (rewritten.traceNo !== traceNo || rewritten.quantity !== newQuantity) {
       throw new Error('新数量或追溯码核对失败，本次未打印。');
     }
     // A settings change or overlapping rule must not produce a label the scanner reads differently.
-    const selectedRule = await detectRule(rewritten.sourceQr);
+    const selectedRule = await detectCurrentRule(rewritten.sourceQr);
     if (!selectedRule || selectedRule.id !== context.rule.id) {
       throw new Error('修改后的二维码无法匹配原解析规则，请核对识别条件。本次未打印。');
     }
@@ -367,6 +357,17 @@ export const applyLabelQuantityCorrection = async (
       updatedAt: new Date().toISOString(),
       quantityCorrection: Object.freeze({ originalQuantity: original.quantity, originalTraceNo: original.traceNo }),
     };
+  };
+  try {
+    if (!original.traceNo) return await buildCorrectedLabel('', detectRule);
+    const corrected = await reserveLabelCorrectionTraceNo(
+      original.traceNo, nextLabelTraceNo(original.traceNo), buildCorrectedLabel,
+    );
+    if (corrected) return corrected;
+    throw new LabelReprintValidationError(
+      '此标签已拆包发货',
+      '此原标签已拆包发货，修改余料数量请扫拆包生成的剩余标签。'
+    );
   } catch (error) {
     if (error instanceof LabelReprintValidationError) throw error;
     throw new LabelReprintValidationError('无法修改数量',
@@ -382,6 +383,7 @@ export interface LabelReprintSubmitOptions {
 }
 
 interface ReprintHealth {
+  code?: string;
   pairingRequired?: boolean;
   pairingAuthenticated?: boolean;
   status?: string;
@@ -444,17 +446,13 @@ const requestJson = async <T>(
   printing = false
 ): Promise<{ response: Response; payload: T | null }> => {
   checkActive(options);
-  const controller = new AbortController();
-  const onAbort = () => controller.abort();
-  options.signal?.addEventListener('abort', onAbort, { once: true });
   const finishOtaOperation = beginOtaSensitiveOperation();
-  const timer = setTimeout(() => controller.abort(), timeout);
   try {
+    const result = await fetchSyncResponse(url, { ...init, signal: options.signal }, timeout, async response => ({
+      response, payload: await response.json().catch(() => null) as T | null,
+    }));
     checkActive(options);
-    const response = await fetch(url, { ...init, signal: controller.signal });
-    const payload = await response.json().catch(() => null) as T | null;
-    checkActive(options);
-    return { response, payload };
+    return result;
   } catch (error) {
     if (options.signal?.aborted || options.shouldContinue?.() === false) {
       throw new LabelReprintSubmissionError('已退出标签补打页面', 'CANCELED', false, printing);
@@ -470,13 +468,12 @@ const requestJson = async <T>(
     );
   } finally {
     finishOtaOperation();
-    clearTimeout(timer);
-    options.signal?.removeEventListener('abort', onAbort);
   }
 };
 
 const activeSubmissions = new Map<string, Promise<LabelReprintTask>>();
 export const isLabelReprintInFlight = (taskId: string): boolean => activeSubmissions.has(taskId);
+export const snapshotLabelReprintSubmissions = () => new Map(activeSubmissions);
 
 const performSubmission = async (
   original: LabelReprintTask,
@@ -496,7 +493,10 @@ const performSubmission = async (
   try {
     checkActive(options);
     if (task.internalPackageId) await checkInternalLabelPrint(task);
-    if (task.internalAction) await storeInternalLabelPrintTask(task);
+    if (task.internalAction) {
+      const finished = await storeInternalLabelPrintTask(task);
+      if (finished) return finished;
+    }
     const config = options.syncConfig || await loadConfig();
     checkActive(options);
     const configError = getSyncConfigError(config);
@@ -508,11 +508,18 @@ const performSubmission = async (
       `${baseUrl}/health`, { method: 'GET',
         ...(config.pairingKey?.trim() ? { headers: getSyncPairingHeaders(config) } : {}) }, NETWORK_CONFIG.HEARTBEAT_TIMEOUT, options
     );
+    if (!health.response.ok && health.payload?.code === 'SYNC_PAIRING_CONFIG_ERROR') {
+      throw new LabelReprintSubmissionError('同步助手无法读取配对配置，请在电脑端检查配对设置。本次未提交打印。', 'SYNC_PAIRING_CONFIG_ERROR');
+    }
+    if (health.response.status === 401 ||
+        (health.payload?.pairingRequired === true && health.payload.pairingAuthenticated !== true)) {
+      throw new LabelReprintSubmissionError('同步助手配对失败，请在设置中核对配对密钥。本次未提交打印。', 'SYNC_PAIRING_REQUIRED');
+    }
+    if (health.response.status === 403) {
+      throw new LabelReprintSubmissionError('同步服务拒绝访问，请核对访问权限。本次未提交打印。', 'SYNC_ACCESS_DENIED');
+    }
     if (!health.response.ok || health.payload?.status !== 'ok' || health.payload.serviceId !== 'palm-warehouse-sync') {
       throw new LabelReprintSubmissionError('未连接到同步助手，请确认电脑端已开启同步助手及网络连接。', 'SYNC_UNAVAILABLE');
-    }
-    if (health.payload.pairingRequired === true && health.payload.pairingAuthenticated !== true) {
-      throw new LabelReprintSubmissionError('同步助手配对失败，请在设置中核对配对密钥。本次未提交打印。', 'SYNC_PAIRING_REQUIRED');
     }
     const sessionId = health.payload.labelReprintSessionId;
     if (
@@ -536,6 +543,10 @@ const performSubmission = async (
       throw new LabelReprintSubmissionError(
         `供应商「${task.supplier}」没有可用标签模板，本次未打印。`, 'NO_TEMPLATE', false
       );
+    }
+    if (isRongpaiSupplier(task.supplier) && task.record.qr_field_count === 8) {
+      await assertRongpaiEightPrintSupported(config, health.payload);
+      checkActive(options);
     }
     if (task.supplier === DONGWEI_SUPPLIER && task.record.qr_field_count === 6) {
       await assertDongweiSixPrintSupported(config, health.payload);
@@ -605,10 +616,11 @@ const performSubmission = async (
       ...(failure.code === 'SESSION_ROLLED' ? { reprintSessionId: undefined } : {}),
       status: 'failed',
       updatedAt: new Date().toISOString(),
-      lastError: failure.message,
+      lastError: original.resultUnknown && !failure.resultUnknown
+        ? `${failure.message}\n上次提交的出纸结果仍待核对。` : failure.message,
       errorCode: failure.code,
       retryAllowed: task.internalAction && failure.code === 'CANCELED' ? true : failure.retryAllowed,
-      resultUnknown: failure.resultUnknown,
+      resultUnknown: failure.resultUnknown || original.resultUnknown === true,
     };
   }
 };
@@ -625,7 +637,8 @@ export const submitLabelReprint = (
       const result = await performSubmission(task, options);
       if (task.internalAction) {
         try {
-          await storeInternalLabelPrintTask(result);
+          const finished = await storeInternalLabelPrintTask(result);
+          if (finished) return finished;
         } catch {
           // Native/SQLite errors may embed SQL parameters, including QR content.
           logger.warn('[标签补打] 保存内部标签打印结果失败，请核对打印任务状态');

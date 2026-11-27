@@ -1,20 +1,33 @@
 import TestRenderer, { act } from 'react-test-renderer';
-import { Text, TouchableOpacity } from 'react-native';
+import { ScrollView, Text, TouchableOpacity } from 'react-native';
 import SettingsScreen from '../index';
 import { UiListItem } from '@/components/UiRedesign';
 import { MotionCollapse } from '@/components/AppMotion';
+import { AppModal } from '@/components/AppModal';
+import { AppModalCard } from '@/components/AppModalCard';
+import { AppModalActions } from '@/components/AppModalActions';
+import type { AlertButtonType } from '@/components/CustomAlert';
+import { importDatabaseFile } from '@/utils/database';
+import { listIsolatedWorkDrafts } from '@/utils/workDraftIsolation';
+import { reloadAsync } from 'expo-updates';
+import { readBackupDiagnostic } from '@/utils/backupDiagnostic';
 
 // Keep the actual settings groups and shared disclosure/button components.
 // Stub navigation without starting native storage and network checks.
 let mockBlurListener: (() => void) | undefined;
+let mockFocused = true;
 const mockNavigation = {
   addListener: (event: string, listener: () => void) => {
     if (event === 'blur') mockBlurListener = listener;
     return () => { mockBlurListener = undefined; };
   },
 };
-jest.mock('expo-router', () => ({ useFocusEffect: jest.fn(), useNavigation: () => mockNavigation }));
-jest.mock('expo-router/react-navigation', () => ({ useIsFocused: () => true }));
+jest.mock('expo-router', () => ({
+  useFocusEffect: (effect: () => void | (() => void)) =>
+    require('react').useEffect(() => mockFocused ? effect() : undefined, [effect, mockFocused]),
+  useNavigation: () => mockNavigation,
+}));
+jest.mock('expo-router/react-navigation', () => ({ useIsFocused: () => mockFocused }));
 const mockPush = jest.fn();
 jest.mock('@/hooks/useSafeRouter', () => ({ useSafeRouter: () => ({ push: mockPush }) }));
 jest.mock('@/hooks/useTheme', () => ({ useTheme: () => ({ theme: require('@/constants/theme').Colors.light, isDark: false }) }));
@@ -22,13 +35,26 @@ jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon', FontAwesome6: 'Icon' }
 jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }));
 jest.mock('@react-native-async-storage/async-storage', () => jest.requireActual('@react-native-async-storage/async-storage/jest/async-storage-mock'));
 jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
-jest.mock('@/components/CustomAlert', () => ({ useCustomAlert: () => ({ showError: jest.fn(), AlertComponent: null }) }));
+const mockShowAlert = jest.fn((_title: string, _message: string, _buttons: AlertButtonType[]) => undefined);
+const mockCloseAlert = jest.fn();
+const mockShowError = jest.fn();
+jest.mock('@/components/CustomAlert', () => ({ useCustomAlert: () => ({ showAlert: mockShowAlert, showError: mockShowError, close: mockCloseAlert, AlertComponent: null }) }));
 jest.mock('@/utils/toast', () => ({ useToast: () => ({ ToastContainer: () => null }) }));
-jest.mock('@/utils/feedback', () => ({ initSoundSetting: jest.fn(), setSoundEnabled: jest.fn() }));
-jest.mock('@/utils/database', () => ({ STORAGE_KEYS: {} }));
-jest.mock('@/utils/workDraftIsolation', () => ({}));
+jest.mock('@/utils/feedback', () => ({ initSoundSetting: jest.fn(), setSoundEnabled: jest.fn(), isSoundEnabled: () => true, subscribeSoundSetting: () => () => undefined }));
+jest.mock('@/utils/database', () => ({
+  STORAGE_KEYS: { SYNC_CONFIG: 'sync-config' }, importDatabaseFile: jest.fn(),
+  getConfigStats: async () => ({ rules: 0, inventoryBindings: 0, customFields: 0, warehouses: 0 }),
+}));
+jest.mock('@/utils/workDraftIsolation', () => ({
+  listIsolatedWorkDrafts: jest.fn(async () => [{
+    id: 'draft-1', createdAt: '2026-11-27T10:00:00.000Z', databaseFileName: 'snapshot.db', entries: [], lateEntries: [],
+  }]),
+}));
 jest.mock('@/utils/nasBackup', () => ({}));
-jest.mock('@/utils/backupDiagnostic', () => ({}));
+jest.mock('@/utils/backupDiagnostic', () => ({
+  readBackupDiagnostic: jest.fn(async () => ({ foreground: null, background: null, success: null })),
+  describeBackupDiagnostic: () => ({ label: '暂无成功记录' }),
+}));
 jest.mock('@/utils/heartbeat', () => ({}));
 jest.mock('@/utils/backendApi', () => ({ buildErpProxyPath: (value: string) => value }));
 jest.mock('@/utils/erpAccounts', () => ({
@@ -37,9 +63,9 @@ jest.mock('@/utils/erpAccounts', () => ({
 }));
 jest.mock('@/utils/syncConnection', () => {
   const snapshot = { status: 'idle', config: null };
-  return { getSyncConnectionSnapshot: () => snapshot, subscribeSyncConnection: () => () => undefined };
+  return { getSyncConnectionSnapshot: () => snapshot, subscribeSyncConnection: () => () => undefined, refreshSyncConnection: jest.fn() };
 });
-jest.mock('expo-updates', () => ({}));
+jest.mock('expo-updates', () => ({ reloadAsync: jest.fn() }));
 jest.mock('expo-sharing', () => ({}));
 jest.mock('expo-intent-launcher', () => ({}));
 
@@ -47,7 +73,8 @@ let root: TestRenderer.ReactTestRenderer | undefined;
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   jest.useFakeTimers();
-  mockPush.mockClear();
+  jest.clearAllMocks();
+  mockFocused = true;
 });
 afterEach(async () => {
   if (root) await act(async () => { root!.unmount(); });
@@ -58,6 +85,21 @@ afterEach(async () => {
 const item = (title: string) => root!.root.findAllByType(UiListItem).find(node => node.props.title === title)!;
 const press = (title: string) => item(title).findByType(TouchableOpacity).props.onPress();
 const textVisible = (text: string) => root!.root.findAllByType(Text).some(node => node.props.children === text);
+
+it('keeps manual restart instructions inside the mandatory dialog when restarting fails', async () => {
+  jest.mocked(importDatabaseFile).mockResolvedValueOnce({ success: true, message: '', needRestart: true });
+  jest.mocked(reloadAsync).mockRejectedValueOnce(Error('unavailable'));
+  await act(async () => { root = TestRenderer.create(<SettingsScreen />); });
+  await act(async () => { press('备份与恢复'); });
+  await act(async () => { press('恢复数据库'); });
+  const actions = mockShowAlert.mock.calls.at(-1)![2];
+  await act(async () => { await actions.find(action => action.text === '导入')!.onPress!(); });
+  const restart = () => root!.root.findAllByType(AppModalCard).find(card => card.props.title === '需要重启应用')!;
+  await act(async () => { await restart().findByType(AppModalActions).props.onPrimaryPress(); });
+  expect(restart().props.subtitle).toContain('从最近任务中关闭掌上仓库');
+  expect(restart().props.onClose).toBeUndefined();
+  expect(importDatabaseFile).toHaveBeenCalledTimes(1);
+});
 
 it('opens every settings group immediately, including after repeated cross-group and batched presses', async () => {
   await act(async () => { root = TestRenderer.create(<SettingsScreen />); });
@@ -83,8 +125,27 @@ it('opens every settings group immediately, including after repeated cross-group
   expect(mockPush).toHaveBeenCalledWith('/inventory-binding');
 });
 
-it('closes the expanded group when a retained settings screen loses navigation focus', async () => {
+it('closes the restore-copy dialog when leaving settings so it does not reopen on return', async () => {
   await act(async () => { root = TestRenderer.create(<SettingsScreen />); });
+  await act(async () => { jest.advanceTimersByTime(1); });
+  await act(async () => { press('备份与恢复'); });
+  await act(async () => { press('恢复前作业副本'); });
+  expect(root!.root.findAllByType(AppModalCard).some(card => card.props.title === '恢复前作业副本')).toBe(true);
+
+  await act(async () => { mockBlurListener!(); mockFocused = false; root!.update(<SettingsScreen />); });
+  const restoreDialog = () => root!.root.findAllByType(AppModal).find(modal => modal.props.visible);
+  expect(restoreDialog()).toBeUndefined();
+  expect(mockCloseAlert).toHaveBeenCalled();
+
+  await act(async () => { mockFocused = true; root!.update(<SettingsScreen />); });
+  expect(restoreDialog()).toBeUndefined();
+  expect(listIsolatedWorkDrafts).toHaveBeenCalled();
+});
+
+it('restores the group and scroll offset after a child route, and resets both on a fresh tab visit', async () => {
+  await act(async () => { root = TestRenderer.create(<SettingsScreen />); });
+  const scrollTo = jest.spyOn(root!.root.findByType(ScrollView).instance as ScrollView, 'scrollTo')
+    .mockImplementation(() => undefined);
   await act(async () => { press('作业与物料'); });
   expect(textVisible('物料绑定')).toBe(true);
 
@@ -93,11 +154,29 @@ it('closes the expanded group when a retained settings screen loses navigation f
 
   await act(async () => { press('物料绑定'); });
   expect(mockBlurListener).toBeDefined();
-  await act(async () => { mockBlurListener!(); });
-  await act(async () => { root!.update(<SettingsScreen />); });
-
-  expect(root!.root.findAllByType(MotionCollapse).every(node => !node.props.open)).toBe(true);
-  expect(textVisible('物料绑定')).toBe(false);
-  await act(async () => { press('作业与物料'); });
+  await act(async () => {
+    root!.root.findByType(ScrollView).props.onScroll({ nativeEvent: { contentOffset: { y: 240 } } });
+    mockBlurListener!(); mockFocused = false; root!.update(<SettingsScreen />);
+  });
+  await act(async () => { mockFocused = true; root!.update(<SettingsScreen />); });
+  await act(async () => { jest.advanceTimersByTime(32); });
   expect(textVisible('物料绑定')).toBe(true);
+  expect(scrollTo).toHaveBeenCalledWith({ y: 240, animated: false });
+  await act(async () => { mockBlurListener!(); mockFocused = false; root!.update(<SettingsScreen tabSelected={false} />); });
+  await act(async () => { mockFocused = true; root!.update(<SettingsScreen tabSelected />); await Promise.resolve(); });
+  await act(async () => { jest.advanceTimersByTime(32); });
+  expect(textVisible('物料绑定')).toBe(false);
+  expect(scrollTo).toHaveBeenLastCalledWith({ y: 0, animated: false });
+  scrollTo.mockRestore();
+});
+
+it('shows a NAS diagnostic read failure and clears it after a successful return visit', async () => {
+  jest.mocked(readBackupDiagnostic).mockRejectedValueOnce(Error('unavailable'));
+  await act(async () => { root = TestRenderer.create(<SettingsScreen />); });
+  await act(async () => { jest.advanceTimersByTime(1); press('备份与恢复'); });
+  expect(item('NAS 备份诊断').props.rightText).toBe('读取失败');
+  await act(async () => { mockBlurListener!(); mockFocused = false; root!.update(<SettingsScreen />); });
+  await act(async () => { mockFocused = true; root!.update(<SettingsScreen />); });
+  await act(async () => { jest.advanceTimersByTime(1); });
+  expect(item('NAS 备份诊断').props.rightText).toBe('暂无成功记录');
 });

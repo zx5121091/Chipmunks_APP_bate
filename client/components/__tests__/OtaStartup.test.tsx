@@ -11,7 +11,7 @@ import { AppModalActions } from '@/components/AppModalActions';
 import { AppPillToast } from '@/components/AppPillToast';
 import { checkpointDatabaseToDisk } from '@/utils/database';
 import { lockForOtaApply } from '@/utils/otaSafety';
-import { Text } from 'react-native';
+import { AppState, Text } from 'react-native';
 
 jest.mock('@react-native-async-storage/async-storage', () => jest.requireActual('@react-native-async-storage/async-storage/jest/async-storage-mock'));
 jest.mock('expo-updates', () => ({ useUpdates: jest.fn(), updateId: 'running-id', isEnabled: true, reloadAsync: jest.fn() }));
@@ -51,6 +51,16 @@ async function render() {
 const dialogs = (tree: TestRenderer.ReactTestRenderer) => tree.root.findAllByType(AppModal).filter(node => node.props.visible);
 const actions = (tree: TestRenderer.ReactTestRenderer) => tree.root.findByType(AppModalActions);
 const pills = (tree: TestRenderer.ReactTestRenderer) => tree.root.findAllByType(AppPillToast).filter(node => node.props.visible);
+test('a rejected reload clears the return-home flag and lets the operator retry', async () => {
+  jest.mocked(Updates.reloadAsync).mockRejectedValueOnce(new Error('reload failed'));
+  const tree = await render();
+  await act(async () => actions(tree).props.onPrimaryPress());
+  expect(await AsyncStorage.getItem('warehouse.ota.return-home')).toBeNull();
+  await act(async () => actions(tree).props.onPrimaryPress());
+  expect(Updates.reloadAsync).toHaveBeenCalledTimes(2);
+  expect(await AsyncStorage.getItem('warehouse.ota.return-home')).toBe('1');
+  await act(async () => tree.unmount());
+});
 test('already applied update never shows a ready dialog', async () => {
   jest.mocked(Updates.useUpdates).mockReturnValue(pending('running-id') as never);
   const tree = await render(); expect(dialogs(tree)).toHaveLength(0);
@@ -106,6 +116,9 @@ test('applied notification has no buttons and dismisses itself after 1.5 seconds
   await act(async () => { jest.advanceTimersByTime(1); });
   expect(pills(tree)).toHaveLength(0);
   expect(dialogs(tree)).toHaveLength(0);
+  jest.mocked(usePathname).mockReturnValue('/settings');
+  await act(async () => tree.update(<OtaStartup />));
+  jest.mocked(usePathname).mockReturnValue('/');
   await act(async () => tree.update(<OtaStartup />));
   expect(pills(tree)).toHaveLength(0);
   expect(dialogs(tree)).toHaveLength(0);
@@ -177,29 +190,34 @@ test('failed database checkpoint releases the apply lock without reloading', asy
   await act(async () => tree.unmount());
 });
 
-test('applied timer is cancelled away from workbench and restarts when the notice becomes visible again', async () => {
+test.each([0, 2000])('returning home after %i ms never replays a completion pill interrupted by navigation', async awayMs => {
   jest.mocked(Updates.useUpdates).mockReturnValue(pending('running-id') as never);
   jest.mocked(recordRunningUpdate).mockResolvedValue({ id: 'running-id', notes: '', appliedAt: '2026-11-02' });
   const tree = await render();
   await act(async () => { jest.advanceTimersByTime(500); });
   jest.mocked(usePathname).mockReturnValue('/outbound');
   await act(async () => tree.update(<OtaStartup />));
-  await act(async () => { jest.advanceTimersByTime(2000); });
+  await act(async () => { jest.advanceTimersByTime(awayMs); });
   expect(pills(tree)).toHaveLength(0);
   expect(dialogs(tree)).toHaveLength(0);
   jest.mocked(usePathname).mockReturnValue('/');
   await act(async () => tree.update(<OtaStartup />));
-  expect(pills(tree)).toHaveLength(1);
-  await act(async () => { jest.advanceTimersByTime(1500); });
   expect(pills(tree)).toHaveLength(0);
   expect(dialogs(tree)).toHaveLength(0);
+  jest.mocked(Updates.useUpdates).mockReturnValue(pending('newer-id') as never);
+  await act(async () => tree.update(<OtaStartup />));
+  expect(dialogs(tree)).toHaveLength(1);
   await act(async () => tree.unmount());
 });
 
-test('applied pill waits while another dialog is open and resumes without blocking input', async () => {
+test('a dialog defers the first completion pill but cannot replay one already shown', async () => {
   jest.mocked(Updates.useUpdates).mockReturnValue(pending('running-id') as never);
   jest.mocked(recordRunningUpdate).mockResolvedValue({ id: 'running-id', notes: '', appliedAt: '2026-11-02' });
+  jest.mocked(useOverlayActivity).mockReturnValue(true);
   const tree = await render();
+  expect(pills(tree)).toHaveLength(0);
+  jest.mocked(useOverlayActivity).mockReturnValue(false);
+  await act(async () => tree.update(<OtaStartup />));
   expect(pills(tree)).toHaveLength(1);
   await act(async () => { jest.advanceTimersByTime(500); });
   jest.mocked(useOverlayActivity).mockReturnValue(true);
@@ -208,9 +226,25 @@ test('applied pill waits while another dialog is open and resumes without blocki
   await act(async () => { jest.advanceTimersByTime(2000); });
   jest.mocked(useOverlayActivity).mockReturnValue(false);
   await act(async () => tree.update(<OtaStartup />));
-  expect(pills(tree)).toHaveLength(1);
-  expect(dialogs(tree)).toHaveLength(0);
-  await act(async () => { jest.advanceTimersByTime(1500); });
   expect(pills(tree)).toHaveLength(0);
+  expect(dialogs(tree)).toHaveLength(0);
   await act(async () => tree.unmount());
+});
+
+test('backgrounding during the completion pill does not replay it on resume', async () => {
+  jest.mocked(Updates.useUpdates).mockReturnValue(pending('running-id') as never);
+  jest.mocked(recordRunningUpdate).mockResolvedValue({ id: 'running-id', notes: '', appliedAt: '2026-11-02' });
+  const listener = jest.spyOn(AppState, 'addEventListener');
+  try {
+    const tree = await render();
+    const onChange = listener.mock.calls.find(call => call[0] === 'change')![1];
+    expect(pills(tree)).toHaveLength(1);
+    await act(async () => onChange('background'));
+    expect(pills(tree)).toHaveLength(0);
+    await act(async () => onChange('active'));
+    expect(pills(tree)).toHaveLength(0);
+    await act(async () => tree.unmount());
+  } finally {
+    listener.mockRestore();
+  }
 });

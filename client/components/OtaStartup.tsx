@@ -66,11 +66,16 @@ export function OtaStartup() {
   const appliedNoticeId = notice?.kind === 'applied' ? notice.id : undefined;
   const appliedNoticeVisible = Boolean(appliedNoticeId && eligible && !overlayActive);
   useEffect(() => {
-    if (!appliedNoticeId || !appliedNoticeVisible) return;
-    const timer = setTimeout(() => {
+    if (!appliedNoticeId) return;
+    const finishNotice = () => {
       setApplied(current => current?.id === appliedNoticeId ? null : current);
       setNotice(current => current?.kind === 'applied' && current.id === appliedNoticeId ? null : current);
-    }, 1500);
+    };
+    if (!appliedNoticeVisible) {
+      finishNotice();
+      return;
+    }
+    const timer = setTimeout(finishNotice, 1500);
     return () => clearTimeout(timer);
   }, [appliedNoticeId, appliedNoticeVisible]);
   return <>

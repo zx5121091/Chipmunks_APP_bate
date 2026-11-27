@@ -50,7 +50,6 @@ type BackendJsonRequestOptions = BackendUrlOptions & {
   erpCacheMode?: 'bypass' | 'default';
   headers?: HeadersInit;
   method?: 'GET' | 'POST';
-  settleOnAbort?: boolean;
   signal?: AbortSignal;
   timeoutMs?: number;
 };
@@ -171,7 +170,6 @@ export const backendJsonRequest = async <T>(
     erpCacheMode,
     headers,
     method = body === undefined ? 'GET' : 'POST',
-    settleOnAbort = false,
     signal,
     timeoutMs = DEFAULT_BACKEND_TIMEOUT_MS,
   } = options;
@@ -221,10 +219,9 @@ export const backendJsonRequest = async <T>(
     return payload as T;
   };
 
-  // A health probe must release its UI and OTA guard even if Android never settles fetch/body after abort.
+  // Release the caller and OTA guard even if Android never settles fetch or its body after abort.
   let removeAbortWait: (() => void) | undefined;
   try {
-    if (!settleOnAbort) return await performRequest();
     if (requestController.signal.aborted) throw new Error('请求已取消');
     const aborted = new Promise<never>((_, reject) => {
       const onAbort = () => reject(new Error('请求已取消'));

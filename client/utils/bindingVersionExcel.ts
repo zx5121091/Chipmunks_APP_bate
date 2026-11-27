@@ -5,6 +5,16 @@ const STYLES_PART = '/xl/styles.xml';
 const TEXT_FORMAT = '@';
 const TEXT_FORMAT_XF = /<xf\b(?=[^>]* numFmtId="49")[^>]*\/>/;
 
+export function readBindingIdentifier(cell?: XLSX.CellObject): string {
+  if (!cell || cell.v == null) return '';
+  if (cell.t !== 'n' || !cell.z || cell.z === 'General') return String(cell.v).trim();
+  const displayed = XLSX.utils.format_cell(cell).trim();
+  // SheetJS can render 000.00 as 1.00. Restore the integer padding of a fixed-width mask.
+  const mask = /^(0+)(?:\.0+)?$/.exec(String(cell.z));
+  if (!mask) return displayed;
+  return displayed.replace(/^(-?)(\d+)/, (_, sign: string, digits: string) => sign + digits.padStart(mask[1].length, '0'));
+}
+
 export const writeBindingWorkbook = (workbook: XLSX.WorkBook, sheet: XLSX.WorkSheet): string => {
   const rows: XLSX.RowInfo[] = [];
   const lastRow = XLSX.utils.decode_range(sheet['!ref'] ?? 'A1').e.r;

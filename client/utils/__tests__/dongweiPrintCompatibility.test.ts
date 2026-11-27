@@ -1,5 +1,5 @@
 import { NETWORK_CONFIG } from '@/constants/config';
-import { assertDongweiSixPrintSupported } from '../dongweiPrintCompatibility';
+import { assertDongweiSixPrintSupported, assertRongpaiEightPrintSupported } from '../dongweiPrintCompatibility';
 
 const config = { ip: '127.0.0.1', port: '8080' };
 const ready = { status: 'ok', serviceId: 'palm-warehouse-sync', dongweiLabelFieldCounts: [6, 7] };
@@ -12,6 +12,12 @@ const originalFetch = global.fetch;
 beforeEach(() => { mockFetch.mockReset(); global.fetch = mockFetch; });
 afterEach(() => { jest.useRealTimers(); });
 afterAll(() => { global.fetch = originalFetch; });
+
+it('requires explicit Rongpai eight-field support from the helper', async () => {
+  await expect(assertRongpaiEightPrintSupported(config, ready)).rejects.toMatchObject({ code: 'UNSUPPORTED_HELPER' });
+  await expect(assertRongpaiEightPrintSupported(config, { ...ready, rongpaiLabelFieldCounts: [8, 10] }))
+    .resolves.toBeUndefined();
+});
 
 it('authenticates the capability request and accepts numeric six-field support', async () => {
   mockFetch.mockResolvedValue(response({ ...ready, pairingRequired: true, pairingAuthenticated: true }));
