@@ -259,6 +259,18 @@ function Test-SyncBuildTkRuntime {
     return ((Invoke-BuildToolProbe $Python @('-c', $check)) -match 'BUILD_TK_OK')
 }
 
+function Invoke-SyncBuildPipInstall {
+    param([string]$Python, [string]$RequirementsFile)
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & $Python -m pip install --disable-pip-version-check --only-binary=:all: --force-reinstall -r $RequirementsFile 2>&1
+        $exitCode = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $previous }
+    foreach ($line in $output) { Write-Host $line }
+    return $exitCode
+}
+
 function Ensure-SyncBuildPython {
     param([string]$Root, [string]$RequirementsFile, [switch]$CheckOnly)
     $python = Get-CompatibleBuildPython $Root
@@ -296,8 +308,8 @@ function Ensure-SyncBuildPython {
         & $python -m venv $venv
         if ($LASTEXITCODE -ne 0) { throw 'Cannot create the sync build virtual environment.' }
     }
-    & $venvPython -m pip install --disable-pip-version-check --only-binary=:all: --force-reinstall -r $RequirementsFile
-    if ($LASTEXITCODE -ne 0 -or -not (Test-SyncBuildDependencies $venvPython $RequirementsFile) -or -not (Test-SyncBuildTkRuntime $venvPython)) { throw 'Sync build package or Tcl/Tk preparation failed. Check network/proxy and run again.' }
+    $installExitCode = Invoke-SyncBuildPipInstall $venvPython $RequirementsFile
+    if ($installExitCode -ne 0 -or -not (Test-SyncBuildDependencies $venvPython $RequirementsFile) -or -not (Test-SyncBuildTkRuntime $venvPython)) { throw 'Sync build package or Tcl/Tk preparation failed. Check network/proxy and run again.' }
     return $venvPython
 }
 

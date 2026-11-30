@@ -53,7 +53,7 @@ const back = async () => {
 
 it('opens a quick task directly and returns to the help directory before exiting', async () => {
   await act(async () => titleButton('改标签数量').props.onPress());
-  expect(root.root.findByType(UiPageHeader).props.title).toBe('标签补打与改数量');
+  expect(root.root.findByType(UiPageHeader).props.title).toBe('标签打印与改数量');
   expect(button('旧标签数量不对，怎样改数量再打印？').props.accessibilityState.expanded).toBe(true);
   expect(textVisible('输入正确数量：必须是大于 0 的整数，可以大于原数量。')).toBe(true);
   await back();

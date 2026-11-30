@@ -374,7 +374,7 @@ export default function InboundRecordsScreen() {
           undefined,
           undefined,
           fileName,
-          { warehouse: { id: item.warehouse_id, name: item.warehouse_name } },
+          { warehouse: { id: item.warehouse_id, name: item.warehouse_name }, accountKey: item.erp_account_key },
         );
 
         computerAccepted = result.success;
@@ -602,7 +602,7 @@ export default function InboundRecordsScreen() {
             </View>
             <View style={styles.documentTitleBlock}>
               <View style={styles.documentTitleRow}>
-                <Text style={styles.documentNo} numberOfLines={1}>{item.inbound_no}</Text>
+                <Text style={styles.documentNo} numberOfLines={isExpanded ? undefined : 1}>{item.inbound_no}</Text>
                 <TouchableOpacity
                   feedback="none"
                   style={[

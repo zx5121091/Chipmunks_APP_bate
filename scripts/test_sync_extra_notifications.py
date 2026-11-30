@@ -321,10 +321,25 @@ class ExtraNotificationWiringTest(unittest.TestCase):
         tray = object.__new__(server.TrayIcon)
         tray.icon = Mock()
         tray.icon.notify.side_effect = RuntimeError('private-error Windows toast')
-        with patch('builtins.open', side_effect=AssertionError('file access')) as opened:
+        tray.notification_center_ready = True
+        with patch.object(server.sync_notification_center, 'send', side_effect=OSError('notification unavailable')), \
+                patch('builtins.open', side_effect=AssertionError('file access')) as opened:
             tray.notify_ephemeral('补打标签已提交打印', '已提交 2 张标签至打印队列。')
+        tray.icon.notify.assert_called_once()
         self.log.assert_not_called()
         opened.assert_not_called()
+
+    def test_reprint_prefers_registered_sender_without_duplicate_balloon_or_log(self):
+        tray = object.__new__(server.TrayIcon)
+        tray.notification_center_ready = True
+        tray.icon = Mock()
+        tray.document_notifications = Mock()
+        with patch.object(server.sync_notification_center, 'send') as send:
+            tray.notify_ephemeral('补打标签已提交打印', '已提交 2 张标签至打印队列。')
+        send.assert_called_once_with('补打标签已提交打印', '已提交 2 张标签至打印队列。', self.directory, '')
+        tray.document_notifications.send_message.assert_not_called()
+        tray.icon.notify.assert_not_called()
+        self.log.assert_not_called()
 
 
 if __name__ == '__main__':

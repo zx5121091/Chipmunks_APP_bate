@@ -43,7 +43,7 @@ export default function MainTabLayout() {
       >
         <Tabs.Screen name="index" options={{ title: '工作台' }} />
         <Tabs.Screen name="document-management" options={{ title: '单据' }} />
-        <Tabs.Screen name="label-reprint" options={{ title: '标签补打' }} />
+        <Tabs.Screen name="label-reprint" options={{ title: '标签打印' }} />
         <Tabs.Screen name="settings" options={{ title: '设置' }} />
       </Tabs>
     </View>

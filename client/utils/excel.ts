@@ -107,6 +107,7 @@ export interface ExportResult {
 }
 
 export interface SyncExcelOptions {
+  accountKey?: string;
   inventoryArchiveId?: string;
   queryParams?: Record<string, string | undefined>;
   warehouse?: { id: string; name: string };
@@ -303,6 +304,7 @@ export const syncExcelToComputer = async (
     if (archiveSupported && warehouse?.name.trim()) {
       queryParams.set('warehouse_id', warehouse.id.trim());
       queryParams.set('warehouse_name', warehouse.name.trim());
+      if (options?.accountKey) queryParams.set('erp_account_key', options.accountKey);
     }
     const queryString = queryParams.toString();
     const url = queryString ? `${baseUrl}?${queryString}` : baseUrl;

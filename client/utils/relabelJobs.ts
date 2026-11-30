@@ -36,12 +36,17 @@ export async function stageRelabelJob(records: LabelReprintRecord[]) {
   return job;
 }
 
-export async function runRelabelJob(snapshot: RelabelJob, action: ResumeAction, options: LabelReprintSubmitOptions,
+export async function runRelabelJob(snapshot: RelabelJob, action: ResumeAction,
+  { onProgress, ...options }: LabelReprintSubmitOptions & { onProgress?: (job: RelabelJob) => void },
   validated?: Awaited<ReturnType<typeof preflightRelabel>>) {
   if (running.has(snapshot.id)) throw new Error('此批改标任务正在提交');
   running.add(snapshot.id);
   try {
     let job = readJob(prefix + snapshot.id, await AsyncStorage.getItem(prefix + snapshot.id));
+    const persistProgress = async () => {
+      await save(job);
+      onProgress?.(job);
+    };
     if (job.state === 'done') return job;
     if (snapshot.next !== job.next || snapshot.state !== job.state) throw new Error('任务进度已更新，请重新查看');
     const uncertain = job.state === 'sending' || job.state === 'unknown';
@@ -52,7 +57,7 @@ export async function runRelabelJob(snapshot: RelabelJob, action: ResumeAction, 
       const next = job.next + 1;
       job = { ...job, next, state: next === records.length ? 'done' : 'ready', message: '',
         trace: records[next]?.trace_no || '', box: records[next]?.source_no || '' };
-      await save(job);
+      await persistProgress();
       if (job.state === 'done') await AsyncStorage.removeItem(dataKey(job.id));
     };
     if (action === 'printed') await moveNext();
@@ -63,7 +68,7 @@ export async function runRelabelJob(snapshot: RelabelJob, action: ResumeAction, 
       const r = records[i];
       job = { ...job, state: 'sending', message: '' };
       // Process death after this write requires verifying this physical pack before retry.
-      await save(job);
+      await persistProgress();
       const result = await submitLabelReprint({
         id: job.id + '-' + (i + 1), model: r.model, version: r.version, batch: r.batch, quantity: r.quantity,
         traceNo: r.trace_no, boxNo: r.source_no, supplier: r.supplier, sourceQr: r.source_qr, record: r,
@@ -71,7 +76,7 @@ export async function runRelabelJob(snapshot: RelabelJob, action: ResumeAction, 
       }, { ...options, ...target, retryConfirmed: action === 'retry' && i === snapshot.next });
       if (result.status !== 'submitted') {
         job = { ...job, state: result.resultUnknown || (uncertain && i === snapshot.next) ? 'unknown' : 'ready', message: result.lastError };
-        await save(job);
+        await persistProgress();
         break;
       }
       await moveNext();

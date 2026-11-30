@@ -179,6 +179,25 @@ it('includes conflicts beyond the fifth one in the scrollable result', async () 
   expect(useCustomAlert().showWarning).toHaveBeenCalledWith(expect.stringContaining(conflicts.join('\n')));
 });
 
+it('shows complete identifiers and supplier names when an operator expands a binding', async () => {
+  const findText = (value: string) => root.root.findAllByType(Text).find(node => node.props.children === value);
+  const toggleBinding = async () => {
+    const header = root.root.findAllByType(TouchableOpacity).find(button =>
+      button.findAllByType(Text).some(node => node.props.children === binding.scan_model));
+    await act(async () => { header!.props.onPress(); });
+  };
+  expect(findText(binding.scan_model)?.props.numberOfLines).toBe(1);
+  await toggleBinding();
+  for (const value of [binding.scan_model, binding.inventory_code, binding.supplier!]) {
+    const field = findText(value);
+    expect(field).toBeDefined();
+    expect(field!.props.numberOfLines).toBeUndefined();
+  }
+  await toggleBinding();
+  expect(findText(binding.scan_model)?.props.numberOfLines).toBe(1);
+  expect(findText(binding.inventory_code)).toBeUndefined();
+});
+
 it.each(['新增', '编辑'])('keeps %s form fields in the requested order with correct values', async (mode) => {
   if (mode === '新增') await pressTool('新增');
   else {

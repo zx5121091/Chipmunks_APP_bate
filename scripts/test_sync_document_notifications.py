@@ -1,16 +1,96 @@
 """Verify saved-file routing and forwarding of native shell callbacks."""
 
 from ctypes import Structure
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from xml.etree.ElementTree import fromstring
 
+from scripts import sync_notification_center as center
 from scripts.sync_document_notifications import DocumentTrayNotifications, open_saved_document
 
 
 class SavedDocumentActionTest(unittest.TestCase):
+    def test_toast_sender_icon_uses_the_packaged_exe_or_development_icon(self):
+        with TemporaryDirectory() as directory:
+            scripts = Path(directory) / 'scripts'
+            scripts.mkdir()
+            entry_script = scripts / 'label_sync_server.py'
+            icon = scripts / 'icon.ico'
+            entry_script.touch()
+            icon.touch()
+            exe = Path(directory) / 'sync.exe'
+            exe.touch()
+
+            self.assertEqual(center.sender_icon_path(entry_script, frozen=False), str(icon.resolve()))
+            self.assertEqual(
+                center.sender_icon_path(entry_script, frozen=True, executable=exe),
+                str(exe.resolve()),
+            )
+            link = Mock()
+            self.assertEqual(center.set_sender_shortcut_icon(link, entry_script), str(icon.resolve()))
+            link.SetIconLocation.assert_called_once_with(str(icon.resolve()), 0)
+
+    def test_notification_icon_is_materialized_outside_the_one_file_extraction_folder(self):
+        with TemporaryDirectory() as directory:
+            entry_script = Path(directory) / 'label_sync_server.py'
+            entry_script.touch()
+            local_app_data = Path(directory) / 'LocalAppData'
+            artwork = b'fake-ico-bytes'
+            with patch('scripts.sync_assets.read_sync_asset', return_value=artwork):
+                first = Path(center.materialize_notification_icon(
+                    entry_script, frozen=True, executable=Path(directory) / 'helper.exe',
+                    local_app_data=local_app_data,
+                ))
+                second = Path(center.materialize_notification_icon(
+                    entry_script, frozen=True, executable=Path(directory) / 'helper.exe',
+                    local_app_data=local_app_data,
+                ))
+
+            self.assertEqual(first, second)
+            self.assertEqual(first.read_bytes(), artwork)
+            self.assertEqual(first.parent.parts[-3:], ('Chipmunks', 'PalmWarehouse', 'Sync'))
+            self.assertTrue(first.name.startswith('notification-icon-'))
+            self.assertTrue(first.name.endswith('.ico'))
+
+    def test_notification_icon_falls_back_to_the_packaged_executable_when_cache_is_unavailable(self):
+        with TemporaryDirectory() as directory:
+            entry_script = Path(directory) / 'label_sync_server.py'
+            entry_script.touch()
+            executable = Path(directory) / 'helper.exe'
+            executable.touch()
+            with patch('scripts.sync_assets.read_sync_asset', side_effect=OSError('asset unavailable')):
+                self.assertEqual(
+                    center.materialize_notification_icon(
+                        entry_script, frozen=True, executable=executable,
+                        local_app_data=Path(directory) / 'LocalAppData',
+                    ),
+                    str(executable.resolve()),
+                )
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows per-user activation')
+    def test_notification_xml_keeps_independent_authenticated_cold_start_targets(self):
+        with TemporaryDirectory() as data:
+            root = Path(data).resolve()
+            for name in ('入库 & A.xlsx', '盘点 B.xlsx'):
+                path = root / name
+                path.touch()
+                uri = center.document_uri(root, path)
+                xml = fromstring(center.make_toast('上海花栗鼠 · 入库单已保存', '单号 A&B · 2 条明细', uri))
+                self.assertEqual(xml.find('visual/binding/text[2]').text, '单号 A&B · 2 条明细')
+                open_path = Mock()
+                center.activate_document(xml.get('launch'), lambda file, folder, data_root, _:
+                                         open_saved_document(file, folder, data_root, open_path))
+                open_path.assert_called_once_with(str(path))
+            rejected = Mock()
+            center.activate_document(center.SCHEME + ':open/../../other.xlsx', rejected)
+            rejected.assert_not_called()
+            with self.assertRaises(ValueError):
+                center.document_uri(root, root.parent / 'outside.xlsx')
+
     def test_file_then_folder_fallback(self):
         with TemporaryDirectory() as data:
             root = Path(data).resolve()
@@ -72,6 +152,20 @@ class WindowsDocumentTrayTest(unittest.TestCase):
         self.native.Shell_NotifyIcon.side_effect = [True, False, True]
         self.assertFalse(self.notifier.send('同步完成', '文件已保存', '', 'folder'))
         self.assertEqual([call.args[0] for call in self.native.Shell_NotifyIcon.call_args_list], [2, 3, 4])
+
+    def test_document_balloon_includes_the_assistant_icon(self):
+        self.assertTrue(self.notifier.send('同步完成', '文件已保存', 'a.xlsx', 'folder'))
+        info = next(call.args[1] for call in self.native.Shell_NotifyIcon.call_args_list
+                    if call.args[0] == self.native.NIM_MODIFY)
+        self.assertEqual(info.dwInfoFlags, 0x00000004)
+        self.assertEqual(info.hBalloonIcon, self.icon._icon_handle)
+
+    def test_non_actionable_balloon_includes_the_assistant_icon(self):
+        self.assertTrue(self.notifier.send_message('同步地址已更新', '局域网地址已变化'))
+        command, info = self.native.Shell_NotifyIcon.call_args.args
+        self.assertEqual(command, self.native.NIM_MODIFY)
+        self.assertEqual(info.dwInfoFlags, 0x00000004)
+        self.assertEqual(info.hBalloonIcon, self.icon._icon_handle)
 
     def test_timed_out_icon_is_hidden_but_its_later_click_still_routes(self):
         self.assertTrue(self.notifier.send('同步完成', '文件已保存', 'a.xlsx', 'folder'))

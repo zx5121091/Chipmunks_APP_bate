@@ -14,6 +14,7 @@ import errno
 import hashlib
 import hmac
 import ipaddress
+import io
 import os
 import re
 import sys
@@ -29,12 +30,14 @@ from openpyxl.utils import get_column_letter
 from openpyxl.styles import Font, Alignment, Border, Side
 
 try:
+    from . import sync_notification_center
     from .sync_notifications import BusinessNotificationDispatcher
     from .sync_document_notifications import DocumentTrayNotifications, open_saved_document
-    from .sync_export_folders import WAREHOUSE_ARCHIVE_API_VERSION, ensure_warehouse_folders, get_document_save_path
+    from .sync_export_folders import WAREHOUSE_ARCHIVE_API_VERSION, document_archive_details, ensure_warehouse_folders, get_document_save_path, migrate_warehouse_archive_registry
     from .sync_connection_qr import ConnectionQrWindow
     from .sync_log_window import LogWindow, RuntimeLogBuffer
-    from .sync_pairing_settings import PAIRING_ENV as SYNC_PAIRING_ENV, PairingSettingsWindow, hide_pairing_config, initialize_pairing_settings, read_pairing_settings
+    from .sync_pairing_settings import PAIRING_ENV as SYNC_PAIRING_ENV, PairingSettingsWindow, hide_pairing_config, initialize_pairing_settings, migrate_pairing_config_file, read_pairing_settings
+    from .sync_file_attributes import hide_windows_file
     from .label_templates import (
         NATIVE_LABEL_COPIES,
         NATIVE_LABEL_TEMPLATE_BY_SUPPLIER,
@@ -47,12 +50,14 @@ try:
     from .label_templates.internal import is_internal_label_qr, normalize_internal_label_record
     from .label_templates.dongwei import DONGWEI_LABEL_FIELD_COUNTS, normalize_dongwei_field_count
 except ImportError:
+    import sync_notification_center
     from sync_notifications import BusinessNotificationDispatcher
     from sync_document_notifications import DocumentTrayNotifications, open_saved_document
-    from sync_export_folders import WAREHOUSE_ARCHIVE_API_VERSION, ensure_warehouse_folders, get_document_save_path
+    from sync_export_folders import WAREHOUSE_ARCHIVE_API_VERSION, document_archive_details, ensure_warehouse_folders, get_document_save_path, migrate_warehouse_archive_registry
     from sync_connection_qr import ConnectionQrWindow
     from sync_log_window import LogWindow, RuntimeLogBuffer
-    from sync_pairing_settings import PAIRING_ENV as SYNC_PAIRING_ENV, PairingSettingsWindow, hide_pairing_config, initialize_pairing_settings, read_pairing_settings
+    from sync_pairing_settings import PAIRING_ENV as SYNC_PAIRING_ENV, PairingSettingsWindow, hide_pairing_config, initialize_pairing_settings, migrate_pairing_config_file, read_pairing_settings
+    from sync_file_attributes import hide_windows_file
     from label_templates import (
         NATIVE_LABEL_COPIES,
         NATIVE_LABEL_TEMPLATE_BY_SUPPLIER,
@@ -70,6 +75,7 @@ SYNC_SERVICE_ID = 'palm-warehouse-sync'
 SYNC_API_VERSION = 2
 SYNC_DISPLAY_NAME = '掌上仓库 ERP版同步助手'
 SYNC_EDITION = 'ERP'
+ERP_ACCOUNT_NAMES = {'shanghai-chipmunk': '上海花栗鼠', 'wuxi-duneng': '无锡笃能'}
 SYNC_VERSION = 'V1.0'
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 MAX_WAREHOUSE_ROSTER_BYTES = 64 * 1024
@@ -139,7 +145,11 @@ DATA_ROOT = os.path.abspath(
     os.environ.get('PALM_WAREHOUSE_SYNC_DIR', '').strip() or get_default_data_root()
 )
 NATIVE_PRINT_HISTORY_FILE = os.path.join(DATA_ROOT, 'native-label-print-history.json')
-SYNC_CONFIG_FILE = os.path.join(DATA_ROOT, 'sync-helper-config.json')
+NATIVE_PRINT_LEDGER_NAME = '拆包打印防重记录.sqlite3'
+LEGACY_NATIVE_PRINT_LEDGER_NAME = 'native-label-print-history.sqlite3'
+NATIVE_PRINT_LEDGER_MIGRATION_LOCK = threading.Lock()
+SYNC_CONFIG_FILE = os.path.join(DATA_ROOT, '同步助手配对密钥.json')
+LEGACY_SYNC_CONFIG_FILE = os.path.join(DATA_ROOT, 'sync-helper-config.json')
 # 入库单文件路径
 INBOUND_FILE = f'{DATA_ROOT}/入库单.xlsx'
 # 出库单文件路径
@@ -493,6 +503,67 @@ class NativePrintLedgerError(RuntimeError):
     """The durable receipt cannot be read or saved."""
 
 
+def native_print_ledger_paths(history_json_path=None):
+    """Return the active and legacy SQLite paths for a history JSON path.
+
+    Tests and embedded callers may provide a custom history path. Production
+    data roots use the operator-readable filename and migrate the old ledger.
+    """
+    history_path = os.path.abspath(history_json_path or NATIVE_PRINT_HISTORY_FILE)
+    directory = os.path.dirname(history_path)
+    if os.path.basename(history_path).casefold() == 'native-label-print-history.json':
+        return (
+            os.path.join(directory, NATIVE_PRINT_LEDGER_NAME),
+            os.path.join(directory, LEGACY_NATIVE_PRINT_LEDGER_NAME),
+        )
+    return os.path.splitext(history_path)[0] + '.sqlite3', os.path.splitext(history_path)[0] + '.sqlite3'
+
+
+def _migrate_native_print_ledger(legacy_path, ledger_path):
+    if legacy_path == ledger_path or not os.path.exists(legacy_path):
+        return
+    if os.path.exists(ledger_path):
+        raise FileExistsError('新旧拆包打印记录文件同时存在，已保留两份文件并停止自动迁移')
+
+    connection = None
+    try:
+        # Let SQLite recover a rollback journal and verify the old ledger before
+        # moving it. If WAL was ever enabled, checkpoint it before the rename.
+        connection = sqlite3.connect(legacy_path, timeout=10)
+        integrity = connection.execute('PRAGMA integrity_check').fetchone()
+        if not integrity or integrity[0] != 'ok':
+            raise sqlite3.DatabaseError('旧拆包打印记录未通过完整性检查')
+        journal_mode = connection.execute('PRAGMA journal_mode').fetchone()
+        if journal_mode and str(journal_mode[0]).lower() == 'wal':
+            checkpoint = connection.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+            if checkpoint and checkpoint[0] != 0:
+                raise sqlite3.DatabaseError('旧拆包打印记录仍有未完成的 WAL 写入')
+    finally:
+        if connection is not None:
+            connection.close()
+
+    for suffix in ('-wal', '-shm', '-journal'):
+        sidecar_path = legacy_path + suffix
+        if os.path.exists(sidecar_path):
+            if os.path.getsize(sidecar_path) > 0:
+                raise sqlite3.DatabaseError('旧拆包打印记录仍有未合并的数据库日志')
+            os.unlink(sidecar_path)
+
+    os.replace(legacy_path, ledger_path)
+    hide_windows_file(ledger_path)
+
+
+def migrate_native_print_ledger_filename(history_json_path=None):
+    """Migrate and hide the existing print ledger during assistant startup."""
+    ledger_path, legacy_ledger_path = native_print_ledger_paths(history_json_path)
+    os.makedirs(os.path.dirname(os.path.abspath(ledger_path)), exist_ok=True)
+    with NATIVE_PRINT_LEDGER_MIGRATION_LOCK:
+        _migrate_native_print_ledger(legacy_ledger_path, ledger_path)
+    if os.path.exists(ledger_path):
+        hide_windows_file(ledger_path)
+    return ledger_path
+
+
 def validate_native_print_history(jobs):
     if not isinstance(jobs, dict) or any(
         not isinstance(job_id, str) or not isinstance(entry, dict)
@@ -507,8 +578,7 @@ def open_native_print_ledger():
     """索引账本长期保留任务回执；首次访问事务迁移旧 JSON，不删除旧文件。"""
     connection = None
     try:
-        ledger_path = os.path.splitext(NATIVE_PRINT_HISTORY_FILE)[0] + '.sqlite3'
-        os.makedirs(os.path.dirname(os.path.abspath(ledger_path)), exist_ok=True)
+        ledger_path = migrate_native_print_ledger_filename()
         connection = sqlite3.connect(ledger_path, timeout=10)
         connection.execute('PRAGMA synchronous = FULL')
         with connection:
@@ -526,6 +596,7 @@ def open_native_print_ledger():
                     ((job_id, json.dumps(entry, ensure_ascii=False, separators=(',', ':'))) for job_id, entry in jobs.items()),
                 )
                 connection.execute("INSERT INTO metadata (name, value) VALUES ('legacy_json_imported', '1')")
+        hide_windows_file(ledger_path)
         return connection
     except Exception as error:
         if connection is not None:
@@ -1491,7 +1562,8 @@ class Inbound:
         denial = require_sync_pairing()
         if denial is not None:
             return denial
-        temp_file = None
+        details = {}
+        account = ERP_ACCOUNT_NAMES.get(erp_account_key)
         try:
             log("收到入库单数据...")
             
@@ -1507,32 +1579,29 @@ class Inbound:
                 filename = f'入库单_{safe_name_suffix}_{today}.xlsx'
             else:
                 filename = f'入库单_{today}.xlsx'
-            save_path = get_document_save_path(DATA_ROOT, filename, 'inbound', warehouse_name)
-            
-            temp_file = build_temp_excel_path(save_path)
             with EXCEL_WRITE_LOCK:
-                with open(temp_file, 'wb') as f:
-                    f.write(file_content)
-
-                # 加载多Sheet工作簿
-                workbook = load_workbook(temp_file)
+                workbook = load_workbook(io.BytesIO(file_content))
 
                 # 为所有Sheet应用样式
+                document_date, details = document_archive_details(workbook, 'inbound')
+                save_path = get_document_save_path(DATA_ROOT, filename, 'inbound', warehouse_name, document_date)
                 for sheet in workbook.worksheets:
                     apply_excel_styles(sheet)
                 total_rows = count_document_details(workbook, '入库明细')
 
                 save_workbook_atomically(workbook, save_path)
-                remove_file_silent(temp_file)
+                workbook.close()
             
             log(f"已保存入库单: {save_path} ({len(workbook.sheetnames)}个Sheet, 共{total_rows}条记录)")
-            publish_business_notification('inbound', 'success', count=total_rows, file_name=filename, document_path=save_path)
+            if account:
+                details['account'] = account
+            publish_business_notification('inbound', 'success', count=total_rows, file_name=filename, document_path=save_path, **details)
             
             return json_response({'success': True, 'message': '保存成功', 'fileName': filename, 'path': save_path, 'count': total_rows})
         except Exception as e:
-            remove_file_silent(temp_file)
             log(f"错误: {str(e)}")
-            publish_business_notification('inbound', 'failure', reason=get_notification_failure_reason(e))
+            publish_business_notification('inbound', 'failure', reason=get_notification_failure_reason(e),
+                                          **({'account': account} if account else {}))
             return json_response({'success': False, 'message': str(e)})
     
     def GET(self):
@@ -1622,7 +1691,8 @@ class Inventory:
         denial = require_sync_pairing()
         if denial is not None:
             return denial
-        temp_file = None
+        details = {}
+        account = ERP_ACCOUNT_NAMES.get(erp_account_key)
         notification_category = 'order_labels' if sanitize_file_name(name_suffix) == '拆包标签' else 'inventory'
         try:
             log("收到盘点单数据...")
@@ -1642,17 +1712,15 @@ class Inventory:
             else:
                 filename = f'盘点单_{today}.xlsx'
             archive_warehouse = '' if safe_name_suffix == '拆包标签' else warehouse_name
-            save_path = get_document_save_path(DATA_ROOT, filename, 'inventory', archive_warehouse)
-            
-            temp_file = build_temp_excel_path(save_path)
             with EXCEL_WRITE_LOCK:
-                with open(temp_file, 'wb') as f:
-                    f.write(file_content)
-
-                workbook = load_workbook(temp_file)
+                workbook = load_workbook(io.BytesIO(file_content))
                 if len(workbook.sheetnames) == 1:
                     workbook.active.title = '拆包标签' if safe_name_suffix == '拆包标签' else '盘点明细'
 
+                document_date = None
+                if notification_category == 'inventory':
+                    document_date, details = document_archive_details(workbook, 'inventory')
+                save_path = get_document_save_path(DATA_ROOT, filename, 'inventory', archive_warehouse, document_date)
                 for sheet in workbook.worksheets:
                     apply_excel_styles(sheet)
 
@@ -1661,20 +1729,22 @@ class Inventory:
                     filename = os.path.basename(save_path)
                 else:
                     save_workbook_atomically(workbook, save_path)
-                remove_file_silent(temp_file)
+                workbook.close()
 
             row_count = count_document_details(workbook, '盘点明细')
             log(f"已保存盘点单: {save_path} ({len(workbook.sheetnames)}个Sheet, 共{row_count}条记录)")
             if notification_category == 'inventory':
-                publish_business_notification('inventory', 'success', count=row_count, file_name=filename, document_path=save_path)
+                if account:
+                    details['account'] = account
+                publish_business_notification('inventory', 'success', count=row_count, file_name=filename, document_path=save_path, **details)
             else:
                 publish_business_notification(notification_category, 'success', count=row_count, file_name=filename)
             
             return json_response({'success': True, 'message': '保存成功', 'fileName': filename, 'path': save_path, 'count': row_count})
         except Exception as e:
-            remove_file_silent(temp_file)
             log(f"错误: {str(e)}")
-            publish_business_notification(notification_category, 'failure', reason=get_notification_failure_reason(e))
+            publish_business_notification(notification_category, 'failure', reason=get_notification_failure_reason(e),
+                                          **({'account': account} if account and notification_category == 'inventory' else {}))
             return json_response({'success': False, 'message': str(e)})
     
     def GET(self):
@@ -1935,6 +2005,7 @@ class TrayIcon:
     def __init__(self):
         self.icon = None
         self.document_notifications = None
+        self.notification_center_ready = False
         self.running = True
         self.ip_address = get_lan_ip()
         self.address_monitor = NetworkAddressMonitor(self.ip_address)
@@ -2015,14 +2086,31 @@ class TrayIcon:
         log(f'{title}: {message}')
         if not self.icon:
             return
+        if self.send_center_notice(title, message):
+            return
+        if self.send_tray_balloon(title, message):
+            return
         try:
             self.icon.notify(message, title)
         except Exception as error:
             log(f'托盘通知失败: {error}')
 
+    def send_tray_balloon(self, title, message):
+        notifier = getattr(self, 'document_notifications', None)
+        if notifier is None:
+            return False
+        try:
+            return notifier.send_message(title, message)
+        except Exception:
+            return False
+
     def notify_ephemeral(self, title, message):
         """Reprint results share the tray UI without writing any result to logs."""
         if not self.icon:
+            return
+        if self.send_center_notice(title, message, log_failure=False):
+            return
+        if self.send_tray_balloon(title, message):
             return
         try:
             self.icon.notify(message, title)
@@ -2036,7 +2124,20 @@ class TrayIcon:
         except (OSError, ValueError, RuntimeError) as error:
             log(f'无法打开通知对应的文件或目录: {error}')
 
+    def send_center_notice(self, title, message, document_path='', *, log_failure=True):
+        if getattr(self, 'notification_center_ready', False):
+            try:
+                sync_notification_center.send(title, message, DATA_ROOT, document_path)
+                return True
+            except Exception as error:
+                if log_failure:
+                    log(f'Windows 通知中心暂不可用: {error}')
+        return False
+
     def notify_document(self, title, message, document_path, directory):
+        if document_path and self.send_center_notice(title, message, document_path):
+            log(f'{title}: {message}')
+            return
         notifier = self.document_notifications
         if notifier is not None:
             try:
@@ -2144,7 +2245,14 @@ class TrayIcon:
                 pystray.MenuItem("退出 ERP版同步助手", self.quit_app),
             )
             
-            # 创建托盘图标
+            if sys.platform == 'win32':
+                try:
+                    sync_notification_center.install_sender(__file__)
+                    self.notification_center_ready = True
+                except Exception as error:
+                    log(f'无法注册 Windows 通知中心: {error}')
+
+            # Create the native tray window after registering its notification identity.
             self.icon = pystray.Icon("label_sync_erp", icon_image, SYNC_DISPLAY_NAME, menu)
             if sys.platform == 'win32' and isinstance(getattr(self.icon, '_message_handlers', None), dict):
                 try:
@@ -2265,21 +2373,40 @@ def start_server():
 
 def main():
     """主函数"""
+    if sys.argv[1:2] == [sync_notification_center.ACTIVATE]:
+        if sys.platform == 'win32' and len(sys.argv) == 3:
+            try:
+                sync_notification_center.activate_document(sys.argv[2], open_saved_document)
+            except Exception:
+                log('无法打开此单据通知。')
+        return
     # 确保数据目录存在
     os.makedirs(DATA_ROOT, exist_ok=True)
     legacy_markers = (
-        '.warehouse-archive.json', 'native-label-print-history.json', 'native-label-print-history.sqlite3',
+        '.warehouse-archive.json', '仓库归档目录映射.json',
+        'native-label-print-history.json', LEGACY_NATIVE_PRINT_LEDGER_NAME, NATIVE_PRINT_LEDGER_NAME,
+        'sync-helper-config.json', '同步助手配对密钥.json',
     )
     legacy_installation = any(
         name in legacy_markers or name.lower().endswith('.xlsx') for name in os.listdir(DATA_ROOT)
     )
     try:
+        migrate_pairing_config_file(SYNC_CONFIG_FILE, LEGACY_SYNC_CONFIG_FILE)
         initialize_pairing_settings(SYNC_CONFIG_FILE, legacy_installation=legacy_installation)
     except (OSError, ValueError):
-        log('无法初始化同步助手配对设置。请检查同步目录的读取和写入权限后重启。')
+        log('无法迁移或初始化同步助手配对设置。原配置文件已保留，请检查同步目录权限和新旧配置是否冲突。')
         return
     # Upgrade existing configs as well; hiding must not create or rewrite one.
     hide_pairing_config(SYNC_CONFIG_FILE)
+
+    try:
+        migrate_warehouse_archive_registry(DATA_ROOT)
+    except (OSError, ValueError) as error:
+        log(f'仓库归档映射启动迁移失败，原文件已保留：{type(error).__name__}')
+    try:
+        migrate_native_print_ledger_filename()
+    except (OSError, sqlite3.Error) as error:
+        log(f'拆包打印记录启动迁移失败，原文件已保留：{type(error).__name__}')
     
     # 启动HTTP服务（在后台线程）
     server_thread = threading.Thread(target=start_server, daemon=True)

@@ -114,6 +114,13 @@ try {
         function Get-VerifiedBuildDownload { throw 'Installer must not run' }
         Assert-Test ((Ensure-SyncBuildPython $testRoot 'fixture.txt') -eq 'C:\fixture\python.exe') 'Compatible Python rejected'
     }
+    Run-Test 'Sync pip output stays out of the Python executable return value' {
+        . $library
+        $fakePython = Join-Path $testRoot 'sync-pip-fixture.cmd'
+        [IO.File]::WriteAllText($fakePython, "@echo off`r`necho fake pip installation output`r`nexit /b 0`r`n", [Text.Encoding]::ASCII)
+        $result = @(Invoke-SyncBuildPipInstall $fakePython 'fixture.txt')
+        Assert-Test ($result.Count -eq 1 -and $result[0] -eq 0) 'Pip output leaked into the build environment result'
+    }
     Run-Test 'Tk probe verifies the Tcl/Tk runtime and closes its hidden window' {
         . $library
         function Invoke-BuildToolProbe {

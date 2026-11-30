@@ -73,13 +73,13 @@ class BusinessNotificationDispatcherTest(unittest.TestCase):
             '入库记录同步完成', '已完成 2 次同步，共保存 25 条记录。文件：入库单A.xlsx、入库单B.xlsx',
         ))
 
-    def test_document_actions_follow_single_and_merged_archives(self):
+    def test_each_saved_document_opens_its_own_file_even_in_the_same_burst(self):
         actions = []
         signal = threading.Event()
 
         def document_sender(title, message, file_path, directory):
             actions.append((title, file_path, directory))
-            if len(actions) == 2:
+            if len(actions) == 3:
                 signal.set()
 
         self.dispatcher.start(self.deliveries, document_sender=document_sender)
@@ -95,8 +95,9 @@ class BusinessNotificationDispatcherTest(unittest.TestCase):
         self.assertTrue(signal.wait(2))
         self.deliveries.wait()
         self.assertEqual(actions, [
-            ('入库记录同步完成', '', root),
-            ('出库记录同步完成', outbound, os.path.dirname(outbound)),
+            ('入库单已保存', first, os.path.dirname(first)),
+            ('入库单已保存', second, os.path.dirname(second)),
+            ('出库单已保存', outbound, os.path.dirname(outbound)),
         ])
         self.assertEqual(self.deliveries.items[0][0], '订单标签同步完成')
 
@@ -108,6 +109,24 @@ class BusinessNotificationDispatcherTest(unittest.TestCase):
         self.deliveries.wait(2)
         self.assertEqual({item[0] for item in self.deliveries.items},
                          {'入库记录同步完成', '出库记录同步完成'})
+
+    def test_receipts_show_account_and_document_units_and_keep_failures_separate(self):
+        self.start()
+        for category, account in [('inbound', '上海花栗鼠'), ('inventory', '无锡笃能')]:
+            self.dispatcher.publish(category, 'success', account=account, count=8, document_no='A01',
+                                    model_count=2 if category == 'inventory' else None,
+                                    document_path=os.path.abspath(category + '.xlsx'))
+        self.deliveries.wait(2)
+        self.assertEqual([item[:2] for item in self.deliveries.items], [
+            ('上海花栗鼠 · 入库单已保存', '单号 A01 · 8 条明细'),
+            ('无锡笃能 · 盘点单已保存', '单号 A01 · 已盘 2 个型号'),
+        ])
+        for account in ('上海花栗鼠', '无锡笃能'):
+            self.dispatcher.publish('inventory', 'failure', account=account, reason='file_access')
+        self.deliveries.wait(4)
+        self.assertEqual([item[0] for item in self.deliveries.items[2:]],
+                         ['上海花栗鼠 · 盘点单保存失败', '无锡笃能 · 盘点单保存失败'])
+        self.assertIn('重试', self.deliveries.items[-1][1])
 
     def test_inventory_and_order_labels_render_file_results(self):
         self.start()
@@ -427,7 +446,7 @@ class BusinessNotificationDispatcherTest(unittest.TestCase):
         self.dispatcher.publish('unpack', 'unknown', reason='printer_error')
         with self.dispatcher._condition:
             self.assertFalse(self.dispatcher._run.pending)
-            self.assertIn(('unpack', 'unknown', 'printer_error'), self.dispatcher._run.failures)
+            self.assertIn(('unpack', 'unknown', 'printer_error', ''), self.dispatcher._run.failures)
         self.assertEqual(len(self.deliveries.items), 1)
 
     def test_other_category_success_does_not_clear_failure_cooldown(self):

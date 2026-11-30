@@ -377,7 +377,7 @@ export default function InventoryRecordsScreen() {
           undefined,
           undefined,
           fileName,
-          { warehouse: { id: item.warehouse_id, name: item.warehouse_name }, inventoryArchiveId },
+          { warehouse: { id: item.warehouse_id, name: item.warehouse_name }, accountKey: item.erp_account_key, inventoryArchiveId },
         );
 
         computerAccepted = result.success;
@@ -601,7 +601,7 @@ export default function InventoryRecordsScreen() {
             </View>
             <View style={styles.documentTitleBlock}>
               <View style={styles.documentTitleRow}>
-                <Text style={styles.documentNo} numberOfLines={1}>{item.check_no}</Text>
+                <Text style={styles.documentNo} numberOfLines={isExpanded ? undefined : 1}>{item.check_no}</Text>
                 <TouchableOpacity
                   feedback="none"
                   style={[

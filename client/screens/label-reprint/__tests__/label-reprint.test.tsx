@@ -126,6 +126,38 @@ describe('label reprint page visit', () => {
       await scan(raw);
       expect(submitLabelReprint).not.toHaveBeenCalled();
       expect(scanners()).toHaveLength(0);
+      const field = numberInput('DATE');
+      const captionWidth = (caption: string) => StyleSheet.flatten(
+        root.root.findAllByType(Text).find(node => node.props.children === caption)!.props.style).width;
+      for (const caption of ['LOT NO', 'PKG', 'P/N', 'QTY', 'DATE', 'T/C', 'BOX ID']) {
+        expect(captionWidth(caption)).toBe(captionWidth('DEVICE'));
+      }
+      await act(async () => { field.props.onChangeText('123456789012345'); });
+      expect(numberInput('DATE')).toBe(field);
+      const editor = root.root.findByProps({ testID: 'relabel-editor' });
+      const measure = async (width: number, height: number) => {
+        await act(async () => { editor.props.onLayout({ nativeEvent: { layout: { width, height } } }); });
+        expect(numberInput('DATE')).toBe(field);
+        expect(field.props.value).toBe('123456789012345');
+        expect(captionWidth('BOX ID')).toBe(captionWidth('DEVICE'));
+        const { fontSize, minHeight } = StyleSheet.flatten(field.props.style);
+        const icon = root.root.findAllByType('Icon' as unknown as React.ElementType).find(node => node.props.name === 'square')!;
+        return { fontSize, minHeight, iconSize: icon.props.size };
+      };
+      const pda = await measure(320, 480);
+      const middle = await measure(360, 560);
+      const redmi = await measure(393, 650);
+      for (const key of ['fontSize', 'minHeight', 'iconSize'] as const) {
+        expect(pda[key]).toBeLessThan(middle[key]);
+        expect(middle[key]).toBeLessThan(redmi[key]);
+      }
+      expect(await measure(320, 240)).toEqual(pda);
+      const normalCaption = captionWidth('DEVICE');
+      windowDimensionsSpy.mockReturnValue({ width: 320, height: 640, scale: 1.25, fontScale: 1.3 });
+      await act(async () => { root.update(<LabelReprintScreen />); });
+      expect(captionWidth('DEVICE')).toBeGreaterThan(normalCaption);
+      expect(captionWidth('P/N')).toBe(captionWidth('BOX ID'));
+      expect(numberInput('DATE')).toBe(field);
       await act(async () => { numberInput('DATE').props.onChangeText('2201'); });
       const toggle = root.root.findAll(node => node.props.accessibilityRole === 'checkbox')[0];
       await act(async () => { toggle.props.onPress(); });
@@ -142,6 +174,9 @@ describe('label reprint page visit', () => {
         ['BT212607170031-3', '2201'], ['BT212607170031-4', '2201'], ['BT212607170031-5', '2201'],
       ]);
       expect(scanner().props.placeholder).toContain('改标');
+      expect(text()).toContain('最近标签任务 · 改标打印');
+      expect(root.root.findByProps({ testID: 'label-reprint-latest-task' }).findAllByType(Text).map(node => node.props.children))
+        .toEqual([original.model, '已处理 3 份']);
       await act(async () => { buttons('打印任务')[0].props.onPress(); });
       expect(text()).toContain('已处理 3 份');
     } finally { rules.mockRestore(); }
@@ -224,6 +259,29 @@ describe('label reprint page visit', () => {
     expect(rows.join('')).toContain('编号：broken-job');
   });
   const quantityInput = () => numberInput('正确数量');
+
+  it('restores a single serialized relabel receipt on focus and compares creation times across all three sources', async () => {
+    const stored = { id: 'batch', model: 'APM32', total: 10, next: 8, state: 'sending',
+      trace: 'TRACE-9', box: '', message: '', created: '2026-10-15T12:00:00.000Z' };
+    await AsyncStorage.setItem('relabel_job_v1:batch', JSON.stringify(stored));
+    const internal = task('NEW-LABEL', { internalAction: 'create', internalPackageId: 'P1',
+      createdAt: '2026-10-14T12:00:00.000Z', updatedAt: '2026-10-18T12:00:00.000Z' });
+    jest.mocked(loadInternalLabelTasks).mockResolvedValue({ tasks: [internal], unreadableIds: [] });
+    await act(async () => { mockBlur?.(); mockBlur = mockFocus?.(); });
+    const receipt = () => root.root.findByProps({ testID: 'label-reprint-latest-task' }).findAllByType(Text).map(node => node.props.children);
+    expect(receipt()).toEqual(['APM32', '已处理 8/10 份 · 第 9 份待核对出纸']);
+    expect(buttons('核对后重试')).toHaveLength(0);
+    expect(submitLabelReprint).not.toHaveBeenCalled();
+
+    jest.mocked(prepareLabelReprint).mockResolvedValueOnce(task('NEW-REPRINT', { createdAt: '2026-10-16T12:00:00.000Z' }));
+    await scan('NEW-REPRINT');
+    expect(receipt()).toContain('NEW-REPRINT');
+    expect(text()).toContain('最近标签任务 · 标签补打');
+    jest.mocked(loadInternalLabelTasks).mockResolvedValue({ tasks: [{ ...internal, createdAt: '2026-10-17T12:00:00.000Z' }], unreadableIds: [] });
+    await act(async () => { mockBlur?.(); mockBlur = mockFocus?.(); });
+    expect(receipt()).toContain('NEW-LABEL');
+    expect(text()).toContain('最近标签任务 · 新建标签');
+  });
   const openQuantityDialog = async (raw = 'CORRECT-ME') => {
     await act(async () => { buttons('修改数量')[0].props.onPress(); });
     await scan(raw);
@@ -624,6 +682,7 @@ describe('label reprint page visit', () => {
         windowDimensionsSpy.mockReturnValue({ width, height: 640, scale: 1, fontScale });
         await act(async () => { root.update(<LabelReprintScreen />); });
         const main = ['新建标签', '改标打印', '修改数量'].map(label => buttons(label)[0].props);
+        expect(main.map(props => props.icon)).toEqual(['plus', 'edit', 'edit-3']);
         for (const props of main) {
           expect(StyleSheet.flatten(props.containerStyle)).toEqual(StyleSheet.flatten(main[0].containerStyle));
           expect(StyleSheet.flatten(props.style)).toEqual(StyleSheet.flatten(main[0].style));
@@ -865,7 +924,7 @@ describe('label reprint page visit', () => {
     });
     jest.mocked(prepareLabelReprint).mockResolvedValueOnce(supplierTask).mockResolvedValueOnce(internalTask);
     await scan('CH334U');
-    expect(text()).toContain('最近补打结果');
+    expect(text()).toContain('最近标签任务 · 标签补打');
     expect(root.root.findByProps({ testID: 'label-reprint-latest-task' }).findAllByType(Text).map(node => node.props.children))
       .toEqual(['IC.QINHENG.001', '250 PCS', 'CH334U', '已提交同步助手']);
     await scan('RES.01120042.00');

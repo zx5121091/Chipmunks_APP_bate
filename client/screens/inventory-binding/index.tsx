@@ -513,7 +513,7 @@ export default function InventoryBindingScreen() {
             activeOpacity={0.86}
             onPress={() => toggleBindingExpanded(binding.id)}
           >
-            <Text style={styles.bindingModel} numberOfLines={1} ellipsizeMode="tail">
+            <Text style={styles.bindingModel} numberOfLines={isExpanded ? undefined : 1}>
               {binding.scan_model}
             </Text>
             <MotionChevron expanded={Boolean(isExpanded)} collapsed="down" size={16} color={theme.textMuted} />
@@ -523,7 +523,7 @@ export default function InventoryBindingScreen() {
             <View style={styles.bindingExpandedContent}>
               <View style={styles.bindingMetaRow}>
                 <Text style={styles.bindingMetaLabel}>存货编码</Text>
-                <Text style={styles.bindingMetaValue} numberOfLines={1} ellipsizeMode="tail">
+                <Text style={styles.bindingMetaValue}>
                   {binding.inventory_code}
                 </Text>
               </View>
@@ -537,7 +537,7 @@ export default function InventoryBindingScreen() {
 
               <View style={styles.bindingMetaRow}>
                 <Text style={styles.bindingMetaLabel}>供应商</Text>
-                <Text style={styles.bindingMetaValue} numberOfLines={1} ellipsizeMode="tail">
+                <Text style={styles.bindingMetaValue}>
                   {binding.supplier || '未设置'}
                 </Text>
               </View>

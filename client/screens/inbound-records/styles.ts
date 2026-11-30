@@ -60,7 +60,6 @@ export const createStyles = (theme: Theme) =>
       alignItems: 'center',
       justifyContent: 'space-between',
       gap: Spacing.md,
-      marginBottom: Spacing.sm,
     },
     warehouseSelectButton: {
       flex: 1,

@@ -1,9 +1,11 @@
 import datetime
 import json
 import os
+import sqlite3
+import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from openpyxl import Workbook
 from PIL import Image
@@ -579,8 +581,49 @@ class UnpackTimeLabelTest(unittest.TestCase):
         self.assertEqual(label_sync_server.load_native_print_job('UNKNOWN')['state'], 'submitting')
 
     @patch.object(label_sync_server, 'log')
+    def test_legacy_sqlite_ledger_is_renamed_and_keeps_print_receipts(self, _log):
+        history_path = os.path.join(label_sync_server.DATA_ROOT, 'native-label-print-history.json')
+        with patch.object(label_sync_server, 'NATIVE_PRINT_HISTORY_FILE', history_path):
+            ledger_path, legacy_path = label_sync_server.native_print_ledger_paths()
+            connection = sqlite3.connect(legacy_path)
+            try:
+                connection.execute('CREATE TABLE metadata (name TEXT PRIMARY KEY, value TEXT NOT NULL)')
+                connection.execute('CREATE TABLE print_jobs (job_id TEXT PRIMARY KEY, receipt TEXT NOT NULL)')
+                connection.execute(
+                    'INSERT INTO print_jobs (job_id, receipt) VALUES (?, ?)',
+                    ('OLD-LEDGER', json.dumps({'state': 'submitted', 'labelCount': 2})),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            history = label_sync_server.load_native_print_history()
+
+            self.assertEqual(history['OLD-LEDGER'], {'state': 'submitted', 'labelCount': 2})
+            self.assertTrue(os.path.isfile(ledger_path))
+            self.assertFalse(os.path.exists(legacy_path))
+
+    @patch.object(label_sync_server, 'log')
+    def test_both_sqlite_ledger_names_fail_closed_without_overwriting_either_file(self, _log):
+        history_path = os.path.join(label_sync_server.DATA_ROOT, 'native-label-print-history.json')
+        with patch.object(label_sync_server, 'NATIVE_PRINT_HISTORY_FILE', history_path):
+            ledger_path, legacy_path = label_sync_server.native_print_ledger_paths()
+            with open(legacy_path, 'wb') as output:
+                output.write(b'legacy ledger')
+            with open(ledger_path, 'wb') as output:
+                output.write(b'current ledger')
+
+            with self.assertRaisesRegex(RuntimeError, '打印历史无法读取'):
+                label_sync_server.load_native_print_history()
+
+            with open(legacy_path, 'rb') as source:
+                self.assertEqual(source.read(), b'legacy ledger')
+            with open(ledger_path, 'rb') as source:
+                self.assertEqual(source.read(), b'current ledger')
+
+    @patch.object(label_sync_server, 'log')
     def test_corrupt_sqlite_ledger_fails_closed_before_spool(self, _log):
-        path = os.path.splitext(label_sync_server.NATIVE_PRINT_HISTORY_FILE)[0] + '.sqlite3'
+        path = label_sync_server.native_print_ledger_paths()[0]
         with open(path, 'wb') as output:
             output.write(b'not a sqlite database')
         with patch.object(label_sync_server, 'send_raw_tspl_to_printer') as send:
@@ -687,6 +730,67 @@ class UnpackTimeLabelTest(unittest.TestCase):
         self.assertEqual(result['physical_label_count'], 4)
         self.assertEqual(result['time_label_count'], 0)
         send.assert_not_called()
+
+
+class SyncStartupMigrationTest(unittest.TestCase):
+    def test_startup_renames_and_hides_all_existing_internal_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            old_registry = os.path.join(root, '.warehouse-archive.json')
+            old_ledger = os.path.join(root, 'native-label-print-history.sqlite3')
+            old_config = os.path.join(root, 'sync-helper-config.json')
+            history_json = os.path.join(root, 'native-label-print-history.json')
+            new_config = os.path.join(root, '同步助手配对密钥.json')
+            with open(old_registry, 'w', encoding='utf-8') as output:
+                json.dump({'上海研发仓': '上海研发仓'}, output, ensure_ascii=False)
+            with open(old_config, 'w', encoding='utf-8') as output:
+                json.dump({'pairingKey': 'pairing-secret', 'keep': True}, output)
+            connection = sqlite3.connect(old_ledger)
+            try:
+                connection.execute('CREATE TABLE metadata (name TEXT PRIMARY KEY, value TEXT NOT NULL)')
+                connection.execute('CREATE TABLE print_jobs (job_id TEXT PRIMARY KEY, receipt TEXT NOT NULL)')
+                connection.execute("INSERT INTO metadata (name, value) VALUES ('legacy_json_imported', '1')")
+                connection.execute(
+                    'INSERT INTO print_jobs (job_id, receipt) VALUES (?, ?)',
+                    ('existing-job', json.dumps({'state': 'submitted'})),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            thread = Mock()
+            tray = Mock()
+            with patch.multiple(
+                label_sync_server,
+                DATA_ROOT=root,
+                NATIVE_PRINT_HISTORY_FILE=history_json,
+                SYNC_CONFIG_FILE=new_config,
+                LEGACY_SYNC_CONFIG_FILE=old_config,
+            ), patch.object(label_sync_server, 'log'), \
+                    patch.object(label_sync_server.threading, 'Thread', return_value=thread), \
+                    patch.object(label_sync_server, 'TrayIcon', return_value=tray), \
+                    patch.object(sys, 'argv', ['label_sync_server.py']):
+                label_sync_server.main()
+
+            new_registry = os.path.join(root, '仓库归档目录映射.json')
+            new_ledger = os.path.join(root, '拆包打印防重记录.sqlite3')
+            self.assertFalse(os.path.exists(old_registry))
+            self.assertFalse(os.path.exists(old_ledger))
+            self.assertFalse(os.path.exists(old_config))
+            with open(new_registry, encoding='utf-8') as source:
+                self.assertEqual(json.load(source), {'上海研发仓': '上海研发仓'})
+            self.assertEqual(label_sync_server.read_pairing_settings(new_config).key, 'pairing-secret')
+            history = sqlite3.connect(new_ledger)
+            try:
+                self.assertEqual(history.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
+                self.assertEqual(history.execute('SELECT COUNT(*) FROM print_jobs').fetchone()[0], 1)
+            finally:
+                history.close()
+            if os.name == 'nt':
+                self.assertTrue(label_sync_server.hide_windows_file(new_registry))
+                self.assertTrue(label_sync_server.hide_windows_file(new_ledger))
+                self.assertTrue(label_sync_server.hide_pairing_config(new_config))
+            thread.start.assert_called_once()
+            tray.run.assert_called_once()
 
 
 if __name__ == '__main__':

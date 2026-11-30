@@ -1,7 +1,7 @@
 import { Dimensions, StyleSheet } from 'react-native';
 import { BorderRadius, BorderWidth, Spacing, Theme, Typography } from '@/constants/theme';
 import { withAlpha } from '@/utils/colors';
-import { rf } from '@/utils/responsive';
+import { rf, scaleControlSize } from '@/utils/responsive';
 
 export const createStyles = (theme: Theme) => {
   const { width, height } = Dimensions.get('window');
@@ -94,14 +94,14 @@ export const createStyles = (theme: Theme) => {
       gap: Spacing.xs,
     },
     queryLabel: {
-      width: 60,
-      ...Typography.tiny,
+      minWidth: 60,
+      ...Typography.caption,
       color: theme.textSecondary,
       fontWeight: '800',
     },
     queryValue: {
       flex: 1,
-      ...Typography.captionMedium,
+      ...Typography.smallMedium,
       color: theme.textPrimary,
       fontWeight: '800',
     },
@@ -166,7 +166,8 @@ export const createStyles = (theme: Theme) => {
       padding: Spacing.md,
     },
     stockCard: {
-      minHeight: 74,
+      minHeight: scaleControlSize(68),
+      justifyContent: 'center',
       borderRadius: BorderRadius.lg,
       paddingHorizontal: Spacing.md,
       paddingVertical: Spacing.sm,

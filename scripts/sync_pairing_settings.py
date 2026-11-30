@@ -14,8 +14,10 @@ from dataclasses import dataclass, field
 
 try:
     from .sync_window_icon import apply_sync_window_icon
+    from .sync_file_attributes import hide_windows_file
 except ImportError:
     from sync_window_icon import apply_sync_window_icon
+    from sync_file_attributes import hide_windows_file
 
 
 PAIRING_ENV = 'PALM_WAREHOUSE_SYNC_PAIRING_KEY'
@@ -58,35 +60,25 @@ def read_pairing_settings(path):
 
 
 def hide_pairing_config(path):
-    """Hide an existing Windows config without changing its contents or protection.
+    """Keep the pairing configuration hidden in Windows Explorer."""
+    return hide_windows_file(path)
 
-    This is only a display preference. Missing files, unsupported platforms or
-    attribute permission failures must never prevent pairing or create a file.
-    """
-    if os.name != 'nt':
-        return False
-    try:
-        import ctypes
-        from ctypes import wintypes
 
-        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-        get_attributes = kernel32.GetFileAttributesW
-        get_attributes.argtypes = [wintypes.LPCWSTR]
-        get_attributes.restype = wintypes.DWORD
-        set_attributes = kernel32.SetFileAttributesW
-        set_attributes.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
-        set_attributes.restype = wintypes.BOOL
+def migrate_pairing_config_file(path, legacy_path):
+    """Rename the previous pairing-config file while preserving its settings."""
+    if not os.path.exists(legacy_path):
+        hide_pairing_config(path)
+        return
 
-        filename = os.fspath(path)
-        attributes = get_attributes(filename)
-        if attributes == 0xFFFFFFFF or attributes & 0x10:  # Invalid or a directory.
-            return False
-        if attributes & 0x02:
-            return True
-        # NORMAL is valid only by itself; preserve all other existing attributes.
-        return bool(set_attributes(filename, (attributes & ~0x80) | 0x02))
-    except (OSError, ValueError):
-        return False
+    legacy_config = load_pairing_config(legacy_path)
+    if os.path.exists(path):
+        current_config = load_pairing_config(path)
+        if current_config != legacy_config:
+            raise ValueError('新旧配对配置同时存在且内容不同，原文件均已保留。')
+        os.remove(legacy_path)
+    else:
+        os.replace(legacy_path, path)
+    hide_pairing_config(path)
 
 
 def save_pairing_settings(path, enabled, key):

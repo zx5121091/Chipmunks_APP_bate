@@ -63,6 +63,9 @@ class _Pending:
     file_names: list = field(default_factory=list)
     document_path: str = ''
     document_directory: str = ''
+    account: str = ''
+    document_no: str = ''
+    model_count: int | None = None
 
     def merge(self, count, label_count, file_name, document_path):
         self.jobs = min(self.jobs + 1, _MAX_TOTAL)
@@ -70,10 +73,8 @@ class _Pending:
         self.label_count = min(self.label_count + label_count, _MAX_TOTAL)
         if file_name and file_name not in self.file_names and len(self.file_names) < 3:
             self.file_names.append(file_name)
-        self.document_path = document_path if self.jobs == 1 else ''
-        if document_path:
-            directory = os.path.dirname(document_path)
-            self.document_directory = os.path.commonpath([self.document_directory, directory]) if self.document_directory else directory
+        self.document_path = document_path
+        self.document_directory = os.path.dirname(document_path)
 
 
 @dataclass
@@ -89,6 +90,14 @@ class _Run:
 def _render(item):
     file_title = _FILE_TITLES.get(item.category, '')
     print_title = '补打标签' if item.category == 'reprint' else '拆包标签'
+    if item.document_path or (item.account and item.outcome == 'failure'):
+        label = {'inbound': '入库单', 'inventory': '盘点单', 'outbound': '出库单'}[item.category]
+        title = f'{item.account} · {label}' if item.account else label
+        if item.outcome == 'failure':
+            return title + '保存失败', _REASONS[item.reason]
+        identity = f'单号 {item.document_no}' if item.document_no else _file_name(item.document_path)
+        total = (f'已盘 {item.model_count} 个型号' if item.model_count is not None else f'{item.count} 条明细')
+        return title + '已保存', f'{identity} · {total}'
     if item.outcome == 'success':
         message = (f'已保存 {item.count} 条记录。' if item.jobs == 1 else
                    f'已完成 {item.jobs} 次同步，共保存 {item.count} 条记录。')
@@ -183,14 +192,17 @@ class BusinessNotificationDispatcher:
             return
 
     def publish(self, category, outcome, *, count=0, file_name='', document_path='',
-                label_count=0, reason=''):
+                label_count=0, reason='', account='', document_no='', model_count=None):
         try:
             if outcome not in _CATEGORY_OUTCOMES.get(category, ()):
                 return
             safe_reason = reason if reason in _REASONS else 'service_error'
             failed = outcome in ('failure', 'unknown')
             # Failure throttling ignores filenames and uncontrolled error text.
-            key = (category, outcome, safe_reason if failed else '')
+            safe_document_path = (document_path if outcome == 'success' and category in _DOCUMENT_CATEGORIES
+                                  and isinstance(document_path, str) and os.path.isabs(document_path) else '')
+            account = _file_name(account) if category in _DOCUMENT_CATEGORIES else ''
+            key = (category, outcome, safe_reason if failed else safe_document_path, account)
             with self._condition:
                 run = self._run
                 if run is None or run.stopped:
@@ -202,7 +214,7 @@ class BusinessNotificationDispatcher:
                     # A later error must not be followed by an older delayed
                     # success/queue/no-template notification from this category.
                     for pending_key, pending in list(run.pending.items()):
-                        if (pending.category == category and
+                        if (pending.category == category and pending.account == account and not pending.document_path and
                                 pending.outcome not in ('failure', 'unknown')):
                             del run.pending[pending_key]
                     last = run.failures.get(key)
@@ -212,7 +224,7 @@ class BusinessNotificationDispatcher:
                     # Confirmed recovery starts a new failure episode. A skipped
                     # or still-unknown result is not confirmation of recovery.
                     for failure_key in list(run.failures):
-                        if failure_key[0] == category:
+                        if failure_key[0] == category and failure_key[3] == account:
                             del run.failures[failure_key]
                 item = run.pending.get(key)
                 if item is None:
@@ -227,13 +239,17 @@ class BusinessNotificationDispatcher:
                             return
                         del run.pending[success_key]
                     item = _Pending(category, outcome, safe_reason,
-                                    now if failed else now + self._merge_window)
+                                    now if failed or safe_document_path else now + self._merge_window)
                     run.pending[key] = item
+                item.account = account
+                if safe_document_path:
+                    # Another save of this same file supersedes its queued receipt.
+                    item.jobs = item.count = 0
+                    item.document_no = ''.join(c for c in document_no if c.isprintable())[:96]
+                    item.model_count = _count(model_count) if model_count is not None else None
                 # Never retain filenames or label identifiers for reprints,
                 # even if an accidental caller supplies one.
                 safe_file_name = '' if category == 'reprint' else _file_name(file_name)
-                safe_document_path = (document_path if outcome == 'success' and category in _DOCUMENT_CATEGORIES
-                                      and isinstance(document_path, str) and os.path.isabs(document_path) else '')
                 item.merge(_count(count), _count(label_count), safe_file_name, safe_document_path)
                 if failed:
                     run.failures[key] = now

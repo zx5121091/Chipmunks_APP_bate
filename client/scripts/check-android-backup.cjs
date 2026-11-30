@@ -107,7 +107,8 @@ test('native backup keeps remote sequence names separate from per-execution snap
   const snapshot = template.slice(template.indexOf('private fun createDatabaseSnapshot'), template.indexOf('private fun remoteFileExists'));
   assert.match(snapshot, /File\(backupDir, "snapshot-\$\{UUID\.randomUUID\(\)\}\.db"\)/);
   assert.doesNotMatch(snapshot, /File\(backupDir, backupFileName\)/);
-  assert.match(snapshot, /remoteFileName = backupFileName/);
+  assert.match(snapshot, /return UploadedBackup\(current\.sourceSignature, fileName\)/);
+  assert.ok(snapshot.indexOf('val snapshot = createDatabaseSnapshot(databaseFile)') < snapshot.indexOf('for (server in servers)'));
   assert.match(template, /fileName = backupSnapshot\.remoteFileName/);
   assert.match(snapshot, /catch \(error: Exception\) \{\s*backupFile\.delete\(\)\s*throw error/);
   assert.match(snapshot, /finally \{[\s\S]*?backupFile\.exists\(\) && !backupFile\.delete\(\)/);
@@ -302,6 +303,19 @@ test('native backup reads the foreground app-private NAS configuration and falls
 test('native credential decoding preserves literal plus and does not log the destination URL', () => {
   assert.match(template, /URLDecoder\.decode\(it\.replace\("\+", "%2B"\)/);
   assert.doesNotMatch(template, /Log\.[a-z]+\([^\n]*\$(?:backupFileUrl|serverUrl|rawUrl)/);
+});
+
+test('native and foreground use the same trusted directories, route order and conditional create', () => {
+  const routes = read('utils/apkUpdateRoutes.ts');
+  for (const [nativeKey, jsKey] of [['DIRECT', 'primaryBaseUrl'], ['RELAY', 'fallbackBaseUrl']]) {
+    const endpoint = routes.match(new RegExp(jsKey + ": '([^']+)'"))?.[1];
+    assert.ok(endpoint);
+    assert.ok(template.includes(`private const val ${nativeKey} = "${endpoint}"`));
+  }
+  assert.match(template, /query\.isNotEmpty\(\) \|\| cleanBaseUrl !in listOf\(DIRECT, RELAY\)\) return listOf\(this\)/);
+  assert.match(template, /return listOf\(copy\(cleanBaseUrl = DIRECT,[^\n]+copy\(cleanBaseUrl = RELAY,/);
+  assert.match(template, /setRequestProperty\("If-None-Match", "\*"\)/);
+  assert.match(template, /instanceFollowRedirects = false/);
 });
 
 test('native backup uses the current database filename and physical business table names', () => {

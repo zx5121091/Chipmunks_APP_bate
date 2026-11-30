@@ -16,18 +16,6 @@ export const createStyles = (theme: Theme) => StyleSheet.create({
   boundedAction: { width: '100%', minWidth: 0 },
   headerButton: { flexDirection: 'row', gap: 3, paddingHorizontal: 3, minHeight: 38 },
   accountsRow: { flexDirection: 'row', width: '100%', gap: Spacing.xs },
-  relabelEditor: { flex: 1, minHeight: 0, paddingHorizontal: Spacing.sm },
-  relabelPin: { paddingVertical: Spacing.xs },
-  relabelGrid: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-start', gap: Spacing.xs, paddingBottom: Spacing.xs },
-  relabelField: { width: '49%', minWidth: 0 }, relabelFull: { width: '100%' },
-  relabelLine: { flexDirection: 'row', alignItems: 'center', gap: Spacing.xs },
-  relabelCaption: { ...Typography.tiny, color: theme.textSecondary, fontWeight: '600' },
-  relabelInput: { ...Typography.small, flex: 1, minWidth: 0, minHeight: 40, paddingHorizontal: Spacing.xs, paddingVertical: 2,
-    color: theme.textPrimary, backgroundColor: theme.backgroundDefault, borderWidth: BorderWidth.normal, borderColor: theme.border, borderRadius: BorderRadius.sm },
-  relabelInputSmall: { minHeight: 34 }, relabelChanged: { borderColor: theme.primary },
-  relabelOriginal: { ...Typography.tiny, color: theme.textSecondary },
-  relabelFooter: { paddingVertical: Spacing.xs, gap: 2, borderTopWidth: BorderWidth.normal, borderTopColor: theme.border },
-  relabelToggle: { flexDirection: 'row', alignItems: 'center', gap: Spacing.xs, minHeight: 36 }, relabelCount: { width: 42, minHeight: 34, paddingVertical: 1 },
   scanArea: { paddingTop: Spacing.xs },
   hint: { ...Typography.tiny, color: theme.textMuted, marginHorizontal: Spacing.md },
   modeHint: { color: theme.primary, fontWeight: '600' },
@@ -74,3 +62,42 @@ export const createStyles = (theme: Theme) => StyleSheet.create({
   packageRemoveContainer: { flexGrow: 0, flexShrink: 0, alignSelf: 'center' },
   packageRemove: { width: 'auto', minWidth: 0, minHeight: 32, height: 32, paddingHorizontal: Spacing.xs },
 });
+
+export function createRelabelStyles(theme: Theme, width: number, fontScale: number) {
+  // The measured form width is in dp. A keyboard opening changes its height only.
+  const scale = Math.max(0.9, Math.min(1.4, width / 320));
+  const size = (base: number) => Math.round(base * scale);
+  const gap = size(4);
+  const valueFont = size(15);
+  const valueLine = size(20);
+  const controlHeight = Math.max(size(39), Math.ceil(valueLine * fontScale) + 2 * gap);
+  const input = {
+    fontSize: valueFont, lineHeight: valueLine, color: theme.textPrimary, minHeight: controlHeight,
+    backgroundColor: theme.backgroundDefault, borderWidth: BorderWidth.normal, borderColor: theme.border,
+    borderRadius: BorderRadius.sm, paddingHorizontal: size(6), paddingVertical: 2,
+  };
+  return StyleSheet.create({
+    editor: { flex: 1, minHeight: 0, paddingHorizontal: size(6) },
+    pin: { paddingVertical: gap },
+    grid: { gap, paddingBottom: gap },
+    scroll: { flex: 1, minHeight: 0 },
+    pair: { flexDirection: 'row', alignItems: 'flex-start', gap },
+    stack: { gap },
+    cell: { flex: 1, flexBasis: 0, minWidth: 0 },
+    full: { alignSelf: 'stretch' },
+    line: { flexDirection: 'row', alignItems: 'center', gap },
+    caption: { fontSize: size(11), lineHeight: size(15), flexShrink: 0, color: theme.textSecondary, fontWeight: '600' },
+    input: { ...input, flex: 1, minWidth: 0 },
+    changed: { borderColor: theme.primary },
+    note: { fontSize: size(11), lineHeight: size(15), color: theme.textSecondary },
+    error: { fontSize: size(13), lineHeight: size(18), color: theme.error },
+    footer: { paddingVertical: gap, gap: 2, borderTopWidth: BorderWidth.normal, borderTopColor: theme.border },
+    actions: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap },
+    toggle: { flexDirection: 'row', alignItems: 'center', gap, minHeight: controlHeight },
+    icon: { width: size(18) },
+    actionText: { fontSize: size(14), lineHeight: size(19), color: theme.textPrimary, fontWeight: '600' },
+    count: { ...input, width: Math.max(size(40), valueFont * fontScale * 1.5 + size(14)), textAlign: 'center' },
+    printSlot: { flexGrow: 1, flexShrink: 1, flexBasis: size(76) * Math.max(1, fontScale), minWidth: 0 },
+    printButton: { height: controlHeight, minHeight: controlHeight },
+  });
+}

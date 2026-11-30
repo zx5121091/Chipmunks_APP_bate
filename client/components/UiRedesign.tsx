@@ -2,14 +2,14 @@ import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { MotionChevron } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import React from 'react';
-import { ActivityIndicator, Platform, Pressable, StyleProp, StyleSheet, Text, TextInput, TextInputProps, View, ViewStyle } from 'react-native';
+import { ActivityIndicator, Platform, Pressable, StyleProp, StyleSheet, Text, TextInput, TextInputProps, TextStyle, View, ViewStyle } from 'react-native';
 import { Feather } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AnimatedButton } from '@/components/AnimatedButton';
 import { UiAssetIcon, type UiAssetIconName } from '@/components/UiAssetIcon';
 import { UiSwitchVisual } from '@/components/UiSwitch';
 import { useTheme } from '@/hooks/useTheme';
-import { BorderWidth, Spacing, type Theme } from '@/constants/theme';
+import { BorderWidth, Spacing, Typography, type Theme } from '@/constants/theme';
 import {
   getUiRedesignIconBackground,
   getUiRedesignShadow,
@@ -64,6 +64,7 @@ interface UiToolbarButtonProps {
   onPress: () => void;
   style?: StyleProp<ViewStyle>;
   containerStyle?: StyleProp<ViewStyle>;
+  labelStyle?: StyleProp<TextStyle>;
 }
 
 interface UiTagProps {
@@ -286,6 +287,7 @@ export function UiToolbarButton({
   onPress,
   style,
   containerStyle,
+  labelStyle,
 }: UiToolbarButtonProps) {
   const { theme } = useTheme();
   const styles = useResponsiveStyles(theme, createStyles);
@@ -345,6 +347,7 @@ export function UiToolbarButton({
         style={[
           styles.toolbarButtonText,
           isCompact && styles.toolbarButtonTextCompact,
+          labelStyle,
           { color: contentColor },
         ]}
         numberOfLines={1}
@@ -613,8 +616,7 @@ const createStyles = (theme: Theme) =>
     },
     workflowLabel: {
       minWidth: 68,
-      fontSize: rf(10),
-      lineHeight: rf(15),
+      ...Typography.captionMedium,
       fontWeight: '700',
       color: theme.textMuted,
       includeFontPadding: false,
@@ -631,8 +633,7 @@ const createStyles = (theme: Theme) =>
       flexShrink: 1,
       minWidth: 0,
       textAlign: 'right',
-      fontSize: rf(11),
-      lineHeight: rf(16),
+      ...Typography.formLabel,
       fontWeight: '700',
       color: theme.textPrimary,
       includeFontPadding: false,

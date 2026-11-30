@@ -103,7 +103,7 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
     // Android Yoga 会先保留这些宽度，再把剩余空间分配给仓库，导致只剩省略号。
     warehouseBtn: {
       flexBasis: 0,
-      flexGrow: 3,
+      flexGrow: 3.6,
       flexShrink: 1,
       minWidth: 0,
       flexDirection: 'row',
@@ -121,13 +121,12 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       minWidth: 0,
       ...Typography.captionMedium,
       color: theme.primary,
-      fontSize: rf(11),
+      fontSize: rf(13),
       textAlign: 'center',
     },
-    warehouseArrowSpace: { width: 12, flexShrink: 0 },
     exportHistoryButton: {
       flexBasis: 0,
-      flexGrow: 2.6,
+      flexGrow: 2.3,
       flexShrink: 1,
       minWidth: 0,
       flexDirection: 'row',

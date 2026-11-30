@@ -124,6 +124,8 @@ try {
     $packagedDir = Join-Path $runRoot 'dist'
     $pyInstallerArgs = @('--noconfirm', '--onefile', '--windowed', '--log-level', 'WARN',
         '--hidden-import', 'win32print', '--hidden-import', 'pywintypes', '--collect-all', 'qrcode',
+        '--collect-submodules', 'winrt', '--collect-binaries', 'winrt',
+        '--hidden-import', 'winrt.windows.foundation', '--hidden-import', 'winrt.windows.foundation.collections',
         '--name', $appName, '--distpath', $packagedDir, '--workpath', (Join-Path $runRoot 'work'),
         '--specpath', (Join-Path $runRoot 'spec'), '--paths', $runRoot, '--icon', $iconPath, $source)
 

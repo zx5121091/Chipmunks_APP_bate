@@ -15,7 +15,7 @@ from wsgiref.util import setup_testing_defaults
 from openpyxl import Workbook, load_workbook
 
 from scripts import label_sync_server as server
-from scripts.sync_export_folders import DOCUMENT_FOLDERS, ensure_warehouse_folders
+from scripts.sync_export_folders import DOCUMENT_FOLDERS, ensure_warehouse_folders, migrate_warehouse_archive_registry
 
 
 class WarehouseArchiveTest(unittest.TestCase):
@@ -110,6 +110,56 @@ class WarehouseArchiveTest(unittest.TestCase):
                 self.assertTrue((self.root / name / folder).is_dir())
         self.assertEqual(old_file.read_bytes(), b'history')
 
+    def test_legacy_registry_is_renamed_without_changing_folder_assignments(self):
+        legacy_path = self.root / '.warehouse-archive.json'
+        legacy_content = json.dumps({'无锡总仓': '无锡总仓', '上海研发仓': '上海研发仓'}, ensure_ascii=False)
+        legacy_path.write_text(legacy_content, encoding='utf-8')
+
+        folders = ensure_warehouse_folders(self.root, ['无锡总仓'])
+
+        current_path = self.root / '仓库归档目录映射.json'
+        self.assertFalse(legacy_path.exists())
+        self.assertEqual(json.loads(current_path.read_text(encoding='utf-8')), {
+            '无锡总仓': '无锡总仓', '上海研发仓': '上海研发仓',
+        })
+        self.assertEqual(folders['无锡总仓'], self.root / '无锡总仓')
+
+    def test_startup_registry_migration_does_not_require_a_warehouse_request(self):
+        legacy_path = self.root / '.warehouse-archive.json'
+        legacy_path.write_text(json.dumps({'上海研发仓': '上海研发仓'}, ensure_ascii=False), encoding='utf-8')
+
+        current_path = migrate_warehouse_archive_registry(self.root)
+
+        self.assertEqual(current_path.name, '仓库归档目录映射.json')
+        self.assertFalse(legacy_path.exists())
+        self.assertEqual(json.loads(current_path.read_text(encoding='utf-8')), {'上海研发仓': '上海研发仓'})
+
+    def test_registry_migration_merges_nonconflicting_files_and_preserves_conflicts(self):
+        current_path = self.root / '仓库归档目录映射.json'
+        legacy_path = self.root / '.warehouse-archive.json'
+        current_path.write_text(json.dumps({'主仓': '主仓'}, ensure_ascii=False), encoding='utf-8')
+        legacy_path.write_text(json.dumps({'备仓': '备仓'}, ensure_ascii=False), encoding='utf-8')
+
+        ensure_warehouse_folders(self.root, ['主仓', '备仓'])
+
+        self.assertFalse(legacy_path.exists())
+        self.assertEqual(json.loads(current_path.read_text(encoding='utf-8')), {
+            '主仓': '主仓', '备仓': '备仓',
+        })
+
+        conflict_root = self.root / 'registry-conflict'
+        conflict_root.mkdir()
+        conflict_current_path = conflict_root / '仓库归档目录映射.json'
+        conflict_legacy_path = conflict_root / '.warehouse-archive.json'
+        conflict_current_path.write_text(json.dumps({'主仓': '主仓'}, ensure_ascii=False), encoding='utf-8')
+        conflict_legacy_path.write_text(json.dumps({'主仓': '旧主仓'}, ensure_ascii=False), encoding='utf-8')
+        current_content = conflict_current_path.read_bytes()
+        legacy_content = conflict_legacy_path.read_bytes()
+        with self.assertRaisesRegex(OSError, '映射冲突'):
+            ensure_warehouse_folders(conflict_root, ['主仓'])
+        self.assertEqual(conflict_current_path.read_bytes(), current_content)
+        self.assertEqual(conflict_legacy_path.read_bytes(), legacy_content)
+
     def test_uploads_archive_all_types_and_share_the_name_across_pda_and_erp_ids(self):
         for endpoint, category, warehouse_id in (
             (server.Outbound(), 'outbound', 'w1'),
@@ -152,6 +202,51 @@ class WarehouseArchiveTest(unittest.TestCase):
         self.assertEqual(Path(result['path']), self.root / '拆包标签.xlsx')
         self.assertFalse((self.root / '主仓').exists())
         self.notifications.assert_called_with('order_labels', 'success', count=1, file_name='拆包标签.xlsx')
+
+    def test_monthly_archives_follow_document_date_on_both_accounts_and_retries(self):
+        for account, warehouse in [('shanghai-chipmunk', '无锡总仓'), ('wuxi-duneng', '无锡仓库')]:
+            for category, endpoint, number_header, prefix in (
+                ('inbound', server.Inbound(), '入库单号', 'II'),
+                ('inventory', server.Inventory(), '盘点单号', 'PD'),
+            ):
+                folder = ensure_warehouse_folders(self.root, [warehouse])[warehouse] / DOCUMENT_FOLDERS[category]
+                old = folder / '旧文件.xlsx'
+                old.write_bytes(b'previous archive')
+                for date, month in [('2026-12-31', '26-12月'), ('2027-01-01', '27-01月')]:
+                    no = f'{prefix}-{date}-01'
+                    workbook = Workbook()
+                    if category == 'inventory':
+                        workbook.properties.subject = 'palm-inventory:' + no
+                    sheet = workbook.active
+                    sheet.title = '入库明细' if category == 'inbound' else '盘点明细'
+                    sheet.append([number_header, '创建时间', '存货编码', '型号', '版本号'])
+                    for code, version in [('X', '1'), ('x', '2'), ('Y', '1'), ('', '1'), ('', '2')]:
+                        sheet.append([no, '2027/1/2 09:00', code, 'A', version])
+                    stream = io.BytesIO()
+                    workbook.save(stream)
+                    for _ in range(2):
+                        result = self.upload(endpoint, warehouse_name=warehouse, erp_account_key=account,
+                                             file_name='单据.xlsx', body=stream.getvalue())
+                        self.assertEqual(Path(result['path']), folder / month / '单据.xlsx')
+                        details = self.notifications.call_args.kwargs
+                        self.assertEqual(details['document_no'], no)
+                        self.assertEqual(details['account'], server.ERP_ACCOUNT_NAMES[account])
+                        self.assertEqual(details['count'], 5)
+                        if category == 'inventory':
+                            self.assertEqual(details['model_count'], 4)
+                self.assertEqual(old.read_bytes(), b'previous archive')
+
+    def test_legacy_number_uses_earliest_saved_date_even_if_rows_are_reversed(self):
+        for days in [('2027/1/2 10:00', '2026/12/31 15:00'), ('2026/12/31 15:00', '2027/1/2 10:00')]:
+            workbook = Workbook()
+            workbook.active.title = '入库明细'
+            workbook.active.append(['入库单号', '创建时间'])
+            for day in days:
+                workbook.active.append(['历史单号', day])
+            stream = io.BytesIO()
+            workbook.save(stream)
+            result = self.upload(server.Inbound(), body=stream.getvalue(), warehouse_name='主仓', file_name='旧单')
+            self.assertEqual(Path(result['path']), self.root / '主仓' / DOCUMENT_FOLDERS['inbound'] / '26-12月' / '旧单.xlsx')
 
     def test_same_workbook_name_in_different_warehouses_keeps_both_files(self):
         first = self.upload(server.Outbound(), file_name='同名.xlsx', warehouse_name='主仓')

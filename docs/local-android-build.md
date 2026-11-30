@@ -130,6 +130,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-android-rele
 | 专用构建目录中的 `.cxx/`、`.gradle/` | 可以，但通常不必清理 | 原生编译缓存，删除后下一次构建会明显变慢。 |
 | 旧扣子增量/完整源码 ZIP，以及下载目录中不用的旧 APK | 可以 | 确认不是数据库、签名、系统恢复或唯一源码备份后再删除。 |
 
-**必须保留**：项目 `client/` 中的源码和 `client/android/` 原生工程（只可清理明确的内部构建目录）、`scripts/label_templates/`、`scripts/assets/`、构建脚本、项目配置引用的依赖补丁文件（如 `patches/` 中的文件）、依赖锁文件、`android-build.local`、`D:/掌上仓库_Android发布签名/`、服务器配置，以及 `D:/数据同步/` 的 Excel、`sync-helper-config.json` 等配置、旧 `native-label-print-history.json` 和新 `native-label-print-history.sqlite3` 去重账本。
+**必须保留**：项目 `client/` 中的源码和 `client/android/` 原生工程（只可清理明确的内部构建目录）、`scripts/label_templates/`、`scripts/assets/`、构建脚本、项目配置引用的依赖补丁文件（如 `patches/` 中的文件）、依赖锁文件、`android-build.local`、`D:/掌上仓库_Android发布签名/`、服务器配置，以及 `D:/数据同步/` 的 Excel、`同步助手配对密钥.json` 等配置、`仓库归档目录映射.json` 映射文件、旧 `native-label-print-history.json` 和 `拆包打印防重记录.sqlite3` 去重账本。旧 `sync-helper-config.json` 会在助手启动时迁移为新名称。
 
 `tools/week-converter/` 是独立的周次转换项目，不属于旧同步助手。`node_modules/`、pnpm 缓存和用户目录的 Gradle 缓存虽然可以重新下载，但平时不建议为清理安装包而删除。不要在构建过程中清理任何构建目录。

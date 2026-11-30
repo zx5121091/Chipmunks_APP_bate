@@ -3,7 +3,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { UPDATE_CONFIG } from '@/constants/config';
 import { ensureDatabaseConnectionReady, exportDatabaseFile } from './database';
 import { buildDatabaseBackupFileName, getDatabaseBackupDateString } from './backupNaming';
-import { base64Encode, getUpdateServer, parseAuthFromUrl } from './update';
+import { base64Encode, getUpdateServer } from './update';
+import { APK_UPDATE_ROUTES } from './apkUpdateRoutes';
 import { logger } from './logger';
 import { scanQueue } from './scanQueue';
 import { safeJsonParseNullable } from './json';
@@ -11,7 +12,8 @@ import { safeJsonParseNullable } from './json';
 const FileSystem = FileSystemLegacy;
 
 type WebDavServer = {
-  baseUrl: string;
+  baseUrl: URL;
+  label: string;
   headers: Record<string, string>;
 };
 
@@ -71,10 +73,6 @@ export const getNasDatabaseBackupSourceLabel = (source?: string): string => {
   );
 };
 
-const joinUrl = (baseUrl: string, path: string): string => {
-  return `${baseUrl.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}`;
-};
-
 export const getLastNasDatabaseBackupSuccess =
   async (): Promise<NasDatabaseBackupSuccess | null> => {
     const saved = await AsyncStorage.getItem(NAS_DATABASE_BACKUP_SUCCESS_KEY);
@@ -118,22 +116,52 @@ const encodePathSegment = (value: string): string => {
   return encodeURIComponent(value).replace(/\+/g, '%20');
 };
 
-const getWebDavServer = async (): Promise<WebDavServer> => {
+const getWebDavServers = async (): Promise<WebDavServer[]> => {
   const rawServerUrl = (await getUpdateServer()) || UPDATE_CONFIG.DEFAULT_SERVER;
-  const authInfo = parseAuthFromUrl(rawServerUrl);
-  const baseUrl = (authInfo?.baseUrl || rawServerUrl).trim().replace(/\/+$/, '');
-  const headers: Record<string, string> = {};
-
-  if (authInfo) {
-    headers.Authorization = `Basic ${base64Encode(`${authInfo.username}:${authInfo.password}`)}`;
+  try {
+    const base = new URL(rawServerUrl);
+    if (!['http:', 'https:'].includes(base.protocol) || !base.hostname) throw new Error();
+    const headers: Record<string, string> = {};
+    if (base.username || base.password) {
+      const credentials = `${decodeURIComponent(base.username)}:${decodeURIComponent(base.password)}`;
+      headers.Authorization = `Basic ${base64Encode(credentials)}`;
+    }
+    base.username = '';
+    base.password = '';
+    base.hash = '';
+    // Only the two exact WebDAV directories are interchangeable for database writes.
+    const identity = base.toString().replace(/\/+$/, '');
+    const { primaryBaseUrl, fallbackBaseUrl } = APK_UPDATE_ROUTES;
+    if (identity === primaryBaseUrl || identity === fallbackBaseUrl) {
+      return [
+        { baseUrl: new URL(primaryBaseUrl), headers, label: '直连' },
+        { baseUrl: new URL(fallbackBaseUrl), headers, label: '飞牛中转' },
+      ];
+    }
+    return [{ baseUrl: base, headers, label: '自定义 NAS' }];
+  } catch {
+    throw new Error('NAS 备份地址或认证配置无效，请检查服务器设置');
   }
-
-  return { baseUrl, headers };
 };
 
-const getResponseMessage = async (response: Response): Promise<string> => {
-  const body = await response.text().catch(() => '');
-  return `${response.status} ${response.statusText}${body ? ` - ${body.slice(0, 200)}` : ''}`;
+class NasRequestError extends Error {}
+
+const httpFailure = (status: number): NasRequestError => {
+  let reason = '服务器请求失败';
+  if (status === 401) reason = '账号认证失败';
+  if (status === 403) reason = '没有写入权限';
+  if (status === 404 || status === 409) reason = '请检查 backup 目录及写入权限';
+  if (status === 507) reason = 'NAS 存储空间不足';
+  return new NasRequestError(`${reason}（HTTP ${status}）`);
+};
+
+const networkFailureMessage = (error: unknown): string => {
+  if (error instanceof NasRequestError) return error.message;
+  const message = error instanceof Error ? error.message : String(error);
+  if (/unknownhost|unable to resolve host|getaddrinfo|enotfound/i.test(message)) return '域名解析失败';
+  if (/timeout|timed out|abort/i.test(message)) return '连接超时';
+  if (/certificate|certpath|ssl|tls/i.test(message)) return '安全连接失败，请检查证书';
+  return '连接失败或传输中断';
 };
 
 const fetchNas = async (url: string, init: RequestInit): Promise<Response> => {
@@ -147,7 +175,7 @@ const fetchNas = async (url: string, init: RequestInit): Promise<Response> => {
     });
   } catch (error) {
     if (controller.signal.aborted) {
-      throw new Error(`NAS 连接超时（${NAS_REQUEST_TIMEOUT_MS / 1000}秒）`);
+      throw new NasRequestError('连接超时');
     }
     throw error;
   } finally {
@@ -179,7 +207,7 @@ const remoteFileExists = async (
     return false;
   }
 
-  throw new Error(`NAS 备份文件检查失败：${await getResponseMessage(response)}`);
+  throw httpFailure(response.status);
 };
 
 const uploadToWebDav = async (
@@ -206,34 +234,44 @@ export const uploadDatabaseBackupToNas = async (
 ): Promise<NasDatabaseBackupResult> => {
   const dateStr = typeof options === 'string' ? options : options.dateStr ?? getDatabaseBackupDateString();
   const source = typeof options === 'string' ? 'unknown' : options.source ?? 'unknown';
-  const server = await getWebDavServer();
-  const backupDirectoryUrl = `${joinUrl(server.baseUrl, 'backup')}/`;
+  const servers = await getWebDavServers();
+  const failures: string[] = [];
+  let route = 0;
+  let sequence = 1;
 
-  for (let sequence = 1; sequence <= 999; sequence += 1) {
+  while (sequence <= 999) {
+    const server = servers[route];
     const fileName = buildDatabaseBackupFileName(dateStr, sequence);
-    const remoteUrl = `${backupDirectoryUrl}${encodePathSegment(fileName)}`;
+    const target = new URL(server.baseUrl.toString());
+    target.pathname = `${target.pathname.replace(/\/+$/, '')}/backup/${encodePathSegment(fileName)}`;
+    const remoteUrl = target.toString();
 
-    if (await remoteFileExists(remoteUrl, server.headers)) {
+    try {
+      if (await remoteFileExists(remoteUrl, server.headers)) {
+        sequence += 1;
+        continue;
+      }
+      const status = await uploadToWebDav(fileUri, remoteUrl, server.headers);
+      if (status === 412) {
+        sequence += 1;
+        continue;
+      }
+      if (![200, 201, 204].includes(status)) throw httpFailure(status);
+    } catch (error) {
+      failures.push(`${server.label}：${networkFailureMessage(error)}`);
+      route += 1;
+      if (route >= servers.length) throw new Error(failures.join('；'));
+      // On an uncertain PUT result, recheck this same name before writing via the relay.
       continue;
     }
 
-    const status = await uploadToWebDav(fileUri, remoteUrl, server.headers);
-    if (status >= 200 && status <= 299) {
-      logger.log('NAS 数据库备份上传成功:', fileName);
-      const result = { fileName, remoteUrl };
-      await recordNasDatabaseBackupSuccess(result, dateStr, source).catch((error) => {
-        logger.warn('记录 NAS 数据库备份成功状态失败:', error);
-      });
-      return result;
-    }
-    if (status === 412) {
-      continue;
-    }
-    if (status === 409) {
-      throw new Error('NAS 备份目录不存在或发生冲突，请检查 backup 目录权限');
-    }
-
-    throw new Error(`NAS 数据库备份上传失败：HTTP ${status}`);
+    logger.log('NAS 数据库备份上传成功:', server.label, fileName);
+    target.search = ''; // A custom server's query may contain a private access token.
+    const result = { fileName, remoteUrl: target.toString() };
+    await recordNasDatabaseBackupSuccess(result, dateStr, source).catch((error) => {
+      logger.warn('记录 NAS 数据库备份成功状态失败:', error);
+    });
+    return result;
   }
 
   throw new Error(`NAS 当日数据库备份序号已超过 999：${dateStr}`);

@@ -12,10 +12,13 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
@@ -26,6 +29,7 @@ import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.SSLException
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -483,6 +487,10 @@ class AutoDatabaseBackupWorker(
 
   private data class DatabaseBackupSnapshot(
     val file: File,
+    val sourceSignature: String?
+  )
+
+  private data class UploadedBackup(
     val sourceSignature: String?,
     val remoteFileName: String
   )
@@ -531,10 +539,7 @@ class AutoDatabaseBackupWorker(
       }
   }
 
-  private fun createDatabaseSnapshot(
-    databaseFile: File,
-    backupFileName: String
-  ): DatabaseBackupSnapshot {
+  private fun createDatabaseSnapshot(databaseFile: File): DatabaseBackupSnapshot {
     val backupDir = File(applicationContext.cacheDir, "auto-db-backup").apply {
       mkdirs()
     }
@@ -563,41 +568,67 @@ class AutoDatabaseBackupWorker(
     val signatureAfter = AutoDatabaseBackupScheduler.getDatabaseSignature(databaseFile)
     return DatabaseBackupSnapshot(
       file = backupFile,
-      sourceSignature = signatureBefore.takeIf { it == signatureAfter },
-      remoteFileName = backupFileName
+      sourceSignature = signatureBefore.takeIf { it == signatureAfter }
     )
   }
 
-  private fun uploadBackup(databaseFile: File, date: String): DatabaseBackupSnapshot {
-    val server = WebDavServer.from(readEffectiveUpdateServer())
-    val backupDirectoryUrl = "${server.cleanBaseUrl}/backup/"
-
-    for (sequence in 1..999) {
-      val backupFileName = buildBackupFileName(date, sequence)
-      val backupFileUrl = "$backupDirectoryUrl${urlEncode(backupFileName)}"
-      if (remoteFileExists(server, backupFileUrl)) {
-        continue
-      }
-
-      val backupSnapshot = createDatabaseSnapshot(databaseFile, backupFileName)
-      val backupFile = backupSnapshot.file
-      Log.i(TAG, "Database snapshot created: ${backupFile.absolutePath}, size=${backupFile.length()}")
-      Log.i(TAG, "Uploading database backup: $backupFileName")
+  private fun uploadBackup(databaseFile: File, date: String): UploadedBackup {
+    val servers = WebDavServer.from(readEffectiveUpdateServer()).backupRoutes()
+    // Skip snapshot I/O until a route is reachable and a name is available.
+    val snapshot = lazy {
       try {
-        if (putFile(server, backupFileUrl, backupFile)) {
-          return backupSnapshot
+        createDatabaseSnapshot(databaseFile)
+      } catch (error: IOException) {
+        throw IllegalStateException("无法创建本地数据库快照", error)
+      }
+    }
+    val failures = mutableListOf<String>()
+    var sequence = 1
+    try {
+      for (server in servers) {
+        try {
+          while (sequence <= 999) {
+            val fileName = buildBackupFileName(date, sequence)
+            val target = "${server.cleanBaseUrl}/backup/${urlEncode(fileName)}${server.query}"
+            if (!remoteFileExists(server, target)) {
+              val current = snapshot.value
+              if (putFile(server, target, current.file)) {
+                Log.i(TAG, "Database backup uploaded via ${server.label}: $fileName")
+                return UploadedBackup(current.sourceSignature, fileName)
+              }
+            }
+            sequence++
+          }
+          throw IllegalStateException("NAS 当日数据库备份序号已超过 999：$date")
+        } catch (error: IOException) {
+          val reason = when (error) {
+            is NasHttpFailure -> error.message
+            is UnknownHostException -> "域名解析失败"
+            is SocketTimeoutException -> "连接超时"
+            is SSLException -> "安全连接失败，请检查证书"
+            else -> "连接失败或传输中断"
+          }
+          failures.add("${server.label}：$reason")
         }
-      } finally {
-        // Metadata remains available after deletion; the uploaded snapshot is
-        // no longer needed locally, including 412 conflicts and failed PUTs.
+      }
+      throw IllegalStateException(failures.joinToString("；"))
+    } finally {
+      if (snapshot.isInitialized()) {
+        val backupFile = snapshot.value.file
         if (backupFile.exists() && !backupFile.delete()) {
           Log.w(TAG, "Unable to remove this execution's temporary database snapshot")
         }
       }
     }
-
-    throw IllegalStateException("NAS 当日数据库备份序号已超过 999：$date")
   }
+
+  private class NasHttpFailure(status: Int) : IOException(when (status) {
+    401 -> "账号认证失败（HTTP 401）"
+    403 -> "没有写入权限（HTTP 403）"
+    404, 409 -> "请检查 backup 目录及写入权限（HTTP $status）"
+    507 -> "NAS 存储空间不足（HTTP 507）"
+    else -> "服务器请求失败（HTTP $status）"
+  })
 
   private fun readEffectiveUpdateServer(): String {
     // Expo's documentDirectory maps to filesDir. JS publishes with same-directory rename,
@@ -632,9 +663,7 @@ class AutoDatabaseBackupWorker(
           Log.w(TAG, "WebDAV HEAD unsupported for existence check: $responseCode, rely on PUT precondition")
           false
         }
-        else -> throw IllegalStateException(
-          "NAS 备份文件检查失败：HTTP $responseCode ${connection.responseMessage}"
-        )
+        else -> throw NasHttpFailure(responseCode)
       }
     } finally {
       connection.disconnect()
@@ -660,15 +689,8 @@ class AutoDatabaseBackupWorker(
         Log.w(TAG, "WebDAV target already exists, try next file name: $responseCode")
         return false
       }
-      if (responseCode == HttpURLConnection.HTTP_CONFLICT) {
-        throw IllegalStateException(
-          "NAS 备份目录不存在或无写入权限：HTTP $responseCode ${connection.responseMessage}"
-        )
-      }
-      if (responseCode !in 200..299) {
-        throw IllegalStateException(
-          "NAS 数据库备份上传失败：HTTP $responseCode ${connection.responseMessage}"
-        )
+      if (responseCode !in listOf(200, 201, 204)) {
+        throw NasHttpFailure(responseCode)
       }
       Log.i(TAG, "WebDAV PUT completed: $responseCode")
       return true
@@ -679,6 +701,7 @@ class AutoDatabaseBackupWorker(
 
   private fun openConnection(server: WebDavServer, targetUrl: String, method: String): HttpURLConnection {
     val connection = URL(targetUrl).openConnection() as HttpURLConnection
+    connection.instanceFollowRedirects = false
     connection.requestMethod = method
     connection.connectTimeout = 15_000
     connection.readTimeout = 60_000
@@ -705,30 +728,45 @@ class AutoDatabaseBackupWorker(
 
   private data class WebDavServer(
     val cleanBaseUrl: String,
-    val authorizationHeader: String?
+    val authorizationHeader: String?,
+    val query: String,
+    val label: String = "自定义 NAS"
   ) {
+    fun backupRoutes(): List<WebDavServer> {
+      if (query.isNotEmpty() || cleanBaseUrl !in listOf(DIRECT, RELAY)) return listOf(this)
+      return listOf(copy(cleanBaseUrl = DIRECT, label = "直连"), copy(cleanBaseUrl = RELAY, label = "飞牛中转"))
+    }
+
     companion object {
+      private const val DIRECT = "https://zx5121091.pw:5006/AppUpdate"
+      private const val RELAY = "https://dav.zx5121091.fnos.net/AppUpdate"
+
       fun from(rawUrl: String): WebDavServer {
-        val uri = URI(rawUrl.trim().trimEnd('/'))
+        return try {
+          parse(rawUrl)
+        } catch (_: Exception) {
+          throw IllegalStateException("NAS 备份地址或认证配置无效，请检查服务器设置")
+        }
+      }
+
+      private fun parse(rawUrl: String): WebDavServer {
+        val uri = URI(rawUrl.trim())
+        val scheme = uri.scheme.lowercase(Locale.US)
+        require(scheme == "https" || scheme == "http")
+        val host = requireNotNull(uri.host).lowercase(Locale.US)
+        val port = uri.port.takeUnless { it == -1 || it == (if (scheme == "https") 443 else 80) }
+        val base = "$scheme://$host${port?.let { ":$it" }.orEmpty()}${uri.rawPath.orEmpty().trimEnd('/')}"
         val userInfo = uri.rawUserInfo
-        val cleanUri = URI(
-          uri.scheme,
-          null,
-          uri.host,
-          uri.port,
-          uri.path,
-          uri.query,
-          uri.fragment
-        )
 
         val authHeader = userInfo?.let {
           // URL user-info uses percent escapes, not HTML form encoding; '+' is a literal plus.
-          val decodedUserInfo = URLDecoder.decode(it.replace("+", "%2B"), StandardCharsets.UTF_8.name())
+          val decodedUserInfo = URLDecoder.decode(it.replace("+", "%2B"), StandardCharsets.UTF_8.name()) +
+            (if (':' in it) "" else ":")
           val token = Base64.encodeToString(decodedUserInfo.toByteArray(StandardCharsets.UTF_8), Base64.NO_WRAP)
           "Basic $token"
         }
 
-        return WebDavServer(cleanUri.toString().trimEnd('/'), authHeader)
+        return WebDavServer(base, authHeader, uri.rawQuery?.let { "?$it" }.orEmpty())
       }
     }
   }

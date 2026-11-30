@@ -1364,7 +1364,7 @@ export default function InboundScreen() {
       undefined,
       undefined,
       fileName,
-      { warehouse },
+      { warehouse, accountKey: selectedAccountKey || undefined },
     );
 
     return {

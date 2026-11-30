@@ -106,7 +106,8 @@ export const createStyles = (theme: Theme, screenWidth: number, screenHeight: nu
       gap: isSmall ? 8 : 10,
     },
     operationCard: {
-      width: isSmall ? '48.7%' : '48.6%',
+      flexBasis: '46%',
+      flexGrow: 1,
       minWidth: 0,
       minHeight: cardHeight,
       justifyContent: 'space-between',
@@ -142,13 +143,13 @@ export const createStyles = (theme: Theme, screenWidth: number, screenHeight: nu
       fontWeight: '800',
     },
     operationTitle: {
-      ...Typography.smallMedium,
+      ...Typography.bodyMedium,
       color: theme.textPrimary,
       fontWeight: '800',
       marginTop: isSmall ? 3 : 5,
     },
     operationStatus: {
-      ...Typography.tiny,
+      ...Typography.caption,
       color: theme.textSecondary,
       marginTop: 1,
     },

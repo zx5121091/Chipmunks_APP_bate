@@ -17,7 +17,11 @@ it.each(['retry', 'printed'] as const)('resumes uncertain copies with %s and nev
   const job = await stageRelabelJob(records);
   jest.mocked(submitLabelReprint).mockImplementationOnce(async t => ({ ...t, status: 'submitted' }))
     .mockImplementationOnce(async t => ({ ...t, status: 'failed', resultUnknown: true, lastError: '断线' }));
-  await runRelabelJob(job, 'continue', {});
+  const progress = jest.fn();
+  await runRelabelJob(job, 'continue', { onProgress: progress });
+  expect(progress.mock.calls.map(([part]) => [part.next, part.state])).toEqual([
+    [0, 'sending'], [1, 'ready'], [1, 'sending'], [1, 'unknown'],
+  ]);
   const [stored] = await loadRelabelJobs();
   expect(stored).toMatchObject({ next: 1, state: 'unknown', trace: 'T-4' });
   await expect(runRelabelJob(stored, 'continue', {})).rejects.toThrow('核对');

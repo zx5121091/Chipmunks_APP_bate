@@ -40,6 +40,39 @@ class PairingSettingsStorageTest(PairingSettingsTestCase):
         self.write({'pairingKey': ' old-key ', 'other': {'keep': True}})
         self.assertEqual(settings.read_pairing_settings(self.path).key, 'old-key')
 
+    def test_old_filename_migrates_to_new_path_and_keeps_every_setting(self):
+        legacy_path = os.path.join(self.directory, 'sync-helper-config.json')
+        expected = {'pairingKey': 'old-key', 'other': {'keep': True}}
+        with open(legacy_path, 'w', encoding='utf-8') as output:
+            json.dump(expected, output, ensure_ascii=False)
+
+        settings.migrate_pairing_config_file(self.path, legacy_path)
+
+        self.assertFalse(os.path.exists(legacy_path))
+        with open(self.path, encoding='utf-8') as source:
+            self.assertEqual(json.load(source), expected)
+        self.assertEqual(settings.read_pairing_settings(self.path).key, 'old-key')
+        if os.name == 'nt':
+            self.assertTrue(settings.hide_pairing_config(self.path))
+
+    def test_pairing_filename_conflict_preserves_both_files(self):
+        legacy_path = os.path.join(self.directory, 'sync-helper-config.json')
+        legacy_config = {'pairingKey': 'old-key'}
+        current_config = {'pairingKey': 'new-key'}
+        with open(legacy_path, 'w', encoding='utf-8') as output:
+            json.dump(legacy_config, output)
+        self.write(current_config)
+        with open(legacy_path, 'rb') as source:
+            legacy_bytes = source.read()
+        current_bytes = self.read_bytes()
+
+        with self.assertRaisesRegex(ValueError, '内容不同'):
+            settings.migrate_pairing_config_file(self.path, legacy_path)
+
+        with open(legacy_path, 'rb') as source:
+            self.assertEqual(source.read(), legacy_bytes)
+        self.assertEqual(self.read_bytes(), current_bytes)
+
     def test_confirm_preserves_other_settings_and_leaves_no_temporary_files(self):
         self.write({'pairingKey': 'old-key', 'other': {'keep': True}})
         self.assertEqual(settings.save_pairing_settings(self.path, True, ' new-key '), 'new-key')

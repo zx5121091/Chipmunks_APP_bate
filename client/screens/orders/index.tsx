@@ -674,6 +674,7 @@ export default function OrdersScreen() {
   );
 
   const renderOrderItem = ({ item: order }: { item: Order }) => {
+    const expanded = expandedOrderId === order.id;
     const keyword = searchType === 'trace' ? searchText.trim().toLowerCase() : '';
     const traceMatches = keyword ? order.traceMatches?.filter(match => match.traceNo.toLowerCase().includes(keyword)) : undefined;
     const customerName = order.customer_name?.trim();
@@ -682,16 +683,16 @@ export default function OrdersScreen() {
       <View>
         <AnimatedCard disablePressAnimation onPress={toggleOrder}>
           <View
-            style={[styles.orderItem, expandedOrderId === order.id && styles.orderItemExpanded]}
+            style={[styles.orderItem, expanded && styles.orderItemExpanded]}
           >
             <View style={styles.orderHeader}>
               <View style={styles.orderHeaderLeft}>
-                {expandedMaterialsLoadingId === order.id ? <ActivityIndicator size="small" color={theme.primary} /> : <Feather name={expandedOrderId === order.id ? "chevron-down" : "chevron-right"} size={18} color={theme.textSecondary} />}
+                {expandedMaterialsLoadingId === order.id ? <ActivityIndicator size="small" color={theme.primary} /> : <Feather name={expanded ? "chevron-down" : "chevron-right"} size={18} color={theme.textSecondary} />}
                 <TouchableOpacity style={styles.orderNoTarget} feedback="none"
                   accessibilityRole="button" accessibilityLabel={`订单号，${order.order_no}`}
                   accessibilityHint="点击展开或收起，长按复制"
                   onPress={toggleOrder} onLongPress={() => copyOrderField('订单号', order.order_no)}>
-                  <Text style={styles.orderNo} numberOfLines={1} ellipsizeMode="tail">{order.order_no}</Text>
+                  <Text style={styles.orderNo} numberOfLines={expanded ? undefined : 1} ellipsizeMode="tail">{order.order_no}</Text>
                 </TouchableOpacity>
               </View>
               <Text style={styles.orderDate}>{formatDate(order.created_at)}</Text>
@@ -703,7 +704,7 @@ export default function OrdersScreen() {
                   accessibilityRole="button" accessibilityLabel={`客户名称，${customerName}`}
                   accessibilityHint="点击展开或收起，长按复制"
                   onPress={toggleOrder} onLongPress={() => copyOrderField('客户名称', customerName)}>
-                  <Text style={styles.customerName} numberOfLines={1}>
+                  <Text style={styles.customerName} numberOfLines={expanded ? undefined : 1}>
                     {order.operation_type === 'sales_return' ? `销售退货 · ${customerName}` : customerName}
                   </Text>
                 </TouchableOpacity>
@@ -716,7 +717,7 @@ export default function OrdersScreen() {
           </View>
         </AnimatedCard>
 
-        {<View>{expandedOrderId === order.id && expandedMaterialsLoadingId !== order.id && (
+        {<View>{expanded && expandedMaterialsLoadingId !== order.id && (
           <View testID="order-expanded-details" style={styles.materialsList}>
             {traceMatches?.length ? (
               <>
@@ -763,7 +764,7 @@ export default function OrdersScreen() {
             <View style={styles.orderHeader}>
               <View style={styles.orderHeaderLeft}>
                 <Feather name="file-text" size={18} color={theme.textSecondary} />
-                <Text style={[styles.orderNo, styles.orderNoTarget]} numberOfLines={1} ellipsizeMode="tail">
+                <Text style={[styles.orderNo, styles.orderNoTarget]}>
                   {currentOrder.order_no}
                 </Text>
               </View>
@@ -773,7 +774,7 @@ export default function OrdersScreen() {
             <View style={styles.orderContent}>
               <View style={styles.orderInfo}>
                 {currentOrder.customer_name ? (
-                  <Text style={styles.customerName} numberOfLines={1}>
+                  <Text style={styles.customerName}>
                     {currentOrder.operation_type === 'sales_return' ? `销售退货 · ${currentOrder.customer_name}` : currentOrder.customer_name}
                   </Text>
                 ) : (
@@ -900,13 +901,12 @@ export default function OrdersScreen() {
 
         {/* 仓库选择器 + 视图筛选 + 搜索类型 */}
         <View style={styles.filterCard}>
-          {/* 仓库、日期范围与低频导出入口同排；缩短仓库名称，不压缩点击高度。 */}
+          {/* 仓库名称可用两行，同行的筛选和导出仍可直接点按。 */}
           <View style={styles.toolbarRow}>
             <TouchableOpacity style={styles.warehouseBtn} disabled={exportingHistory} activeOpacity={0.86}
               accessibilityRole="button" accessibilityLabel={`选择仓库，当前${currentWarehouse?.name || '未选择'}`}
               onPress={() => setShowWarehousePicker(true)}>
-              <View style={styles.warehouseArrowSpace} />
-              <Text style={styles.warehouseBtnText} numberOfLines={1}>{currentWarehouse?.name || '选择仓库'}</Text>
+              <Text style={styles.warehouseBtnText} numberOfLines={2}>{currentWarehouse?.name || '选择仓库'}</Text>
               <Feather name="chevron-down" size={12} color={theme.primary} />
             </TouchableOpacity>
             <View style={styles.timeSegments}>

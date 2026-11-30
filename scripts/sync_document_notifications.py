@@ -11,6 +11,7 @@ _NIS_HIDDEN = 1
 _NIN_BALLOONHIDE = 0x0403
 _NIN_BALLOONTIMEOUT = 0x0404
 _NIN_BALLOONUSERCLICK = 0x0405
+_NIIF_USER = 0x00000004
 _MAX_ACTIVE_NOTIFICATIONS = 32
 
 
@@ -84,11 +85,23 @@ class DocumentTrayNotifications:
             if not self._shell_call(
                 native.NIM_MODIFY, notification_id, native.NIF_INFO,
                 szInfo=f'{_windows_text(message, 240)}\n{hint}', szInfoTitle=_windows_text(title, 63),
+                dwInfoFlags=_NIIF_USER, hBalloonIcon=self._icon._icon_handle,
             ):
                 self._shell_call(native.NIM_DELETE, notification_id)
                 return False
             self._targets[notification_id] = (document_path, directory)
             return True
+
+    def send_message(self, title, message):
+        """Show a non-actionable balloon using the assistant's tray icon."""
+        with self._lock:
+            if self._closed or not self._icon.visible or not self._icon._hwnd or not self._icon._icon_handle:
+                return False
+            return bool(self._shell_call(
+                self._native.NIM_MODIFY, id(self._icon) & 0xffffffff, self._native.NIF_INFO,
+                szInfo=_windows_text(message, 240), szInfoTitle=_windows_text(title, 63),
+                dwInfoFlags=_NIIF_USER, hBalloonIcon=self._icon._icon_handle,
+            ))
 
     def _on_notification(self, notification_id, event):
         with self._lock:

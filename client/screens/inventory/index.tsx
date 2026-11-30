@@ -1010,7 +1010,7 @@ export default function InventoryScreen() {
       undefined,
       undefined,
       fileName,
-      { warehouse, inventoryArchiveId: await getInventoryCheckArchiveId(checkNo, warehouse.id) },
+      { warehouse, accountKey: selectedAccount.key, inventoryArchiveId: await getInventoryCheckArchiveId(checkNo, warehouse.id) },
     );
 
     return {

@@ -356,7 +356,13 @@ class BusinessNotificationWiringTest(unittest.TestCase):
                         raise run_error
 
                 icon.run.side_effect = run_tray
-                with patch.dict(sys.modules, {'pystray': fake_pystray}):
+                with patch.dict(sys.modules, {'pystray': fake_pystray}), \
+                        patch.object(server.sync_notification_center, 'install_sender') as install:
+                    def create_icon(*_args):
+                        if sys.platform == 'win32':
+                            install.assert_called_once_with(server.__file__)
+                        return icon
+                    fake_pystray.Icon.side_effect = create_icon
                     if run_error is None:
                         tray.run()
                     else:

@@ -59,7 +59,7 @@ describe('main tab navigation', () => {
     const originalKeys = nav.state().routes.map((route) => route.key);
     for (let cycle = 0; cycle < 3; cycle += 1) {
       for (const [label, name] of [
-        ['单据', 'document-management'], ['标签补打', 'label-reprint'],
+        ['单据', 'document-management'], ['标签打印', 'label-reprint'],
         ['设置', 'settings'], ['工作台', 'index'],
       ]) {
         await nav.press(label);
@@ -70,7 +70,7 @@ describe('main tab navigation', () => {
       }
     }
     await nav.press('单据');
-    await nav.press('标签补打');
+    await nav.press('标签打印');
     await nav.press('设置');
     await act(async () => {
       nav.applyAction(CommonActions.goBack());
@@ -106,7 +106,7 @@ describe('main tab navigation', () => {
   it('respects a prevented tab press instead of bypassing the navigator guard', async () => {
     const nav = await createNavigator();
     nav.emit.mockReturnValueOnce({ defaultPrevented: true });
-    await nav.press('标签补打');
+    await nav.press('标签打印');
     expect(nav.navigate).not.toHaveBeenCalled();
     expect(nav.state().routes[nav.state().index].name).toBe('index');
   });

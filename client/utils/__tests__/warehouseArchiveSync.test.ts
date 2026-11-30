@@ -47,11 +47,12 @@ it.each([true, false])('passes the warehouse only to helpers supporting archives
   fetchMock.mockResolvedValueOnce(reply({ ...health, warehouseArchiveApiVersion: supported ? 1 : undefined }))
     .mockResolvedValueOnce(reply({ success: true, fileName: '盘点.xlsx' }));
   await expect(syncExcelToComputer(sheets, '/inventory', config,
-    undefined, undefined, undefined, '盘点.xlsx', { warehouse })).resolves.toMatchObject({ success: true });
+    undefined, undefined, undefined, '盘点.xlsx', { warehouse, accountKey: 'shanghai-chipmunk' })).resolves.toMatchObject({ success: true });
   const url = new URL(fetchMock.mock.calls[1][0]);
   expect(url.pathname).toBe('/inventory');
   expect(url.searchParams.get('file_name')).toBe('盘点.xlsx');
   expect(url.searchParams.get('warehouse_name')).toBe(supported ? warehouse.name : null);
+  expect(url.searchParams.get('erp_account_key')).toBe(supported ? 'shanghai-chipmunk' : null);
   expect(url.searchParams.get('warehouse_id')).toBe(supported ? warehouse.id : null);
 });
 
