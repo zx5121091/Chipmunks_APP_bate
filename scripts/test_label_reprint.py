@@ -51,9 +51,28 @@ class EphemeralReprintTest(unittest.TestCase):
             result = json.loads(server.Health().GET())
         self.assertEqual(result['version'], 'V1.0')
         self.assertEqual(result['labelReprintApiVersion'], 1)
+        self.assertTrue(result['labelReprintPreflight'])
         self.assertEqual(result['labelReprintSessionId'], server.LABEL_REPRINT_SESSION_ID)
         self.assertEqual(result['dongweiLabelFieldCounts'], [6, 7])
         self.assertEqual(set(result['labelReprintSuppliers']), set(label_templates.NATIVE_LABEL_TEMPLATE_BY_SUPPLIER))
+
+    def test_relabel_preflight_builds_actual_geehy_layouts_without_spooling_even_if_last_one_fails(self):
+        def record(i):
+            fields = ['APM32F402TBU7', 'CYAR3', 'QFN36', '81121310001', '478', '2201',
+                      f'BT212607170031-{i}', f'ZAVTXH3KPS.{i:02}']
+            return dict(zip(('model', 'batch', 'package', 'version', 'quantity', 'production_date', 'trace_no', 'source_no'), fields),
+                        supplier='珠海极海半导体有限公司', inventory_code='IC.001', source_qr='/'.join(fields))
+        records = [record(i) for i in (3, 4, 5)]
+        with patch.object(server, 'send_raw_tspl_to_printer') as printer:
+            endpoint = server.LabelReprintPreflight()
+            good = endpoint.handle_payload({'records': records})
+            self.assertEqual(good.get('validated'), 3, good)
+            records[-1]['source_qr'] = 'X' * 500
+            bad = endpoint.handle_payload({'records': records})
+            self.assertFalse(bad['success'])
+            self.assertEqual(bad['index'], 2)
+            printer.assert_not_called()
+        self.assertFalse(server.EPHEMERAL_REPRINT_JOBS)
 
     def test_reprint_mount_disables_upload_processing_and_request_file_logs(self):
         with patch.object(server, 'get_lan_ip', return_value='127.0.0.1'), patch.object(server, 'get_lan_ipv4_addresses', return_value=[]), patch.object(server.cherrypy.tree, 'mount') as mount, patch.object(server.cherrypy.config, 'update'), patch.object(server.cherrypy.engine, 'start'), patch.object(server, 'log'):

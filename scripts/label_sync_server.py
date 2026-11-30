@@ -1202,6 +1202,54 @@ def save_outbound_history_snapshot(workbook, save_path, request_bytes, history_n
     raise OSError('找不到可用的出库历史导出序号')
 
 
+def save_inventory_document(workbook, save_path, request_bytes):
+    # Old clients have no document identity. Only an identical upload can reuse their file.
+    marker = workbook.properties.subject
+    if not marker or not marker.startswith('palm-inventory:'):
+        marker = 'palm-inventory-legacy:' + hashlib.sha256(request_bytes).hexdigest()
+    workbook.properties.identifier = marker
+    directory, name = os.path.split(save_path)
+    stem, extension = os.path.splitext(name)
+    family = re.compile(re.escape(stem) + r'(?: \(([1-9][0-9]*)\))?' + re.escape(extension), re.IGNORECASE)
+    # Look for the document before reusing a gap left by a manually removed file.
+    with os.scandir(directory) as entries:
+        occupied = []
+        for entry in entries:
+            match = family.fullmatch(entry.name)
+            if match and entry.is_file(follow_symlinks=False):
+                occupied.append((int(match.group(1) or 1), entry.path))
+    for _, candidate in sorted(occupied):
+        with open(candidate, 'rb') as stream:
+            try:
+                existing = load_workbook(stream, read_only=True)
+                try:
+                    same_document = existing.properties.identifier == marker
+                finally:
+                    existing.close()
+            except (ValueError, KeyError, SyntaxError, BadZipFile):
+                continue
+        if same_document:
+            save_workbook_atomically(workbook, candidate)
+            return candidate
+    for index in range(1, 10001):
+        candidate = save_path if index == 1 else os.path.join(directory, f'{stem} ({index}){extension}')
+        if os.path.lexists(candidate):
+            continue
+        try:
+            save_workbook_atomically(workbook, candidate, replace=False)
+            return candidate
+        except FileExistsError:
+            continue
+    raise OSError('找不到可用的盘点归档文件名')
+
+
+def count_document_details(workbook, detail_sheet):
+    if detail_sheet in workbook.sheetnames:
+        return max(0, workbook[detail_sheet].max_row - 1)
+    # Older exports may consist entirely of warehouse detail sheets.
+    return sum(max(0, sheet.max_row - 1) for sheet in workbook.worksheets)
+
+
 def read_excel_request_body():
     """读取并快速校验 XLSX 请求体，避免无限制占用内存。"""
     raw_length = cherrypy.request.headers.get('Content-Length', '').strip()
@@ -1368,11 +1416,13 @@ class Health:
             'pairingHeader': SYNC_PAIRING_HEADER,
             'nativePrintModes': sorted(SUPPORTED_NATIVE_LABEL_PRINT_MODES),
             'labelReprintApiVersion': LABEL_REPRINT_API_VERSION,
+            'labelReprintPreflight': True,
             'labelReprintSessionId': LABEL_REPRINT_SESSION_ID,
             'labelReprintInternal': True,
             'labelReprintInternalCreateSingle': True,
             'dongweiLabelFieldCounts': list(DONGWEI_LABEL_FIELD_COUNTS),
             'rongpaiLabelFieldCounts': [8, 10],
+            'inventoryArchiveApiVersion': 1,
             'warehouseArchiveApiVersion': WAREHOUSE_ARCHIVE_API_VERSION,
             'labelReprintSuppliers': sorted(NATIVE_LABEL_TEMPLATE_BY_SUPPLIER),
             'maxUploadBytes': MAX_UPLOAD_BYTES,
@@ -1468,11 +1518,9 @@ class Inbound:
                 workbook = load_workbook(temp_file)
 
                 # 为所有Sheet应用样式
-                total_rows = 0
-                for sheet_name in workbook.sheetnames:
-                    sheet = workbook[sheet_name]
+                for sheet in workbook.worksheets:
                     apply_excel_styles(sheet)
-                    total_rows += sheet.max_row - 1  # 减去标题行
+                total_rows = count_document_details(workbook, '入库明细')
 
                 save_workbook_atomically(workbook, save_path)
                 remove_file_silent(temp_file)
@@ -1608,10 +1656,14 @@ class Inventory:
                 for sheet in workbook.worksheets:
                     apply_excel_styles(sheet)
 
-                save_workbook_atomically(workbook, save_path)
+                if notification_category == 'inventory' and '盘点明细' in workbook.sheetnames:
+                    save_path = save_inventory_document(workbook, save_path, file_content)
+                    filename = os.path.basename(save_path)
+                else:
+                    save_workbook_atomically(workbook, save_path)
                 remove_file_silent(temp_file)
-            
-            row_count = sum(max(sheet.max_row - 1, 0) for sheet in workbook.worksheets)
+
+            row_count = count_document_details(workbook, '盘点明细')
             log(f"已保存盘点单: {save_path} ({len(workbook.sheetnames)}个Sheet, 共{row_count}条记录)")
             if notification_category == 'inventory':
                 publish_business_notification('inventory', 'success', count=row_count, file_name=filename, document_path=save_path)
@@ -1749,6 +1801,11 @@ class Labels:
 class LabelReprint:
     """Independent JSON printing endpoint without inventory or Excel writes."""
     exposed = True
+    max_body_bytes = MAX_LABEL_REPRINT_BYTES
+    notify_print_result = True
+
+    def handle_payload(self, payload):
+        return submit_native_label_reprint(payload)
 
     def OPTIONS(self):
         enable_cors()
@@ -1760,7 +1817,8 @@ class LabelReprint:
         if denial is not None:
             return denial
         def respond(receipt):
-            publish_reprint_notification(receipt)
+            if self.notify_print_result:
+                publish_reprint_notification(receipt)
             return json_response(receipt)
 
         try:
@@ -1769,14 +1827,14 @@ class LabelReprint:
                 return respond(reprint_failure('INVALID_REQUEST', '标签补打仅接受 JSON 数据'))
             raw_length = cherrypy.request.headers.get('Content-Length', '')
             content_length = int(raw_length) if raw_length else None
-            if content_length is not None and not 0 < content_length <= MAX_LABEL_REPRINT_BYTES:
+            if content_length is not None and not 0 < content_length <= self.max_body_bytes:
                 return respond(reprint_failure('INVALID_REQUEST', '标签补打请求为空或超过大小限制'))
             # process_request_body=False keeps JSON out of form/multipart
             # processors and their temporary files. Read the raw stream: the
             # unprocessed RequestBody.read expects an internal SizedReader.
             request_stream = getattr(cherrypy.request, 'rfile', None) or cherrypy.request.body
-            body = request_stream.read(content_length or MAX_LABEL_REPRINT_BYTES + 1)
-            if not body or len(body) > MAX_LABEL_REPRINT_BYTES:
+            body = request_stream.read(content_length or self.max_body_bytes + 1)
+            if not body or len(body) > self.max_body_bytes:
                 return respond(reprint_failure('INVALID_REQUEST', '标签补打请求为空或超过大小限制'))
             if content_length is not None and len(body) != content_length:
                 return respond(reprint_failure('INVALID_REQUEST', '标签补打请求未完整接收'))
@@ -1786,12 +1844,35 @@ class LabelReprint:
         except Exception:
             return respond(reprint_failure('INVALID_REQUEST', '无法读取标签补打请求'))
         try:
-            return respond(submit_native_label_reprint(payload))
+            return respond(self.handle_payload(payload))
         except Exception:
             # Never pass label payloads into persistent logs, even on failures.
             return respond(reprint_failure(
                 'REPRINT_FAILED', '补打未能完成，请核对打印结果后重试', True, True,
             ))
+
+
+class LabelReprintPreflight(LabelReprint):
+    """Render with the installed supplier templates without opening the printer."""
+    max_body_bytes = 8 * MAX_LABEL_REPRINT_BYTES
+    notify_print_result = False
+
+    def handle_payload(self, payload):
+        records = payload.get('records') if isinstance(payload, dict) else None
+        if not isinstance(records, list) or not 1 <= len(records) <= 8:
+            return reprint_failure('INVALID_REQUEST', '改标校验每次须包含 1 至 8 份标签')
+        for index, record in enumerate(records):
+            try:
+                record = normalize_reprint_record(record)
+                if is_internal_label_qr(record['source_qr']):
+                    raise ValueError('改标打印仅支持供应商标签')
+                template = get_native_label_template(record)
+                if template is None:
+                    raise ValueError('供应商没有对应的标签模板')
+                build_native_label(record, template, source_qr=record['source_qr'])
+            except Exception as error:
+                return dict(reprint_failure('PREFLIGHT_FAILED', get_safe_reprint_template_error(error)), index=index)
+        return {'success': True, 'validated': len(records), 'session': LABEL_REPRINT_SESSION_ID}
 
 
 # ==================== 物料数据接口 ====================
@@ -2146,7 +2227,7 @@ def start_server():
             'tools.cors.on': True,
         }
     })
-    cherrypy.tree.mount(LabelReprint(), '/label-reprint', {
+    reprint_config = {
         '/': {
             'request.dispatch': cherrypy.dispatch.MethodDispatcher(),
             'request.process_request_body': False,
@@ -2156,7 +2237,9 @@ def start_server():
             'tools.log_headers.on': False,
             'tools.cors.on': True,
         }
-    })
+    }
+    cherrypy.tree.mount(LabelReprint(), '/label-reprint', reprint_config)
+    cherrypy.tree.mount(LabelReprintPreflight(), '/label-reprint-preflight', reprint_config)
     cherrypy.tree.mount(Materials(), '/materials', {
         '/': {
             'request.dispatch': cherrypy.dispatch.MethodDispatcher(),

@@ -52,6 +52,7 @@ export interface NativeAutoNasBackupStatus {
   fileName?: string;
   errorMessage?: string;
   lastSuccessAtMs?: number;
+  lastSuccessFileName?: string;
   lastSuccessDate?: string;
 }
 
@@ -193,6 +194,7 @@ const parseNativeAutoNasBackupStatus = (value: string | null): NativeAutoNasBack
       fileName: readString(parsed.fileName),
       errorMessage: readString(parsed.errorMessage),
       lastSuccessAtMs: readNumber(parsed.lastSuccessAtMs),
+      lastSuccessFileName: readString(parsed.lastSuccessFileName),
       lastSuccessDate: readString(parsed.lastSuccessDate),
     };
   } catch (error) {

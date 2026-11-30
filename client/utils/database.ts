@@ -38,7 +38,7 @@ import {
 } from './outboundOrderRule';
 import { getSyncConfigError, normalizeSyncConfig } from './heartbeat';
 import { APP_NAME } from '@/constants/version';
-import { getErpAccountByOutboundOrderNo } from './erpAccounts';
+import { ERP_WAREHOUSE_DELETE_MESSAGE, getErpAccountByOutboundOrderNo, isErpManagedWarehouse } from './erpAccounts';
 import {
   buildInternalLabel, internalLabelPackageKey, isInternalLabelInput, isInternalLabelPackageKey, parseInternalLabel,
   type InternalLabelPackage, type InternalLabelStock,
@@ -90,6 +90,7 @@ const DATABASE_TABLE_NAMES = {
   inventory_suppliers: '物料供应商',
   inbound_records: '入库记录',
   inventory_check_records: '盘点记录',
+  inventory_check_documents: '盘点单号登记',
   recycle_bin: '删除回收站',
 } as const;
 
@@ -116,6 +117,7 @@ const DATABASE_BACKUP_TABLE_CLASSIFICATION = {
   inventory_suppliers: 'configuration',
   inbound_records: 'business',
   inventory_check_records: 'business',
+  inventory_check_documents: 'supporting',
   recycle_bin: 'supporting',
 } as const satisfies Record<LogicalDatabaseTableName, 'business' | 'configuration' | 'supporting'>;
 
@@ -1690,6 +1692,7 @@ const mockTables: Record<string, MockRow[]> = {
   qr_rule_folders: [],
   inbound_records: [],
   inventory_check_records: [],
+  inventory_check_documents: [],
   unpack_records: [],
   unpack_print_tasks: [],
   label_trace_reservations: [],
@@ -2394,8 +2397,9 @@ const createMockDatabase = (): SQLite.SQLiteDatabase => {
         }
 
         const replaceKey = row.id !== undefined ? 'id' : row.key !== undefined ? 'key' : null;
-        const existingIndex =
-          replaceKey
+        const existingIndex = tableName === 'inventory_check_documents'
+          ? mockTables[tableName].findIndex(item => item.check_no === row.check_no && item.warehouse_id === row.warehouse_id)
+          : replaceKey
             ? mockTables[tableName].findIndex(
                 (item) => String(item[replaceKey]) === String(row[replaceKey])
               )
@@ -3350,6 +3354,13 @@ const performDatabaseInitialization = async (
         sync_message TEXT
       );
 
+      CREATE TABLE IF NOT EXISTS inventory_check_documents (
+        check_no TEXT NOT NULL,
+        warehouse_id TEXT NOT NULL,
+        archive_id TEXT NOT NULL,
+        PRIMARY KEY (check_no, warehouse_id)
+      );
+
       -- 盘点记录表
       CREATE TABLE IF NOT EXISTS inventory_check_records (
         id TEXT PRIMARY KEY,
@@ -3384,6 +3395,13 @@ const performDatabaseInitialization = async (
     `);
 
   await ensureInventoryCheckErpSnapshotColumns(db);
+  const registered = await db.getFirstAsync('SELECT value FROM system_config WHERE key = ?', ['inventory_document_registry_v1']);
+  if (!registered) {
+    // A retry after interruption keeps all previously assigned identities.
+    await db.execAsync(`INSERT OR IGNORE INTO inventory_check_documents (check_no, warehouse_id, archive_id)
+      SELECT check_no, warehouse_id, lower(hex(randomblob(16))) FROM inventory_check_records GROUP BY check_no, warehouse_id`);
+    await db.runAsync('INSERT OR REPLACE INTO system_config (key, value) VALUES (?, ?)', ['inventory_document_registry_v1', '1']);
+  }
   const inboundCompletionColumns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(inbound_records)');
   if (!inboundCompletionColumns.some(column => column.name === 'completion_status')) {
     // Existing receipts were only savable after full reconciliation; preserve that lock.
@@ -3419,8 +3437,11 @@ const performDatabaseInitialization = async (
     if (!columns.some(column => column.name === 'package_key')) {
       await db.execAsync(`ALTER TABLE ${table} ADD COLUMN package_key TEXT`);
     }
+    // The Android background backup worker uses the system SQLite build, which
+    // may not include JSON functions. Keep package identity extraction in app
+    // queries, but do not persist an expression index that VACUUM must rebuild.
+    await db.execAsync(`DROP INDEX IF EXISTS idx_${table}_package_identity`);
     await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_${table}_package_key ON ${table} (package_key)`);
-    await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_${table}_package_identity ON ${table} (${packageIdentitySql('package_key')})`);
   }
   const unpackPackageColumns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(unpack_records)');
   for (const column of ['parent_package_key', 'root_package_key', 'new_sourceNo', 'package_supplier', 'source_qr', 'inventory_name', 'specification']) {
@@ -3432,10 +3453,10 @@ const performDatabaseInitialization = async (
     await db.execAsync('ALTER TABLE unpack_records ADD COLUMN qr_field_count INTEGER');
   }
   await db.execAsync(`
+    DROP INDEX IF EXISTS idx_unpack_root_identity;
+    DROP INDEX IF EXISTS idx_unpack_parent_identity;
     CREATE INDEX IF NOT EXISTS idx_unpack_parent_package ON unpack_records (parent_package_key);
     CREATE INDEX IF NOT EXISTS idx_unpack_root_package ON unpack_records (root_package_key);
-    CREATE INDEX IF NOT EXISTS idx_unpack_root_identity ON unpack_records (${packageIdentitySql('root_package_key')});
-    CREATE INDEX IF NOT EXISTS idx_unpack_parent_identity ON unpack_records (${packageIdentitySql('parent_package_key')});
     CREATE INDEX IF NOT EXISTS idx_materials_legacy_package ON materials (rule_id, sourceNo) WHERE package_key IS NULL;
     CREATE INDEX IF NOT EXISTS idx_inbound_legacy_package ON inbound_records (rule_id, sourceNo) WHERE package_key IS NULL;
   `);
@@ -6241,7 +6262,7 @@ const isMaterialDuplicateIdentifierField = (
 
 const DAILY_SEQUENCE_COLUMN_BY_TABLE = {
   inbound_records: 'inbound_no',
-  inventory_check_records: 'check_no',
+  inventory_check_documents: 'check_no',
 } as const;
 
 type DailySequenceTableName = keyof typeof DAILY_SEQUENCE_COLUMN_BY_TABLE;
@@ -7608,6 +7629,11 @@ export const deleteWarehouse = async (id: string): Promise<void> => {
     const trimmedId = id.trim();
 
     await runExclusiveWriteTransaction(database, 'deleteWarehouse', async (transactionDatabase) => {
+      const warehouse = await transactionDatabase.getFirstAsync<Pick<WarehouseRow, 'name' | 'is_default'>>(
+        'SELECT name, is_default FROM warehouses WHERE id = ?', [trimmedId],
+      );
+      if (!warehouse) return;
+      if (isErpManagedWarehouse(warehouse.name)) throw new Error(ERP_WAREHOUSE_DELETE_MESSAGE);
       const countRows = [
         await transactionDatabase.getFirstAsync<{ count: number }>(
           'SELECT COUNT(*) as count FROM inbound_records WHERE warehouse_id = ?',
@@ -7641,6 +7667,7 @@ export const deleteWarehouse = async (id: string): Promise<void> => {
       }
 
       // 仅允许删除无业务数据引用的空仓库，避免误删整仓历史记录。
+      if (warehouse.is_default) throw new Error('默认仓库不能删除');
       await transactionDatabase.runAsync('DELETE FROM warehouses WHERE id = ?', [trimmedId]);
     });
     logger.log(`[deleteWarehouse] 空仓库 ${trimmedId} 已删除`);
@@ -7824,10 +7851,11 @@ const buildInventoryBindingSearchClause = (keyword?: string) => {
     };
   }
 
-  const likeKeyword = `%${normalizedKeyword}%`;
+  const likeKeyword = `%${normalizedKeyword.replace(/[!%_]/g, '!$&')}%`;
   return {
-    whereClause:
-      'WHERE scan_model LIKE ? OR COALESCE(version, \'\') LIKE ? OR inventory_code LIKE ? OR COALESCE(supplier, \'\') LIKE ? OR id IN (SELECT binding_id FROM inventory_binding_versions WHERE version LIKE ?)',
+    whereClause: `WHERE scan_model LIKE ? ESCAPE '!' OR version LIKE ? ESCAPE '!'
+      OR inventory_code LIKE ? ESCAPE '!' OR supplier LIKE ? ESCAPE '!'
+      OR id IN (SELECT binding_id FROM inventory_binding_versions WHERE version LIKE ? ESCAPE '!')`,
     params: [likeKeyword, likeKeyword, likeKeyword, likeKeyword, likeKeyword] as (string | number)[],
   };
 };
@@ -7986,28 +8014,7 @@ export const assignInventoryBindingSupplier = async (bindingId: string, supplier
 export const getInventoryCodeByModel = async (
   scanModel: string,
   version?: string
-): Promise<string | null> => {
-  try {
-    // 参数验证
-    if (!scanModel || typeof scanModel !== 'string' || scanModel.trim() === '') {
-      logger.warn('[getInventoryCodeByModel] 无效的 scanModel:', scanModel);
-      return null;
-    }
-
-    const normalizedModel = scanModel.trim();
-    const normalizedVersion = version?.trim() || '';
-
-    if (normalizedVersion) {
-      const exact = await getExactInventoryCodeByModelVersion(normalizedModel, normalizedVersion);
-      if (exact) return exact;
-    }
-
-    return await getExactInventoryCodeByModelVersion(normalizedModel, '');
-  } catch (error) {
-    logger.error('[getInventoryCodeByModel] 获取存货编码失败:', error);
-    return null;
-  }
-};
+): Promise<string | null> => (await getInventoryBindingMatchByModel(scanModel, version)).inventoryCode;
 
 export interface InventoryBindingMatch {
   inventoryCode: string | null;
@@ -8048,15 +8055,15 @@ export const getExactInventoryCodeByModelVersion = async (
       ? (await getAllInventoryBindings()).find(binding =>
         binding.scan_model.trim().toUpperCase() === normalizedModel.toUpperCase() &&
         bindingMatchesVersion(binding, normalizedVersion))
-      : await getDb().getFirstAsync<{ inventory_code: string }>(
+      : await runDatabaseReadWithRetry('getExactInventoryCodeByModelVersion', () => getDb().getFirstAsync<{ inventory_code: string }>(
         `SELECT inventory_code FROM ${INVENTORY_BINDING_LOOKUP_SOURCE}
          WHERE TRIM(scan_model) = ? COLLATE NOCASE AND COALESCE(TRIM(version), '') = ? COLLATE NOCASE`,
         [normalizedModel, normalizedVersion],
-      );
+      ));
     return result?.inventory_code?.trim() || null;
   } catch (error) {
     logger.error('[getExactInventoryCodeByModelVersion] 获取精确存货编码失败:', error);
-    return null;
+    throw new Error('物料绑定读取失败，请重试');
   }
 };
 
@@ -8234,11 +8241,7 @@ const syncInventoryCodeToHistoricalRecordsWithDatabase = async (
      AND ${excludeInternalLabelHistory()}`,
     [normalizedInventoryCode, normalizedModel, normalizedVersion]
   );
-  await database.runAsync(
-    `UPDATE inventory_check_records SET inventory_code = ? WHERE TRIM(scan_model) = ? COLLATE NOCASE AND COALESCE(TRIM(version), '') = ? COLLATE NOCASE
-     AND ${excludeInternalLabelHistory()}`,
-    [normalizedInventoryCode, normalizedModel, normalizedVersion]
-  );
+  // Completed inventory counts keep the code captured alongside their ERP stock snapshot.
 };
 
 const getInventoryBindingsForModel = async (
@@ -9009,6 +9012,12 @@ export const deleteInboundRecord = async (id: string): Promise<void> => {
       );
       if (!scope) return;
       await transactionDatabase.runAsync('DELETE FROM inbound_records WHERE id = ?', [trimmedId]);
+      if (scope.erp_account_key?.trim()) {
+        await transactionDatabase.runAsync(
+          "UPDATE inbound_records SET completion_status = 'partial' WHERE inbound_no = ? AND warehouse_id = ? AND COALESCE(TRIM(erp_account_key), '') = ?",
+          [scope.inbound_no, scope.warehouse_id, scope.erp_account_key.trim()],
+        );
+      }
       await writeDocumentSyncStatus(transactionDatabase, scope, 'pending');
     });
   } catch (error) {
@@ -9048,7 +9057,7 @@ export const deleteInboundDocument = async (
 // ========== 盘点记录相关函数 ==========
 
 // 生成盘点单号
-export const generateCheckNo = async (): Promise<string> => {
+export const generateCheckNo = async (warehouseId: string): Promise<string> => {
   try {
     if (!db) {
       logger.warn('[generateCheckNo] 数据库未初始化，等待初始化...');
@@ -9059,16 +9068,28 @@ export const generateCheckNo = async (): Promise<string> => {
     const today = getLocalDateString();
     const todayPrefix = `PD-${today}`;
 
-    const sequence = String(
-      await getNextDailySequence(database, 'inventory_check_records', 'check_no', todayPrefix)
-    ).padStart(3, '0');
-
-    return `${todayPrefix}-${sequence}`;
+    return await runExclusiveWriteTransaction(database, 'generateCheckNo', async transaction => {
+      const next = await getNextDailySequence(transaction, 'inventory_check_documents', 'check_no', todayPrefix);
+      const no = `${todayPrefix}-${String(next).padStart(3, '0')}`;
+      await transaction.runAsync(
+        'INSERT INTO inventory_check_documents (check_no, warehouse_id, archive_id) VALUES (?, ?, ?)',
+        [no, warehouseId, generateId()],
+      );
+      return no;
+    });
   } catch (error) {
     logger.error('生成盘点单号失败:', error);
     throw new Error('无法生成盘点单号，请稍后重试');
   }
 };
+
+export async function getInventoryCheckArchiveId(checkNo: string, warehouseId: string): Promise<string> {
+  const row = await runDatabaseReadWithRetry('getInventoryCheckArchiveId', () =>
+    getDb().getFirstAsync<{ archive_id: string }>(
+      'SELECT archive_id FROM inventory_check_documents WHERE check_no = ? AND warehouse_id = ?', [checkNo, warehouseId]));
+  if (!row?.archive_id) throw new Error('无法确定盘点单归档标识，请重新打开记录后再同步');
+  return row.archive_id;
+}
 
 // 获取所有盘点记录
 export const getAllInventoryCheckRecords = async (
@@ -9076,14 +9097,7 @@ export const getAllInventoryCheckRecords = async (
   checkType?: 'whole' | 'partial'
 ): Promise<InventoryCheckRecord[]> => {
   try {
-    let sql = `SELECT
-      c.*,
-      COALESCE(NULLIF(TRIM(c.inventory_code), ''), ib.inventory_code) AS inventory_code
-    FROM inventory_check_records c
-    LEFT JOIN ${INVENTORY_BINDING_HISTORY_SOURCE} ib
-      ON TRIM(ib.scan_model) COLLATE NOCASE = TRIM(c.scan_model) COLLATE NOCASE
-      AND COALESCE(TRIM(ib.version), '') COLLATE NOCASE =
-        COALESCE(TRIM(c.version), '') COLLATE NOCASE`;
+    let sql = 'SELECT * FROM inventory_check_records c';
     const params: SQLite.SQLiteBindValue[] = [];
 
     if (warehouseId) {
@@ -9135,21 +9149,17 @@ export const getInventoryCheckExportSummaryRows = async (
       getDb().getAllAsync<InventoryCheckExportSummaryRow>(
         `SELECT
         COALESCE(c.warehouse_name, '') AS warehouse_name,
-        COALESCE(NULLIF(TRIM(c.inventory_code), ''), ib.inventory_code, '') AS inventory_code,
+        COALESCE(c.inventory_code, '') AS inventory_code,
         COALESCE(c.scan_model, '') AS scan_model,
         COALESCE(c.version, '') AS version,
         COALESCE(c.package, '') AS package,
         SUM(COALESCE(c.actual_quantity, c.quantity, 0)) AS total_quantity,
         COALESCE(c.check_date, '') AS check_date
       FROM inventory_check_records c
-      LEFT JOIN ${INVENTORY_BINDING_HISTORY_SOURCE} ib
-        ON TRIM(ib.scan_model) COLLATE NOCASE = TRIM(c.scan_model) COLLATE NOCASE
-        AND COALESCE(TRIM(ib.version), '') COLLATE NOCASE =
-          COALESCE(TRIM(c.version), '') COLLATE NOCASE
       ${whereClause}
       GROUP BY
         COALESCE(c.warehouse_name, ''),
-        COALESCE(NULLIF(TRIM(c.inventory_code), ''), ib.inventory_code, ''),
+        COALESCE(c.inventory_code, ''),
         COALESCE(c.scan_model, ''),
         COALESCE(c.version, ''),
         COALESCE(c.package, ''),
@@ -9267,7 +9277,7 @@ export const getInventoryCheckRecordsByNo = async (
       c.check_no,
       c.warehouse_id,
       c.warehouse_name,
-      COALESCE(NULLIF(TRIM(c.inventory_code), ''), ib.inventory_code) AS inventory_code,
+      c.inventory_code,
       c.scan_model,
       c.batch,
       c.quantity,
@@ -9294,10 +9304,6 @@ export const getInventoryCheckRecordsByNo = async (
       c.erp_account_name,
       c.erp_quantity
     FROM inventory_check_records c
-    LEFT JOIN ${INVENTORY_BINDING_HISTORY_SOURCE} ib
-      ON TRIM(ib.scan_model) COLLATE NOCASE = TRIM(c.scan_model) COLLATE NOCASE
-      AND COALESCE(TRIM(ib.version), '') COLLATE NOCASE =
-        COALESCE(TRIM(c.version), '') COLLATE NOCASE
     WHERE c.check_no = ?`;
     const params: SQLite.SQLiteBindValue[] = [trimmedCheckNo];
 
@@ -9501,6 +9507,10 @@ const insertInventoryCheckRecord = async (
     ]
   );
 
+  await database.runAsync(
+    'INSERT OR IGNORE INTO inventory_check_documents (check_no, warehouse_id, archive_id) VALUES (?, ?, ?)',
+    [record.check_no, record.warehouse_id, generateId()],
+  );
   return id;
 };
 
@@ -11236,6 +11246,7 @@ const RESTORE_SCHEMA_REQUIREMENTS: Record<string, string[]> = {
   ],
   sales_return_allocations: ['id', 'return_id', 'material_id', 'pair_id', 'quantity', 'created_at'],
   inbound_records: ['id', 'inbound_no', 'warehouse_id', 'scan_model', 'quantity', 'created_at'],
+  inventory_check_documents: ['check_no', 'warehouse_id', 'archive_id'],
   inventory_check_records: [
     'id',
     'check_no',
@@ -11259,7 +11270,7 @@ const RESTORE_REQUIRED_TABLES = new Set(
     ![
       'unpack_print_tasks', 'sales_return_records', 'sales_return_allocations', 'inventory_suppliers',
       'inventory_binding_versions', 'internal_label_packages', 'internal_label_print_jobs', 'qr_rule_folders',
-      'label_trace_reservations',
+      'label_trace_reservations', 'inventory_check_documents',
     ].includes(tableName))
 );
 const INTERNAL_LABEL_REFERENCE_TABLES = new Set(['materials', 'inbound_records', 'unpack_records', 'inventory_check_records', 'sales_return_records']);

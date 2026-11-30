@@ -1,7 +1,7 @@
 import TestRenderer, { act } from 'react-test-renderer';
-import { Text, TextInput, TouchableOpacity, Linking, StyleSheet, View, ScrollView } from 'react-native';
+import { AppState, Text, TextInput, TouchableOpacity, Linking, StyleSheet, View, ScrollView } from 'react-native';
 import SettingsToolsScreen from '../index';
-import { readBackupDiagnostic } from '@/utils/backupDiagnostic';
+import { describeBackupDiagnostic, readBackupDiagnostic } from '@/utils/backupDiagnostic';
 import { saveSyncConnectionConfig } from '@/utils/syncConnection';
 import { verifySyncPairingConnection } from '@/utils/syncPairing';
 
@@ -32,10 +32,10 @@ jest.mock('@/utils/syncConnection', () => ({
   getSyncConnectionSnapshot: () => mockSnapshot, subscribeSyncConnection: () => () => undefined,
   refreshSyncConnection: jest.fn(async () => undefined), saveSyncConnectionConfig: jest.fn(async () => undefined),
 }));
-jest.mock('@/utils/backupDiagnostic', () => ({ readBackupDiagnostic: jest.fn(), describeBackupDiagnostic: () => ({
+jest.mock('@/utils/backupDiagnostic', () => ({ readBackupDiagnostic: jest.fn(), describeBackupDiagnostic: jest.fn(() => ({
   label: '备份异常', latestSuccessText: '2026-11-01 10:00', errors: ['网络错误：' + '详细原因'.repeat(40)],
   rows: [['后台说明', '完整后台信息'], ['后台文件', mockLongDiagnosticValue]],
-}) }));
+})) }));
 
 let root: TestRenderer.ReactTestRenderer;
 const press = async (label: string) => {
@@ -153,6 +153,34 @@ it('keeps the successful manual diagnostic when the initial read fails late', as
   await act(async () => { failInitial(Error('late')); });
   expect(root.root.findAllByType(Text).some(node => node.props.children === '备份异常')).toBe(true);
   expect(root.root.findAllByType(Text).some(node => node.props.accessibilityRole === 'alert')).toBe(false);
+});
+
+it('shows the pre-update explanation without expanding details and reads the next result while the page is open', async () => {
+  const previousState = AppState.currentState;
+  jest.useFakeTimers();
+  try {
+    mockParams.section = 'nas';
+    AppState.currentState = 'active';
+    const note = '上次后台备份失败于更新前，正在等待下次自动备份。';
+    const pending = { label: '等待后台备份', note, errors: [], rows: [], latestSuccessText: '暂无', awaitingResult: true };
+    jest.mocked(describeBackupDiagnostic).mockReturnValueOnce(pending)
+      .mockReturnValueOnce({ ...pending, label: '今日已备份', note: undefined, awaitingResult: false });
+    await act(async () => { root = TestRenderer.create(<SettingsToolsScreen />); });
+    const visible = (value: string) => root.root.findAllByType(Text).some(node => node.props.children === value);
+    expect(visible(note)).toBe(true);
+    await act(async () => { await jest.advanceTimersByTimeAsync(15_000); });
+    expect(visible('今日已备份')).toBe(true);
+    expect(visible(note)).toBe(false);
+    await act(async () => { await jest.advanceTimersByTimeAsync(15_000); });
+    expect(readBackupDiagnostic).toHaveBeenCalledTimes(2);
+    jest.mocked(describeBackupDiagnostic).mockReturnValueOnce(pending);
+    await press('刷新状态');
+    await act(async () => { mockLeave(); await jest.advanceTimersByTimeAsync(15_000); });
+    expect(readBackupDiagnostic).toHaveBeenCalledTimes(3);
+  } finally {
+    AppState.currentState = previousState;
+    jest.useRealTimers();
+  }
 });
 
 it('lets a new visit pair immediately and ignores the old verification while the new check is active', async () => {

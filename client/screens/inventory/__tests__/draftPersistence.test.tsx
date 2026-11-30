@@ -75,6 +75,7 @@ jest.mock('@/utils/database', () => ({
   requireActiveInternalLabel: jest.fn(),
   getExistingInventoryCheckRecordIds: jest.fn(),
   getInternalLabelSpecifications: jest.fn(async () => new Map()),
+  getInventoryCheckArchiveId: jest.fn(async () => 'archive-1'),
   addInventoryCheckRecordsBatch: jest.fn(), generateCheckNo: jest.fn(), updateInventoryCheckDocumentSyncStatus: jest.fn(),
 }));
 

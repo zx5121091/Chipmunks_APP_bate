@@ -376,6 +376,7 @@ export const applyLabelQuantityCorrection = async (
 };
 
 export interface LabelReprintSubmitOptions {
+  validatedSession?: string;
   retryConfirmed?: boolean;
   signal?: AbortSignal;
   shouldContinue?: () => boolean;
@@ -383,6 +384,7 @@ export interface LabelReprintSubmitOptions {
 }
 
 interface ReprintHealth {
+  labelReprintPreflight?: boolean;
   code?: string;
   pairingRequired?: boolean;
   pairingAuthenticated?: boolean;
@@ -472,6 +474,36 @@ const requestJson = async <T>(
 };
 
 const activeSubmissions = new Map<string, Promise<LabelReprintTask>>();
+
+/** Validate every physical layout on the same helper before the first sheet is sent. */
+export async function preflightRelabel(records: readonly LabelReprintRecord[], options: LabelReprintSubmitOptions, offset = 0) {
+  const config = options.syncConfig || await loadConfig();
+  const configError = getSyncConfigError(config);
+  if (configError) throw new Error(configError);
+  const base = getSyncServiceBaseUrl(config);
+  const headers = getSyncPairingHeaders(config);
+  const health = await requestJson<ReprintHealth>(base + '/health', { method: 'GET', headers }, NETWORK_CONFIG.HEARTBEAT_TIMEOUT, options);
+  if (health.response.status === 401 || (health.payload?.pairingRequired && !health.payload.pairingAuthenticated)) {
+    throw new Error('同步助手配对失败，请核对配对密钥');
+  }
+  if (!health.response.ok || health.payload?.serviceId !== 'palm-warehouse-sync' || health.payload.status !== 'ok') {
+    throw new Error('未连接到同步助手，请检查连接后重试');
+  }
+  const session = health.payload.labelReprintSessionId;
+  if (!session || !health.payload.labelReprintPreflight) throw new Error('请先更新电脑端同步助手以支持改标打印');
+  for (let start = 0; start < records.length; start += 8) {
+    const chunk = records.slice(start, start + 8);
+    const { response, payload } = await requestJson<{ success: boolean; validated?: number; session?: string; index?: number; message?: string }>(
+      base + '/label-reprint-preflight', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ records: chunk }) }, 60_000, options);
+    if (!response.ok || !payload?.success) {
+      const which = typeof payload?.index === 'number' ? `第 ${offset + start + payload.index + 1} 份：` : '';
+      throw new Error(which + (payload?.message || '同步助手未完成标签校验'));
+    }
+    if (payload.session !== session || payload.validated !== chunk.length) throw new Error('同步助手校验结果不完整，请重新校验');
+  }
+  return { syncConfig: config, validatedSession: session };
+}
 export const isLabelReprintInFlight = (taskId: string): boolean => activeSubmissions.has(taskId);
 export const snapshotLabelReprintSubmissions = () => new Map(activeSubmissions);
 
@@ -522,6 +554,9 @@ const performSubmission = async (
       throw new LabelReprintSubmissionError('未连接到同步助手，请确认电脑端已开启同步助手及网络连接。', 'SYNC_UNAVAILABLE');
     }
     const sessionId = health.payload.labelReprintSessionId;
+    if (options.validatedSession && sessionId !== options.validatedSession) {
+      throw new LabelReprintSubmissionError('同步助手已重启，请重新校验剩余标签后继续。', 'SESSION_CHANGED');
+    }
     if (
       health.payload.labelReprintApiVersion !== 1 || typeof sessionId !== 'string' || !sessionId.trim() ||
       !Array.isArray(health.payload.labelReprintSuppliers)

@@ -10,6 +10,7 @@ jest.mock('@react-native-async-storage/async-storage', () =>
 jest.mock('../backendApi', () => ({
   ...jest.requireActual('../backendApi'), backendJsonRequest: jest.fn(),
 }));
+jest.mock('../database', () => ({ getAllWarehouses: async () => [], getInboundDocumentSummaries: jest.fn() }));
 
 const result = (code: string, account: Accounts['ERP_ACCOUNTS'][number]) => ({
   items: [{ accountKey: account.key, code, id: code, partnerCode: '', partnerName: '',
@@ -58,6 +59,44 @@ it('publishes a synchronous account-isolated snapshot for the next screen', asyn
   expect(api.getPendingPurchaseReceivesSnapshot(accounts[1].key)).toBe(b);
 });
 
+it('counts partial receipts on the home screen and excludes completed or audited receipts only in their account', async () => {
+  const [a, b] = accounts;
+  const codes = ['SHARED', 'LEGACY', 'AUDITED', 'OPEN'];
+  for (const account of accounts) {
+    await api.savePendingPurchaseReceivesCache(account.key, {
+      ...result('OPEN', account),
+      items: codes.map(code => result(code, account).items[0]),
+    });
+  }
+  const db = require('../database');
+  db.getInboundDocumentSummaries.mockResolvedValue([
+    { inbound_no: 'shared', warehouse_name: a.expectedWarehouseName, erp_account_key: a.key, completion_status: 'partial' },
+    { inbound_no: 'shared', warehouse_name: a.expectedWarehouseName, erp_account_key: b.key, completion_status: 'complete' },
+    { inbound_no: 'LEGACY', warehouse_name: a.expectedWarehouseName, completion_status: 'complete' },
+  ]);
+  await api.savePurchaseReceiveVoucherStatusesCache(a.key, [{
+    eventId: '', messageTime: '', orgId: '', receivedAt: '', status: 'audited',
+    voucherCode: 'AUDITED', voucherDate: '', voucherId: '',
+  }]);
+  const { loadHomeWorkspaceSnapshot }: typeof import('../homeWorkspace') = require('../homeWorkspace');
+  const home = await loadHomeWorkspaceSnapshot();
+  const forAccount = (key: string) => home.pendingReceipts.filter(item => item.accountKey === key).map(item => item.code).sort();
+  expect(forAccount(a.key)).toEqual(['OPEN', 'SHARED']);
+  expect(forAccount(b.key)).toEqual(['AUDITED', 'LEGACY', 'OPEN']);
+});
+
+it('can manually refresh a damaged list and publish the ERP result even when disk storage is full', async () => {
+  const account = accounts[0];
+  const bad = { ...result('BROKEN', account), items: [null] };
+  await storage.setItem(`erp_purchase_receive_v2:pending:${account.key}`, JSON.stringify({ cachedAt: new Date().toISOString(), data: bad }));
+  expect(await api.loadCachedPendingPurchaseReceives(account.key)).toBeNull();
+  jest.spyOn(storage, 'setItem').mockRejectedValueOnce(Error('full'));
+  request.mockResolvedValueOnce(response('NEW', account));
+  const fresh = await api.revalidatePendingPurchaseReceives(account, { forceRefresh: true });
+  expect(fresh.data.items[0].code).toBe('NEW');
+  expect(await api.loadCachedPendingPurchaseReceives(account.key)).toBe(fresh);
+});
+
 it('reuses today\'s prefetched list even hours later, but manual refresh reads ERP', async () => {
   const cached = await api.savePendingPurchaseReceivesCache(accounts[0].key, result('OLD', accounts[0]));
   jest.setSystemTime(Date.now() + 8 * 60 * 60_000);
@@ -70,12 +109,37 @@ it('reuses today\'s prefetched list even hours later, but manual refresh reads E
   expect(api.getPendingPurchaseReceivesSnapshot(accounts[0].key)).toBe(refreshed);
 });
 
+it.each(['getItem', 'setItem'] as const)('keeps the last list when the daily preload marker cannot %s', async method => {
+  const account = accounts[0];
+  const old = await api.savePendingPurchaseReceivesCache(account.key, result('OLD', account));
+  jest.setSystemTime(Date.now() + 24 * 60 * 60_000);
+  jest.mocked(storage[method]).mockRejectedValueOnce(Error('storage unavailable'));
+  expect(await api.revalidatePendingPurchaseReceives(account)).toBe(old);
+  expect(request).not.toHaveBeenCalled();
+  request.mockResolvedValueOnce(response('MANUAL', account));
+  expect((await api.revalidatePendingPurchaseReceives(account, { forceRefresh: true })).data.items[0].code).toBe('MANUAL');
+});
+
 it('loads once again on the next local calendar day', async () => {
   await api.savePendingPurchaseReceivesCache(accounts[0].key, result('OLD', accounts[0]));
   jest.setSystemTime(new Date(2026, 9, 18, 9));
   request.mockResolvedValueOnce(response('LATEST', accounts[0]));
   expect((await api.revalidatePendingPurchaseReceives(accounts[0])).data.items[0].code).toBe('LATEST');
   expect(request).toHaveBeenCalledTimes(1);
+});
+
+it('keeps a good pending list on incomplete ERP responses and accepts a confirmed empty list', async () => {
+  const account = accounts.find(item => item.key === 'shanghai-chipmunk')!;
+  const cached = await api.savePendingPurchaseReceivesCache(account.key, result('KEEP', account));
+  const columns = response('KEEP', account).data.data.Columns;
+  for (const data of [{}, { Columns: columns }, { Rows: [], Columns: [] }, { Rows: [], Columns: columns, TotalCount: 1 },
+    { Columns: columns, Rows: [['II-TEST', '', '00']] }, { Columns: columns, Rows: [[]] }]) {
+    request.mockResolvedValueOnce({ success: true, data: { code: '0', data } });
+    await expect(api.revalidatePendingPurchaseReceives(account, { forceRefresh: true })).rejects.toThrow('入库列表');
+    expect(api.getPendingPurchaseReceivesSnapshot(account.key)).toBe(cached);
+  }
+  request.mockResolvedValueOnce({ success: true, data: { code: '0', data: { Columns: [], Rows: [], TotalCount: 0 } } });
+  expect((await api.revalidatePendingPurchaseReceives(account, { forceRefresh: true })).data.items).toEqual([]);
 });
 
 it('shares an active prefetch with page entry and manual refresh', async () => {
@@ -206,7 +270,7 @@ it('reserves one automatic attempt while concurrent callers wait for storage', a
 
 it('does not call ERP automatically when the attempt record cannot be persisted', async () => {
   jest.spyOn(storage, 'setItem').mockRejectedValueOnce(new Error('storage full'));
-  await expect(api.revalidatePendingPurchaseReceives(accounts[0])).rejects.toThrow('storage full');
+  await expect(api.revalidatePendingPurchaseReceives(accounts[0])).rejects.toThrow('请点击刷新手动查询');
   expect(request).not.toHaveBeenCalled();
   request.mockResolvedValueOnce(response('MANUAL', accounts[0]));
   await api.revalidatePendingPurchaseReceives(accounts[0], { forceRefresh: true });

@@ -1,4 +1,5 @@
 import TestRenderer, { act } from 'react-test-renderer';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Animated, KeyboardAvoidingView, Modal, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { AppModalCard } from '@/components/AppModalCard';
 import { Spacing } from '@/constants/theme';
@@ -7,12 +8,15 @@ import {
   loadInternalLabelTasks, queryInternalLabelStock, type InternalLabelStock,
 } from '@/utils/internalLabels';
 import LabelReprintScreen from '../index';
+import * as db from '@/utils/database';
+import { preflightRelabel } from '@/utils/labelReprint';
 import {
   applyLabelQuantityCorrection, IgnoredLabelReprintScan,
   parseLabelCorrectionQuantity, prepareLabelReprint, submitLabelReprint, type LabelReprintTask,
 } from '@/utils/labelReprint';
 
 let mockFocus: () => (() => void) | undefined;
+jest.mock('@react-native-async-storage/async-storage', () => jest.requireActual('@react-native-async-storage/async-storage/jest/async-storage-mock'));
 let mockBlur: (() => void) | undefined;
 jest.mock('expo-router', () => ({
   useFocusEffect: (callback: () => (() => void) | undefined) => require('react').useEffect(() => {
@@ -34,6 +38,7 @@ jest.mock('@/components/UiRedesign', () => ({ UiToolbarButton: 'Button' }));
 jest.mock('@/components/WarehouseScanInput', () => ({ WarehouseScanInput: 'Scanner' }));
 jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon' }));
 jest.mock('@/utils/labelReprint', () => ({
+  preflightRelabel: jest.fn(),
   prepareLabelReprint: jest.fn(), submitLabelReprint: jest.fn(),
   parseLabelCorrectionQuantity: jest.fn(), applyLabelQuantityCorrection: jest.fn(),
   LabelReprintValidationError: class extends Error { title = '无法补打'; },
@@ -66,6 +71,7 @@ describe('label reprint page visit', () => {
   let root: TestRenderer.ReactTestRenderer;
   let windowDimensionsSpy: jest.SpyInstance;
   beforeEach(async () => {
+    await AsyncStorage.clear();
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
     Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
     jest.clearAllMocks();
@@ -97,7 +103,7 @@ describe('label reprint page visit', () => {
   const scanner = () => scanners().find(({ props }) => props.actionLabel === '补打标签' || props.actionLabel === '扫描标签')!;
   const stockScanner = () => scanners().find(({ props }) => props.accessibilityLabel === '存货编码')!;
   const buttons = (label: string) => root.root.findAllByType('Button' as unknown as React.ElementType)
-    .filter((node) => node.props.label === label);
+    .filter((node) => node.props.label === label || node.props.accessibilityLabel === label);
   const text = () => root.root.findAllByType(Text).map((node) => node.props.children).flat().join('');
   const scan = async (raw: string) => {
     await act(async () => { scanner().props.onChangeText(raw); });
@@ -105,6 +111,41 @@ describe('label reprint page visit', () => {
   };
   const numberInput = (label: string) => root.root.findAllByType(TextInput)
     .find(node => node.props.accessibilityLabel === label)!;
+
+  it('captures one supplier label, keeps the edited form, preflights before printing and stays in relabel mode', async () => {
+    const raw = 'APM32F402TBU7/CYAR3/QFN36/801204300036/478/2527/BT212607170031-3/ZAVTXH3KPS.02';
+    const rule: db.QRCodeRule = { id: 'apm', name: '极海', description: '', separator: '/', isActive: true,
+      fieldOrder: ['model', 'batch', 'package', 'version', 'quantity', 'productionDate', 'traceNo', 'sourceNo'], created_at: '', updated_at: '' };
+    const rules = jest.spyOn(db, 'getActiveRules').mockResolvedValue([rule]);
+    const original = task('APM32F402TBU7', { version: '801204300036', supplier: '珠海极海半导体有限公司', sourceQr: raw,
+      quantityEditContext: { rule, fields: db.parseWithRule(raw, rule).standardFields } });
+    original.record = { ...original.record, supplier: original.supplier };
+    jest.mocked(prepareLabelReprint).mockResolvedValueOnce(original);
+    try {
+      await act(async () => { buttons('改标打印')[0].props.onPress(); });
+      await scan(raw);
+      expect(submitLabelReprint).not.toHaveBeenCalled();
+      expect(scanners()).toHaveLength(0);
+      await act(async () => { numberInput('DATE').props.onChangeText('2201'); });
+      const toggle = root.root.findAll(node => node.props.accessibilityRole === 'checkbox')[0];
+      await act(async () => { toggle.props.onPress(); });
+      await act(async () => { numberInput('份数').props.onChangeText('3'); });
+      expect(text()).toContain('ZAVTXH3KPS.04');
+      jest.mocked(preflightRelabel).mockRejectedValueOnce(Error('第 3 份超宽'));
+      await act(async () => { buttons('打印 3 份')[0].props.onPress(); });
+      expect(text()).toContain('第 3 份超宽');
+      expect(numberInput('DATE').props.value).toBe('2201');
+      expect(submitLabelReprint).not.toHaveBeenCalled();
+      jest.mocked(preflightRelabel).mockResolvedValueOnce({ validatedSession: 's', syncConfig: { ip: 'localhost', port: '1' } });
+      await act(async () => { buttons('打印 3 份')[0].props.onPress(); buttons('打印 3 份')[0].props.onPress(); });
+      expect(jest.mocked(submitLabelReprint).mock.calls.map(([t]) => [t.traceNo, t.record.production_date])).toEqual([
+        ['BT212607170031-3', '2201'], ['BT212607170031-4', '2201'], ['BT212607170031-5', '2201'],
+      ]);
+      expect(scanner().props.placeholder).toContain('改标');
+      await act(async () => { buttons('打印任务')[0].props.onPress(); });
+      expect(text()).toContain('已处理 3 份');
+    } finally { rules.mockRestore(); }
+  });
 
   it('keeps a history read failure visible across a successful scan and recovers the missing jobs on retry', async () => {
     const history = defer<void>();
@@ -575,10 +616,23 @@ describe('label reprint page visit', () => {
       .toMatchObject({ flexDirection: 'row' });
     expect(StyleSheet.flatten(headerActions.props.style).width).toBeUndefined();
     expect(StyleSheet.flatten(headerActions.props.style).flexWrap).not.toBe('wrap');
-    expect(headerActions.children).toEqual([buttons('新建内部标签')[0], buttons('修改数量')[0], buttons('打印任务')[0]]);
-    await assertRealButtonBounds(buttons('新建内部标签')[0].props, 1.25);
+    expect(headerActions.children).toEqual([buttons('新建内部标签')[0], buttons('改标打印')[0], buttons('修改数量')[0], buttons('打印任务')[0]]);
+    expect(headerActions.children.map(node => typeof node === 'string' ? node : node.props.label)).toEqual(['新建标签', '改标打印', '修改数量', '…']);
+    expect(StyleSheet.flatten(buttons('改标打印')[0].props.style).flexDirection).toBe('row');
+    for (const width of [320, 360, 600, 768, 1024]) {
+      for (const fontScale of [1, 1.3]) {
+        windowDimensionsSpy.mockReturnValue({ width, height: 640, scale: 1, fontScale });
+        await act(async () => { root.update(<LabelReprintScreen />); });
+        const main = ['新建标签', '改标打印', '修改数量'].map(label => buttons(label)[0].props);
+        for (const props of main) {
+          expect(StyleSheet.flatten(props.containerStyle)).toEqual(StyleSheet.flatten(main[0].containerStyle));
+          expect(StyleSheet.flatten(props.style)).toEqual(StyleSheet.flatten(main[0].style));
+        }
+      }
+    }
+    await assertRealButtonBounds(buttons('新建内部标签')[0].props);
     await assertRealButtonBounds(buttons('修改数量')[0].props);
-    await assertRealButtonBounds(buttons('打印任务')[0].props);
+    expect(StyleSheet.flatten(buttons('打印任务')[0].props.containerStyle)).toMatchObject({ width: 40 });
     await act(async () => { buttons('修改数量')[0].props.onPress(); });
     await scan('TEST-QUANTITY');
     const card = root.root.findByType(AppModalCard);
@@ -628,6 +682,17 @@ describe('label reprint page visit', () => {
     await act(async () => { buttons('新建内部标签')[0].props.onPress(); });
     const newLabelCard = root.root.findByType(AppModalCard);
     expect(newLabelCard.props.title).toBe('新建内部标签');
+    expect(newLabelCard.props.compactHeader).toBe(true);
+    const main = buttons('新建标签')[0].props;
+    const shanghai = buttons('上海花栗鼠')[0];
+    const wuxi = buttons('无锡笃能')[0];
+    expect(wuxi.parent).toBe(shanghai.parent);
+    expect(StyleSheet.flatten(shanghai.parent!.props.style)).toMatchObject({ flexDirection: 'row', width: '100%' });
+    for (const account of [shanghai, wuxi]) {
+      expect(account.props.compact).toBe(true);
+      expect(StyleSheet.flatten(account.props.style)).toEqual(StyleSheet.flatten(main.style));
+      expect(StyleSheet.flatten(account.props.containerStyle)).toEqual(StyleSheet.flatten(main.containerStyle));
+    }
     expect(newLabelCard.props.style.maxHeight).toBeCloseTo(393.6);
   });
 
@@ -732,6 +797,32 @@ describe('label reprint page visit', () => {
     const alert = root.root.findByType('Alert' as unknown as React.ElementType);
     expect(alert.props.visible).toBe(true);
     expect(alert.props.message).toBe('未匹配到二维码解析规则');
+  });
+
+  it('keeps the remaining failed package available and resumes scanning only after the last retry', async () => {
+    const jobs = ['PACK-A', 'PACK-B'].map(id => task(id, {
+      internalPackageId: id, internalAction: 'create', status: 'failed', retryAllowed: true, lastError: '连接中断',
+    }));
+    jest.mocked(loadInternalLabelTasks).mockResolvedValueOnce({ tasks: jobs, unreadableIds: [] });
+    await act(async () => { mockBlur?.(); mockBlur = mockFocus?.(); });
+    await act(async () => { buttons('打印任务')[0].props.onPress(); });
+    const retryFirst = async () => {
+      await act(async () => { buttons('核对后重试')[0].props.onPress(); });
+      const alert = root.root.findByType('Alert' as unknown as React.ElementType);
+      await act(async () => {
+        alert.props.onClose();
+        alert.props.buttons.find((button: { text: string }) => button.text === '核对并提交').onPress();
+      });
+      await act(async () => { await jest.advanceTimersByTimeAsync(220); });
+    };
+    expect(buttons('核对后重试')).toHaveLength(2);
+    await retryFirst();
+    expect(buttons('核对后重试')).toHaveLength(1);
+    expect(scanner().props.editable).toBe(false);
+    await retryFirst();
+    expect(root.root.findAllByType(Modal)).toHaveLength(0);
+    expect(scanner().props.editable).toBe(true);
+    expect(jest.mocked(submitLabelReprint).mock.calls.map(([job]) => job.id)).toEqual(['PACK-A', 'PACK-B']);
   });
 
   it('retries the same task and closes the task modal after submission succeeds', async () => {

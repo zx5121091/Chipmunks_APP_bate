@@ -24,6 +24,7 @@ import {
 import {
   fetchPurchaseReceiveVoucher,
   fetchPurchaseReceiveVoucherStatuses,
+  getLocalPurchaseReceiveProgress,
   getPendingPurchaseReceivesSnapshot,
   loadCachedPendingPurchaseReceives,
   loadCachedPurchaseReceiveVoucher,
@@ -178,19 +179,9 @@ export default function PurchaseReceiveScreen() {
         return;
       }
 
-      setPartialVoucherCodes(new Set(documents.filter(document =>
-        (document.erp_account_key ? document.erp_account_key === account.key : document.warehouse_name.trim() === account.expectedWarehouseName) && document.completion_status === 'partial'
-      ).map(document => normalizeVoucherCode(document.inbound_no))));
-      setCompletedVoucherCodes(
-        new Set(
-          documents
-            .filter(
-              (document) => (document.erp_account_key ? document.erp_account_key === account.key : document.warehouse_name.trim() === account.expectedWarehouseName) && document.completion_status !== 'partial'
-            )
-            .map((document) => normalizeVoucherCode(document.inbound_no))
-            .filter(Boolean)
-        )
-      );
+      const progress = getLocalPurchaseReceiveProgress(account, documents);
+      setPartialVoucherCodes(progress.partial);
+      setCompletedVoucherCodes(progress.completed);
     } catch (error) {
       logger.error('[采购入库] 读取本地已入库单据失败:', error);
       if (requestId === completionRequestIdRef.current) {
@@ -422,9 +413,8 @@ export default function PurchaseReceiveScreen() {
     ): Promise<PurchaseReceiveVoucher | null> => {
       const existing = details[item.code];
       const existingLoadedAt = detailLoadedAt[item.code] || 0;
-      const existingIsFresh =
-        existingLoadedAt > 0 &&
-        Date.now() - existingLoadedAt <= PURCHASE_RECEIVE_REQUIRED_FRESHNESS_MS;
+      const age = Date.now() - existingLoadedAt;
+      const existingIsFresh = existingLoadedAt > 0 && age >= 0 && age <= PURCHASE_RECEIVE_REQUIRED_FRESHNESS_MS;
       if (existing && (!options.requireFresh || existingIsFresh)) {
         return existing;
       }

@@ -15,7 +15,7 @@ import { claimOtaNotice, consumeOtaReturnHome, downloadOtaUpdate, getPendingOtaU
 
 type Notice = { kind: 'ready' | 'applied'; id: string; notes: string };
 // Mounted after database initialization. Reminders appear only on the active workbench.
-export function OtaStartup() {
+export function OtaStartup({ startedAt }: { startedAt?: string }) {
   const pathname = usePathname();
   const router = useSafeRouter();
   const routerRef = useRef(router);
@@ -32,11 +32,11 @@ export function OtaStartup() {
   useEffect(() => {
     let mounted = true;
     void consumeOtaReturnHome().then(value => { if (mounted && value) routerRef.current.replace('/'); }).catch(() => { /* Display metadata must not block startup. */ });
-    void recordRunningUpdate().then(value => { if (mounted && value) setApplied(value); }).catch(() => { /* Keep warehouse startup available. */ });
+    void recordRunningUpdate(startedAt).then(value => { if (mounted && value) setApplied(value); }).catch(() => { /* Keep warehouse startup available. */ });
     void downloadOtaUpdate().catch(() => { /* Offline startup continues on installed code. */ });
     const subscription = AppState.addEventListener('change', value => setActive(value === 'active'));
     return () => { mounted = false; subscription.remove(); };
-  }, []);
+  }, [startedAt]);
   const pendingId = pending?.updateId;
   const notes = updateNotes(pending);
   useEffect(() => {

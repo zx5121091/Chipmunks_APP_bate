@@ -67,6 +67,11 @@ export const ERP_ACCOUNTS: ErpAccountConfig[] = [
 
 const OUTBOUND_ORDER_NO_REGEX = /^IO[-/_]\d{4}[-/_]\d{2}[-/_]\d{2}[-/_](\d+)$/;
 
+export const isErpManagedWarehouse = (name: string): boolean =>
+  ERP_ACCOUNTS.some(account => account.expectedWarehouseName === name.trim());
+
+export const ERP_WAREHOUSE_DELETE_MESSAGE = '此仓库用于 ERP 单据的入库和出库，不能删除。';
+
 export const getOutboundOrderSequenceLength = (orderNo: string): number | null => {
   const normalizedOrderNo = orderNo.trim().replace(/\s+/g, '').toUpperCase();
   const match = OUTBOUND_ORDER_NO_REGEX.exec(normalizedOrderNo);

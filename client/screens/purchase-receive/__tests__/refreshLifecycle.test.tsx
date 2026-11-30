@@ -1,5 +1,6 @@
 import TestRenderer, { act } from 'react-test-renderer';
 import { AppState, FlatList, Text, TouchableOpacity } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import PurchaseReceiveScreen from '../index';
 import * as erp from '@/utils/erpPurchaseReceive';
 import { ERP_ACCOUNTS } from '@/utils/erpAccounts';
@@ -9,6 +10,8 @@ import { UiPageHeader } from '@/components/UiRedesign';
 let mockFocusCallback: (() => void | (() => void)) | undefined;
 let mockFocusCleanup: (() => void) | undefined;
 const mockRouter = { back: jest.fn(), push: jest.fn() };
+jest.mock('@react-native-async-storage/async-storage', () =>
+  jest.requireActual('@react-native-async-storage/async-storage/jest/async-storage-mock'));
 jest.mock('expo-router', () => ({
   useFocusEffect: (callback: () => void | (() => void)) => require('react').useEffect(() => {
     mockFocusCallback = callback;
@@ -31,6 +34,7 @@ jest.mock('@/utils/database', () => ({ getInboundDocumentSummaries: jest.fn(asyn
 jest.mock('@/utils/logger', () => ({ logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
 jest.mock('@/utils/feedback', () => ({ feedbackInboundStart: jest.fn() }));
 jest.mock('@/utils/erpPurchaseReceive', () => ({
+  getLocalPurchaseReceiveProgress: jest.requireActual('@/utils/erpPurchaseReceive').getLocalPurchaseReceiveProgress,
   getPendingPurchaseReceivesSnapshot: jest.fn(),
   loadCachedPendingPurchaseReceives: jest.fn(),
   revalidatePendingPurchaseReceives: jest.fn(),
@@ -108,6 +112,23 @@ afterEach(async () => {
   jest.restoreAllMocks();
   jest.clearAllTimers();
   jest.useRealTimers();
+});
+
+it.each(['read', 'write'] as const)('opens the verified receipt after a local cache %s failure', async failure => {
+  const cache = jest.requireActual<typeof erp>('@/utils/erpPurchaseReceive');
+  jest.mocked(erp.loadCachedPurchaseReceiveVoucher).mockImplementationOnce(cache.loadCachedPurchaseReceiveVoucher);
+  jest.mocked(erp.savePurchaseReceiveVoucherCache).mockImplementationOnce(cache.savePurchaseReceiveVoucherCache);
+  const item = snapshot(failure.toUpperCase()).data.items[0];
+  const voucher = { ...item, accountName: accountA.name, lines: [], raw: {}, sourceVoucherCode: '' };
+  jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValueOnce(voucher);
+  await mount();
+  if (failure === 'read') jest.mocked(AsyncStorage.getItem).mockRejectedValueOnce(Error('cache unavailable'));
+  else jest.mocked(AsyncStorage.setItem).mockRejectedValueOnce(Error('cache full'));
+  const input = () => root!.root.findByType(WarehouseScanInput).props;
+  await act(async () => { input().onChangeText(item.code); });
+  await act(async () => { input().onActionPress(); });
+  expect(erp.fetchPurchaseReceiveVoucher).toHaveBeenCalledWith(accountA, item.code, { bypassCache: true });
+  expect(mockRouter.push).toHaveBeenCalledWith('/inbound', { accountKey: accountA.key, voucherCode: item.code });
 });
 
 it('shows the workbench-prefetched snapshot while the current validation is still pending', async () => {

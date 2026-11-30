@@ -37,6 +37,8 @@ void SplashScreen.preventAutoHideAsync().catch((error) => {
   logger.warn('[App] prevent splash auto hide failed:', error);
 });
 
+// Database startup may take time before the OTA receipt can be saved.
+const appStartedAt = new Date().toISOString();
 const STACK_ROUTES = [
   '(tabs)',
   'inbound',
@@ -333,7 +335,7 @@ export default function RootLayout() {
   return (
     <Provider>
       <AppNavigator />
-      <OtaStartup />
+      <OtaStartup startedAt={appStartedAt} />
     </Provider>
   );
 }

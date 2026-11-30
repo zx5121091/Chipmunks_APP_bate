@@ -1,4 +1,4 @@
-param(
+﻿param(
   [string]$BackendBaseUrl = '',
   [int]$Port = 19006,
   [int]$ProxyPort = 19007,
@@ -20,6 +20,7 @@ $ProxyUrl = 'http://localhost:{0}' -f $ProxyPort
 $ProxyScript = Join-Path $PSScriptRoot 'local-backend-proxy.mjs'
 $ProxyLogPath = Join-Path $RepoRoot 'client\.local-backend-proxy.log'
 $ProxyErrorLogPath = Join-Path $RepoRoot 'client\.local-backend-proxy.err.log'
+$BrowserStatusLogPath = Join-Path $ClientDir '.local-web-preview-browser.log'
 if ($Managed -and $env:CHIPMUNKS_WEB_PREVIEW_LOG_DIRECTORY) {
   $previewLogDirectory = $env:CHIPMUNKS_WEB_PREVIEW_LOG_DIRECTORY
   [IO.Directory]::CreateDirectory($previewLogDirectory) | Out-Null
@@ -61,6 +62,52 @@ function Test-LocalPort {
     return $false
   } finally {
     $client.Close()
+  }
+}
+
+function Test-PreviewPageReady {
+  param([int]$TargetPort)
+
+  $request = [System.Net.HttpWebRequest]::Create(('http://127.0.0.1:{0}/' -f $TargetPort))
+  $request.Proxy = $null
+  $request.Timeout = 1200
+  $request.ReadWriteTimeout = 1200
+  $request.AllowAutoRedirect = $false
+  try {
+    $response = [System.Net.HttpWebResponse]$request.GetResponse()
+    try {
+      return $response.StatusCode -eq [System.Net.HttpStatusCode]::OK -and $response.ContentType.StartsWith('text/html', [StringComparison]::OrdinalIgnoreCase)
+    } finally {
+      $response.Close()
+    }
+  } catch {
+    return $false
+  }
+}
+
+function Test-PreviewProxyReady {
+  param([int]$TargetPort)
+
+  $request = [System.Net.HttpWebRequest]::Create(('http://127.0.0.1:{0}/_chipmunks/preview' -f $TargetPort))
+  $request.Proxy = $null
+  $request.Timeout = 1200
+  $request.ReadWriteTimeout = 1200
+  try {
+    $response = [System.Net.HttpWebResponse]$request.GetResponse()
+    try {
+      if ($response.StatusCode -ne [System.Net.HttpStatusCode]::OK) { return $false }
+      $reader = [System.IO.StreamReader]::new($response.GetResponseStream())
+      try {
+        $payload = $reader.ReadToEnd() | ConvertFrom-Json
+        return $payload.service -eq 'chipmunks-preview-proxy' -and $payload.ready -eq $true
+      } finally {
+        $reader.Dispose()
+      }
+    } finally {
+      $response.Close()
+    }
+  } catch {
+    return $false
   }
 }
 
@@ -169,23 +216,35 @@ if (-not $pnpmCommand -and -not $UseDirectExpo) {
 if (-not $NoProxy) {
   if (Test-LocalPort -TargetPort $ProxyPort) {
     if ($Managed) { throw "Preview proxy port $ProxyPort is already occupied. Stop its existing owner before retrying." }
+    if (-not (Test-PreviewProxyReady -TargetPort $ProxyPort)) {
+      throw "代理端口 $ProxyPort 已被其他程序占用，但没有返回本地 ERP 代理就绪标识。请关闭占用程序后重试。"
+    }
     Write-Host ('Local backend proxy is already running at {0}.' -f $ProxyUrl) -ForegroundColor Yellow
   } else {
     Write-Host ('Starting local backend proxy at {0}...' -f $ProxyUrl)
+    $proxyArguments = ('"{0}" --target "{1}" --port {2}' -f $ProxyScript, $ResolvedBackendBaseUrl, $ProxyPort)
     $proxyProcess = Start-Process `
       -FilePath $nodeCommand `
-      -ArgumentList @(('"{0}"' -f $ProxyScript), '--target', ('"{0}"' -f $ResolvedBackendBaseUrl), '--port', [string]$ProxyPort) `
+      -ArgumentList $proxyArguments `
       -WorkingDirectory $RepoRoot `
       -RedirectStandardOutput $ProxyLogPath `
       -RedirectStandardError $ProxyErrorLogPath `
       -WindowStyle Hidden -PassThru
 
-    for ($index = 0; $index -lt 20; $index += 1) {
+    $proxyStartupDeadline = [DateTime]::UtcNow.AddSeconds(6)
+    while ([DateTime]::UtcNow -lt $proxyStartupDeadline) {
+      if ($proxyProcess.HasExited) {
+        break
+      }
       if (Test-LocalPort -TargetPort $ProxyPort) {
         break
       }
 
       Start-Sleep -Milliseconds 300
+    }
+    if ($proxyProcess.HasExited -or -not (Test-LocalPort -TargetPort $ProxyPort)) {
+      if (-not $proxyProcess.HasExited) { $proxyProcess.Kill() }
+      throw '本地 ERP 代理未能在 6 秒内启动，网页预览没有继续启动。请检查 Node.js 和代理错误日志后重试。'
     }
   }
 }
@@ -194,6 +253,9 @@ if (Test-LocalPort -TargetPort $Port) {
   if ($Managed) {
     if ($proxyProcess -and -not $proxyProcess.HasExited) { $proxyProcess.Kill() }
     throw "Preview port $Port is already occupied. Stop its existing owner before retrying."
+  }
+  if (-not (Test-PreviewPageReady -TargetPort $Port)) {
+    throw "预览端口 $Port 已被占用，但没有返回可用的网页。为避免打开错误页面，请确认占用进程后重试。"
   }
   Write-Host ('{0} is already running. Opening browser.' -f $Url) -ForegroundColor Yellow
   Write-Host 'If ERP fetch still fails, close the existing Expo window and run this script again.' -ForegroundColor Yellow
@@ -204,39 +266,49 @@ if (Test-LocalPort -TargetPort $Port) {
 }
 
 if (-not $NoOpen) {
+  if (Test-Path -LiteralPath $BrowserStatusLogPath) {
+    Remove-Item -LiteralPath $BrowserStatusLogPath -Force -ErrorAction SilentlyContinue
+  }
   Start-Job -ScriptBlock {
-    param([string]$OpenUrl, [int]$OpenPort)
+    param([string]$OpenUrl, [int]$OpenPort, [string]$StatusLogPath)
 
-    function Test-LocalPortInJob {
+    function Test-PreviewPageReadyInJob {
       param([int]$TargetPort)
 
-      $client = [System.Net.Sockets.TcpClient]::new()
+      $request = [System.Net.HttpWebRequest]::Create(('http://127.0.0.1:{0}/' -f $TargetPort))
+      $request.Proxy = $null
+      $request.Timeout = 1200
+      $request.ReadWriteTimeout = 1200
+      $request.AllowAutoRedirect = $false
       try {
-        $asyncResult = $client.BeginConnect('127.0.0.1', $TargetPort, $null, $null)
-        if (-not $asyncResult.AsyncWaitHandle.WaitOne(500)) {
-          return $false
+        $response = [System.Net.HttpWebResponse]$request.GetResponse()
+        try {
+          return $response.StatusCode -eq [System.Net.HttpStatusCode]::OK -and $response.ContentType.StartsWith('text/html', [StringComparison]::OrdinalIgnoreCase)
+        } finally {
+          $response.Close()
         }
-
-        $client.EndConnect($asyncResult)
-        return $true
       } catch {
         return $false
-      } finally {
-        $client.Close()
       }
     }
 
-    for ($index = 0; $index -lt 90; $index += 1) {
-      if (Test-LocalPortInJob -TargetPort $OpenPort) {
-        Start-Process $OpenUrl
+    $browserStartupDeadline = [DateTime]::UtcNow.AddSeconds(90)
+    while ([DateTime]::UtcNow -lt $browserStartupDeadline) {
+      if (Test-PreviewPageReadyInJob -TargetPort $OpenPort) {
+        try {
+          Start-Process $OpenUrl
+          [IO.File]::WriteAllText($StatusLogPath, ('已请求默认浏览器打开预览：' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')))
+        } catch {
+          [IO.File]::WriteAllText($StatusLogPath, ('默认浏览器打开失败：' + $_.Exception.Message))
+        }
         return
       }
 
-      Start-Sleep -Seconds 1
+      Start-Sleep -Milliseconds 500
     }
 
-    Start-Process $OpenUrl
-  } -ArgumentList $Url, $Port | Out-Null
+    [IO.File]::WriteAllText($StatusLogPath, ('网页未在 90 秒内就绪，未打开浏览器：' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')))
+  } -ArgumentList $Url, $Port, $BrowserStatusLogPath | Out-Null
 }
 
 Set-Location $ClientDir

@@ -22,6 +22,7 @@ namespace Chipmunks.ApkBuilder
         public int Port { get; set; }
         public int ProxyPort { get; set; }
         public int StartupTimeoutMilliseconds { get; set; }
+        public Action<string> BrowserLauncher { get; set; }
         public WebPreviewRunnerOptions() { Port = 19006; ProxyPort = 19007; StartupTimeoutMilliseconds = 600000; }
     }
 
@@ -33,6 +34,7 @@ namespace Chipmunks.ApkBuilder
         private readonly Queue<string> displayLines = new Queue<string>();
         private readonly string repository, script, logDirectory, mutexName, powerShellPath;
         private readonly int port, proxyPort, startupTimeout;
+        private readonly Action<string> browserLauncher;
         private CancellationTokenSource cancellation;
         private Task worker;
         private TaskCompletionSource<bool> readiness;
@@ -51,6 +53,7 @@ namespace Chipmunks.ApkBuilder
             repository = Path.GetFullPath(options.RepositoryPath).TrimEnd(Path.DirectorySeparatorChar);
             script = options.ScriptPath ?? Path.Combine(repository, "scripts", "start-local-web.ps1");
             logDirectory = options.LogDirectory ?? Path.Combine(repository, "logs", "web-preview");
+            browserLauncher = options.BrowserLauncher ?? LaunchDefaultBrowser;
             port = options.Port; proxyPort = options.ProxyPort; startupTimeout = options.StartupTimeoutMilliseconds;
             if (port < 1 || port > 65535 || proxyPort < 1 || proxyPort > 65535 || port == proxyPort || startupTimeout < 100) throw new ArgumentException("网页预览端口或启动超时不正确。");
             powerShellPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -85,6 +88,12 @@ namespace Chipmunks.ApkBuilder
             }
         }
 
+        public async Task StartAndOpenBrowserAsync()
+        {
+            await StartAsync().ConfigureAwait(false);
+            OpenBrowser();
+        }
+
         public void Stop()
         {
             lock (sync)
@@ -111,7 +120,21 @@ namespace Chipmunks.ApkBuilder
         public void OpenBrowser()
         {
             if (!IsRunning) throw new InvalidOperationException("网页预览尚未就绪，请先启动预览。");
-            Process.Start(new ProcessStartInfo(Url) { UseShellExecute = true });
+            try
+            {
+                browserLauncher(Url);
+                WriteLine("已请求 Windows 默认浏览器打开网页预览：" + Url);
+            }
+            catch (Exception error)
+            {
+                WriteLine("Windows 默认浏览器打开失败：" + BuildRunner.ProtectOutput(error.Message));
+                throw;
+            }
+        }
+
+        private static void LaunchDefaultBrowser(string url)
+        {
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
         }
 
         public void Dispose()

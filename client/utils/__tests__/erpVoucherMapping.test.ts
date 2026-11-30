@@ -11,7 +11,7 @@ import {
   isPurchaseReceiveWarehouseAllowed,
   mapPurchaseReceiveVoucher,
 } from '../erpPurchaseReceive';
-import { fetchSaleDispatchVoucher, mapSaleDispatchVoucher } from '../erpSaleDispatch';
+import { fetchSaleDispatchSampleWarehouse, fetchSaleDispatchVoucher, mapSaleDispatchVoucher } from '../erpSaleDispatch';
 
 const account: ErpAccountConfig = {
   backendBaseUrl: 'http://example.test',
@@ -38,6 +38,18 @@ describe('ERP voucher payload mapping', () => {
     await expect(fetchSaleDispatchVoucher(account, code)).resolves.toMatchObject({
       accountKey: account.key, warehouseName: 'A 仓',
     });
+  });
+
+  it('checks a historical sample against the live voucher warehouse without enabling a closed document for picking', async () => {
+    const code = 'IO-2026-07-26-001';
+    const reply = { success: true, accountKey: account.key, data: { code: '0', data: {
+      Code: code, VoucherState: { Name: '已关闭' }, Warehouse: { Name: ' 分仓 A ' },
+    } } };
+    jest.mocked(backendJsonRequest).mockResolvedValueOnce(reply).mockResolvedValueOnce(reply);
+    await expect(fetchSaleDispatchSampleWarehouse(account, code)).resolves.toBe('分仓 A');
+    expect(backendJsonRequest).toHaveBeenLastCalledWith(expect.any(String),
+      expect.objectContaining({ erpAccountKey: account.key, erpCacheMode: 'bypass' }));
+    await expect(fetchSaleDispatchVoucher(account, code)).rejects.toThrow('不允许继续扫码出库');
   });
 
   it('maps a sales dispatch voucher and preserves its inventory code casing', () => {

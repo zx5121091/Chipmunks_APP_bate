@@ -59,9 +59,9 @@ jest.mock('@react-native-async-storage/async-storage', () => ({
 }));
 
 describe('feedback speech scheduling', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     jest.clearAllMocks();
-    setSoundEnabled(true);
+    await setSoundEnabled(true);
     jest.clearAllMocks();
   });
 
@@ -86,6 +86,33 @@ describe('feedback speech scheduling', () => {
     jest.mocked(AsyncStorage.getItem).mockRejectedValueOnce(Error('unavailable'));
     await initSoundSetting();
     expect(isSoundEnabled()).toBe(false);
+  });
+
+  it('restores the last saved setting and reports the latest failed toggle', async () => {
+    const report = jest.fn();
+    await setSoundEnabled(false);
+    jest.mocked(AsyncStorage.setItem).mockRejectedValueOnce(Error('storage full'));
+    const saving = setSoundEnabled(true, report);
+    expect(isSoundEnabled()).toBe(true);
+    await saving;
+    expect(isSoundEnabled()).toBe(false);
+    expect(report).toHaveBeenCalledTimes(1);
+  });
+
+  it('serializes rapid toggles and prevents a superseded failure from undoing the final choice', async () => {
+    const slow = deferred<void>();
+    const report = jest.fn();
+    jest.mocked(AsyncStorage.setItem).mockReturnValueOnce(slow.promise);
+    const first = setSoundEnabled(false, report);
+    const second = setSoundEnabled(true, report);
+    const last = setSoundEnabled(false, report);
+    await Promise.resolve();
+    expect(AsyncStorage.setItem).toHaveBeenCalledTimes(1);
+    slow.reject(Error('write failed'));
+    await Promise.all([first, second, last]);
+    expect(jest.mocked(AsyncStorage.setItem).mock.calls.map(([, value]) => value)).toEqual(['false', 'true', 'false']);
+    expect(isSoundEnabled()).toBe(false);
+    expect(report).not.toHaveBeenCalled();
   });
 
   it('keeps normal scan speech smooth and replaces it for inbound navigation', async () => {
@@ -249,8 +276,9 @@ describe('feedback speech scheduling', () => {
 
 const deferred = <T,>() => {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((resolvePromise) => { resolve = resolvePromise; });
-  return { promise, resolve };
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 };
 
 describe('feedback with delayed native operations', () => {

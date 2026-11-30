@@ -140,7 +140,7 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, onClose
         <View style={styles.modalViewport} testID="internal-label-viewport" onLayout={({ nativeEvent }) => {
           if (nativeEvent.layout.height > 0) setViewportHeight(nativeEvent.layout.height);
         }}>
-          <AppModalCard title="新建内部标签" size="list" stableListHeight stretchBody scrollMode="body" bodyStyle={styles.modalBody}
+          <AppModalCard title="新建内部标签" compactHeader size="list" stableListHeight stretchBody scrollMode="body" bodyStyle={styles.modalBody}
             style={{ maxHeight: Math.min(modalHeight, viewportHeight || modalHeight) }}
             onClose={printing ? undefined : close}
             footer={<View style={[styles.correctionActions, stackFooterActions && styles.stackedCorrectionActions]}>
@@ -154,11 +154,11 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, onClose
               testID="internal-label-form" keyboardShouldPersistTaps="handled" scrollEnabled
               showsVerticalScrollIndicator keyboardDismissMode="on-drag">
               <Text style={styles.formLabel}>ERP 账套</Text>
-              <View style={styles.correctionActions}>
+              <View style={[styles.accountsRow, { maxWidth: 224 * Math.max(1, fontScale) }]}>
                 {ERP_ACCOUNTS.map((account) => (
                   <UiToolbarButton key={account.key} label={account.name} compact primary={accountKey === account.key}
-                    disabled={busy || !isErpAccountAvailable(account)} containerStyle={styles.correctionAction}
-                    style={styles.boundedAction} onPress={() => {
+                    disabled={busy || !isErpAccountAvailable(account)} containerStyle={styles.headerActionSlot}
+                    style={[styles.boundedAction, styles.headerButton]} onPress={() => {
                       if (account.key === accountKey || queryingRef.current || printingRef.current) return;
                       setAccountKey(account.key);
                       clearQuery();

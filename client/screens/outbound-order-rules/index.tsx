@@ -15,6 +15,10 @@ import { useTheme } from '@/hooks/useTheme';
 import { logger } from '@/utils/logger';
 import { feedbackClear, feedbackClearFailed } from '@/utils/feedback';
 import { getAllWarehouses, type Warehouse } from '@/utils/database';
+import { getErpAccountByOutboundOrderNo } from '@/utils/erpAccounts';
+import { fetchSaleDispatchSampleWarehouse } from '@/utils/erpSaleDispatch';
+import { findErpWarehouse } from '@/utils/erpWarehouse';
+import { formatUserFacingErrorMessage } from '@/utils/userFacingError';
 import {
   clearOutboundWarehouseOrderRule,
   doOutboundOrderRulesConflict,
@@ -39,6 +43,7 @@ export default function OutboundOrderRulesScreen() {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
+  const visitRef = useRef(0);
   const [activeWarehouse, setActiveWarehouse] = useState<Warehouse | null>(null);
   const [activeSampleText, setActiveSampleText] = useState('');
 
@@ -58,7 +63,12 @@ export default function OutboundOrderRulesScreen() {
 
     try {
       const nextRule = inferOutboundOrderRuleFromSample(activeSampleText);
+      const account = getErpAccountByOutboundOrderNo(nextRule.sample);
+      if (!account) {
+        return { rule: null, summary: null, error: '该单号无法匹配 ERP 账套，请填写真实的 ERP 销售出库单号。' };
+      }
       return {
+        account,
         rule: nextRule,
         summary: getOutboundOrderRuleSummary(nextRule),
         error: '',
@@ -92,6 +102,7 @@ export default function OutboundOrderRulesScreen() {
   useFocusEffect(
     useCallback(() => {
       void loadData();
+      return () => { visitRef.current += 1; };
     }, [loadData])
   );
 
@@ -143,22 +154,30 @@ export default function OutboundOrderRulesScreen() {
 
     savingRef.current = true;
     setSaving(true);
+    const visit = visitRef.current;
     try {
+      const name = await fetchSaleDispatchSampleWarehouse(activeParseResult.account, activeParseResult.rule.sample);
+      if (visit !== visitRef.current) return;
+      if (!name) throw new Error('ERP 单据未填写仓库，请核对单据后再保存');
+      if (findErpWarehouse(name, warehouses, activeWarehouse)?.id !== activeWarehouse.id) {
+        throw new Error(`这张单据在「${activeParseResult.account.name}」账套中属于「${name}」，请选择对应仓库或更换样例。`);
+      }
       const nextRules = await saveOutboundWarehouseOrderRule(
         activeWarehouseId,
         activeParseResult.rule
       );
+      if (visit !== visitRef.current) return;
       setWarehouseRules(nextRules);
       setActiveWarehouse(null);
       setActiveSampleText('');
       alert.showSuccess(`已保存 ${activeWarehouse.name} 的出库单号样例`);
     } catch (error) {
-      alert.showWarning(error instanceof Error ? error.message : '仓库规则保存失败');
+      if (visit === visitRef.current) alert.showWarning(formatUserFacingErrorMessage(error, '仓库规则保存失败，请重试'));
     } finally {
       savingRef.current = false;
       setSaving(false);
     }
-  }, [activeParseResult.rule, activeWarehouse, alert, warehouseRules, warehouses]);
+  }, [activeParseResult, activeWarehouse, alert, warehouseRules, warehouses]);
 
   const handleClearWarehouseRule = useCallback(async () => {
     if (savingRef.current || !activeWarehouse) {
@@ -242,7 +261,7 @@ export default function OutboundOrderRulesScreen() {
           <View style={styles.configTitleWrap}>
             <Text style={styles.configTitle}>出库单号规则</Text>
             <Text style={styles.configSubtitle}>
-              每个仓库维护一个真实订单号样例，扫码时唯一命中后自动切换仓库。
+              每个仓库可保存一个真实出库单号样例。实际出库时使用 ERP 单据上的仓库。
             </Text>
           </View>
         </View>
@@ -376,7 +395,7 @@ export default function OutboundOrderRulesScreen() {
                 />
               </View>
               <Text style={styles.editorHint}>
-                只需要填这个仓库的一个真实样例。前缀、分隔符、字段数量和最后序号位数都会自动识别。
+                填写本仓的一张真实出库单号，保存时会连接 ERP 核对账套和仓库。
               </Text>
               {renderSummary()}
             </View>

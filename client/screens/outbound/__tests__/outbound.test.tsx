@@ -227,6 +227,24 @@ afterEach(async () => {
   jest.useRealTimers();
 });
 
+it('keeps an unreadable version binding out of order history and looks it up again on rescan', async () => {
+  jest.mocked(database.parseWithRule).mockReturnValue({ standardFields: {
+    model: 'Model A', version: 'V1', quantity: '100',
+  }, customFields: {} });
+  jest.mocked(database.getInventoryBindingMatchByModel)
+    .mockRejectedValueOnce(new Error('物料绑定读取失败，请重试'))
+    .mockResolvedValueOnce({ inventoryCode: 'A', matchKind: 'exact' });
+  await scan(no);
+  await scan('Model A/V1/100');
+  expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
+  expect(useToast().showToast).toHaveBeenCalledWith(expect.stringContaining('物料绑定读取失败'), 'error');
+  await scan('Model A/V1/100');
+  expect(database.getInventoryBindingMatchByModel).toHaveBeenCalledTimes(2);
+  expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(1);
+  expect(database.addMaterialWithOrder).toHaveBeenCalledWith(
+    expect.objectContaining({ inventory_code: 'A', version: 'V1' }), expect.anything(), expect.anything());
+});
+
 describe('unsupported order formats and legacy local history', () => {
   it('rejects a custom format without clearing the current verified ERP order', async () => {
     await act(async () => { root.unmount(); });

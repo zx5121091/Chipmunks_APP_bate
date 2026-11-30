@@ -746,21 +746,15 @@ export default function InventoryBindingScreen() {
                   }}
                   activeScale={0.95}
                 >
-                  <View style={styles.paginationBtnInner}>
-                    <Feather
-                      name="chevron-left"
-                      size={14}
-                      color={currentPage <= 1 ? theme.textMuted : theme.textPrimary}
-                    />
-                    <Text
-                      style={[
-                        styles.paginationBtnText,
-                        currentPage <= 1 && styles.paginationBtnTextDisabled,
-                      ]}
-                    >
-                      上一页
-                    </Text>
-                  </View>
+                  <Text
+                    numberOfLines={1} adjustsFontSizeToFit
+                    style={[
+                      styles.paginationBtnText,
+                      currentPage <= 1 && styles.paginationBtnTextDisabled,
+                    ]}
+                  >
+                    上一页
+                  </Text>
                 </AnimatedButton>
 
                 <View style={styles.paginationInfo}>
@@ -782,21 +776,15 @@ export default function InventoryBindingScreen() {
                   }}
                   activeScale={0.95}
                 >
-                  <View style={styles.paginationBtnInner}>
-                    <Text
-                      style={[
-                        styles.paginationBtnText,
-                        currentPage >= totalPages && styles.paginationBtnTextDisabled,
-                      ]}
-                    >
-                      下一页
-                    </Text>
-                    <Feather
-                      name="chevron-right"
-                      size={14}
-                      color={currentPage >= totalPages ? theme.textMuted : theme.textPrimary}
-                    />
-                  </View>
+                  <Text
+                    numberOfLines={1} adjustsFontSizeToFit
+                    style={[
+                      styles.paginationBtnText,
+                      currentPage >= totalPages && styles.paginationBtnTextDisabled,
+                    ]}
+                  >
+                    下一页
+                  </Text>
                 </AnimatedButton>
               </View>
             ) : null

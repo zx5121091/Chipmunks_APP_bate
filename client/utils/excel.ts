@@ -17,6 +17,7 @@ import {
   getSyncPairingHeaders,
   getSyncServiceBaseUrl,
   getWarehouseArchiveSession,
+  supportsInventoryArchive,
   invalidateSuccessfulHealthCheck,
   testConnection,
 } from '@/utils/heartbeat';
@@ -106,6 +107,7 @@ export interface ExportResult {
 }
 
 export interface SyncExcelOptions {
+  inventoryArchiveId?: string;
   queryParams?: Record<string, string | undefined>;
   warehouse?: { id: string; name: string };
   requireNativePrint?: boolean;
@@ -139,8 +141,9 @@ const setStoredConnectionStatus = async (
 /**
  * 生成 Excel 文件（返回 base64）
  */
-export const generateExcelBase64 = (sheets: ExcelSheet[]): string => {
+export const generateExcelBase64 = (sheets: ExcelSheet[], inventoryArchiveId?: string): string => {
   const wb = XLSX.utils.book_new();
+  if (inventoryArchiveId) wb.Props = { Subject: `palm-inventory:${inventoryArchiveId}` };
 
   for (const sheet of sheets) {
     if (sheet.rows.length === 0) continue;
@@ -274,7 +277,7 @@ export const syncExcelToComputer = async (
 
   try {
     await waitForExportIdle();
-    const base64String = generateExcelBase64(sheets);
+    const base64String = generateExcelBase64(sheets, options?.inventoryArchiveId);
     const bytes = decodeBase64ToBytes(base64String);
     const body = toBinaryBody(bytes);
 
@@ -284,7 +287,11 @@ export const syncExcelToComputer = async (
       queryParams.set('name_suffix', nameSuffix);
     }
     if (exactFileName) {
-      queryParams.set('file_name', exactFileName);
+      // Older helpers replace same-name files. Include the stable identity in their filename.
+      const name = options?.inventoryArchiveId && !supportsInventoryArchive(syncConfig)
+        ? `${exactFileName.replace(/\.xlsx$/i, '').slice(0, 64)}_${options.inventoryArchiveId}.xlsx`
+        : exactFileName;
+      queryParams.set('file_name', name);
     }
     Object.entries(options?.queryParams || {}).forEach(([key, value]) => {
       const normalizedValue = value?.trim();

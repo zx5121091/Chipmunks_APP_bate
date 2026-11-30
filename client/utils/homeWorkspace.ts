@@ -13,6 +13,7 @@ import {
   type ErpAccountKey,
 } from '@/utils/erpAccounts';
 import {
+  getLocalPurchaseReceiveProgress,
   loadCachedPendingPurchaseReceives,
   loadCachedPurchaseReceiveVoucherStatuses,
 } from '@/utils/erpPurchaseReceive';
@@ -312,14 +313,7 @@ const readPendingReceipts = async () => {
         return { items: [] as HomePendingReceipt[], updatedAt: '' };
       }
 
-      const completedCodes = new Set(
-        inboundDocuments
-          .filter(
-            (document) =>
-              document.warehouse_name.trim() === account.expectedWarehouseName.trim()
-          )
-          .map((document) => document.inbound_no.trim().toUpperCase())
-      );
+      const { completed: completedCodes } = getLocalPurchaseReceiveProgress(account, inboundDocuments);
       const auditedCodes = new Set(
         (statusCache?.data || [])
           .filter((status) => status.status === 'audited')

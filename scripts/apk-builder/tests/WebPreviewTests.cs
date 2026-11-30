@@ -21,6 +21,8 @@ internal static class WebPreviewTests
         root = Path.GetFullPath(args.Length > 0 ? args[0] : "output/builder-web-preview-tests");
         Directory.CreateDirectory(root);
         Test("verified-ready-reuses-instance-and-low-resource-flags", ReadyAndReuse);
+        Test("default-browser-open-requested-only-after-ready", OpensBrowserAfterReady);
+        Test("browser-open-failure-keeps-ready-preview-running", BrowserOpenFailureKeepsPreview);
         Test("occupied-port-preserves-unrelated-server", OccupiedPort);
         Test("mutex-rejects-second-owner", SecondOwner);
         Test("wrong-http-identity-is-not-ready", WrongIdentity);
@@ -53,6 +55,11 @@ internal static class WebPreviewTests
         catch (AggregateException error) { Assert(error.ToString().Contains(message), "unexpected failure: " + error); }
     }
     private static bool Alive(int pid) { try { using (Process process = Process.GetProcessById(pid)) return !process.HasExited; } catch (ArgumentException) { return false; } }
+    private static string ReadLog(string path)
+    {
+        using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        using (StreamReader reader = new StreamReader(stream)) return reader.ReadToEnd();
+    }
 
     private sealed class Fixture : IDisposable
     {
@@ -77,7 +84,8 @@ internal static class WebPreviewTests
                 "& " + Quote(executable) + " serve $Port $ProxyPort " + Quote(DirectoryPath) + " " + Quote(mode));
             File.WriteAllText(ScriptPath, body, new UTF8Encoding(true));
         }
-        public WebPreviewRunner NewRunner() { return new WebPreviewRunner(new WebPreviewRunnerOptions { RepositoryPath = DirectoryPath, ScriptPath = ScriptPath, Port = Port, ProxyPort = ProxyPort, StartupTimeoutMilliseconds = 30000 }); }
+        public WebPreviewRunner NewRunner(Action<string> browserLauncher = null) { return new WebPreviewRunner(new WebPreviewRunnerOptions { RepositoryPath = DirectoryPath, ScriptPath = ScriptPath, Port = Port, ProxyPort = ProxyPort, StartupTimeoutMilliseconds = 30000, BrowserLauncher = browserLauncher }); }
+        public void UseBrowserLauncher(Action<string> browserLauncher) { Runner.Dispose(); Runner = NewRunner(browserLauncher); }
         public int[] Pids()
         {
             string path = Path.Combine(DirectoryPath, "pids.txt");
@@ -100,6 +108,33 @@ internal static class WebPreviewTests
             Assert(File.ReadAllLines(Path.Combine(fixture.DirectoryPath, "starts.txt")).Length == 1, "duplicate script launch");
             using (Process server = Process.GetProcessById(fixture.Pids()[0])) Assert(server.PriorityClass == ProcessPriorityClass.BelowNormal, "child priority not inherited");
             Assert(File.Exists(fixture.Runner.LogPath), "log missing"); fixture.Stop();
+        }
+    }
+    private static void OpensBrowserAfterReady()
+    {
+        using (Fixture fixture = new Fixture("normal"))
+        {
+            int launches = 0;
+            string openedUrl = null;
+            fixture.UseBrowserLauncher(delegate(string url) {
+                Assert(fixture.Runner.IsRunning && !fixture.Runner.IsStarting, "browser launch happened before the preview was ready");
+                launches++; openedUrl = url;
+            });
+            Finish(fixture.Runner.StartAndOpenBrowserAsync());
+            Assert(launches == 1 && openedUrl == fixture.Runner.Url, "ready preview did not request the default browser exactly once");
+            Assert(ReadLog(fixture.Runner.LogPath).Contains("已请求 Windows 默认浏览器打开网页预览"), "browser launch request was not recorded");
+            fixture.Stop();
+        }
+    }
+    private static void BrowserOpenFailureKeepsPreview()
+    {
+        using (Fixture fixture = new Fixture("normal"))
+        {
+            fixture.UseBrowserLauncher(delegate(string url) { throw new InvalidOperationException("fixture browser failure"); });
+            Fails(fixture.Runner.StartAndOpenBrowserAsync(), "fixture browser failure");
+            Assert(fixture.Runner.IsRunning && fixture.Runner.Status == "网页预览已就绪", "browser failure incorrectly stopped or marked the preview service as unavailable");
+            Assert(ReadLog(fixture.Runner.LogPath).Contains("Windows 默认浏览器打开失败"), "browser launch failure was not recorded");
+            fixture.Stop();
         }
     }
     private static void OccupiedPort()

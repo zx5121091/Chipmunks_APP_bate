@@ -6,7 +6,7 @@ import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { useTheme } from '@/hooks/useTheme';
 
 type IntegerInputProps = Pick<TextInputProps,
-  'accessibilityLabel' | 'editable' | 'onFocus' | 'onSubmitEditing' | 'placeholder' | 'returnKeyType' | 'style' | 'testID'
+  'accessibilityLabel' | 'editable' | 'onFocus' | 'onSubmitEditing' | 'placeholder' | 'returnKeyType' | 'selectTextOnFocus' | 'style' | 'testID'
 > & {
   ref?: Ref<TextInput>;
   value: string;

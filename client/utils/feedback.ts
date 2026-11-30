@@ -14,6 +14,8 @@ import { logger } from './logger';
 // 声音开关状态缓存（同步访问）
 let soundEnabled: boolean = true;
 let soundSettingRevision = 0;
+let savedSoundEnabled = soundEnabled;
+let pendingSoundWrite: Promise<void> | null = null;
 const soundSettingListeners = new Set<() => void>();
 
 export function subscribeSoundSetting(listener: () => void) {
@@ -170,9 +172,12 @@ const trackCompletionPlayback = (): ActiveCompletionSpeech => {
 export async function initSoundSetting() {
   const revision = ++soundSettingRevision;
   try {
+    if (pendingSoundWrite) await pendingSoundWrite;
+    if (revision !== soundSettingRevision) return;
     const value = await AsyncStorage.getItem(STORAGE_KEYS.SOUND_ENABLED);
     if (revision !== soundSettingRevision) return;
     const enabled = value !== 'false';
+    savedSoundEnabled = enabled;
     const shouldStopSpeech = soundEnabled && !enabled && !isWebPlatform;
     publishSoundSetting(enabled);
     if (shouldStopSpeech) void cancelSpeechSession('sound-disabled');
@@ -190,14 +195,31 @@ export async function initSoundSetting() {
 /**
  * 设置声音开关状态（设置页面调用）
  */
-export function setSoundEnabled(enabled: boolean) {
+export function setSoundEnabled(enabled: boolean, onSaveError?: () => void): Promise<void> {
   soundSettingRevision += 1;
   publishSoundSetting(enabled);
-  AsyncStorage.setItem(STORAGE_KEYS.SOUND_ENABLED, String(enabled)).catch(logger.error);
   if (!enabled && !isWebPlatform) {
     void cancelSpeechSession('sound-disabled');
   }
   logger.log('[Feedback] 设置声音开关:', enabled);
+  // 快速连续切换时按点击顺序落盘，只有最后一次失败才回退界面。
+  const write: Promise<void> = (pendingSoundWrite || Promise.resolve()).then(async () => {
+    try {
+      await AsyncStorage.setItem(STORAGE_KEYS.SOUND_ENABLED, String(enabled));
+      savedSoundEnabled = enabled;
+    } catch (error) {
+      logger.warn('[Feedback] 保存声音开关失败', error);
+      if (pendingSoundWrite === write) {
+        publishSoundSetting(savedSoundEnabled);
+        if (!savedSoundEnabled && !isWebPlatform) void cancelSpeechSession('sound-disabled');
+        onSaveError?.();
+      }
+    }
+  }).finally(() => {
+    if (pendingSoundWrite === write) pendingSoundWrite = null;
+  });
+  pendingSoundWrite = write;
+  return write;
 }
 
 /**

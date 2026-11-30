@@ -111,6 +111,26 @@ it('omits the remark field and copy line when all remarks are empty', async () =
   expect(jest.mocked(Clipboard.setStringAsync).mock.calls[0][0]).not.toContain('备注:');
 });
 
+it.each([
+  ['missing', '客户 A'], ['legacy', '客户 A'], ['same', '本仓最新客户'],
+])('resolves a %s order header without borrowing another warehouse customer when viewing or copying', async (header, expected) => {
+  jest.mocked(getMaterial).mockResolvedValue({ ...material(), warehouse_id: 'A' });
+  jest.mocked(getQueryOrder).mockImplementation(async (orderNo, warehouseId) => {
+    const order = { id: 'order', order_no: orderNo, created_at: '', warehouse_id: 'B', customer_name: '另一仓客户' };
+    if (!warehouseId) return order;
+    if (header === 'missing') return null;
+    return header === 'same' ? { ...order, warehouse_id: 'A', customer_name: '本仓最新客户' }
+      : { ...order, warehouse_id: '', customer_name: '无仓库的旧单客户' };
+  });
+  await renderScreen();
+  expect(jest.mocked(getQueryOrder).mock.calls).toEqual([['ORDER-1', 'A']]);
+  expect(textValues()).toContain(expected);
+  const copy = root!.root.findAllByType(TouchableOpacity).find(button =>
+    button.findAllByType(Text).some(text => text.props.children === '复制内容'))!;
+  await act(async () => { await copy.props.onPress(); });
+  expect(Clipboard.setStringAsync).toHaveBeenCalledWith(expect.stringContaining('客户: ' + expected));
+});
+
 it('copies only the chosen order number, customer, batch or trace number on long press', async () => {
   jest.mocked(getMaterial).mockResolvedValue({ ...material(), batch: '0005', traceNo: 'TRACE-1-02' });
   await renderScreen();

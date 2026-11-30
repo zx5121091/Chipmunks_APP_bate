@@ -201,7 +201,7 @@ const extractVoucherPayload = (
   };
 };
 
-export const fetchSaleDispatchVoucher = async (
+const readSaleDispatchVoucher = async (
   account: ErpAccountConfig,
   voucherCode: string,
   options: { bypassCache?: boolean } = {}
@@ -254,7 +254,19 @@ export const fetchSaleDispatchVoucher = async (
     );
   }
 
-  assertSaleDispatchStatusAllowed(voucher);
-
   return voucher;
 };
+
+export const fetchSaleDispatchVoucher = async (
+  account: ErpAccountConfig,
+  voucherCode: string,
+  options: { bypassCache?: boolean } = {}
+): Promise<SaleDispatchVoucher> => {
+  const voucher = await readSaleDispatchVoucher(account, voucherCode, options);
+  assertSaleDispatchStatusAllowed(voucher);
+  return voucher;
+};
+
+// 历史单据也可以用作格式样例。设置页只读取仓库，作业入口仍校验单据状态。
+export const fetchSaleDispatchSampleWarehouse = async (account: ErpAccountConfig, sample: string): Promise<string> =>
+  (await readSaleDispatchVoucher(account, sample, { bypassCache: true })).warehouseName.trim();

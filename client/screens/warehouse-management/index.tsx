@@ -18,7 +18,7 @@ import { useSafeRouter } from '@/hooks/useSafeRouter';
 import { logger } from '@/utils/logger';
 import { refreshSyncConnection } from '@/utils/syncConnection';
 import { useCustomAlert } from '@/components/CustomAlert';
-import { ERP_ACCOUNTS } from '@/utils/erpAccounts';
+import { ERP_WAREHOUSE_DELETE_MESSAGE, isErpManagedWarehouse } from '@/utils/erpAccounts';
 import {
   Warehouse,
   getAllWarehouses,
@@ -27,10 +27,6 @@ import {
   deleteWarehouse,
   reorderWarehouses,
 } from '@/utils/database';
-
-const ERP_MANAGED_WAREHOUSE_NAMES = new Set(
-  ERP_ACCOUNTS.map((account) => account.expectedWarehouseName)
-);
 
 export default function WarehouseManagementScreen() {
   const { theme, isDark } = useTheme();
@@ -104,7 +100,7 @@ export default function WarehouseManagementScreen() {
 
     if (
       editingWarehouse &&
-      ERP_MANAGED_WAREHOUSE_NAMES.has(editingWarehouse.name.trim()) &&
+      isErpManagedWarehouse(editingWarehouse.name) &&
       editingWarehouse.name.trim() !== trimmedName
     ) {
       alert.showWarning('ERP对接仓库名称不能修改，请在账套配置中统一调整');
@@ -143,6 +139,10 @@ export default function WarehouseManagementScreen() {
 
   // 删除仓库
   const handleDelete = (warehouse: Warehouse) => {
+    if (isErpManagedWarehouse(warehouse.name)) {
+      alert.showWarning(ERP_WAREHOUSE_DELETE_MESSAGE);
+      return;
+    }
     if (warehouse.is_default) {
       alert.showWarning('默认仓库不能删除');
       return;

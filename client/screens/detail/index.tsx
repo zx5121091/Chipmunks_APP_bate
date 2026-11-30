@@ -139,15 +139,13 @@ export default function DetailScreen() {
           });
         }
 
-        // 根据订单号获取最新的客户名称
-        const order =
-          (await getQueryOrder(result.order_no, result.warehouse_id)) || (await getQueryOrder(result.order_no));
+        const warehouseId = result.warehouse_id?.trim() || undefined;
+        const order = await getQueryOrder(result.order_no, warehouseId);
+        // 旧单据可能缺少仓库，只有仓库归属一致时才采用单据上的客户。
+        const orderCustomer = (order?.warehouse_id?.trim() || undefined) === warehouseId
+          ? order?.customer_name?.trim() : undefined;
         updateIfActive(() => {
-          if (order && order.customer_name) {
-            setCustomerName(order.customer_name);
-          } else if (result.customer_name) {
-            setCustomerName(result.customer_name);
-          }
+          setCustomerName(orderCustomer || result.customer_name || '');
         });
 
         // 如果有规则 ID，只加载当时使用的规则信息。

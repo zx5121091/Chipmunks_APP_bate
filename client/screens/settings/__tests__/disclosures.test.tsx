@@ -11,6 +11,7 @@ import { importDatabaseFile } from '@/utils/database';
 import { listIsolatedWorkDrafts } from '@/utils/workDraftIsolation';
 import { reloadAsync } from 'expo-updates';
 import { readBackupDiagnostic } from '@/utils/backupDiagnostic';
+import { setSoundEnabled } from '@/utils/feedback';
 
 // Keep the actual settings groups and shared disclosure/button components.
 // Stub navigation without starting native storage and network checks.
@@ -85,6 +86,14 @@ afterEach(async () => {
 const item = (title: string) => root!.root.findAllByType(UiListItem).find(node => node.props.title === title)!;
 const press = (title: string) => item(title).findByType(TouchableOpacity).props.onPress();
 const textVisible = (text: string) => root!.root.findAllByType(Text).some(node => node.props.children === text);
+
+it('tells the operator when a sound change could not be saved', async () => {
+  jest.mocked(setSoundEnabled).mockImplementationOnce(async (_enabled, onSaveError) => { onSaveError?.(); });
+  await act(async () => { root = TestRenderer.create(<SettingsScreen />); });
+  await act(async () => { press('作业与物料'); });
+  await act(async () => { item('操作提示音').props.onSwitchChange(false); });
+  expect(mockShowError).toHaveBeenCalledWith('操作提示音设置未保存，请重试');
+});
 
 it('keeps manual restart instructions inside the mandatory dialog when restarting fails', async () => {
   jest.mocked(importDatabaseFile).mockResolvedValueOnce({ success: true, message: '', needRestart: true });

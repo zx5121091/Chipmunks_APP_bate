@@ -1221,7 +1221,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
                 'radio',
                 theme.primary,
                 soundEnabled,
-                setSoundEnabled
+                enabled => { void setSoundEnabled(enabled, () => alert.showError('操作提示音设置未保存，请重试')); }
               )}
             </View>
           )}</MotionCollapse>}

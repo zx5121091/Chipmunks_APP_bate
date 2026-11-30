@@ -1,6 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Updates from 'expo-updates';
-import { claimOtaNotice, downloadOtaUpdate, getPendingOtaUpdate, recordRunningUpdate, updateNotes } from '../otaUpdate';
+import { claimOtaNotice, downloadOtaUpdate, getPendingOtaUpdate, readRunningOtaAppliedAt, recordRunningUpdate, updateNotes } from '../otaUpdate';
 import { beginOtaSensitiveOperation, lockForOtaApply } from '../otaSafety';
 
 jest.mock('@react-native-async-storage/async-storage', () => jest.requireActual('@react-native-async-storage/async-storage/jest/async-storage-mock'));
@@ -11,12 +11,31 @@ jest.mock('expo-updates', () => ({
   checkForUpdateAsync: jest.fn(), fetchUpdateAsync: jest.fn(), reloadAsync: jest.fn(),
 }));
 
-beforeEach(async () => { jest.clearAllMocks(); await AsyncStorage.clear(); });
+beforeEach(async () => {
+  jest.clearAllMocks();
+  jest.mocked(Updates.fetchUpdateAsync).mockResolvedValue({ isNew: true } as never);
+  await AsyncStorage.clear();
+});
 afterEach(() => { jest.restoreAllMocks(); jest.useRealTimers(); });
 
 test('only a running update is recorded and notified once', async () => {
-  expect(await recordRunningUpdate()).toMatchObject({ id: 'release-1', notes: 'fix' });
+  const launch = new Date(Date.now() - 5000).toISOString();
+  const first = await recordRunningUpdate(launch);
+  expect(first).toMatchObject({ id: 'release-1', notes: 'fix' });
   expect(await recordRunningUpdate()).toBeNull();
+  expect(await readRunningOtaAppliedAt()).toBe(Date.parse(launch));
+});
+
+test('backup diagnostics only use a valid activation time for the actual OTA', async () => {
+  const first = await recordRunningUpdate();
+  jest.replaceProperty(Updates, 'isEmbeddedLaunch', true);
+  expect(await readRunningOtaAppliedAt()).toBeUndefined();
+  jest.replaceProperty(Updates, 'isEmbeddedLaunch', false);
+  for (const record of [{ ...first, id: 'another-update' }, { ...first, appliedAt: 'invalid' },
+    { ...first, appliedAt: new Date(Date.now() + 60_000).toISOString() }]) {
+    await AsyncStorage.setItem('warehouse.ota.applied.v1', JSON.stringify(record));
+    expect(await readRunningOtaAppliedAt()).toBeUndefined();
+  }
 });
 test('corrupt display history does not prevent recording actual runtime', async () => {
   await AsyncStorage.setItem('warehouse.ota.applied.v1', 'invalid');
@@ -33,6 +52,18 @@ test('no update does not download', async () => {
   jest.mocked(Updates.checkForUpdateAsync).mockResolvedValue({ isAvailable: false } as never);
   await downloadOtaUpdate();
   expect(Updates.fetchUpdateAsync).not.toHaveBeenCalled();
+});
+
+test('handles a release withdrawn or unavailable between the OTA check and the download', async () => {
+  jest.mocked(Updates.checkForUpdateAsync).mockResolvedValue({ isAvailable: true } as never);
+  jest.mocked(Updates.fetchUpdateAsync).mockResolvedValueOnce({ isNew: false, isRollBackToEmbedded: false } as never);
+  await expect(downloadOtaUpdate()).resolves.toBe('latest');
+  jest.mocked(Updates.fetchUpdateAsync).mockResolvedValueOnce({ isNew: false, isRollBackToEmbedded: true } as never);
+  await expect(downloadOtaUpdate()).rejects.toThrow('撤回');
+  jest.mocked(Updates.checkForUpdateAsync).mockResolvedValueOnce({ isAvailable: false, isRollBackToEmbedded: true } as never);
+  await expect(downloadOtaUpdate()).rejects.toThrow('撤回');
+  expect(Updates.fetchUpdateAsync).toHaveBeenCalledTimes(2);
+  expect(Updates.reloadAsync).not.toHaveBeenCalled();
 });
 test('failed downloads can be retried', async () => {
   jest.mocked(Updates.checkForUpdateAsync).mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ isAvailable: true } as never);

@@ -352,11 +352,11 @@ namespace Chipmunks.ApkBuilder
             stateTitle.Text = "正在启动网页预览";
             progress.Style = ProgressBarStyle.Marquee;
             try {
-                var starting = preview.StartAsync();
+                var starting = preview.StartAndOpenBrowserAsync();
                 SetCommands();
                 await starting;
                 if (disposing || IsDisposed) return;
-                preview.OpenBrowser();
+                ShowPreviewReady();
             } catch (OperationCanceledException) {
                 if (disposing || IsDisposed) return;
                 errorSummary = null;
@@ -366,9 +366,13 @@ namespace Chipmunks.ApkBuilder
             } catch (Exception error) {
                 if (disposing || IsDisposed) return;
                 errorSummary = BuildRunner.ProtectOutput(error.Message);
-                stateTitle.Text = "网页预览未启动";
-                stateTitle.ForeColor = Bad;
-                resultText.Text = BuildDiagnostics.Explain(errorSummary);
+                if (preview.IsRunning) {
+                    ShowBrowserOpenFailure(errorSummary);
+                } else {
+                    stateTitle.Text = "网页预览未启动";
+                    stateTitle.ForeColor = Bad;
+                    resultText.Text = BuildDiagnostics.Explain(errorSummary);
+                }
                 AppendLog(errorSummary + Environment.NewLine);
             } finally {
                 if (!disposing && !IsDisposed) { progress.Style = ProgressBarStyle.Blocks; SetCommands(); }
@@ -377,7 +381,25 @@ namespace Chipmunks.ApkBuilder
 
         private void OpenPreview()
         {
-            try { preview.OpenBrowser(); } catch (Exception error) { ShowError(error.Message); }
+            try { preview.OpenBrowser(); ShowPreviewReady(); }
+            catch (Exception error) { ShowError(error.Message); }
+        }
+
+        private void ShowPreviewReady()
+        {
+            errorSummary = null;
+            stateTitle.Text = "网页预览已就绪";
+            stateTitle.ForeColor = Good;
+            stateDetail.Text = "已请求 Windows 默认浏览器打开 " + preview.Url;
+            resultText.Text = "关闭网页后预览仍会运行，可点击“打开网页”再次进入。";
+        }
+
+        private void ShowBrowserOpenFailure(string message)
+        {
+            stateTitle.Text = "网页已就绪，浏览器未打开";
+            stateTitle.ForeColor = Warning;
+            stateDetail.Text = "网页预览服务正常运行，可以点击“打开网页”重试。";
+            resultText.Text = BuildDiagnostics.Explain(message);
         }
 
         private void StartPublish()
@@ -537,7 +559,10 @@ namespace Chipmunks.ApkBuilder
                 currentLog = preview.LogPath;
                 string[] previewLines = preview.DrainLines(250);
                 if (previewLines.Length > 0) AppendLog(String.Join(Environment.NewLine, previewLines) + Environment.NewLine);
-                if (preview.IsRunning || preview.IsStarting || preview.IsStopping) {
+                if (preview.IsRunning && !String.IsNullOrEmpty(errorSummary)) {
+                    ShowBrowserOpenFailure(errorSummary);
+                    activity.Text = preview.Url;
+                } else if (preview.IsRunning || preview.IsStarting || preview.IsStopping) {
                     stateTitle.Text = preview.IsStopping ? "正在停止网页预览" : preview.IsStarting ? "正在启动网页预览" : "网页预览运行中";
                     stateTitle.ForeColor = preview.IsStarting ? Ink : Good;
                     stateDetail.Text = preview.Status;
@@ -609,8 +634,14 @@ namespace Chipmunks.ApkBuilder
         private void SetCommands()
         {
             startButton.Enabled = prepareButton.Enabled = targetSelector.Enabled = signingButton.Enabled = !busy && !preview.IsStarting;
-            if (PreviewSelected && preview.IsStopping) startButton.Enabled = false;
-            checkButton.Enabled = !busy && (!PreviewSelected || (preview.IsRunning && !preview.IsStarting));
+            if (PreviewSelected) {
+                startButton.Text = preview.IsRunning ? "预览运行中" : preview.IsStarting ? "正在启动…" : "启动预览";
+                startButton.Enabled = !busy && !preview.IsStarting && !preview.IsRunning && !preview.IsStopping;
+                checkButton.Enabled = !busy && preview.IsRunning && !preview.IsStarting && !preview.IsStopping;
+            } else {
+                startButton.Text = "开始构建";
+                checkButton.Enabled = !busy;
+            }
             prepareButton.Visible = !PreviewSelected;
             assessmentButton.Enabled = historyButton.Enabled = storageButton.Enabled = !busy && !preview.IsStarting;
             storageButton.Enabled = storageButton.Enabled && !preview.IsRunning && !preview.IsStopping;

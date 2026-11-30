@@ -1,9 +1,11 @@
 export function findErpWarehouse<T extends { name: string }>(
   warehouseName: string | null | undefined,
   warehouses: readonly T[],
+  preferred?: T,
 ): T | null {
   const name = warehouseName?.trim();
   if (!name) return null;
+  if (preferred && warehouses.includes(preferred) && preferred.name.trim() === name) return preferred;
 
   const exactMatches = warehouses.filter((warehouse) => warehouse.name.trim() === name);
   if (exactMatches.length) return exactMatches.length === 1 ? exactMatches[0] : null;

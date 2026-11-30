@@ -2,7 +2,7 @@ import { MotionChevron } from '@/components/AppMotion';
 import { MotionCollapse, MotionContent } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { ActivityIndicator, Linking, Platform, StyleSheet, Text, TextInput, View, ScrollView } from 'react-native';
+import { ActivityIndicator, AppState, Linking, Platform, StyleSheet, Text, TextInput, View, ScrollView } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import * as IntentLauncher from 'expo-intent-launcher';
 import { Feather } from '@expo/vector-icons';
@@ -14,7 +14,7 @@ import { useSafeRouter, useSafeSearchParams } from '@/hooks/useSafeRouter';
 import { getSyncConnectionSnapshot, subscribeSyncConnection, refreshSyncConnection, saveSyncConnectionConfig } from '@/utils/syncConnection';
 import { getSyncConfigError, normalizeSyncConfig } from '@/utils/heartbeat';
 import { NETWORK_CONFIG, type SyncConfig } from '@/constants/config';
-import { describeBackupDiagnostic, readBackupDiagnostic, type BackupDiagnostic } from '@/utils/backupDiagnostic';
+import { describeBackupDiagnostic, readBackupDiagnostic } from '@/utils/backupDiagnostic';
 import { BorderRadius, Spacing, Typography } from '@/constants/theme';
 import { WarehouseScanInput, type WarehouseScanInputHandle } from '@/components/WarehouseScanInput';
 import { SyncPairingCamera } from '@/components/SyncPairingCamera';
@@ -30,7 +30,7 @@ export default function SettingsToolsScreen() {
   const router = useSafeRouter();
   const snapshot = useSyncExternalStore(subscribeSyncConnection, getSyncConnectionSnapshot, getSyncConnectionSnapshot);
   const [config, setConfig] = useState<SyncConfig>(() => snapshot.config || { ip: '', port: NETWORK_CONFIG.DEFAULT_PORT });
-  const [data, setData] = useState<BackupDiagnostic | null>(null);
+  const [diagnostic, setDiagnostic] = useState<ReturnType<typeof describeBackupDiagnostic> | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [ready, setReady] = useState(mode !== 'sync' || !!snapshot.config);
@@ -43,10 +43,10 @@ export default function SettingsToolsScreen() {
   const scanTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const visit = useRef(0);
   const diagnosticRequest = useRef(0);
+  const diagnosticTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const active = useRef(false);
   const busyRef = useRef(false);
   const dirty = useRef(false);
-  const diagnostic = data ? describeBackupDiagnostic(data) : null;
   const clearScanTimer = () => { if (scanTimer.current) clearTimeout(scanTimer.current); scanTimer.current = null; };
   useEffect(() => () => clearScanTimer(), []);
   useHardwareBack(useCallback(() => {
@@ -55,14 +55,24 @@ export default function SettingsToolsScreen() {
     return true;
   }, [camera]));
 
-  const readDiagnostic = useCallback(async (manualRefresh: boolean) => {
-    if (!active.current || (manualRefresh && busyRef.current)) return;
+  const readDiagnostic = useCallback(async function refreshDiagnostic(manualRefresh: boolean) {
+    if (!active.current || busyRef.current) return;
+    clearTimeout(diagnosticTimer.current);
     const request = ++diagnosticRequest.current;
     const isCurrent = () => active.current && diagnosticRequest.current === request;
     if (manualRefresh) { busyRef.current = true; setBusy(true); }
     try {
       const result = await readBackupDiagnostic();
-      if (isCurrent()) { setData(result); setError(''); }
+      if (isCurrent()) {
+        const summary = describeBackupDiagnostic(result);
+        setDiagnostic(summary);
+        setError('');
+        if (summary.awaitingResult) {
+          diagnosticTimer.current = setTimeout(() => {
+            if (AppState.currentState === 'active') void refreshDiagnostic(false);
+          }, 15_000);
+        }
+      }
     } catch {
       if (isCurrent()) setError('读取备份状态失败，请点击刷新重试');
     } finally {
@@ -87,8 +97,13 @@ export default function SettingsToolsScreen() {
         }
       }).catch(() => { if (current) { setReady(true); setError('读取连接状态失败，请重新检测'); } });
     }
+    const resume = mode === 'nas' ? AppState.addEventListener('change', state => {
+      if (state === 'active') void readDiagnostic(false);
+    }) : undefined;
     return () => {
       current = false; active.current = false; visit.current += 1; diagnosticRequest.current += 1;
+      clearTimeout(diagnosticTimer.current);
+      resume?.remove();
       clearScanTimer(); setScanText(''); scanRef.current?.clear(); setCamera(false);
     };
   }, [mode, readDiagnostic]));
@@ -222,9 +237,10 @@ export default function SettingsToolsScreen() {
         {same && (snapshot.status === 'error' || snapshot.status === 'disconnected') && <Text style={[styles.paragraph, { color: theme.error, marginTop: 12 }]}>请核对 IP、端口及配对密钥，并确认电脑同步助手已启动。应用在前台时会自动尝试重连。</Text>}
       </View>}
       {mode === 'nas' && <>
-        {!data && !error && <ActivityIndicator color={theme.primary} />}
+        {!diagnostic && !error && <ActivityIndicator color={theme.primary} />}
         {diagnostic && <>
           <Text style={[styles.status, { color: diagnostic.errors.length ? theme.error : theme.textPrimary }]}>{diagnostic.label}</Text>
+          {!!diagnostic.note && <Text style={[styles.paragraph, mutedStyle]}>{diagnostic.note}</Text>}
           <Text style={[styles.paragraph, mutedStyle]}>最近成功：{diagnostic.latestSuccessText}</Text>
           {diagnostic.errors.map(message => <Text key={message} selectable style={[styles.paragraph, { color: theme.error }]}>{message}</Text>)}
           <TouchableOpacity accessibilityRole="button" accessibilityState={{ expanded: details }} onPress={() => setDetails(value => !value)} style={[styles.disclosure, { borderColor: theme.border }]}>

@@ -79,8 +79,10 @@ class WarehouseArchiveTest(unittest.TestCase):
         return result
 
     @staticmethod
-    def workbook_bytes(quantity):
+    def workbook_bytes(quantity, archive_id=None):
         workbook = Workbook()
+        if archive_id:
+            workbook.properties.subject = 'palm-inventory:' + archive_id
         workbook.active.append(['数量'])
         workbook.active.append([quantity])
         stream = io.BytesIO()
@@ -119,13 +121,14 @@ class WarehouseArchiveTest(unittest.TestCase):
                     warehouse_id=warehouse_id, warehouse_name='主仓', erp_account_key='one',
                     file_name='原有文件名_2026-11-09.xlsx',
                 )
-                result = self.upload(endpoint, **args)
+                archive_id = 'same-count' if category == 'inventory' else None
+                result = self.upload(endpoint, body=self.workbook_bytes(4, archive_id), **args)
                 self.assertEqual(result['fileName'], args['file_name'])
                 expected = self.root / '主仓' / DOCUMENT_FOLDERS[category] / args['file_name']
                 self.assertEqual(Path(result['path']), expected)
                 self.assertTrue(expected.is_file())
                 # Re-sync the same document into its original path and filename.
-                result = self.upload(endpoint, quantity=7, **args)
+                result = self.upload(endpoint, body=self.workbook_bytes(7, archive_id), **args)
                 self.assertEqual(Path(result['path']), expected)
                 workbook = load_workbook(expected)
                 try:
@@ -142,7 +145,9 @@ class WarehouseArchiveTest(unittest.TestCase):
     def test_legacy_uploads_and_unpack_label_export_use_original_root(self):
         for endpoint in (server.Inbound(), server.Outbound(), server.Inventory()):
             result = self.upload(endpoint, file_name='旧版文件.xlsx')
-            self.assertEqual(Path(result['path']), self.root / '旧版文件.xlsx')
+            # The inbound/outbound file in the common root has no inventory identity.
+            name = '旧版文件 (2).xlsx' if isinstance(endpoint, server.Inventory) else '旧版文件.xlsx'
+            self.assertEqual(Path(result['path']), self.root / name)
         result = self.upload(server.Inventory(), name_suffix='拆包标签', warehouse_name='主仓')
         self.assertEqual(Path(result['path']), self.root / '拆包标签.xlsx')
         self.assertFalse((self.root / '主仓').exists())
@@ -155,6 +160,38 @@ class WarehouseArchiveTest(unittest.TestCase):
         second = self.upload(server.Outbound(), file_name='同名.xlsx', warehouse_name='备仓', quantity=7)
         self.assertEqual(Path(second['path']), self.root / '备仓' / DOCUMENT_FOLDERS['outbound'] / '同名.xlsx')
         self.assertEqual(first_path.read_bytes(), first_content)
+
+    def test_count_identity_survives_collisions_and_a_missing_earlier_file(self):
+        args = dict(file_name='同号盘点.xlsx', warehouse_name='主仓')
+        def upload(quantity, identity):
+            return Path(self.upload(server.Inventory(), body=self.workbook_bytes(quantity, identity), **args)['path'])
+        a = upload(1, 'first')
+        original = a.read_bytes()
+        b = upload(2, 'other-pda')
+        self.assertNotEqual(a, b)
+        self.assertEqual(a.read_bytes(), original)
+        self.assertEqual(upload(3, 'other-pda'), b)
+        a.unlink()
+        self.assertEqual(upload(4, 'other-pda'), b)
+        self.assertFalse(a.exists())
+        with b.open('rb') as stream:
+            workbook = load_workbook(stream)
+            self.assertEqual(workbook.active['A2'].value, 4)
+            workbook.close()
+
+    def test_summary_rows_do_not_inflate_the_notification(self):
+        for endpoint, category, detail in ((server.Inventory(), 'inventory', '盘点明细'), (server.Inbound(), 'inbound', '入库明细')):
+            workbook = Workbook()
+            workbook.active.title = '型号汇总'
+            workbook.active.append(['型号'])
+            workbook.active.append(['A'])
+            sheet = workbook.create_sheet(detail)
+            for row in (['数量'], [3], [5]):
+                sheet.append(row)
+            stream = io.BytesIO()
+            workbook.save(stream)
+            result = self.upload(endpoint, file_name=category + '.xlsx', body=stream.getvalue())
+            self.notifications.assert_called_with(category, 'success', count=2, file_name=result['fileName'], document_path=result['path'])
 
     def test_history_snapshot_collision_preserves_first_and_retries_identical_upload(self):
         args = dict(file_name='出库单_主仓_20261124_01.xlsx', warehouse_name='主仓')

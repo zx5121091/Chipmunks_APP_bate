@@ -1,7 +1,7 @@
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { useScannerSession } from '@/hooks/useScannerSession';
 import { AppModal as Modal } from '@/components/AppModal';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Keyboard, ScrollView, Text, View, useWindowDimensions, type TextInput } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect } from 'expo-router';
@@ -25,15 +25,23 @@ import {
   submitLabelReprint, type LabelReprintTask,
 } from '@/utils/labelReprint';
 import { InternalLabelForm } from './InternalLabelForm';
+import { RelabelEditor } from './RelabelEditor';
+import { buildRelabelRecords, openRelabel, type RelabelDraft } from '@/utils/relabel';
+import { loadRelabelJobs, runRelabelJob, stageRelabelJob, type RelabelJob, type ResumeAction } from '@/utils/relabelJobs';
+import { preflightRelabel } from '@/utils/labelReprint';
 import { createStyles } from './styles';
 
 const AUTO_SUBMIT_DELAY_MS = 150;
 
 type InternalLabelChange = { task: LabelReprintTask; action: 'activate' | 'cancel' };
-type Notice = { title: string; message: string; retryTask?: LabelReprintTask; internalChange?: InternalLabelChange };
+type Notice = { title: string; message: string; retryTask?: LabelReprintTask; internalChange?: InternalLabelChange;
+  resume?: { job: RelabelJob; action: ResumeAction } };
 
 const needsInternalLabelReplacement = (task: LabelReprintTask) =>
   task.internalAction === 'correction' && !task.internalActivated && !task.internalCanceled;
+
+const canRetryLabelTask = (task: LabelReprintTask) =>
+  !task.internalCanceled && (task.status === 'failed' || task.status === 'pending') && task.retryAllowed !== false;
 
 const getTaskStatusLabel = (task: LabelReprintTask) => {
   if (task.internalCanceled) return '已取消换贴';
@@ -55,7 +63,6 @@ export default function LabelReprintScreen() {
   const { theme, isDark } = useTheme();
   const styles = useResponsiveStyles(theme, createStyles);
   const { width: windowWidth, height: windowHeight, fontScale } = useWindowDimensions();
-  const showHeaderActionIcons = windowWidth >= 300 * Math.max(1, fontScale);
   const insets = useSafeAreaInsets();
   const [taskViewportHeight, setTaskViewportHeight] = useState(0);
   const taskOverlayPadding = {
@@ -75,6 +82,24 @@ export default function LabelReprintScreen() {
   const busyRef = useRef(false);
   const modalOpenRef = useRef(false);
   const quantityModeRef = useRef(false);
+  const relabelModeRef = useRef(false);
+  const [relabelMode, setRelabelMode] = useState(false);
+  const [draft, setDraft] = useState<RelabelDraft | null>(null);
+  const [relabelError, setRelabelError] = useState('');
+  const [jobs, setJobs] = useState<RelabelJob[]>([]);
+  const [jobsError, setJobsError] = useState('');
+  const jobsRead = useRef(0);
+  const refreshJobs = useCallback(async () => {
+    const read = ++jobsRead.current;
+    const session = sessionRef.current;
+    const current = () => activeRef.current && sessionRef.current === session && jobsRead.current === read;
+    try {
+      const stored = await loadRelabelJobs();
+      if (current()) { setJobs(stored); setJobsError(''); }
+    } catch {
+      if (current()) setJobsError('改标任务未能加载，请重新读取');
+    }
+  }, []);
   const correctionScanPendingRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const [processing, setProcessing] = useState(false);
@@ -85,6 +110,10 @@ export default function LabelReprintScreen() {
   const loadingHistorySession = useRef<number | null>(null);
   const [queueVersion, setQueueVersion] = useState(0);
   const [showTasks, setShowTasks] = useState(false);
+  const taskHistoryRef = useRef({ tasks, historyStatus, unreadableTaskIds });
+  useLayoutEffect(() => {
+    taskHistoryRef.current = { tasks, historyStatus, unreadableTaskIds };
+  }, [tasks, historyStatus, unreadableTaskIds]);
   const [showInternalForm, setShowInternalForm] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [feedback, setFeedback] = useState('');
@@ -106,7 +135,7 @@ export default function LabelReprintScreen() {
   }, [correctionTask, quantityInput]);
 
   const focusScanner = useCallback((delay = 0) => {
-    if (activeRef.current && !modalOpenRef.current) scannerRef.current?.focus(delay);
+    if (activeRef.current && !modalOpenRef.current && !(relabelModeRef.current && correctionScanPendingRef.current)) scannerRef.current?.focus(delay);
   }, []);
 
   const {
@@ -120,7 +149,7 @@ export default function LabelReprintScreen() {
       pendingScansRef.current.push(raw);
       // The correction mode captures exactly one label, including when native
       // input delivers the end of this scan together with a second label.
-      if (quantityModeRef.current) correctionScanPendingRef.current = true;
+      if (quantityModeRef.current || relabelModeRef.current) correctionScanPendingRef.current = true;
       setQueueVersion((value) => value + 1);
       focusScanner();
     },
@@ -167,6 +196,12 @@ export default function LabelReprintScreen() {
     busyRef.current = false;
     modalOpenRef.current = false;
     quantityModeRef.current = false;
+    relabelModeRef.current = false;
+    setRelabelMode(false);
+    setDraft(null);
+    setRelabelError('');
+    setJobs([]);
+    setJobsError('');
     correctionScanPendingRef.current = false;
     pendingScansRef.current = [];
     clearScannerInput();
@@ -210,7 +245,7 @@ export default function LabelReprintScreen() {
     };
   }, [clearScannerInput, focusScanner, loadTaskHistory]));
 
-  const displayResult = useCallback((result: LabelReprintTask, manualRetry: boolean) => {
+  const displayResult = useCallback((result: LabelReprintTask, source: 'scan' | 'quantity' | 'retry') => {
     updateTask(result);
     const needsReplacement = result.status === 'submitted' && needsInternalLabelReplacement(result);
     setFeedback(result.status === 'submitted'
@@ -222,10 +257,18 @@ export default function LabelReprintScreen() {
       modalOpenRef.current = true;
       setShowTasks(true);
       setNotice(null);
-    } else if (result.status === 'submitted' && manualRetry) {
+    } else if (result.status === 'submitted' && source === 'retry') {
+      // 历史任务可能在等待打印回执时才加载完成，按最新列表决定是否返回扫码。
+      const history = taskHistoryRef.current;
+      const outstanding = history.tasks.some(task => task.id !== result.id &&
+        (canRetryLabelTask(task) || needsInternalLabelReplacement(task) || task.status === 'submitting'));
+      if (history.historyStatus === 'ready' && !history.unreadableTaskIds.length && !outstanding) {
+        modalOpenRef.current = false;
+        setShowTasks(false);
+        setTaskViewportHeight(0);
+      }
+    } else if (result.status === 'submitted' && source === 'quantity') {
       modalOpenRef.current = false;
-      setShowTasks(false);
-      setNotice(null);
     } else if (result.status === 'failed') {
       clearScannerInput();
       modalOpenRef.current = true;
@@ -244,11 +287,20 @@ export default function LabelReprintScreen() {
     abortRef.current = controller;
     busyRef.current = true;
     setProcessing(true);
-    setFeedback(correctingQuantity ? '正在解析标签，请稍后输入正确数量' : '正在解析标签并提交补打');
+    setFeedback(relabelModeRef.current ? '正在读取原标签' : correctingQuantity ? '正在解析标签，请稍后输入正确数量' : '正在解析标签并提交补打');
     setFeedbackIsError(false);
     try {
       const prepared = await prepareLabelReprint(raw);
       if (!isCurrent()) return;
+      if (relabelModeRef.current) {
+        const editor = openRelabel(prepared);
+        clearScannerInput();
+        Keyboard.dismiss();
+        setRelabelError('');
+        setDraft(editor);
+        setFeedback('');
+        return;
+      }
       if (correctingQuantity) {
         clearScannerInput();
         modalOpenRef.current = true;
@@ -261,7 +313,7 @@ export default function LabelReprintScreen() {
       updateTask({ ...prepared, status: 'submitting' });
       const result = await submitLabelReprint(prepared, { signal: controller.signal, shouldContinue: isCurrent });
       if (!isCurrent()) return;
-      displayResult(result, false);
+      displayResult(result, 'scan');
     } catch (error) {
       if (!isCurrent()) return;
       if (error instanceof IgnoredLabelReprintScan) {
@@ -301,6 +353,71 @@ export default function LabelReprintScreen() {
     setFeedbackIsError(false);
     focusScanner(80);
   }, [clearScannerInput, focusScanner]);
+
+  const toggleRelabel = () => {
+    if (!activeRef.current || busyRef.current || modalOpenRef.current || pendingScansRef.current.length) return;
+    clearScannerInput();
+    relabelModeRef.current = !relabelModeRef.current;
+    setRelabelMode(relabelModeRef.current);
+    setDraft(null);
+    setRelabelError('');
+    correctionScanPendingRef.current = false;
+    setFeedback('');
+    Keyboard.dismiss();
+    focusScanner(80);
+  };
+
+  const printEdited = async (input: { values: string[]; serial: boolean; count: string } | { job: RelabelJob; action: ResumeAction }) => {
+    if (!activeRef.current || busyRef.current) return;
+    const session = sessionRef.current;
+    const current = () => activeRef.current && sessionRef.current === session;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const options = { signal: controller.signal, shouldContinue: current };
+    busyRef.current = true;
+    setProcessing(true);
+    setRelabelError('');
+    setNotice(null);
+    let staged = 'job' in input;
+    try {
+      let job: RelabelJob;
+      let target;
+      if ('job' in input) job = input.job;
+      else {
+        if (!draft) return;
+        const records = await buildRelabelRecords(draft, input.values, input.serial, input.count);
+        target = await preflightRelabel(records, options);
+        if (!current()) return;
+        job = await stageRelabelJob(records);
+        staged = true;
+        if (!current()) return;
+        setDraft(null);
+        Keyboard.dismiss();
+        setFeedback('正在按份提交改标任务');
+      }
+      const result = await runRelabelJob(job, 'action' in input ? input.action : 'continue', options, target);
+      if (!current()) return;
+      const done = result.state === 'done';
+      setFeedback(done ? `改标 ${result.total} 份已处理，请核对实际出纸` : result.message || '请在打印任务中继续处理');
+      setFeedbackIsError(!done);
+      if (!done) { modalOpenRef.current = true; setShowTasks(true); }
+    } catch (e) {
+      if (!current()) return;
+      const message = e instanceof Error ? e.message : '改标任务处理失败';
+      if (staged) { modalOpenRef.current = true; setShowTasks(true); setNotice({ title: '请核对改标任务', message }); }
+      else setRelabelError(message);
+    } finally {
+      if (current()) {
+        if (staged) { correctionScanPendingRef.current = false; await refreshJobs(); }
+        if (current()) {
+          busyRef.current = false;
+          abortRef.current = null;
+          setProcessing(false);
+          focusScanner(80);
+        }
+      }
+    }
+  };
 
   const closeQuantityCorrection = useCallback(() => {
     if (busyRef.current) return;
@@ -350,7 +467,7 @@ export default function LabelReprintScreen() {
       Keyboard.dismiss();
       // A failed print uses the existing receipt/retry flow, retaining this
       // task's already corrected QR and trace number without incrementing again.
-      displayResult(result, true);
+      displayResult(result, 'quantity');
     } catch (error) {
       if (!isCurrent()) return;
       const message = error instanceof Error ? error.message : '数量修改失败，请核对标签和解析规则';
@@ -363,7 +480,7 @@ export default function LabelReprintScreen() {
         setCorrectionTask(null);
         setQuantityInput('');
         Keyboard.dismiss();
-        displayResult({ ...editedTask, status: 'failed', lastError: message }, false);
+        displayResult({ ...editedTask, status: 'failed', lastError: message }, 'quantity');
       }
     } finally {
       if (isCurrent()) {
@@ -454,7 +571,7 @@ export default function LabelReprintScreen() {
     updateTask({ ...task, status: 'submitting' });
     try {
       const result = await submitLabelReprint(task, { retryConfirmed: true, signal: controller.signal, shouldContinue: isCurrent });
-      if (isCurrent()) displayResult(result, true);
+      if (isCurrent()) displayResult(result, 'retry');
     } catch (error) {
       if (!isCurrent()) return;
       const message = error instanceof Error ? error.message : '提交失败，请稍后重试';
@@ -503,7 +620,10 @@ export default function LabelReprintScreen() {
     focusScanner(80);
   }, [focusScanner, showTasks]);
 
-  const noticeButtons: AlertButtonType[] = notice?.retryTask ? [
+  const noticeButtons: AlertButtonType[] = notice?.resume ? [
+    { text: '返回', onPress: closeNotice },
+    { text: '确认', onPress: () => { if (notice.resume) void printEdited(notice.resume); } },
+  ] : notice?.retryTask ? [
     { text: '稍后', onPress: closeNotice },
     { text: '核对并提交', onPress: () => { if (notice.retryTask) void retryTask(notice.retryTask); } },
   ] : notice?.internalChange ? [
@@ -523,7 +643,7 @@ export default function LabelReprintScreen() {
   const renderTaskReceipt = (task: LabelReprintTask, showActions = false) => {
     const inventoryCode = task.record.inventory_code?.trim() || task.inventoryCode || (task.internalPackageId ? task.model : '');
     const specification = task.record.specification?.trim() || (task.internalPackageId ? '' : task.model);
-    const canRetry = !task.internalCanceled && (task.status === 'failed' || task.status === 'pending') && task.retryAllowed !== false;
+    const canRetry = canRetryLabelTask(task);
     const canCancelReplacement = task.status !== 'submitting' && needsInternalLabelReplacement(task);
     const canActivateReplacement = task.status === 'submitted' && canCancelReplacement;
     const showError = Boolean(task.lastError) && !canRetry;
@@ -562,7 +682,7 @@ export default function LabelReprintScreen() {
     );
   };
 
-  const reprintScannerEnabled = !showTasks && !showInternalForm && !notice && !correctionTask;
+  const reprintScannerEnabled = !showTasks && !showInternalForm && !notice && !correctionTask && !draft;
 
   return (
     <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}
@@ -571,30 +691,36 @@ export default function LabelReprintScreen() {
         <View style={styles.header}>
           <Text style={styles.title}>标签补打</Text>
           <View style={styles.headerActions}>
-            <UiToolbarButton label="新建内部标签" icon={showHeaderActionIcons ? 'plus' : undefined}
-              compact disabled={quantityMode || processing} containerStyle={[styles.headerActionSlot, styles.internalLabelActionSlot]}
-              style={styles.boundedAction} onPress={openInternalForm} />
+            <UiToolbarButton label="新建标签" accessibilityLabel="新建内部标签" icon={windowWidth >= 400 * fontScale ? 'plus' : undefined}
+              compact disabled={quantityMode || relabelMode || processing} containerStyle={styles.headerActionSlot}
+              style={[styles.boundedAction, styles.headerButton]} onPress={openInternalForm} />
+            <UiToolbarButton label="改标打印" accessibilityLabel={relabelMode ? '退出改标打印' : '改标打印'} icon={windowWidth >= 400 * fontScale ? 'edit' : undefined} primary={relabelMode}
+              compact disabled={quantityMode || processing} containerStyle={styles.headerActionSlot}
+              style={[styles.boundedAction, styles.headerButton]} onPress={toggleRelabel} />
             <UiToolbarButton label={quantityMode ? '取消修改' : '修改数量'}
-              icon={showHeaderActionIcons ? (quantityMode ? 'x' : 'edit-3') : undefined}
-              compact disabled={processing} containerStyle={styles.headerActionSlot} style={styles.boundedAction}
+              icon={windowWidth >= 400 * fontScale ? (quantityMode ? 'x' : 'edit-3') : undefined}
+              compact disabled={relabelMode || processing} containerStyle={styles.headerActionSlot} style={[styles.boundedAction, styles.headerButton]}
               onPress={toggleQuantityMode} />
-            <UiToolbarButton label="打印任务" icon={showHeaderActionIcons ? 'printer' : undefined}
+            <UiToolbarButton label="…" accessibilityLabel="打印任务"
               compact disabled={quantityMode || processing}
-              containerStyle={styles.headerActionSlot} style={styles.boundedAction} onPress={() => {
+              containerStyle={styles.moreSlot} style={[styles.boundedAction, styles.headerButton]} onPress={() => {
               clearScannerInput();
+                void refreshJobs();
               modalOpenRef.current = true;
               setShowTasks(true);
             }} />
           </View>
         </View>
+        {draft ? <RelabelEditor key={draft.source.id} draft={draft} busy={processing} error={relabelError}
+          onPrint={(values, serial, count) => { void printEdited({ values, serial, count }); }} /> : <>
         <View style={styles.scanArea}>
           <WarehouseScanInput inputRef={scannerRef} value={inputValue} onChangeText={handleInputChange}
-            placeholder={quantityMode ? '扫描需要修改数量的标签' : '扫描需要补打的标签'} active processing={processing}
-            acceptInputWhileProcessing={!quantityMode} editable={reprintScannerEnabled}
+            placeholder={relabelMode ? '扫描需要改标的供应商原标签' : quantityMode ? '扫描需要修改数量的标签' : '扫描需要补打的标签'} active processing={processing}
+            acceptInputWhileProcessing={!quantityMode && !relabelMode} editable={reprintScannerEnabled}
             autoFocus={reprintScannerEnabled} actionDisabled={!reprintScannerEnabled}
-            actionLabel={quantityMode ? '扫描标签' : '补打标签'} actionIcon="maximize"
+            actionLabel={quantityMode || relabelMode ? '扫描标签' : '补打标签'} actionIcon="maximize"
             onActionPress={() => submitScannerInput()} onSubmitEditing={handleSubmitEditing} />
-          <Text style={[styles.hint, quantityMode && styles.modeHint]}>{quantityMode
+          <Text style={[styles.hint, (quantityMode || relabelMode) && styles.modeHint]}>{relabelMode ? '改标模式 · 扫码后编辑，确认后打印' : quantityMode
             ? '扫码后输入正确数量。普通标签仅本次补打有效，内部标签换贴后确认启用。'
             : '扫码后自动补打两张相同标签'}</Text>
           <Text accessibilityLiveRegion="polite" style={[styles.feedback, { color: feedbackIsError ? theme.error : theme.success }]}>{feedback}</Text>
@@ -613,7 +739,7 @@ export default function LabelReprintScreen() {
               <Text style={styles.emptyDescription}>扫描原标签二维码，即可补打</Text>
             </View>
           )}
-        </ScrollView>
+        </ScrollView></>}
       </View>
       {showInternalForm ? <InternalLabelForm styles={styles} overlayPadding={taskOverlayPadding} modalHeight={modalHeightLimit}
         onClose={closeInternalForm} onPrint={printInternalLabels} /> : null}
@@ -678,13 +804,33 @@ export default function LabelReprintScreen() {
                     <Text accessibilityLiveRegion="polite" style={styles.correctionError}>内部标签任务未能加载，当前列表可能不完整。</Text>
                     <UiToolbarButton label="重新加载任务" compact onPress={() => { void loadTaskHistory(); }} />
                   </>}
-                  {historyStatus === 'ready' && <Text style={styles.modalHint}>{unreadableTaskIds.length > 0 || tasks.some((task) => task.internalAction)
+                  {jobsError ? <UiToolbarButton label={jobsError} compact onPress={() => { void refreshJobs(); }} /> : null}
+                  {jobs.map(job => {
+                    const uncertain = job.state === 'sending' || job.state === 'unknown';
+                    const id = [job.trace && `追溯码 ${job.trace}`, job.box && `箱号 ${job.box}`].filter(Boolean).join('　');
+                    const confirm = (action: ResumeAction) => setNotice({ title: `核对第 ${job.next + 1} 份`,
+                      message: `${job.model}\n${id}\n${action === 'printed' ? '确认这份已经完整出纸，将从下一份继续。' : '确认这份仍需打印，将沿用原编号提交。'}`,
+                      resume: { job, action } });
+                    return <View key={job.id} style={[styles.card, styles.taskCard]}>
+                      <Text style={styles.model}>改标 · {job.model}</Text>
+                      <Text style={styles.detail}>{job.state === 'done' ? `已处理 ${job.total} 份` :
+                        `已处理 ${job.next}/${job.total} 份 · 第 ${job.next + 1} 份${uncertain ? '待核对出纸' : '待提交'}`}</Text>
+                      {job.state !== 'done' && <>{id ? <Text selectable style={styles.detail}>{id}</Text> : null}
+                        {job.message ? <Text style={styles.correctionError}>{job.message}</Text> : null}
+                        <View style={styles.taskActions}>{uncertain ? <>
+                          <UiToolbarButton compact label="已出纸，继续" disabled={processing} onPress={() => confirm('printed')} />
+                          <UiToolbarButton compact label="核对后重试" disabled={processing} onPress={() => confirm('retry')} />
+                        </> : <UiToolbarButton compact label="继续打印" disabled={processing} onPress={() => { void printEdited({ job, action: 'continue' }); }} />}</View>
+                      </>}
+                    </View>;
+                  })}
+                  {historyStatus === 'ready' && <Text style={styles.modalHint}>{jobs.length ? '改标任务已按份保存' : unreadableTaskIds.length > 0 || tasks.some((task) => task.internalAction)
                     ? '内部标签建标和换贴任务可在重新打开页面后继续处理' : '仅显示本次页面内的任务，离开页面后清空'}</Text>}
                   {tasks.map(task => renderTaskReceipt(task, true))}
                   {unreadableTaskIds.map(id => <Text key={id} selectable style={styles.correctionError}>
                     { `任务记录异常，已保留待核对\n编号：${id}` }
                   </Text>)}
-                  {historyStatus === 'ready' && tasks.length === 0 && unreadableTaskIds.length === 0 ? <View style={styles.taskEmpty}><Text style={styles.emptyTitle}>暂无补打任务</Text></View> : null}
+                  {historyStatus === 'ready' && !jobsError && !jobs.length && tasks.length === 0 && unreadableTaskIds.length === 0 ? <View style={styles.taskEmpty}><Text style={styles.emptyTitle}>暂无补打任务</Text></View> : null}
                 </ScrollView>
               </AppModalCard>
             </View>

@@ -1,7 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { backendJsonRequest } from '../backendApi';
 import { ERP_ACCOUNTS } from '../erpAccounts';
-import { fetchAllPendingPurchaseReceives, fetchPurchaseReceiveVoucher, fetchPurchaseReceiveVoucherStatuses, getPurchaseReceiveBindingLines, loadCachedPurchaseReceiveVoucher, mapPurchaseReceiveVoucher } from '../erpPurchaseReceive';
+import { fetchAllPendingPurchaseReceives, fetchPurchaseReceiveVoucher, fetchPurchaseReceiveVoucherStatuses, getPurchaseReceiveBindingLines, loadCachedPurchaseReceiveVoucher, loadCachedPurchaseReceiveVoucherStatuses, mapPurchaseReceiveVoucher } from '../erpPurchaseReceive';
 import { buildOutboundProgress } from '../outboundProgress';
 
 jest.mock('@react-native-async-storage/async-storage', () =>
@@ -27,6 +27,12 @@ it('requires the selected account, document, warehouse and pending state when re
   }
   await AsyncStorage.setItem(key, JSON.stringify({ cachedAt: new Date().toISOString(), data: voucher }));
   expect((await loadCachedPurchaseReceiveVoucher(account.key, code))?.data).toEqual(voucher);
+  for (const offset of [60_000, -13 * 60 * 60_000]) {
+    await AsyncStorage.setItem(key, JSON.stringify({ cachedAt: new Date(Date.now() + offset).toISOString(), data: voucher }));
+    expect(await loadCachedPurchaseReceiveVoucher(account.key, code)).toBeNull();
+  }
+  await AsyncStorage.setItem(key, JSON.stringify({ cachedAt: new Date().toISOString(), data: { ...voucher, lines: [null] } }));
+  expect(await loadCachedPurchaseReceiveVoucher(account.key, code)).toBeNull();
 });
 
 it('rejects a wrong-account receipt and distinguishes missing audit statuses from an empty result', async () => {
@@ -40,6 +46,13 @@ it('rejects a wrong-account receipt and distinguishes missing audit statuses fro
   request.mockResolvedValueOnce({ success: true }).mockResolvedValueOnce({ success: true, statuses: [] });
   await expect(fetchPurchaseReceiveVoucherStatuses(account)).rejects.toThrow('审核状态列表');
   await expect(fetchPurchaseReceiveVoucherStatuses(account)).resolves.toEqual([]);
+  const invalidStatuses = [{ voucherCode: 'II-TEST', status: 'unexpected' }];
+  await AsyncStorage.setItem(`erp_purchase_receive_status_v1:${account.key}`, JSON.stringify({
+    cachedAt: new Date().toISOString(), data: invalidStatuses,
+  }));
+  expect(await loadCachedPurchaseReceiveVoucherStatuses(account.key)).toBeNull();
+  request.mockResolvedValueOnce({ success: true, statuses: invalidStatuses });
+  await expect(fetchPurchaseReceiveVoucherStatuses(account)).rejects.toThrow('有效状态');
 });
 
 it.each(['珠海极海半导体有限公司', '珠海领芯科技有限公司'])(
@@ -109,7 +122,8 @@ it('keeps reading when other Shanghai warehouses occupy the entire first page', 
 });
 
 it('rejects a failed later page instead of returning a partial list', async () => {
-  request.mockResolvedValueOnce(page([])).mockRejectedValueOnce(new Error('page unavailable'));
+  request.mockResolvedValueOnce(page([['II-first', ERP_ACCOUNTS[0].expectedWarehouseName, '00']]))
+    .mockRejectedValueOnce(new Error('page unavailable'));
   await expect(fetchAllPendingPurchaseReceives(ERP_ACCOUNTS[0])).rejects.toThrow('page unavailable');
 });
 
@@ -118,7 +132,7 @@ it('deduplicates page overlaps and bounds abnormal page counts', async () => {
   const row = ['II-1', account.expectedWarehouseName, '00'];
   request.mockResolvedValueOnce(page([row])).mockResolvedValueOnce(page([row]));
   expect((await fetchAllPendingPurchaseReceives(account)).items).toHaveLength(1);
-  request.mockResolvedValueOnce(page([], 10_001));
+  request.mockResolvedValueOnce(page([row], 10_001));
   await expect(fetchAllPendingPurchaseReceives(account)).rejects.toThrow('超过100页');
 });
 

@@ -42,6 +42,21 @@ afterEach(async () => {
   Dimensions.set({ window: originalWindow, screen: originalScreen });
 });
 
+it('explains the protected ERP warehouse before opening a delete confirmation', async () => {
+  const { showConfirm, showWarning } = jest.requireMock('@/components/CustomAlert').useCustomAlert();
+  jest.mocked(database.getAllWarehouses).mockResolvedValue([
+    { id: 'erp', name: '无锡仓库', is_default: false }, { id: 'custom', name: '普通仓', is_default: false },
+  ]);
+  await act(async () => { root = TestRenderer.create(<WarehouseManagementScreen />); });
+  const buttons = root!.root.findAllByType(AnimatedButton).filter(node => node.props.children?.props.name === 'trash-2');
+  await act(async () => { buttons[0].props.onPress(); });
+  expect(showWarning).toHaveBeenCalledWith(expect.stringContaining('ERP'));
+  expect(showConfirm).not.toHaveBeenCalled();
+  await act(async () => { buttons[1].props.onPress(); });
+  expect(showConfirm).toHaveBeenCalledWith('确认删除', expect.stringContaining('普通仓'), expect.any(Function), true);
+  expect(database.deleteWarehouse).not.toHaveBeenCalled();
+});
+
 it.each([
   { width: 320, height: 480, fontScale: 1.3 },
   { width: 768, height: 1024, fontScale: 1 },

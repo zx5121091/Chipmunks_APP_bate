@@ -45,6 +45,7 @@ import {
   getExistingInventoryCheckRecordIds,
   addInventoryCheckRecordsBatch,
   generateCheckNo,
+  getInventoryCheckArchiveId,
   generateId,
   updateInventoryCheckDocumentSyncStatus,
 } from '@/utils/database';
@@ -1009,7 +1010,7 @@ export default function InventoryScreen() {
       undefined,
       undefined,
       fileName,
-      { warehouse },
+      { warehouse, inventoryArchiveId: await getInventoryCheckArchiveId(checkNo, warehouse.id) },
     );
 
     return {
@@ -1065,7 +1066,7 @@ export default function InventoryScreen() {
       });
 
       logger.log('[库存盘点] 开始保存盘点记录，共', allDraftRecords.length, '条');
-      let checkNo = await generateCheckNo();
+      let checkNo = await generateCheckNo(currentWarehouse.id);
       const today = formatDate(new Date().toISOString());
       const createdAt = getISODateTime();
       logger.log('[库存盘点] 盘点单号:', checkNo);

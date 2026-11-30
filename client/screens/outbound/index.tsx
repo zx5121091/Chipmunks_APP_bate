@@ -1487,7 +1487,7 @@ export default function PDAScanScreen() {
       }
       // 如果旧档案已有同名仓库，优先沿用当前有效的仓库 ID。
       const current = warehouseList.find((warehouse) => warehouse.id === currentWarehouseRef.current?.id);
-      const matched = current?.name.trim() === name ? current : findErpWarehouse(name, warehouseList);
+      const matched = findErpWarehouse(name, warehouseList, current);
       if (!matched?.id.trim()) {
         throw new Error(`ERP 单据 ${voucher.code} 的仓库「${name}」未在仓库档案登记（${voucher.accountName}）`);
       }

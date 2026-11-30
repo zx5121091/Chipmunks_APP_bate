@@ -43,19 +43,26 @@ export function claimOtaNotice(kind: 'ready' | 'applied', id: string): Promise<b
   noticeQueue = operation;
   return operation;
 }
-export async function recordRunningUpdate(): Promise<AppliedUpdate | null> {
+export async function recordRunningUpdate(startedAt = new Date().toISOString()): Promise<AppliedUpdate | null> {
   if (!Updates.isEnabled || Updates.isEmbeddedLaunch || !Updates.updateId) return null;
   const previous = await AsyncStorage.getItem(KEY);
   let parsed: AppliedUpdate | null = null;
   try { parsed = previous ? JSON.parse(previous) : null; } catch { /* Replace damaged display metadata. */ }
   if (parsed?.id === Updates.updateId) return null;
-  const value = { id: Updates.updateId, appliedAt: new Date().toISOString(), notes: updateNotes(Updates.manifest) };
+  const value = { id: Updates.updateId, appliedAt: startedAt, notes: updateNotes(Updates.manifest) };
   await AsyncStorage.setItem(KEY, JSON.stringify(value));
   return value;
 }
 export async function readAppliedUpdate(): Promise<AppliedUpdate | null> {
   const value = await AsyncStorage.getItem(KEY);
   try { return value ? JSON.parse(value) : null; } catch { return null; }
+}
+export async function readRunningOtaAppliedAt(): Promise<number | undefined> {
+  if (!Updates.isEnabled || Updates.isEmbeddedLaunch || !Updates.updateId) return;
+  const applied = await readAppliedUpdate();
+  if (applied?.id !== Updates.updateId || typeof applied.appliedAt !== 'string') return;
+  const timestamp = Date.parse(applied.appliedAt);
+  if (timestamp > 0 && timestamp <= Date.now()) return timestamp;
 }
 let checking: Promise<'downloaded' | 'latest'> | null = null;
 
@@ -96,13 +103,16 @@ export function downloadOtaUpdate(): Promise<'downloaded' | 'latest'> {
   if (!checking) {
     checking = (async () => {
       const result = await withOtaDeadline(Updates.checkForUpdateAsync(), 15_000, '检查热更新超时，请重试。');
+      const rollbackMessage = '服务器已撤回热更新，请重新检查当前版本。';
+      if (result.isRollBackToEmbedded) throw new Error(rollbackMessage);
       if (result.isAvailable) {
         const manifest = result.manifest as { id?: string; createdAt?: string } | undefined;
         const candidate = { updateId: manifest?.id, createdAt: manifest?.createdAt ? new Date(manifest.createdAt) : undefined };
         // The native launch timestamp is available even with empty app storage.
         if (isCurrentOrOlderUpdate(candidate, Updates)) return 'latest' as const;
-        await withOtaDeadline(Updates.fetchUpdateAsync(), 120_000, '下载热更新超时，请重试。');
-        return 'downloaded' as const;
+        const fetched = await withOtaDeadline(Updates.fetchUpdateAsync(), 120_000, '下载热更新超时，请重试。');
+        if (fetched.isRollBackToEmbedded) throw new Error(rollbackMessage);
+        return fetched.isNew ? 'downloaded' as const : 'latest' as const;
       }
       if (Updates.runtimeVersion) {
         await verifyOtaCompatibility(Updates.runtimeVersion);

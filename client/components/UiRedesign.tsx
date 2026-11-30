@@ -49,6 +49,7 @@ interface UiListItemProps {
 }
 
 interface UiToolbarButtonProps {
+  accessibilityLabel?: string;
   label: string;
   icon?: IconName;
   assetIcon?: UiAssetIconName;
@@ -271,6 +272,7 @@ export function UiListItem({
 
 export function UiToolbarButton({
   label,
+  accessibilityLabel,
   icon,
   assetIcon,
   color,
@@ -312,6 +314,7 @@ export function UiToolbarButton({
   return (
     <AnimatedButton
       containerStyle={containerStyle}
+      accessibilityLabel={accessibilityLabel}
       style={[
         styles.toolbarButton,
         isCompact ? styles.toolbarButtonCompact : styles.toolbarButtonDefault,

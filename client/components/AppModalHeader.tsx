@@ -10,20 +10,21 @@ import { MIN_TOUCH_TARGET } from '@/utils/responsive';
 interface AppModalHeaderProps {
   title: string;
   subtitle?: string;
+  compact?: boolean;
   onClose?: () => void;
 }
 
-export function AppModalHeader({ title, subtitle, onClose }: AppModalHeaderProps) {
+export function AppModalHeader({ title, subtitle, compact, onClose }: AppModalHeaderProps) {
   const { theme } = useTheme();
 
   return (
     <View
       style={{
         flexDirection: 'row',
-        alignItems: 'flex-start',
+        alignItems: compact ? 'center' : 'flex-start',
         justifyContent: 'space-between',
         gap: Spacing.sm,
-        marginBottom: Spacing.md,
+        marginBottom: compact ? 0 : Spacing.md,
       }}
     >
       <View style={{ flex: 1 }}>

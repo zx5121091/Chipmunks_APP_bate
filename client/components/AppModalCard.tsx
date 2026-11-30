@@ -13,6 +13,7 @@ type AppModalCardSize = 'auto' | 'compact' | 'form' | 'largeForm' | 'list';
 interface AppModalCardProps {
   title: string;
   subtitle?: string;
+  compactHeader?: boolean;
   onClose?: () => void;
   children: React.ReactNode;
   footer?: React.ReactNode;
@@ -31,6 +32,7 @@ interface AppModalCardProps {
 export function AppModalCard({
   title,
   subtitle,
+  compactHeader,
   onClose,
   children,
   footer,
@@ -146,10 +148,10 @@ export function AppModalCard({
             flexShrink: 0,
             paddingHorizontal: Spacing.md,
             paddingTop: Spacing.md,
-            paddingBottom: Spacing.sm,
+            paddingBottom: compactHeader ? Spacing.xs : Spacing.sm,
           }}
         >
-          <AppModalHeader title={title} subtitle={subtitle} onClose={onClose} />
+          <AppModalHeader title={title} subtitle={subtitle} compact={compactHeader} onClose={onClose} />
         </View>
 
         <View

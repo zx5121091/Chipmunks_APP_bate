@@ -5,6 +5,7 @@ import { APP_MOTION } from '@/constants/motion';
 import { MIN_TOUCH_TARGET } from '@/utils/responsive';
 
 interface AnimatedButtonProps {
+  accessibilityLabel?: string;
   onPress: () => void;
   children: React.ReactNode;
   style?: StyleProp<ViewStyle>;
@@ -15,12 +16,12 @@ interface AnimatedButtonProps {
   activeOpacity?: number;
 }
 
-export function AnimatedButton({ onPress, children, style, containerStyle, textStyle, disabled = false,
+export function AnimatedButton({ onPress, children, style, containerStyle, textStyle, accessibilityLabel, disabled = false,
   activeScale = APP_MOTION.buttonScale, activeOpacity = 0.86 }: AnimatedButtonProps) {
   return <Animated.View style={containerStyle}>
     <AppPressable style={[{ width: '100%', minHeight: MIN_TOUCH_TARGET }, style]}
       onPress={onPress} motionScale={activeScale} activeOpacity={activeOpacity}
-      accessibilityRole="button" accessibilityState={{ disabled }} disabled={disabled}>
+      accessibilityRole="button" accessibilityLabel={accessibilityLabel} accessibilityState={{ disabled }} disabled={disabled}>
       {typeof children === 'string' ? <Text style={textStyle}>{children}</Text> : children}
     </AppPressable>
   </Animated.View>;

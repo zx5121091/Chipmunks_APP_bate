@@ -138,6 +138,49 @@ test('native snapshot validation is read-only and completes before returning a f
   assert.doesNotMatch(validation, /OPEN_READWRITE|execSQL|COUNT\(\*\)|rootpage/);
 });
 
+test('legacy JSON expression indexes are removed before native-compatible snapshots are created', () => {
+  assert.match(databaseSource,
+    /DROP INDEX IF EXISTS idx_\$\{table\}_package_identity/);
+  assert.match(databaseSource, /DROP INDEX IF EXISTS idx_unpack_root_identity/);
+  assert.match(databaseSource, /DROP INDEX IF EXISTS idx_unpack_parent_identity/);
+  assert.doesNotMatch(databaseSource,
+    /CREATE INDEX IF NOT EXISTS idx_\$\{table\}_package_identity/);
+  assert.doesNotMatch(databaseSource,
+    /CREATE INDEX IF NOT EXISTS idx_unpack_(?:root|parent)_identity/);
+
+  withSnapshotFixture(({ source, snapshotPath, create }) => {
+    const identityTables = [
+      'materials',
+      'unpack_records',
+      'inbound_records',
+      'inventory_check_records',
+      'sales_return_records',
+    ];
+    for (const table of identityTables) {
+      source.exec(`CREATE TABLE [${table}] (package_key TEXT, root_package_key TEXT, parent_package_key TEXT)`);
+      source.exec(`CREATE INDEX idx_${table}_package_identity ON [${table}] (
+        CASE WHEN json_valid(package_key) THEN COALESCE(json_extract(package_key, '$[1]'), package_key) ELSE package_key END
+      )`);
+    }
+    source.exec(`
+      CREATE INDEX idx_unpack_root_identity ON [unpack_records] (
+        CASE WHEN json_valid(root_package_key) THEN COALESCE(json_extract(root_package_key, '$[1]'), root_package_key) ELSE root_package_key END
+      );
+      CREATE INDEX idx_unpack_parent_identity ON [unpack_records] (
+        CASE WHEN json_valid(parent_package_key) THEN COALESCE(json_extract(parent_package_key, '$[1]'), parent_package_key) ELSE parent_package_key END
+      );
+    `);
+
+    for (const table of identityTables) source.exec(`DROP INDEX IF EXISTS idx_${table}_package_identity`);
+    source.exec('DROP INDEX IF EXISTS idx_unpack_root_identity; DROP INDEX IF EXISTS idx_unpack_parent_identity');
+
+    const expectedSchema = source.prepare(snapshotSchemaQuery).all();
+    assert.doesNotMatch(JSON.stringify(expectedSchema), /json_valid|json_extract/);
+    create();
+    validatedSnapshot(snapshotPath, expectedSchema);
+  });
+});
+
 // Execute the native validator's SQL against independent real SQLite files.
 // This verifies snapshot semantics; it is not an Android device/WorkManager test.
 function validatedSnapshot(snapshotPath, expectedSchema) {

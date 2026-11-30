@@ -4,6 +4,7 @@ import OutboundOrderRulesScreen from '../index';
 import { AppModalActions } from '@/components/AppModalActions';
 import { useCustomAlert } from '@/components/CustomAlert';
 import { getAllWarehouses, type Warehouse } from '@/utils/database';
+import { fetchSaleDispatchSampleWarehouse } from '@/utils/erpSaleDispatch';
 import {
   clearOutboundWarehouseOrderRule,
   inferOutboundOrderRuleFromSample,
@@ -31,6 +32,7 @@ jest.mock('@/components/CustomAlert', () => {
   return { useCustomAlert: () => alert };
 });
 jest.mock('@/utils/database', () => ({ getAllWarehouses: jest.fn() }));
+jest.mock('@/utils/erpSaleDispatch', () => ({ fetchSaleDispatchSampleWarehouse: jest.fn() }));
 jest.mock('@react-native-async-storage/async-storage', () =>
   jest.requireActual('@react-native-async-storage/async-storage/jest/async-storage-mock'));
 jest.mock('expo-constants', () => ({ __esModule: true, default: {} }));
@@ -84,6 +86,7 @@ beforeEach(() => {
     return { remove: () => { listeners.delete(listener); } };
   });
   jest.mocked(getAllWarehouses).mockResolvedValue(warehouses);
+  jest.mocked(fetchSaleDispatchSampleWarehouse).mockReset().mockResolvedValue('上海仓库');
   jest.mocked(loadOutboundWarehouseOrderRules).mockResolvedValue({});
   jest.mocked(saveOutboundWarehouseOrderRule).mockResolvedValue({ 'warehouse-1': inferOutboundOrderRuleFromSample(sample) });
   jest.mocked(clearOutboundWarehouseOrderRule).mockResolvedValue({});
@@ -199,6 +202,44 @@ it('keeps invalid or conflicting samples in the editor without committing', asyn
   await act(async () => { await actions().props.onPrimaryPress(); });
   expect(useCustomAlert().showWarning).toHaveBeenCalledWith('该样例会同时匹配 无锡仓库，请调整后再保存');
   expect(input().props.value).toBe(sample);
+  expect(saveOutboundWarehouseOrderRule).not.toHaveBeenCalled();
+});
+
+it('explains an unroutable format before querying ERP or saving', async () => {
+  await mount();
+  await openEditor();
+  await typeSample('CUSTOM-2026-11-30-01');
+  expect(actions().props.primaryDisabled).toBe(true);
+  expect(root!.root.findAllByType(Text).some(node => String(node.props.children).includes('无法匹配 ERP 账套'))).toBe(true);
+  await act(async () => { await actions().props.onPrimaryPress(); });
+  expect(fetchSaleDispatchSampleWarehouse).not.toHaveBeenCalled();
+  expect(saveOutboundWarehouseOrderRule).not.toHaveBeenCalled();
+});
+
+it('preserves the previous sample if the voucher warehouse differs or ERP cannot verify it', async () => {
+  jest.mocked(fetchSaleDispatchSampleWarehouse).mockResolvedValueOnce('无锡仓库')
+    .mockRejectedValueOnce(new Error('ERP连接失败'));
+  await mount();
+  await openEditor();
+  await typeSample(sample);
+  await act(async () => { await actions().props.onPrimaryPress(); });
+  expect(fetchSaleDispatchSampleWarehouse).toHaveBeenCalledWith(expect.objectContaining({ key: 'shanghai-chipmunk' }), sample);
+  expect(useCustomAlert().showWarning).toHaveBeenCalledWith(expect.stringContaining('属于「无锡仓库」'));
+  await act(async () => { await actions().props.onPrimaryPress(); });
+  expect(useCustomAlert().showWarning).toHaveBeenCalledWith('ERP连接失败');
+  expect(input().props.value).toBe(sample);
+  expect(saveOutboundWarehouseOrderRule).not.toHaveBeenCalled();
+});
+
+it('does not overwrite a rule when its warehouse verification finishes after leaving settings', async () => {
+  const lookup = deferred<string>();
+  jest.mocked(fetchSaleDispatchSampleWarehouse).mockReturnValueOnce(lookup.promise);
+  await mount();
+  await openEditor();
+  await typeSample();
+  await act(async () => { void actions().props.onPrimaryPress(); });
+  await act(async () => { root!.unmount(); root = undefined; });
+  await act(async () => { lookup.resolve('上海仓库'); });
   expect(saveOutboundWarehouseOrderRule).not.toHaveBeenCalled();
 });
 

@@ -1294,6 +1294,23 @@ it('reports exact, generic and missing inventory bindings while keeping existing
     .toEqual({ inventoryCode: null, matchKind: 'none' });
 });
 
+it('retries the same exact version and only falls back after a successful miss', async () => {
+  const model = 'MATCH-READ-ERROR';
+  await database.addInventoryBinding({ scan_model: model, version: '', inventory_code: 'READ-GENERIC' });
+  await database.addInventoryBinding({ scan_model: model, version: 'V1', inventory_code: 'READ-EXACT' });
+  const read = jest.spyOn(mockAdapter, 'getFirstAsync').mockRejectedValueOnce(new Error('database is locked'));
+  try {
+    await expect(database.getInventoryBindingMatchByModel(model, 'V1')).resolves.toEqual({
+      inventoryCode: 'READ-EXACT', matchKind: 'exact',
+    });
+    expect(read.mock.calls.map(([, params]) => params)).toEqual([[model, 'V1'], [model, 'V1']]);
+    read.mockClear().mockRejectedValue(new Error('database is locked'));
+    await expect(database.getInventoryCodeByModel(model, 'V1')).rejects.toThrow('物料绑定读取失败');
+    expect(read.mock.calls.length).toBeGreaterThan(1);
+    expect(read.mock.calls.every(([, params]) => params?.[1] === 'V1')).toBe(true);
+  } finally { read.mockRestore(); }
+});
+
 it('accepts full database backups with or without the retired placeholder table', async () => {
   expect(retiredPlaceholderTables()).toEqual([]);
   await expect(database.validateRestoredDatabaseSchema(mockAdapter as unknown as SQLiteDatabase))
@@ -2219,6 +2236,105 @@ it.each(['inbound', 'inventory'] as const)('atomically deletes a %s detail and i
   await remove(no + 'B');
   await remove(no + 'A');
   expect(state('A')).toBeUndefined();
+});
+
+it('preserves count-time codes, ERP snapshots and sync receipts after ordinary bindings change', async () => {
+  const model = 'COUNT-SNAPSHOT-BINDING';
+  const no = 'COUNT-SNAPSHOT';
+  const id = await database.addInventoryBinding({ scan_model: model, inventory_code: 'SNAP-A', version: '' });
+  for (const code of ['SNAP-A', '']) {
+    await database.addInventoryCheckRecord({ ...common, inventory_code: code, scan_model: model, check_no: no,
+      check_type: 'whole', erp_quantity: 15, check_date: '2026-11-29' });
+  }
+  await database.updateInventoryCheckDocumentSyncStatus(no, warehouse.id, 'success', 'original.xlsx');
+  await database.updateInventoryBinding(id, { inventory_code: 'SNAP-B' });
+  const rows = await database.getInventoryCheckRecordsByNo(no, warehouse.id);
+  expect(rows.map(row => row.inventory_code || '').sort()).toEqual(['', 'SNAP-A']);
+  expect(rows.every(row => row.erp_quantity === 15 && row.sync_file_name === 'original.xlsx')).toBe(true);
+  const exported = (await database.getInventoryCheckExportSummaryRows(warehouse.id)).filter(row => row.scan_model === model);
+  expect(exported.map(row => row.inventory_code).sort()).toEqual(['', 'SNAP-A']);
+  expect((await database.getInventoryBindingsByModel(model))[0].inventory_code).toBe('SNAP-B');
+});
+
+it('reserves count numbers after deletion and retains their archive identities after restart', async () => {
+  const no = await database.generateCheckNo(warehouse.id);
+  const id = await database.getInventoryCheckArchiveId(no, warehouse.id);
+  await database.addInventoryCheckRecord({ ...common, scan_model: 'NUMBER', check_no: no,
+    check_type: 'whole', check_date: '2026-11-29' });
+  await database.deleteInventoryCheckDocument(no, warehouse.id);
+  await database.reinitializeDatabase();
+  expect(await database.getInventoryCheckArchiveId(no, warehouse.id)).toBe(id);
+  const other = await database.generateCheckNo('NUMBER-OTHER');
+  expect(Number(other.split('-').pop())).toBeGreaterThan(Number(no.split('-').pop()));
+  expect(await database.getInventoryCheckArchiveId(other, 'NUMBER-OTHER')).not.toBe(id);
+});
+
+it('registers existing count documents when opening a pre-registry database', async () => {
+  const no = 'PD-LEGACY-REGISTRY';
+  const row = { ...common, scan_model: 'LEGACY', check_no: no, check_type: 'whole' as const, check_date: '2026-11-26' };
+  await database.addInventoryCheckRecordsBatch([{ ...row, id: 'REGISTRY-1' }, { ...row, id: 'REGISTRY-2' }]);
+  sqlite.prepare('DELETE FROM [盘点单号登记] WHERE check_no = ?').run(no);
+  sqlite.exec("DELETE FROM [系统配置] WHERE key = 'inventory_document_registry_v1'");
+  await database.reinitializeDatabase();
+  const id = await database.getInventoryCheckArchiveId(no, warehouse.id);
+  expect(id).toMatch(/^[a-f0-9]{32}$/);
+  await database.reinitializeDatabase();
+  expect(await database.getInventoryCheckArchiveId(no, warehouse.id)).toBe(id);
+  expect(await database.getInventoryCheckRecordsByNo(no, warehouse.id)).toHaveLength(2);
+});
+
+it('reopens only the affected completed ERP receipt and allows its missing package to be scanned again', async () => {
+  const no = 'II-REOPEN-COMPLETE';
+  const rows = ['REOPEN-A', 'REOPEN-B'].map(id => ({ ...receipt, id, traceNo: id, inbound_no: no }));
+  await database.addInboundRecordsBatch(rows, { completionStatus: 'complete', expectedSavedIds: [] });
+  await database.deleteInboundRecord(rows[1].id);
+  expect(await database.getInboundRecordsByNo(no, warehouse.id, account))
+    .toEqual([expect.objectContaining({ id: rows[0].id, completion_status: 'partial', sync_status: 'pending' })]);
+  await database.addInboundRecordsBatch([rows[1]], { completionStatus: 'complete', expectedSavedIds: [rows[0].id] });
+  expect((await database.getInboundRecordsByNo(no, warehouse.id, account)).map(row => row.completion_status))
+    .toEqual(['complete', 'complete']);
+});
+
+it('keeps the ERP warehouses available for vouchers while permitting deletion of ordinary empty warehouses', async () => {
+  const { ERP_ACCOUNTS } = require('../erpAccounts') as typeof import('../erpAccounts');
+  const previousDefault = await database.getDefaultWarehouse();
+  const defaultId = await database.addWarehouse({ name: '删除测试默认仓', is_default: true });
+  const added: string[] = [defaultId];
+  try {
+    for (const { expectedWarehouseName } of ERP_ACCOUNTS) {
+      const existing = (await database.getAllWarehouses()).find(item => item.name === expectedWarehouseName);
+      const id = existing?.id ?? await database.addWarehouse({ name: expectedWarehouseName });
+      if (!existing) added.push(id);
+      await expect(database.deleteWarehouse(id)).rejects.toThrow('ERP');
+      expect(await database.getAllWarehouses()).toContainEqual(expect.objectContaining({ id, is_default: false }));
+    }
+    await expect(database.deleteWarehouse(defaultId)).rejects.toThrow('默认仓库');
+    const ordinary = await database.addWarehouse({ name: '可删除普通空仓' });
+    await database.deleteWarehouse(ordinary);
+    expect((await database.getAllWarehouses()).some(row => row.id === ordinary)).toBe(false);
+  } finally {
+    for (const id of added) sqlite.prepare('DELETE FROM [仓库] WHERE id = ?').run(id);
+    if (previousDefault) await database.updateWarehouse(previousDefault.id, { is_default: true });
+  }
+});
+
+it('treats punctuation literally in each material binding search field and paginates the same matches', async () => {
+  const literal = 'ZX!_%';
+  for (const [suffix, text] of [['match', literal], ['decoy', 'ZX!1A']]) {
+    await database.addInventoryBinding({ scan_model: text + '-M', inventory_code: 'PUN-M-' + suffix });
+    await database.addInventoryBinding({ scan_model: 'PUN-C-' + suffix, inventory_code: text + '-C' });
+    await database.addInventoryBinding({ scan_model: 'PUN-V-' + suffix, inventory_code: 'PUN-V-' + suffix, version: text });
+    await database.addInventoryBinding({ scan_model: 'PUN-2-' + suffix, inventory_code: 'PUN-2-' + suffix, versions: ['A', text] });
+    await database.addInventoryBinding({ scan_model: 'PUN-S-' + suffix, inventory_code: 'PUN-S-' + suffix, supplier: text });
+  }
+  for (const keyword of [literal.toLowerCase(), '_%', '!_%']) {
+    const items = await database.getInventoryBindingsPage({ keyword, pageSize: 1000 });
+    expect(items.items.filter(row => row.inventory_code.includes('decoy') || row.inventory_code === 'ZX!1A-C')).toEqual([]);
+    expect(items.items.filter(row => row.inventory_code.includes('match') || row.inventory_code === literal + '-C')).toHaveLength(5);
+  }
+  const lastPage = await database.getInventoryBindingsPage({ keyword: literal, supplierStatus: 'unassigned', pageSize: 3, page: 2 });
+  expect(lastPage).toMatchObject({ total: 4, page: 2 });
+  expect(lastPage.items).toHaveLength(1);
 });
 
 it('applies accepted sync status only to the exact set of saved document rows', async () => {

@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { backendJsonRequest, buildErpProxyPath } from '@/utils/backendApi';
+import type { InboundDocumentSummary } from '@/utils/database';
 import {
   type ErpAccountConfig,
   type ErpAccountKey,
@@ -8,6 +9,7 @@ import {
   requireErpAccountBackend,
 } from '@/utils/erpAccounts';
 import { safeJsonParseNullable } from '@/utils/json';
+import { logger } from '@/utils/logger';
 import { formatUserFacingErrorMessage } from '@/utils/userFacingError';
 
 const PURCHASE_RECEIVE_LIST_PATH = buildErpProxyPath(
@@ -56,6 +58,25 @@ export interface PurchaseReceiveListResult {
   totalCount: number;
   totalPageNum: number;
 }
+
+export const getLocalPurchaseReceiveProgress = (
+  account: ErpAccountConfig,
+  documents: readonly Pick<InboundDocumentSummary, 'inbound_no' | 'warehouse_name' | 'erp_account_key' | 'completion_status'>[],
+) => {
+  const partial = new Set<string>();
+  const completed = new Set<string>();
+  for (const document of documents) {
+    const belongsToAccount = document.erp_account_key
+      ? document.erp_account_key === account.key
+      : document.warehouse_name.trim() === account.expectedWarehouseName;
+    const code = document.inbound_no.trim().toUpperCase();
+    if (belongsToAccount && code) {
+      const codes = document.completion_status === 'partial' ? partial : completed;
+      codes.add(code);
+    }
+  }
+  return { partial, completed };
+};
 
 const pendingListRequests = new Map<string, Promise<PurchaseReceiveListResult>>();
 const pendingListSnapshots = new Map<ErpAccountKey, PurchaseReceiveCacheEntry<PurchaseReceiveListResult>>();
@@ -251,13 +272,24 @@ const getStatusCacheKey = (accountKey: ErpAccountKey) =>
   `${PURCHASE_RECEIVE_STATUS_CACHE_PREFIX}:${accountKey}`;
 
 const readCache = async <T>(key: string): Promise<PurchaseReceiveCacheEntry<T> | null> => {
-  const text = await AsyncStorage.getItem(key);
-  return text ? safeJsonParseNullable<PurchaseReceiveCacheEntry<T>>(text, key) : null;
+  try {
+    const text = await AsyncStorage.getItem(key);
+    const entry = text ? safeJsonParseNullable<PurchaseReceiveCacheEntry<T>>(text, key) : null;
+    const cachedAt = entry && typeof entry.cachedAt === 'string' ? Date.parse(entry.cachedAt) : NaN;
+    return cachedAt <= Date.now() ? entry : null;
+  } catch (error) {
+    logger.warn('[采购入库] 缓存读取失败，将重新查询', error);
+    return null;
+  }
 };
 
 const writeCache = async <T>(key: string, data: T): Promise<PurchaseReceiveCacheEntry<T>> => {
   const entry = { cachedAt: new Date().toISOString(), data };
-  await AsyncStorage.setItem(key, JSON.stringify(entry));
+  try {
+    await AsyncStorage.setItem(key, JSON.stringify(entry));
+  } catch (error) {
+    logger.warn('[采购入库] 缓存写入失败，本次继续使用查询结果', error);
+  }
   return entry;
 };
 
@@ -272,7 +304,10 @@ export const loadCachedPendingPurchaseReceives = async (accountKey: ErpAccountKe
   const refreshed = getPendingPurchaseReceivesSnapshot(accountKey);
   if (refreshed) return refreshed;
   const account = getErpAccountByKey(accountKey);
-  if (!cached || !account || !Array.isArray(cached.data?.items)) {
+  if (!cached || !account || !Array.isArray(cached.data?.items) ||
+      !cached.data.items.every(item => item?.accountKey === accountKey &&
+        typeof item.code === 'string' && item.code.trim() && typeof item.warehouseName === 'string' &&
+        typeof item.partnerName === 'string' && typeof item.voucherDate === 'string')) {
     return null;
   }
 
@@ -309,20 +344,20 @@ export const loadCachedPurchaseReceiveVoucher = async (
   }
 
   const cachedAt = Date.parse(cached.cachedAt);
-  if (
-    !Number.isFinite(cachedAt) ||
-    Date.now() - cachedAt > PURCHASE_RECEIVE_DETAIL_CACHE_TTL_MS
-  ) {
-    await AsyncStorage.removeItem(cacheKey);
+  if (Date.now() - cachedAt > PURCHASE_RECEIVE_DETAIL_CACHE_TTL_MS) {
+    // A live lookup replaces this entry. Deleting it here could race a newer write.
     return null;
   }
 
   const account = getErpAccountByKey(accountKey);
   const voucher = cached.data;
   if (!account || voucher?.accountKey !== accountKey ||
-      asText(voucher.code).toUpperCase() !== voucherCode.trim().toUpperCase() ||
+      typeof voucher.code !== 'string' || voucher.code.trim().toUpperCase() !== voucherCode.trim().toUpperCase() ||
       voucher.warehouseName !== account.expectedWarehouseName ||
-      voucher.stateCode !== '00' || !Array.isArray(voucher.lines)) {
+      voucher.stateCode !== '00' || typeof voucher.partnerName !== 'string' || !Array.isArray(voucher.lines) ||
+      !voucher.lines.every(line => line && typeof line.inventoryCode === 'string' &&
+        typeof line.inventoryName === 'string' && typeof line.specification === 'string' &&
+        Number.isFinite(line.quantity))) {
     return null;
   }
 
@@ -332,8 +367,13 @@ export const loadCachedPurchaseReceiveVoucher = async (
 export const savePurchaseReceiveVoucherCache = (voucher: PurchaseReceiveVoucher) =>
   writeCache(getDetailCacheKey(voucher.accountKey, voucher.code), voucher);
 
-export const loadCachedPurchaseReceiveVoucherStatuses = (accountKey: ErpAccountKey) =>
-  readCache<PurchaseReceiveVoucherStatus[]>(getStatusCacheKey(accountKey));
+export const loadCachedPurchaseReceiveVoucherStatuses = async (accountKey: ErpAccountKey) => {
+  const cached = await readCache<PurchaseReceiveVoucherStatus[]>(getStatusCacheKey(accountKey));
+  return cached && Array.isArray(cached.data) && cached.data.every(item =>
+    typeof item?.voucherCode === 'string' && item.voucherCode.trim() &&
+    (item.status === 'audited' || item.status === 'unaudited')
+  ) ? cached : null;
+};
 
 export const savePurchaseReceiveVoucherStatusesCache = (
   accountKey: ErpAccountKey,
@@ -367,9 +407,8 @@ export const fetchPurchaseReceiveVoucherStatuses = async (
 
     assertErpResponseAccount(response, account);
     if (!Array.isArray(response.statuses)) throw new Error('ERP未返回采购入库审核状态列表，请重新查询');
-    const statuses = response.statuses;
-    return statuses
-      .map((value): PurchaseReceiveVoucherStatus | null => {
+    return response.statuses
+      .map((value): PurchaseReceiveVoucherStatus => {
         const status = asRecord(value);
         const voucherCode = asText(status.voucherCode).toUpperCase();
         const statusValue = status.status;
@@ -377,7 +416,7 @@ export const fetchPurchaseReceiveVoucherStatuses = async (
           !voucherCode ||
           (statusValue !== 'audited' && statusValue !== 'unaudited')
         ) {
-          return null;
+          throw new Error('ERP返回的采购入库审核状态缺少单号或有效状态，请重新查询');
         }
 
         return {
@@ -390,8 +429,7 @@ export const fetchPurchaseReceiveVoucherStatuses = async (
           voucherDate: asText(status.voucherDate),
           voucherId: asText(status.voucherId),
         };
-      })
-      .filter((status): status is PurchaseReceiveVoucherStatus => status !== null);
+      });
   })();
 
   purchaseReceiveStatusRequests.set(account.key, request);
@@ -450,14 +488,32 @@ export const fetchPendingPurchaseReceives = async (
     assertErpResponseAccount(response, account);
     const payload = extractChanjetPayload(response);
     const data = asRecord(payload.data);
-    const columns = Array.isArray(data.Columns) ? data.Columns.map(asText) : [];
-    const rows = Array.isArray(data.Rows) ? data.Rows : [];
+    if (!Array.isArray(data.Columns) || !Array.isArray(data.Rows)) {
+      throw new Error('ERP未返回完整的采购入库列表，请重新刷新');
+    }
+    const columns = data.Columns.map(asText);
+    const rows = data.Rows;
+    const totalCount = asNumber(data.TotalCount);
+    const totalPageNum = asNumber(data.TotalPageNum);
+    if (!rows.length && (totalCount > pageIndex * pageSize || totalPageNum > pageIndex + 1)) {
+      throw new Error('ERP采购入库列表返回空页，与总数不符，请重新刷新');
+    }
+    if (!columns.length && !rows.length && (data.TotalCount === 0 || data.TotalCount === '0')) {
+      return { items: [], pageIndex, totalCount: 0, totalPageNum: 0 };
+    }
     const columnIndex = new Map(
       columns.map((column, index) => [normalizeColumnName(column), index])
     );
 
+    const required = account.key === 'shanghai-chipmunk' ? ['code', 'warehousename'] : ['code'];
+    if (required.some(key => !columnIndex.has(key)) ||
+        (!columnIndex.has('voucherstatecode') && !columnIndex.has('voucherstatename')) ||
+        rows.some(row => !Array.isArray(row) || required.some(key => !readListCell(row, columnIndex, key)) ||
+          (!readListCell(row, columnIndex, 'voucherstatecode') && !readListCell(row, columnIndex, 'voucherstatename')))) {
+      throw new Error('ERP采购入库列表缺少单号、仓库或审核状态，请重新刷新');
+    }
+
     const items = rows
-      .filter(Array.isArray)
       .map((row) => ({
         accountKey: account.key,
         code: readListCell(row, columnIndex, 'code'),
@@ -479,8 +535,8 @@ export const fetchPendingPurchaseReceives = async (
     return {
       items,
       pageIndex,
-      totalCount: asNumber(data.TotalCount),
-      totalPageNum: asNumber(data.TotalPageNum),
+      totalCount,
+      totalPageNum,
     };
   })();
 
@@ -552,7 +608,18 @@ export const revalidatePendingPurchaseReceives = async (
     const cached = await loadCachedPendingPurchaseReceives(account.key);
     const today = getLocalDateKey();
     const attemptKey = getAutomaticListAttemptKey(account.key);
-    const lastAttemptDay = await AsyncStorage.getItem(attemptKey);
+    const onAttemptStorageError = (error: unknown) => {
+      logger.warn('[采购入库] 无法确认自动加载次数', error);
+      const fallback = pendingListRevalidations.get(account.key) || getPendingPurchaseReceivesSnapshot(account.key) || cached;
+      if (fallback) return fallback;
+      throw new Error('无法确认今天是否已自动加载采购单，请点击刷新手动查询');
+    };
+    let lastAttemptDay: string | null;
+    try {
+      lastAttemptDay = await AsyncStorage.getItem(attemptKey);
+    } catch (error) {
+      return onAttemptStorageError(error);
+    }
     const concurrent = pendingListRevalidations.get(account.key);
     if (concurrent) return concurrent;
     const latest = getPendingPurchaseReceivesSnapshot(account.key) || cached;
@@ -564,7 +631,11 @@ export const revalidatePendingPurchaseReceives = async (
     }
 
     // Reserve before calling ERP so failures and app restarts cannot repeatedly spend quota.
-    await AsyncStorage.setItem(attemptKey, today);
+    try {
+      await AsyncStorage.setItem(attemptKey, today);
+    } catch (error) {
+      return onAttemptStorageError(error);
+    }
     const afterReservation = pendingListRevalidations.get(account.key);
     if (afterReservation) return afterReservation;
     const updated = getPendingPurchaseReceivesSnapshot(account.key);

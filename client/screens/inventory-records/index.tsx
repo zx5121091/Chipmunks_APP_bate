@@ -27,6 +27,7 @@ import {
   DocumentSyncStatus,
   getInventoryCheckDocumentSummaries,
   getInventoryCheckRecordsByNo,
+  getInventoryCheckArchiveId,
   getInternalLabelSpecifications,
   InventoryCheckDocumentSummary,
   InventoryCheckRecord,
@@ -366,6 +367,8 @@ export default function InventoryRecordsScreen() {
           internalSpecification: record.package_key ? specifications?.get(record.package_key) : undefined,
           account_name: record.erp_account_name || item.erp_account_name || '',
         }));
+        const inventoryArchiveId = await getInventoryCheckArchiveId(item.check_no, item.warehouse_id);
+        if (!ownsPage()) return;
         const result = await syncExcelToComputer(
           buildInventorySheets(exportRecords),
           '/inventory',
@@ -374,7 +377,7 @@ export default function InventoryRecordsScreen() {
           undefined,
           undefined,
           fileName,
-          { warehouse: { id: item.warehouse_id, name: item.warehouse_name } },
+          { warehouse: { id: item.warehouse_id, name: item.warehouse_name }, inventoryArchiveId },
         );
 
         computerAccepted = result.success;

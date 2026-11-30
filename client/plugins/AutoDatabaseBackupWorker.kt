@@ -43,6 +43,7 @@ object AutoDatabaseBackupScheduler {
   private const val MIN_CHANGED_BACKUP_INTERVAL_MINUTES = 6L * 60L
   private const val REQUEST_CODE = 5121091
   private const val PREFS_NAME = "auto_database_backup"
+  private const val LAST_SUCCESS_FILE_KEY = "last_success_file_name"
   private const val LAST_SUCCESS_DATE_KEY = "last_success_date"
   private const val LAST_SUCCESS_AT_MS_KEY = "last_success_at_ms"
   private const val LAST_SUCCESS_DATABASE_MODIFIED_KEY = "last_success_database_modified"
@@ -121,11 +122,13 @@ object AutoDatabaseBackupScheduler {
     context: Context,
     date: String,
     databaseFile: File,
-    sourceSignature: String?
+    sourceSignature: String?,
+    fileName: String
   ) {
     val editor = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
       .putString(LAST_SUCCESS_DATE_KEY, date)
+      .putString(LAST_SUCCESS_FILE_KEY, fileName)
       .putLong(LAST_SUCCESS_AT_MS_KEY, System.currentTimeMillis())
       .remove(FORCE_NEXT_BACKUP_KEY)
 
@@ -258,6 +261,7 @@ object AutoDatabaseBackupScheduler {
       if (lastSuccessAt > 0L) {
         payload.put("lastSuccessAtMs", lastSuccessAt)
       }
+      prefs.getString(LAST_SUCCESS_FILE_KEY, null)?.let { payload.put("lastSuccessFileName", it) }
       prefs.getString(LAST_SUCCESS_DATE_KEY, null)?.let {
         payload.put("lastSuccessDate", it)
       }
@@ -404,7 +408,8 @@ class AutoDatabaseBackupWorker(
         applicationContext,
         today,
         databaseFile,
-        backupSnapshot.sourceSignature
+        backupSnapshot.sourceSignature,
+        backupSnapshot.remoteFileName
       )
       AutoDatabaseBackupScheduler.writeStatus(
         applicationContext,
