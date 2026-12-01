@@ -8,12 +8,13 @@ import { WarehouseScanInput } from '@/components/WarehouseScanInput';
 import { WarehouseConnectionStatus } from '@/components/WarehouseConnectionStatus';
 import { UiPageHeader, UiToolbarButton, UiWorkflowSummary } from '@/components/UiRedesign';
 import { AppModalCard } from '@/components/AppModalCard';
+import { Colors } from '@/constants/theme';
 import { feedbackDuplicate, feedbackError, feedbackSuccess, feedbackWarning, feedbackUnpackRequired, feedbackUnpackComplete, feedbackOutboundOrderComplete, feedbackOutboundOrderReady, feedbackOverQuantity, feedbackNotBound, feedbackSalesReturnOrderReady, feedbackSalesReturnSaved } from '@/utils/feedback';
 import { useToast } from '@/utils/toast';
 import { STORAGE_KEYS } from '@/constants/config';
 import { useCustomAlert } from '@/components/CustomAlert';
 import { buildRuleConflictDiagnostic, formatRuleConflictDiagnostic } from '@/utils/ruleConflictDiagnosis';
-import { BackHandler, FlatList, Text } from 'react-native';
+import { BackHandler, FlatList, ScrollView, Text, View } from 'react-native';
 import { DEFAULT_OUTBOUND_ORDER_RULE } from '@/utils/outboundOrderRule';
 import { OUTBOUND_VERIFICATION_TTL_MS } from '@/utils/outboundProgress';
 import { scanQueue, QueueItemStatus, type QueueItem } from '@/utils/scanQueue';
@@ -37,7 +38,7 @@ jest.mock('expo-router', () => ({
 }));
 jest.mock('@/hooks/useSafeRouter', () => ({ useSafeRouter: () => mockRouter }));
 jest.mock('@/hooks/useTheme', () => {
-  const theme = {};
+  const theme = jest.requireActual('@/constants/theme').Colors.light as typeof Colors.light;
   return { useTheme: () => ({ theme, isDark: false }) };
 });
 jest.mock('../styles', () => ({ createStyles: () => ({}) }));
@@ -45,8 +46,6 @@ jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
 jest.mock('@/components/AppEmptyState', () => ({ AppEmptyState: 'Empty' }));
 jest.mock('@/components/AggregatedRecordItem', () => ({ AggregatedRecordItem: 'Record' }));
 jest.mock('@/components/AppFormField', () => ({ AppFormField: 'Field' }));
-jest.mock('@/components/AppModalActions', () => ({ AppModalActions: 'Actions' }));
-jest.mock('@/components/AppModalCard', () => ({ AppModalCard: 'Card' }));
 jest.mock('@/components/UiRedesign', () => ({ UiPageHeader: 'Header', UiWorkflowSummary: 'Summary', UiToolbarButton: 'ToolbarButton' }));
 const mockShowScanRejection = jest.fn();
 jest.mock('@/components/WarehouseScanInput', () => {
@@ -1780,6 +1779,37 @@ it('waits for confirmation to allocate a trace and reuses the operation ID on wr
   expect(submitUnpackPrintTask).toHaveBeenCalledWith('committed-pair', undefined, { retryConfirmed: false });
 });
 
+it('keeps the complete model, specification and carton visible within the unpack form scroll area', async () => {
+  const model = 'APM32F402TBU7-'.repeat(8) + 'MODEL-END';
+  const specification = 'QFN36 encapsulated sample '.repeat(12) + 'SPEC-END';
+  const carton = 'BOX-801204300036-'.repeat(8) + 'CARTON-END';
+  const order = voucher(200);
+  order.lines[0].specification = specification;
+  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValue(order);
+  jest.mocked(database.detectRule).mockResolvedValue({
+    id: 'rule', name: 'Rule', separator: '/', packagingFields: ['sourceNo'],
+  } as database.QRCodeRule);
+  jest.mocked(database.parseWithRule).mockReturnValue({
+    standardFields: { model, quantity: '2500', sourceNo: carton }, customFields: {},
+  });
+
+  await scan(no);
+  await scan(`${model}/2500/${carton}`);
+
+  const dialog = root.root.findByType(AppModalCard);
+  expect(dialog.props.title).toBe('拆包出库');
+  const body = dialog.findAllByType(View).find(view => view.props.testID === 'app-modal-card-body')!;
+  const scroll = body.findByType(ScrollView);
+  const displayedValues = scroll.findAllByType(Text);
+  for (const value of [model, specification, `原箱号 ${carton}，确认后为两份标签分别编号`]) {
+    expect(displayedValues.find(text => text.props.children === value)?.props).toMatchObject({ selectable: true });
+    expect(displayedValues.find(text => text.props.children === value)?.props.numberOfLines).toBeUndefined();
+  }
+  expect(dialog.findAllByType(View).find(view => view.props.testID === 'app-modal-card-footer')?.findAllByType(Text)
+    .some(text => text.props.children === '确认拆包')).toBe(true);
+  expect(database.saveUnpackOperation).not.toHaveBeenCalled();
+});
+
 describe('outbound trace matches with an unknown historical warehouse', () => {
   const warning = '历史出库记录缺少仓库，请核对';
   const traceNo = 'LEGACY-TRACE';
@@ -3043,6 +3073,11 @@ describe('outbound back navigation', () => {
 
   it.each(['header', 'hardware'])('closes the warehouse picker before %s back without losing the loaded order', async source => {
     await act(async () => { root.unmount(); });
+    const stockroomCount = 20;
+    const stockrooms = [warehouse, shanghaiWarehouse, ...Array.from({ length: stockroomCount - 2 }, (_, i) => ({
+      ...warehouse, id: `EXTRA-${i + 1}`, name: `测试仓${i + 1}`, is_default: false,
+    }))];
+    jest.mocked(database.getAllWarehouses).mockResolvedValue(stockrooms);
     const react = require('react') as typeof import('react');
     const useState = react.useState;
     let reachedWarehouseConfiguration = false;
@@ -3062,7 +3097,16 @@ describe('outbound back navigation', () => {
     await scan(no);
     expect(openPicker).toBeDefined();
     await act(async () => { openPicker!(true); });
-    expect(root.root.findAllByType(Text).some(text => text.props.children === '选择仓库')).toBe(true);
+    const card = root.root.findByType(AppModalCard);
+    expect(card.props).toMatchObject({ title: '选择仓库', size: 'list', scrollMode: 'body' });
+    const pickerList = card.findByType(ScrollView);
+    expect(pickerList.props.testID).toBe('outbound-warehouse-picker-list');
+    expect(pickerList.findAllByType(Text).map(text => text.props.children)).toEqual(stockrooms.map(item => item.name));
+    const footer = card.findAllByType(View).find(view => view.props.testID === 'app-modal-card-footer');
+    expect(footer?.findAllByType(Text).some(text => text.props.children === '关闭')).toBe(true);
+    expect(pickerList.findAllByType(Text).some(text => text.props.children === '关闭')).toBe(false);
+    await act(async () => { pickerList.props.onContentSizeChange(250, stockroomCount * 48); });
+    expect(card.props.bodyContentHeight).toBe(stockroomCount * 48);
     const previousDraft = await AsyncStorage.getItem(STORAGE_KEYS.OUTBOUND_WORK_DRAFT);
     jest.mocked(useCustomAlert().showAlert).mockClear();
     await act(async () => {

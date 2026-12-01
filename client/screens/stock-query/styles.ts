@@ -1,11 +1,14 @@
-import { Dimensions, StyleSheet } from 'react-native';
+import { StyleSheet, type ScaledSize } from 'react-native';
 import { BorderRadius, BorderWidth, Spacing, Theme, Typography } from '@/constants/theme';
 import { withAlpha } from '@/utils/colors';
 import { rf, scaleControlSize } from '@/utils/responsive';
 
-export const createStyles = (theme: Theme) => {
-  const { width, height } = Dimensions.get('window');
+export const createStyles = (theme: Theme, { width, height, scale, fontScale }: ScaledSize) => {
   const isCompactScreen = width <= 390 || height <= 760;
+  const queryLabelText = Typography.caption;
+  // “现存量合计” uses five full-width glyphs. Android rounds font sizes up to physical pixels.
+  const queryLabelGlyphWidth = Math.ceil(queryLabelText.fontSize * fontScale * scale) / scale;
+  const queryLabelWidth = Math.max(60, Math.ceil(5 * queryLabelGlyphWidth));
 
   return StyleSheet.create({
     container: {
@@ -90,17 +93,19 @@ export const createStyles = (theme: Theme) => {
     },
     queryFieldRow: {
       flexDirection: 'row',
-      alignItems: 'center',
+      alignItems: 'baseline',
       gap: Spacing.xs,
     },
     queryLabel: {
-      minWidth: 60,
-      ...Typography.caption,
+      width: queryLabelWidth,
+      flexShrink: 0,
+      ...queryLabelText,
       color: theme.textSecondary,
       fontWeight: '800',
     },
     queryValue: {
       flex: 1,
+      minWidth: 0,
       ...Typography.smallMedium,
       color: theme.textPrimary,
       fontWeight: '800',

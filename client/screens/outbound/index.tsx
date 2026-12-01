@@ -749,6 +749,7 @@ export default function PDAScanScreen() {
   const [outboundWarehouseOrderRules, setOutboundWarehouseOrderRules] =
     useState<OutboundWarehouseSampleRuleMap>({});
   const [showWarehousePicker, setShowWarehousePicker] = useState(false);
+  const [warehousePickerContentHeight, setWarehousePickerContentHeight] = useState<number>();
 
   // 当前订单
   const [orderNo, setOrderNo] = useState('');
@@ -3730,35 +3731,47 @@ export default function PDAScanScreen() {
           </> : null}</Modal>}
 
         {/* 仓库选择器 */}
-        {<MotionPresence visible={Boolean(showWarehousePicker)} overlay style={{ position: 'absolute', top: 0, bottom: 0, left: 0, right: 0, zIndex: 50 }}>{showWarehousePicker && (
-          <View style={styles.pickerOverlay}>
-            <View style={styles.pickerBox}>
-              <Text style={styles.pickerTitle}>选择仓库</Text>
-              {warehouses.map((wh) => (
-                <TouchableOpacity
-                  key={wh.id}
-                  style={[
-                    styles.pickerItem,
-                    currentWarehouse?.id === wh.id && styles.pickerItemActive,
-                  ]}
-                  activeOpacity={0.86}
-                  onPress={() => selectWarehouse(wh)}
-                >
-                  <Text style={styles.pickerItemText}>{wh.name}</Text>
-                  {currentWarehouse?.id === wh.id && (
-                    <FontAwesome6 name="check" size={14} color={theme.primary} />
-                  )}
-                </TouchableOpacity>
-              ))}
-              <TouchableOpacity
-                style={styles.pickerClose}
-                onPress={() => setShowWarehousePicker(false)}
+        <MotionPresence visible={showWarehousePicker} overlay style={{ position: 'absolute', top: 0, bottom: 0, left: 0, right: 0, zIndex: 50 }}>
+          <AppModalViewport style={styles.modalOverlay}>
+            <AppModalCard
+              title="选择仓库"
+              compactHeader
+              size="list"
+              scrollMode="body"
+              bodyContentHeight={warehousePickerContentHeight}
+              footer={
+                <AppModalActions primaryLabel="关闭" containerStyle={styles.modalActions}
+                  onPrimaryPress={() => setShowWarehousePicker(false)} />
+              }
+            >
+              <ScrollView
+                testID="outbound-warehouse-picker-list"
+                style={styles.modalScroll}
+                showsVerticalScrollIndicator
+                onContentSizeChange={(_width, contentHeight) => setWarehousePickerContentHeight(contentHeight)}
               >
-                <Text style={styles.pickerCloseText}>关闭</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        )}</MotionPresence>}
+                {warehouses.map((wh) => (
+                  <TouchableOpacity
+                    key={wh.id}
+                    style={[
+                      styles.pickerItem,
+                      currentWarehouse?.id === wh.id && styles.pickerItemActive,
+                    ]}
+                    activeOpacity={0.86}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: currentWarehouse?.id === wh.id }}
+                    onPress={() => selectWarehouse(wh)}
+                  >
+                    <Text style={styles.pickerItemText}>{wh.name}</Text>
+                    {currentWarehouse?.id === wh.id && (
+                      <FontAwesome6 name="check" size={14} color={theme.primary} />
+                    )}
+                  </TouchableOpacity>
+                ))}
+              </ScrollView>
+            </AppModalCard>
+          </AppModalViewport>
+        </MotionPresence>
 
         <Modal
           visible={!!pendingOutboundUnpack}
@@ -3795,7 +3808,7 @@ export default function PDAScanScreen() {
               >
                 {!pendingOutboundUnpack?.internalPackage ? <AppFormField label="型号">
                   <View style={[styles.unpackTextInput, styles.readOnlyInputContent]}>
-                    <Text style={styles.unpackReadOnlyText} numberOfLines={2}>
+                    <Text selectable style={styles.unpackReadOnlyText}>
                       {pendingOutboundUnpack?.savedPayload.model || '-'}
                     </Text>
                   </View>
@@ -3803,7 +3816,7 @@ export default function PDAScanScreen() {
 
                 <AppFormField label={pendingOutboundUnpack?.internalPackage ? '规格型号' : '规格/型号描述'}>
                   <View style={[styles.unpackTextInput, styles.readOnlyInputContent]}>
-                    <Text style={styles.unpackReadOnlyText} numberOfLines={pendingOutboundUnpack?.internalPackage ? undefined : 3}>
+                    <Text selectable style={styles.unpackReadOnlyText}>
                       {pendingOutboundUnpack?.lineSpecification || '-'}
                     </Text>
                   </View>
@@ -3833,7 +3846,7 @@ export default function PDAScanScreen() {
                 <AppFormField label={pendingOutboundUnpack?.internalPackage ? '内部包号'
                   : pendingOutboundUnpack?.savedPayload.package_key ? '拆包箱号' : '新追溯码（自动生成）'}>
                   <View style={[styles.unpackTextInput, styles.readOnlyInputContent]}>
-                    <Text style={styles.unpackTraceText} numberOfLines={2}>
+                    <Text selectable style={styles.unpackTraceText}>
                       {pendingOutboundUnpack?.internalPackage
                         ? `原包 ${pendingOutboundUnpack.internalPackage.packageId}，确认后为两份标签分别编号`
                         : pendingOutboundUnpack?.savedPayload.package_key

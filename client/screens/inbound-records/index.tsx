@@ -7,7 +7,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { ActivityIndicator, FlatList, RefreshControl, Text, View } from 'react-native';
 import { useFocusEffect } from 'expo-router';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Feather, FontAwesome6 } from '@expo/vector-icons';
 import { AnimatedCard } from '@/components/AnimatedCard';
 import { AppEmptyState } from '@/components/AppEmptyState';
@@ -91,7 +90,6 @@ const getStoredSyncConfig = async (): Promise<SyncConfig | null> => {
 export default function InboundRecordsScreen() {
   const { theme, isDark } = useTheme();
   const router = useSafeRouter();
-  const insets = useSafeAreaInsets();
   const alert = useCustomAlert();
   const styles = useResponsiveStyles(theme, createStyles);
 
@@ -690,7 +688,7 @@ export default function InboundRecordsScreen() {
   return (
     <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
       <View style={styles.container}>
-        <View style={[styles.header, { paddingTop: insets.top + 10 }]}>
+        <View style={[styles.header, { paddingTop: 10 }]}>
           <TouchableOpacity
             style={styles.backButton}
             activeOpacity={0.86}
@@ -741,7 +739,7 @@ export default function InboundRecordsScreen() {
           contentContainerStyle={[
             styles.listContent,
             documents.length === 0 && styles.emptyListContent,
-            { paddingBottom: insets.bottom + 24 },
+            { paddingBottom: 24 },
           ]}
           refreshControl={
             <RefreshControl
@@ -791,7 +789,7 @@ export default function InboundRecordsScreen() {
           </View>
         ) : null}</MotionPresence>}
 
-        <AppPillToast text={notice?.text || ''} type={notice?.type || 'success'} visible={Boolean(notice)} bottom={insets.bottom + 28} />
+        <AppPillToast text={notice?.text || ''} type={notice?.type || 'success'} visible={Boolean(notice)} bottom={28} />
       </View>
 
       {alert.AlertComponent}

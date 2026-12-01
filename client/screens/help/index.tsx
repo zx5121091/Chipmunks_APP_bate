@@ -2,7 +2,6 @@ import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { useMemo, useRef, useState } from 'react';
 import { Keyboard, ScrollView, Text, View } from 'react-native';
 import { Feather } from '@expo/vector-icons';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppPressable } from '@/components/AppPressable';
 import { Screen } from '@/components/Screen';
 import { UiAssetIcon } from '@/components/UiAssetIcon';
@@ -24,7 +23,6 @@ import { createStyles } from './styles';
 export default function HelpScreen() {
   const { theme, isDark } = useTheme();
   const styles = useResponsiveStyles(theme, createStyles);
-  const insets = useSafeAreaInsets();
   const router = useSafeRouter();
   const scrollRef = useRef<ScrollView>(null);
   const [query, setQuery] = useState('');
@@ -118,7 +116,7 @@ export default function HelpScreen() {
       statusBarStyle={isDark ? 'light' : 'dark'}
       disableAutoScroll
     >
-      <View style={[styles.headerShell, { paddingTop: insets.top }]}>
+      <View style={styles.headerShell}>
         <UiPageHeader
           title={searching ? '搜索使用说明' : topic?.title || '使用说明'}
           onBack={() => {
@@ -166,7 +164,7 @@ export default function HelpScreen() {
         style={styles.container}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
-        contentContainerStyle={[styles.content, { paddingBottom: Spacing['3xl'] + insets.bottom }]}
+        contentContainerStyle={[styles.content, { paddingBottom: Spacing['3xl'] }]}
       >
         {searching ? (
           <>

@@ -2,7 +2,6 @@ import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { useCallback, useState } from 'react';
 import { FlatList, Text, View } from 'react-native';
 import { useFocusEffect } from 'expo-router';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Feather } from '@expo/vector-icons';
 import { Screen } from '@/components/Screen';
 import { AppEmptyState } from '@/components/AppEmptyState';
@@ -39,7 +38,6 @@ const getPrefixCount = (rule: QRCodeRule): number => {
 export default function RulePrefixesScreen() {
   const { theme, isDark } = useTheme();
   const styles = createStyles(theme);
-  const insets = useSafeAreaInsets();
   const router = useSafeRouter();
   const { showError, AlertComponent } = useCustomAlert();
 
@@ -137,7 +135,7 @@ export default function RulePrefixesScreen() {
 
   return (
     <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
-      <View style={[styles.container, { paddingTop: insets.top }]}>
+      <View style={styles.container}>
         <View style={styles.header}>
           <TouchableOpacity
             style={styles.backButton}
@@ -159,7 +157,7 @@ export default function RulePrefixesScreen() {
           onRefresh={loadRules}
           contentContainerStyle={[
             styles.listContent,
-            { paddingBottom: insets.bottom + 100 },
+            { paddingBottom: 100 },
             rules.length === 0 && styles.emptyListContent,
           ]}
           ListEmptyComponent={

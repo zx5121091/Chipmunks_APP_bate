@@ -322,8 +322,9 @@ export default function RulePrefixEditScreen() {
   const activeFieldConfigured = activeField ? (prefixes[activeField.key]?.trim() || '').length > 0 : false;
 
   return (
-    <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
-      <View style={[styles.container, { paddingTop: insets.top }]}>
+    <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}
+      safeAreaEdges={rule ? ['top', 'left', 'right'] : undefined}>
+      <View style={styles.container}>
         <View style={styles.header}>
           <TouchableOpacity style={styles.backButton} activeOpacity={0.86} onPress={() => router.back()} accessibilityLabel="返回上一页">
             <Feather name="arrow-left" size={20} color={theme.textPrimary} />
@@ -375,8 +376,9 @@ export default function RulePrefixEditScreen() {
         presentationStyle="fullScreen"
         onRequestClose={handleCloseEditor}
       >
-        <Screen disableAutoScroll backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
-          <View style={[styles.editorScreen, { paddingTop: insets.top }]}>
+        <Screen disableAutoScroll backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}
+          safeAreaEdges={['top', 'left', 'right']}>
+          <View style={styles.editorScreen}>
             <View style={styles.editorHeader}>
               <AppModalHeader
                 title="编辑字段前缀"

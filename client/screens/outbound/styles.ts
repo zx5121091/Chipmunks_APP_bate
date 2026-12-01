@@ -3,7 +3,7 @@ import { withAlpha } from '@/utils/colors';
 import { Spacing, BorderRadius, BorderWidth, Theme, Typography } from '@/constants/theme';
 import { APP_MODAL_MAX_WIDTH } from '@/constants/modal';
 import { getUiRedesignShadow, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
-import { rf } from '@/utils/responsive';
+import { MIN_TOUCH_TARGET, rf } from '@/utils/responsive';
 
 export const createStyles = (theme: Theme) => {
   const { width, height } = Dimensions.get('window');
@@ -512,39 +512,11 @@ export const createStyles = (theme: Theme) => {
     color: theme.textMuted,
   },
 
-  // 仓库选择器
-  pickerOverlay: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
-    backgroundColor: theme.overlay,
-    justifyContent: 'center',
-    alignItems: 'center',
-    padding: isCompactScreen ? Spacing.md : Spacing.lg,
-  },
-
-  pickerBox: {
-    width: '100%',
-    maxWidth: APP_MODAL_MAX_WIDTH,
-    backgroundColor: theme.backgroundDefault,
-    borderRadius: BorderRadius.lg,
-    padding: isCompactScreen ? Spacing.sm : Spacing.md,
-  },
-
-  pickerTitle: {
-    fontSize: rf(15),
-    fontWeight: '600',
-    color: theme.textPrimary,
-    textAlign: 'center',
-    marginBottom: Spacing.sm,
-  },
-
   pickerItem: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
+    gap: Spacing.sm,
+    minHeight: MIN_TOUCH_TARGET,
     paddingVertical: Spacing.sm,
     paddingHorizontal: Spacing.sm,
     borderRadius: BorderRadius.sm,
@@ -555,19 +527,10 @@ export const createStyles = (theme: Theme) => {
   },
 
   pickerItemText: {
+    flex: 1,
+    minWidth: 0,
     fontSize: rf(14),
     color: theme.textPrimary,
-  },
-
-  pickerClose: {
-    marginTop: Spacing.sm,
-    paddingVertical: Spacing.sm,
-    alignItems: 'center',
-  },
-
-  pickerCloseText: {
-    fontSize: rf(14),
-    color: theme.textSecondary,
   },
   });
 };

@@ -1,6 +1,6 @@
 import TestRenderer, { act } from 'react-test-renderer';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Animated, KeyboardAvoidingView, Modal, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { Animated, Keyboard, KeyboardAvoidingView, Modal, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { AppModalCard } from '@/components/AppModalCard';
 import { Spacing } from '@/constants/theme';
 import {
@@ -161,7 +161,20 @@ describe('label reprint page visit', () => {
       await act(async () => { numberInput('DATE').props.onChangeText('2201'); });
       const toggle = root.root.findAll(node => node.props.accessibilityRole === 'checkbox')[0];
       await act(async () => { toggle.props.onPress(); });
-      await act(async () => { numberInput('份数').props.onChangeText('3'); });
+      const count = numberInput('份数');
+      expect(editor.findAllByType(ScrollView).find(node => node.props.testID === 'relabel-fields')!.props)
+        .toMatchObject({ keyboardDismissMode: 'on-drag', keyboardShouldPersistTaps: 'handled' });
+      expect(count.props.returnKeyType).toBe('done');
+      await act(async () => { count.props.onChangeText('3'); });
+      const dismissKeyboard = jest.spyOn(Keyboard, 'dismiss');
+      try {
+        await act(async () => { count.props.onSubmitEditing({ nativeEvent: { text: '3' } }); });
+        expect(dismissKeyboard).toHaveBeenCalledTimes(1);
+        expect(numberInput('份数').props.value).toBe('3');
+        expect(preflightRelabel).not.toHaveBeenCalled();
+      } finally {
+        dismissKeyboard.mockRestore();
+      }
       expect(text()).toContain('ZAVTXH3KPS.04');
       jest.mocked(preflightRelabel).mockRejectedValueOnce(Error('第 3 份超宽'));
       await act(async () => { buttons('打印 3 份')[0].props.onPress(); });

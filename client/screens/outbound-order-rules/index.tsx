@@ -3,7 +3,6 @@ import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { FlatList, Text, TextInput, View, ScrollView } from 'react-native';
 import { useFocusEffect } from 'expo-router';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Feather } from '@expo/vector-icons';
 import { AppEmptyState } from '@/components/AppEmptyState';
 import { AppModalActions } from '@/components/AppModalActions';
@@ -33,7 +32,6 @@ import { createStyles } from './styles';
 export default function OutboundOrderRulesScreen() {
   const { theme, isDark } = useTheme();
   const styles = createStyles(theme);
-  const insets = useSafeAreaInsets();
   const router = useSafeRouter();
   const alert = useCustomAlert();
   const showLoadError = alert.showError;
@@ -344,7 +342,7 @@ export default function OutboundOrderRulesScreen() {
   if (activeWarehouse) {
     return (
       <MotionContent contentKey={activeWarehouse ? 'editor' : 'list'} direction="fade" style={{ flex: 1 }}><Screen disableAutoScroll backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
-        <View style={[styles.editorScreen, { paddingTop: insets.top }]}>
+        <View style={styles.editorScreen}>
           <View style={styles.header}>
             <TouchableOpacity
               accessibilityLabel="返回仓库规则列表"
@@ -363,7 +361,7 @@ export default function OutboundOrderRulesScreen() {
             contentContainerStyle={[
               { flexGrow: 1 },
               styles.editorContent,
-              { paddingBottom: insets.bottom + 100 },
+              { paddingBottom: 100 },
             ]}
           >
             <View style={styles.editorInfoCard}>
@@ -418,7 +416,7 @@ export default function OutboundOrderRulesScreen() {
 
   return (
     <MotionContent contentKey={activeWarehouse ? 'editor' : 'list'} direction="fade" style={{ flex: 1 }}><Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
-      <View style={[styles.container, { paddingTop: insets.top }]}>
+      <View style={styles.container}>
         <View style={styles.header}>
           <TouchableOpacity
             accessibilityLabel="返回设置"
@@ -440,7 +438,7 @@ export default function OutboundOrderRulesScreen() {
           ListHeaderComponent={renderListHeader}
           contentContainerStyle={[
             styles.listContent,
-            { paddingBottom: insets.bottom + 100 },
+            { paddingBottom: 100 },
             warehouses.length === 0 && styles.emptyListContent,
           ]}
           ListEmptyComponent={

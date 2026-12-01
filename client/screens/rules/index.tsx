@@ -1277,8 +1277,7 @@ export default function RulesScreen() {
     </View>;
   }, [rules, openFolder, currentFolderId, folders.length, styles, visibleRules.length,
     handleEditRule, handleToggleRule, openRuleMenu]);
-  const listContentStyle = useMemo(() => [styles.scrollContent,
-    { paddingBottom: 100 + insets.bottom }], [styles, insets.bottom]);
+  const listContentStyle = useMemo(() => [styles.scrollContent, { paddingBottom: 100 }], [styles]);
   const normalListEmpty = useMemo(() => loading ? (
     <View style={styles.emptyContainer}>
       <ActivityIndicator accessibilityLabel="正在加载解析规则" color={theme.primary} />
@@ -1996,7 +1995,7 @@ export default function RulesScreen() {
 
   return (
     <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'} disableAutoScroll>
-      <View style={[styles.container, { paddingTop: insets.top }]}>
+      <View style={styles.container}>
         {/* 头部 */}
         <View style={styles.header}>
           {sortMode ? (

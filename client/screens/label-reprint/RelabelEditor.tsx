@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Platform, Pressable, ScrollView, Text, TextInput, View, useWindowDimensions } from 'react-native';
+import { Keyboard, Platform, Pressable, ScrollView, Text, TextInput, View, useWindowDimensions } from 'react-native';
 import { Feather } from '@expo/vector-icons';
 import { IntegerInput } from '@/components/IntegerInput';
 import { UiToolbarButton } from '@/components/UiRedesign';
@@ -85,7 +85,7 @@ export function RelabelEditor({ draft, busy, error, onPrint }: Props) {
     onLayout={({ nativeEvent }) => { if (nativeEvent.layout.width > 0) setMeasuredWidth(nativeEvent.layout.width); }}>
     <View style={s.pin}>
       {modelIndex >= 0 && renderField(modelIndex)}{bindingNote ? <Text style={s.note}>{bindingNote}</Text> : null}</View>
-    <ScrollView testID="relabel-fields" style={s.scroll} keyboardShouldPersistTaps="handled"
+    <ScrollView testID="relabel-fields" style={s.scroll} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag"
       showsVerticalScrollIndicator={Platform.OS !== 'web'} contentContainerStyle={s.grid}>
       {fieldRows.map(row => {
         const paired = !singleColumn && row.length === 2;
@@ -103,8 +103,11 @@ export function RelabelEditor({ draft, busy, error, onPrint }: Props) {
           disabled={!identifiers.length || busy} onPress={() => setSerial(!serialize)} style={s.toggle}>
           <Feather name={serialize ? 'check-square' : 'square'} size={s.icon.width} color={theme.textPrimary} />
           <Text style={s.actionText}>序列化</Text></Pressable>
-        {serialize && <View style={s.line}><Text style={s.actionText}>份数</Text><IntegerInput accessibilityLabel="份数" value={count} editable={!busy}
-          selectTextOnFocus maxDigits={2} onChangeText={setCount} style={s.count} /></View>}
+        {serialize && <View style={s.line}>
+          <Text style={s.actionText}>份数</Text>
+          <IntegerInput accessibilityLabel="份数" value={count} editable={!busy} selectTextOnFocus maxDigits={2}
+            onChangeText={setCount} returnKeyType="done" onSubmitEditing={() => Keyboard.dismiss()} style={s.count} />
+        </View>}
         <UiToolbarButton compact primary loading={busy} disabled={busy || !!previewError} label={serialize ? `打印 ${count || '…'} 份` : '打印'}
           containerStyle={s.printSlot} style={s.printButton} labelStyle={s.actionText}
           onPress={() => onPrint(values, serialize, count)} />
