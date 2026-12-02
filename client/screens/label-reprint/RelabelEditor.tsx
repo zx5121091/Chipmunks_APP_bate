@@ -1,25 +1,41 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Keyboard, Platform, Pressable, ScrollView, Text, TextInput, View, useWindowDimensions } from 'react-native';
+import { Keyboard, Pressable, ScrollView, Text, TextInput, View, useWindowDimensions } from 'react-native';
 import { Feather } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { AppModalHeader } from '@/components/AppModalHeader';
+import { AppModalViewport } from '@/components/AppModalViewport';
+import { MotionSurface } from '@/components/AppMotion';
 import { IntegerInput } from '@/components/IntegerInput';
 import { UiToolbarButton } from '@/components/UiRedesign';
+import { Spacing } from '@/constants/theme';
 import { getInventoryBindingsByModel } from '@/utils/database';
 import { relabelRows, type RelabelDraft } from '@/utils/relabel';
 import { useTheme } from '@/hooks/useTheme';
-import { createRelabelStyles } from './styles';
+import { createRelabelStyles, RELABEL_MAX_WIDTH } from './styles';
+import { RelabelKeyboardInsets } from './RelabelKeyboardInsets';
 
 type Props = { draft: RelabelDraft; busy: boolean; error: string;
+  onClose: () => void;
+  onDraftChange: () => void;
   onPrint: (values: string[], serialize: boolean, count: string) => void };
 
-export function RelabelEditor({ draft, busy, error, onPrint }: Props) {
+export function RelabelEditor({ draft, busy, error, onClose, onDraftChange, onPrint }: Props) {
   const { theme } = useTheme();
   const { width, fontScale } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  const padding = {
+    paddingTop: Math.max(Spacing.sm, insets.top),
+    paddingBottom: Math.max(Spacing.sm, insets.bottom),
+    paddingLeft: Math.max(Spacing.xs, insets.left),
+    paddingRight: Math.max(Spacing.xs, insets.right),
+  };
   const [measuredWidth, setMeasuredWidth] = useState(0);
-  const formWidth = measuredWidth || width;
+  const [keyboardOverlap, setKeyboardOverlap] = useState(0);
+  const formWidth = measuredWidth || Math.min(RELABEL_MAX_WIDTH, width - padding.paddingLeft - padding.paddingRight);
   const s = useMemo(() => createRelabelStyles(theme, formWidth, fontScale), [theme, formWidth, fontScale]);
-  const availableWidth = formWidth - 2 * s.editor.paddingHorizontal;
+  const availableWidth = formWidth - 2 * (s.grid.paddingHorizontal + s.card.borderWidth);
   const textScale = Math.max(1, fontScale);
-  // Reserve one slot for the longest original caption, including the pinned model.
+  // Reserve one slot for the longest caption, independent of the edited values.
   const captionEm = useMemo(() => Math.max(1, ...draft.fields.map(({ caption }) =>
     Array.from(caption).reduce((sum, char) => sum + (char === ' ' ? 0.35 : char.charCodeAt(0) > 127 ? 1 : 0.76), 0)
   )), [draft.fields]);
@@ -67,7 +83,11 @@ export function RelabelEditor({ draft, busy, error, onPrint }: Props) {
   let previewError = '';
   try { preview = relabelRows(draft, values, serialize, count); }
   catch (e) { previewError = e instanceof Error ? e.message : '请核对编号'; }
-  const change = (i: number, value: string) => setValues(old => old.map((v, n) => n === i ? value : v));
+  const change = (i: number, value: string) => {
+    if (busy || values[i] === value) return;
+    setValues(old => old.map((v, n) => n === i ? value : v));
+    onDraftChange();
+  };
   const renderField = (i: number, paired = false) => {
     const f = draft.fields[i];
     const changed = values[i] !== f.initial;
@@ -81,39 +101,58 @@ export function RelabelEditor({ draft, busy, error, onPrint }: Props) {
         onPress={() => change(i, f.initial)}><Text style={s.note}>原值 {f.initial || '空'} · 恢复</Text></Pressable>}
     </View>;
   };
-  return <View style={s.editor} testID="relabel-editor"
-    onLayout={({ nativeEvent }) => { if (nativeEvent.layout.width > 0) setMeasuredWidth(nativeEvent.layout.width); }}>
-    <View style={s.pin}>
-      {modelIndex >= 0 && renderField(modelIndex)}{bindingNote ? <Text style={s.note}>{bindingNote}</Text> : null}</View>
-    <ScrollView testID="relabel-fields" style={s.scroll} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag"
-      showsVerticalScrollIndicator={Platform.OS !== 'web'} contentContainerStyle={s.grid}>
-      {fieldRows.map(row => {
-        const paired = !singleColumn && row.length === 2;
-        return <View key={row[0]} style={paired ? s.pair : s.stack}>
-          {row.map(i => renderField(i, paired))}
-        </View>;
-      })}
-      {draft.source.supplier.startsWith('圣邦微电子') && <Text selectable style={s.note}>PKG ID {values[draft.fields.findIndex(f => f.field === 'batch')]}-{values[draft.fields.findIndex(f => f.field === 'traceNo')]}</Text>}
-      {serialize && preview.length > 0 && identifiers.map(i => <Text key={i} selectable style={s.note}>
-        {draft.fields[i].caption} {values[i]} → {preview[preview.length - 1][i]}</Text>)}
-    </ScrollView>
-    <View style={s.footer}>
-      <View style={s.actions}>
-        <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: serialize, disabled: !identifiers.length || busy }}
-          disabled={!identifiers.length || busy} onPress={() => setSerial(!serialize)} style={s.toggle}>
-          <Feather name={serialize ? 'check-square' : 'square'} size={s.icon.width} color={theme.textPrimary} />
-          <Text style={s.actionText}>序列化</Text></Pressable>
-        {serialize && <View style={s.line}>
-          <Text style={s.actionText}>份数</Text>
-          <IntegerInput accessibilityLabel="份数" value={count} editable={!busy} selectTextOnFocus maxDigits={2}
-            onChangeText={setCount} returnKeyType="done" onSubmitEditing={() => Keyboard.dismiss()} style={s.count} />
-        </View>}
-        <UiToolbarButton compact primary loading={busy} disabled={busy || !!previewError} label={serialize ? `打印 ${count || '…'} 份` : '打印'}
-          containerStyle={s.printSlot} style={s.printButton} labelStyle={s.actionText}
-          onPress={() => onPrint(values, serialize, count)} />
+  return <AppModalViewport style={[s.overlay, padding]}>
+    <View style={s.editor} testID="relabel-editor"
+      onLayout={({ nativeEvent }) => { if (nativeEvent.layout.width > 0) setMeasuredWidth(nativeEvent.layout.width); }}>
+      <MotionSurface style={[s.card, keyboardOverlap > 0 && { marginBottom: keyboardOverlap }]}>
+        <View style={s.header}>
+          <AppModalHeader title="改标打印" compact onClose={busy ? undefined : onClose} />
+        </View>
+        <ScrollView testID="relabel-fields" style={s.scroll}
+          keyboardShouldPersistTaps="handled" keyboardDismissMode="none"
+          showsVerticalScrollIndicator contentContainerStyle={s.grid}>
+          {modelIndex >= 0 && renderField(modelIndex)}
+          {bindingNote ? <Text style={s.note}>{bindingNote}</Text> : null}
+          {fieldRows.map(row => {
+            const paired = !singleColumn && row.length === 2;
+            return <View key={row[0]} style={paired ? s.pair : s.stack}>
+              {row.map(i => renderField(i, paired))}
+            </View>;
+          })}
+          {draft.source.supplier.startsWith('圣邦微电子') && <Text selectable style={s.note}>PKG ID {values[draft.fields.findIndex(f => f.field === 'batch')]}-{values[draft.fields.findIndex(f => f.field === 'traceNo')]}</Text>}
+          {serialize && preview.length > 0 && identifiers.map(i => <Text key={i} selectable style={s.note}>
+            {draft.fields[i].caption} {values[i]} → {preview[preview.length - 1][i]}</Text>)}
+        </ScrollView>
+      </MotionSurface>
+      <View testID="relabel-print-actions"
+        style={[s.footer, keyboardOverlap > 0 && { transform: [{ translateY: -keyboardOverlap }] }]}>
+        <View style={s.actions}>
+          <Pressable accessibilityRole="checkbox" accessibilityLabel="序列化"
+            accessibilityState={{ checked: serialize, disabled: !identifiers.length || busy }}
+            disabled={!identifiers.length || busy} onPress={() => {
+              setSerial(!serialize);
+              onDraftChange();
+            }} style={s.toggle}>
+            <Feather name={serialize ? 'check-square' : 'square'} size={s.icon.width} color={theme.textPrimary} />
+            <Text style={s.actionText}>序列化</Text>
+          </Pressable>
+          {serialize && <View style={s.line}>
+            <Text style={s.actionText}>份数</Text>
+            <IntegerInput accessibilityLabel="份数" value={count} editable={!busy} selectTextOnFocus maxDigits={2}
+              onChangeText={value => {
+                if (count === value) return;
+                setCount(value);
+                onDraftChange();
+              }} returnKeyType="done" onSubmitEditing={() => Keyboard.dismiss()} style={s.count} />
+          </View>}
+          <UiToolbarButton compact primary loading={busy} disabled={busy || !!previewError} label={serialize ? `打印 ${count || '…'} 份` : '打印'}
+            containerStyle={s.printSlot} style={s.printButton} labelStyle={s.actionText}
+            onPress={() => onPrint(values, serialize, count)} />
+        </View>
+        {!identifiers.length && <Text style={s.note}>此标签没有追溯码或箱号</Text>}
+        {(error || previewError) ? <Text accessibilityLiveRegion="polite" style={s.error}>{error || previewError}</Text> : null}
       </View>
-      {!identifiers.length && <Text style={s.note}>此标签没有追溯码或箱号</Text>}
-      {(error || previewError) ? <Text accessibilityLiveRegion="polite" style={s.error}>{error || previewError}</Text> : null}
+      <RelabelKeyboardInsets onChange={setKeyboardOverlap} />
     </View>
-  </View>;
+  </AppModalViewport>;
 }

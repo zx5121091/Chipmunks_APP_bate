@@ -1,6 +1,4 @@
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
-import { MotionChevron } from '@/components/AppMotion';
-import { MotionCollapse } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { AppModal as Modal } from '@/components/AppModal';
 import { useState, useCallback, useMemo, useRef } from 'react';
@@ -19,10 +17,11 @@ import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalViewport } from '@/components/AppModalViewport';
 import { AppEmptyState } from '@/components/AppEmptyState';
 import { AppFormField } from '@/components/AppFormField';
-import { UiInput, UiToolbarButton } from '@/components/UiRedesign';
+import { UiToolbarButton } from '@/components/UiRedesign';
 import { createStyles } from './styles';
 import { SupplierManager } from './SupplierManager';
-import { useSafeRouter } from '@/hooks/useSafeRouter';
+import { BindingCard } from './BindingCard';
+import { BindingSearchInput } from './BindingSearchInput';
 import { logger } from '@/utils/logger';
 import { feedbackClear } from '@/utils/feedback';
 import { useCustomAlert } from '@/components/CustomAlert';
@@ -41,6 +40,7 @@ import { readBindingIdentifier, writeBindingWorkbook } from '@/utils/bindingVers
 
 const FileSystem = FileSystemLegacy;
 const PAGE_SIZE = 10;
+const bindingKey = (binding: InventoryBinding) => binding.id;
 type ExcelAction = 'import' | 'export' | 'template';
 const normalizeBindingMatchKey = (value?: string): string =>
   (value || '').trim().toUpperCase();
@@ -48,7 +48,6 @@ const normalizeBindingMatchKey = (value?: string): string =>
 export default function InventoryBindingScreen() {
   const { theme, isDark } = useTheme();
   const styles = useResponsiveStyles(theme, createStyles);
-  const router = useSafeRouter();
   const alert = useCustomAlert();
   const showBindingConfirm = alert.showConfirm;
   const showBindingError = alert.showError;
@@ -72,7 +71,6 @@ export default function InventoryBindingScreen() {
   const excelBusy = useRef(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [searchInput, setSearchInput] = useState('');
   const [searchKeyword, setSearchKeyword] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
   const [totalCount, setTotalCount] = useState(0);
@@ -501,81 +499,30 @@ export default function InventoryBindingScreen() {
     }
   };
 
-  // 渲染单个绑定卡片
   const renderBindingCard = useCallback(
-    ({ item: binding }: { item: InventoryBinding }) => {
-      const isExpanded = expandedBindingIds.has(binding.id);
-
-      return (
-        <View style={styles.bindingCard}>
-          <TouchableOpacity
-            style={styles.bindingHeaderRow}
-            activeOpacity={0.86}
-            onPress={() => toggleBindingExpanded(binding.id)}
-          >
-            <Text style={styles.bindingModel} numberOfLines={isExpanded ? undefined : 1}>
-              {binding.scan_model}
-            </Text>
-            <MotionChevron expanded={Boolean(isExpanded)} collapsed="down" size={16} color={theme.textMuted} />
-          </TouchableOpacity>
-
-          {<MotionCollapse open={Boolean(isExpanded)}>{isExpanded ? (
-            <View style={styles.bindingExpandedContent}>
-              <View style={styles.bindingMetaRow}>
-                <Text style={styles.bindingMetaLabel}>存货编码</Text>
-                <Text style={styles.bindingMetaValue}>
-                  {binding.inventory_code}
-                </Text>
-              </View>
-
-              <View style={styles.bindingMetaRow}>
-                <Text style={styles.bindingMetaLabel}>版本号</Text>
-                <Text style={styles.bindingMetaValue}>
-                  {getBindingVersions(binding).join('、') || '未设置'}
-                </Text>
-              </View>
-
-              <View style={styles.bindingMetaRow}>
-                <Text style={styles.bindingMetaLabel}>供应商</Text>
-                <Text style={styles.bindingMetaValue}>
-                  {binding.supplier || '未设置'}
-                </Text>
-              </View>
-
-              <View style={styles.bindingFooter}>
-                <TouchableOpacity
-                  style={styles.actionBtn}
-                  activeOpacity={0.86}
-                  onPress={() => handleOpenModal(binding)}
-                >
-                  <Text style={styles.actionBtnText}>编辑</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={[styles.actionBtn, styles.actionBtnDanger]}
-                  activeOpacity={0.86}
-                  onPress={() => handleDelete(binding)}
-                >
-                  <Text style={[styles.actionBtnText, styles.actionBtnTextDanger]}>删除</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-          ) : null}</MotionCollapse>}
-        </View>
-      );
-    },
+    ({ item }: { item: InventoryBinding }) => (
+      <BindingCard
+        binding={item}
+        isExpanded={expandedBindingIds.has(item.id)}
+        styles={styles}
+        chevronColor={theme.textMuted}
+        onToggle={toggleBindingExpanded}
+        onEdit={handleOpenModal}
+        onDelete={handleDelete}
+      />
+    ),
     [expandedBindingIds, handleDelete, handleOpenModal, styles, theme.textMuted, toggleBindingExpanded]
   );
 
   const totalPages = useMemo(() => Math.max(1, Math.ceil(totalCount / PAGE_SIZE)), [totalCount]);
 
-  const handleSearchSubmit = useCallback(async () => {
+  const handleSearchSubmit = useCallback(async (searchInput: string) => {
     const nextKeyword = searchInput.trim();
     setSearchKeyword(nextKeyword);
     await loadBindings(1, nextKeyword);
-  }, [loadBindings, searchInput]);
+  }, [loadBindings]);
 
   const handleClearSearch = useCallback(async () => {
-    setSearchInput('');
     setSearchKeyword('');
     void feedbackClear();
     await loadBindings(1, '');
@@ -616,7 +563,7 @@ export default function InventoryBindingScreen() {
       <View style={styles.container}>
         <FlatList
           data={bindings}
-          keyExtractor={(item) => item.id}
+          keyExtractor={bindingKey}
           renderItem={renderBindingCard}
           extraData={expandedBindingIds}
           ListEmptyComponent={renderEmptyState}
@@ -633,55 +580,11 @@ export default function InventoryBindingScreen() {
             <>
               <View style={styles.topSection}>
                 <View style={styles.toolbarCard}>
-                  <UiInput
-                    containerStyle={styles.searchBar}
-                    active={searchInput.length > 0}
-                    leftElement={
-                      <>
-                        <TouchableOpacity
-                          style={styles.backButton}
-                          activeOpacity={0.86}
-                          onPress={() => router.back()} accessibilityLabel="返回上一页"
-                        >
-                          <Feather name="arrow-left" size={18} color={theme.textPrimary} />
-                        </TouchableOpacity>
-                      </>
-                    }
-                    rightElement={
-                      <>
-                        {searchInput ? (
-                          <TouchableOpacity
-                            style={styles.searchIconBtn}
-                            activeOpacity={0.86}
-                            onPress={() => {
-                              void handleClearSearch();
-                            }}
-                          >
-                            <Feather name="x" size={15} color={theme.textMuted} />
-                          </TouchableOpacity>
-                        ) : null}
-                        <TouchableOpacity
-                          style={styles.searchSubmitPill}
-                          activeOpacity={0.86}
-                          onPress={() => {
-                            void handleSearchSubmit();
-                          }}
-                        >
-                          <Text style={styles.searchSubmitPillText}>搜索</Text>
-                        </TouchableOpacity>
-                      </>
-                    }
-                    style={styles.searchInput}
-                    value={searchInput}
-                    onChangeText={setSearchInput}
-                    placeholder="型号/编码/版本/供应商"
-                    placeholderTextColor={theme.textMuted}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    returnKeyType="search"
-                    onSubmitEditing={() => {
-                      void handleSearchSubmit();
-                    }}
+                  <BindingSearchInput
+                    styles={styles}
+                    theme={theme}
+                    onSubmit={handleSearchSubmit}
+                    onClear={handleClearSearch}
                   />
 
                   <View style={styles.toolRow}>

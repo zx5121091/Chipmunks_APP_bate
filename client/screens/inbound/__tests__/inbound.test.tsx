@@ -1,4 +1,6 @@
 import TestRenderer, { act } from 'react-test-renderer';
+import { AppPressable } from '@/components/AppPressable';
+import * as motion from '@/components/AppMotion';
 import { AppState, FlatList, Text, TouchableOpacity } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import InboundScreen from '../index';
@@ -74,7 +76,7 @@ jest.mock('@/components/WarehouseScanInput', () => {
 });
 jest.mock('@/components/CustomAlert', () => {
   const alert = { showAlert: jest.fn(), showConfirm: jest.fn(), AlertComponent: null };
-  return { useCustomAlert: () => alert };
+  return { useCustomAlert: () => ({ ...alert }) };
 });
 jest.mock('@/utils/ruleConflictDiagnosis', () => ({
   buildRuleConflictDiagnostic: jest.fn(),
@@ -1463,4 +1465,37 @@ it('drops a previously committed package from stale draft recovery and retains o
   await act(async () => { await complete().props.onPress(); });
   expect(database.addInboundRecordsBatch).toHaveBeenCalledWith([expect.objectContaining({ quantity: 40 })],
     { completionStatus: 'complete', expectedSavedIds: [previous.id] });
+});
+
+it('keeps the work list from rendering for unsubmitted scanner text edits', async () => {
+  await mount();
+  const renderList = jest.spyOn(FlatList.prototype, 'render');
+  try {
+    for (const text of ['M', 'MO', 'MOD']) {
+      await act(async () => { scanner().props.onChangeText(text); });
+      expect(scanner().props.value).toBe(text);
+    }
+    expect(renderList).not.toHaveBeenCalled();
+  } finally {
+    renderList.mockRestore();
+  }
+});
+
+it('renders only the expanded ERP row when its sibling rows stay collapsed', async () => {
+  const base = voucher();
+  const lines = ['A', 'B', 'C'].map(inventoryCode => ({
+    ...base.lines[0], inventoryCode, specification: `Model ${inventoryCode}`,
+  }));
+  jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue({ ...base, lines });
+  const chevron = jest.spyOn(motion, 'MotionChevron');
+  try {
+    await mount();
+    const rowButtons = root!.root.findByType(FlatList).findAllByType(AppPressable);
+    expect(rowButtons).toHaveLength(3);
+    chevron.mockClear();
+    await act(async () => { rowButtons[0].props.onPress(); });
+    expect(chevron.mock.calls.map(([props]) => props.expanded)).toEqual([true]);
+  } finally {
+    chevron.mockRestore();
+  }
 });

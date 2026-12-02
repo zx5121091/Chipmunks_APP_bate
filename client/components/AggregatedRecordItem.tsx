@@ -132,8 +132,9 @@ export const AggregatedRecordItem = React.memo(
     previous.renderDetail === next.renderDetail &&
     previous.recordSignatureFields === next.recordSignatureFields &&
     areCompareValuesEqual(previous.compareValues, next.compareValues) &&
-    getRecordRenderSignature(previous.records, previous.recordSignatureFields) ===
-      getRecordRenderSignature(next.records, next.recordSignatureFields)
+    (previous.records === next.records ||
+      getRecordRenderSignature(previous.records, previous.recordSignatureFields) ===
+        getRecordRenderSignature(next.records, next.recordSignatureFields))
 ) as typeof AggregatedRecordItemComponent;
 
 const styles = StyleSheet.create({ boundedTitle: { flexShrink: 1, minWidth: 0 } });

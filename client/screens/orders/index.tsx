@@ -1,8 +1,8 @@
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { MotionPresence } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
-import { useState, useCallback, useMemo, useRef, useEffect } from 'react';
-import { View, Text, TextInput, Platform, ActivityIndicator, FlatList } from 'react-native';
+import { memo, useState, useCallback, useMemo, useRef, useEffect, useLayoutEffect } from 'react';
+import { View, Text, TextInput, ActivityIndicator, FlatList } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect } from 'expo-router';
 import { Feather, FontAwesome6 } from '@expo/vector-icons';
@@ -32,8 +32,9 @@ import { safeJsonParseNullable } from '@/utils/json';
 import { STORAGE_KEYS } from '@/constants/config';
 import { formatDate } from '@/utils/time';
 import { useSafeRouter, useSafeSearchParams } from '@/hooks/useSafeRouter';
-import { groupOrderMaterials, normalizeOrderBatch, type OrderMaterialGroup } from '@/utils/orderMaterialGroups';
+import { groupOrderMaterials, normalizeOrderBatch } from '@/utils/orderMaterialGroups';
 import { logger } from '@/utils/logger';
+import { buildOrderDetailRows, buildOrderMaterialRows, type OrderHistoryRow, type OrderMaterialRow, type OrderOverviewRow } from './orderListRows';
 
 const ORDER_SEARCH_OPTIONS = [
   { key: 'order', label: '订单号', icon: 'file-lines', placeholder: '搜索订单号...' },
@@ -45,15 +46,71 @@ const ORDER_SEARCH_OPTIONS = [
 // 订单视图类型
 type TimeFilterType = 'current' | 'today' | 'all';
 type QueryTimeFilterType = 'today' | 'all';
+type ExpandedOrder = Pick<Order, 'id' | 'order_no' | 'warehouse_id'>;
 
 const getQueryTimeFilter = (filter: TimeFilterType): QueryTimeFilterType =>
   filter === 'all' ? 'all' : 'today';
+
+const listRowKey = ({ key }: { key: string }) => key;
+
+const OrderCard = memo(function OrderCard({ order, expanded, hasDetails, loading, onToggle, onCopy, styles, primary, textSecondary }: {
+  order: Order;
+  expanded: boolean;
+  hasDetails: boolean;
+  loading: boolean;
+  onToggle: (order: Order) => Promise<void>;
+  onCopy: (label: '订单号' | '客户名称', value: string) => Promise<void>;
+  styles: ReturnType<typeof createStyles>;
+  primary: string;
+  textSecondary: string;
+}) {
+  const customerName = order.customer_name?.trim();
+  const toggleOrder = () => onToggle(order);
+  return (
+    <AnimatedCard disablePressAnimation onPress={toggleOrder}>
+      <View style={[styles.orderItem, hasDetails && styles.orderItemExpanded]}>
+        <View style={styles.orderHeader}>
+          <View style={styles.orderHeaderLeft}>
+            {loading ? <ActivityIndicator size="small" color={primary} /> : (
+              <Feather name={expanded ? 'chevron-down' : 'chevron-right'} size={18} color={textSecondary} />
+            )}
+            <TouchableOpacity style={styles.orderNoTarget} feedback="none"
+              accessibilityRole="button" accessibilityLabel={`订单号，${order.order_no}`}
+              accessibilityHint="点击展开或收起，长按复制"
+              onPress={toggleOrder} onLongPress={() => onCopy('订单号', order.order_no)}>
+              <Text style={styles.orderNo} numberOfLines={expanded ? undefined : 1} ellipsizeMode="tail">{order.order_no}</Text>
+            </TouchableOpacity>
+          </View>
+          <Text style={styles.orderDate}>{formatDate(order.created_at)}</Text>
+        </View>
+        <View style={styles.orderContent}>
+          {customerName ? (
+            <TouchableOpacity style={styles.orderInfo} feedback="none"
+              accessibilityRole="button" accessibilityLabel={`客户名称，${customerName}`}
+              accessibilityHint="点击展开或收起，长按复制"
+              onPress={toggleOrder} onLongPress={() => onCopy('客户名称', customerName)}>
+              <Text style={styles.customerName} numberOfLines={expanded ? undefined : 1}>
+                {order.operation_type === 'sales_return' ? `销售退货 · ${customerName}` : customerName}
+              </Text>
+            </TouchableOpacity>
+          ) : (
+            <View style={styles.orderInfo}>
+              <Text style={styles.noCustomer} numberOfLines={1}>暂无客户名称</Text>
+            </View>
+          )}
+        </View>
+      </View>
+    </AnimatedCard>
+  );
+});
 
 export default function OrdersScreen() {
   const { theme, isDark } = useTheme();
   const styles = useResponsiveStyles(theme, createStyles);
   const insets = useSafeAreaInsets();
   const router = useSafeRouter();
+  const routerRef = useRef(router);
+  useLayoutEffect(() => { routerRef.current = router; }, [router]);
   const alert = useCustomAlert();
   const [exportingHistory, setExportingHistory] = useState(false);
   const exportBusyRef = useRef(false);
@@ -64,6 +121,7 @@ export default function OrdersScreen() {
   const targetKey = targetOrderNo ? JSON.stringify([targetOrderNo, targetWarehouseId]) : '';
 
   const [filteredOrders, setFilteredOrders] = useState<Order[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
   const [searchText, setSearchText] = useState('');
   const [searchType, setSearchType] = useState<OrderSearchType>('order');
   const batchKeyword = searchType === 'batch' ? normalizeOrderBatch(searchText) : '';
@@ -82,18 +140,46 @@ export default function OrdersScreen() {
 
   // 展开的订单
   const [expandedOrderId, setExpandedOrderIdState] = useState<string | null>(null);
-  const [expandedMaterials, setExpandedMaterials] = useState<MaterialRecord[]>([]);
+  const [expandedMaterials, setExpandedMaterials] = useState<MaterialRecord[] | null>(null);
   const [expandedBatchKeys, setExpandedBatchKeys] = useState<Set<string>>(new Set());
   const currentMaterialGroups = useMemo(() => groupOrderMaterials(currentOrderMaterials), [currentOrderMaterials]);
   const expandedMaterialGroups = useMemo(() => groupOrderMaterials(batchKeyword
-    ? expandedMaterials.filter(material => normalizeOrderBatch(material.batch) === batchKeyword)
-    : expandedMaterials), [batchKeyword, expandedMaterials]);
+    ? (expandedMaterials ?? []).filter(material => normalizeOrderBatch(material.batch) === batchKeyword)
+    : expandedMaterials ?? []), [batchKeyword, expandedMaterials]);
   const [expandedMaterialsLoadingId, setExpandedMaterialsLoadingId] = useState<string | null>(null);
-  const expandedOrderIdRef = useRef<string | null>(null);
+  const currentRows = useMemo(() => currentOrder ? buildOrderMaterialRows(currentMaterialGroups, expandedBatchKeys) : [],
+    [currentOrder, currentMaterialGroups, expandedBatchKeys]);
+  const expandedRows = useMemo(() => buildOrderMaterialRows(expandedMaterialGroups, expandedBatchKeys),
+    [expandedMaterialGroups, expandedBatchKeys]);
+  const traceKeyword = searchType === 'trace' ? searchText.trim().toLowerCase() : '';
+  const batchCaption = batchKeyword ? searchText.trim() : '';
+  const overviewRows = useMemo(() => filteredOrders.map<OrderOverviewRow>(order => ({
+    kind: 'order', key: `order:${order.id}`, order, expanded: false, hasDetails: false, loading: false,
+  })), [filteredOrders]);
+  const hasExpandedMaterials = expandedMaterials !== null;
+  const historyRows = useMemo<OrderHistoryRow[]>(() => {
+    if (!expandedOrderId) return overviewRows;
+    const orderIndex = overviewRows.findIndex(row => row.order.id === expandedOrderId);
+    if (orderIndex === -1) return overviewRows;
+    const overview = overviewRows[orderIndex];
+    const details = hasExpandedMaterials ? buildOrderDetailRows(overview.order, expandedRows, traceKeyword, batchCaption) : [];
+    return [
+      ...overviewRows.slice(0, orderIndex),
+      { ...overview, expanded: true, hasDetails: hasExpandedMaterials, loading: expandedMaterialsLoadingId === expandedOrderId },
+      ...details.map((row, index) => ({
+        kind: 'detail' as const, key: `detail:${expandedOrderId}:${row.key}`, row,
+        first: index === 0, last: index === details.length - 1,
+      })),
+      ...overviewRows.slice(orderIndex + 1),
+    ];
+  }, [overviewRows, expandedOrderId, hasExpandedMaterials, expandedMaterialsLoadingId, expandedRows, traceKeyword, batchCaption]);
+  const listContent = useMemo(() => [styles.ordersListContent, { paddingBottom: insets.bottom + 100 }],
+    [styles.ordersListContent, insets.bottom]);
+  const expandedOrderRef = useRef<ExpandedOrder | null>(null);
+  const loadedExpandedOrderIdRef = useRef<string | null>(null);
 
   const searchTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const skipSearchEffectKeyRef = useRef<string | null>(null);
-  const expandedMaterialsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const expandedMaterialsRequestRef = useRef(0);
   const screenActiveRef = useRef(true);
   const warehouseLoadRequestRef = useRef(0);
@@ -107,26 +193,27 @@ export default function OrdersScreen() {
     return true;
   }, [showWarehousePicker]));
 
-  const setExpandedOrderId = useCallback((id: string | null) => {
-    expandedOrderIdRef.current = id;
-    setExpandedOrderIdState(id);
+  const setExpandedOrder = useCallback((order: ExpandedOrder | null) => {
+    loadedExpandedOrderIdRef.current = null;
+    expandedOrderRef.current = order;
+    setExpandedOrderIdState(order?.id ?? null);
   }, []);
-  const showDetailError = alert.showError;
 
-  const clearExpandedMaterialsTimer = useCallback(() => {
-    if (expandedMaterialsTimerRef.current) {
-      clearTimeout(expandedMaterialsTimerRef.current);
-      expandedMaterialsTimerRef.current = null;
-    }
-  }, []);
+  const clearExpandedOrder = useCallback(() => {
+    expandedMaterialsRequestRef.current += 1;
+    setExpandedOrder(null);
+    setExpandedMaterials(null);
+    setExpandedMaterialsLoadingId(null);
+  }, [setExpandedOrder]);
+  const showDetailError = alert.showError;
+  const showSuccess = alert.showSuccess;
 
   useEffect(
     () => () => {
       screenActiveRef.current = false;
       expandedMaterialsRequestRef.current += 1;
-      clearExpandedMaterialsTimer();
     },
-    [clearExpandedMaterialsTimer]
+    []
   );
 
   // 页面聚焦时恢复活动状态
@@ -141,9 +228,8 @@ export default function OrdersScreen() {
         currentOrderRequestRef.current += 1;
         searchRequestRef.current += 1;
         expandedMaterialsRequestRef.current += 1;
-        clearExpandedMaterialsTimer();
       };
-    }, [clearExpandedMaterialsTimer])
+    }, [])
   );
 
   const handleExportHistory = () => {
@@ -223,14 +309,14 @@ export default function OrdersScreen() {
   const runOrderSearch = useCallback(
     async ({
       text,
-      type = searchType,
-      warehouseId = currentWarehouse?.id,
-      timeFilterValue = getQueryTimeFilter(timeFilter),
+      type,
+      warehouseId,
+      timeFilterValue,
     }: {
       text: string;
-      type?: OrderSearchType;
+      type: OrderSearchType;
       warehouseId?: string;
-      timeFilterValue?: QueryTimeFilterType;
+      timeFilterValue: QueryTimeFilterType;
     }) => {
       return getQueryFilteredOrders({
         searchText: text,
@@ -239,7 +325,7 @@ export default function OrdersScreen() {
         timeFilter: timeFilterValue,
       });
     },
-    [currentWarehouse?.id, searchType, timeFilter]
+    []
   );
 
   const buildSearchQueryKey = useCallback(
@@ -303,73 +389,45 @@ export default function OrdersScreen() {
     }
   }, [targetOrderNo]);
 
-  const loadExpandedMaterials = useCallback(
-    async (
-      order: Pick<Order, 'id' | 'order_no'>,
-      options?: {
-        warehouseId?: string;
-        delay?: number;
+  const loadExpandedMaterials = useCallback(async (order: ExpandedOrder, warehouseId?: string) => {
+    const requestId = ++expandedMaterialsRequestRef.current;
+    const isCurrent = () => screenActiveRef.current &&
+      expandedMaterialsRequestRef.current === requestId && expandedOrderRef.current?.id === order.id;
+    setExpandedMaterialsLoadingId(order.id);
+    try {
+      const materials = await getQueryMaterialsByOrder(order.order_no, order.warehouse_id || warehouseId);
+      if (isCurrent()) {
+        loadedExpandedOrderIdRef.current = order.id;
+        setExpandedMaterials(materials);
       }
-    ) => {
-      const requestId = expandedMaterialsRequestRef.current + 1;
-      expandedMaterialsRequestRef.current = requestId;
-      clearExpandedMaterialsTimer();
-      setExpandedMaterialsLoadingId(order.id);
-
-      const execute = async () => {
-        try {
-          const materials = await getQueryMaterialsByOrder(order.order_no, options?.warehouseId);
-
-          if (!screenActiveRef.current) {
-            return;
-          }
-
-          if (expandedMaterialsRequestRef.current !== requestId) {
-            return;
-          }
-
-          if (expandedOrderIdRef.current !== order.id) {
-            return;
-          }
-
-          setExpandedMaterials(materials);
-        } catch (error) {
-          if (screenActiveRef.current && expandedMaterialsRequestRef.current === requestId && expandedOrderIdRef.current === order.id) {
-            logger.error('加载订单物料失败:', error);
-            setExpandedOrderId(null);
-            setExpandedMaterialsLoadingId(null);
-            showDetailError('订单明细加载失败，请点击单据重试');
-          }
-        } finally {
-          if (
-            screenActiveRef.current &&
-            expandedMaterialsRequestRef.current === requestId &&
-            expandedOrderIdRef.current === order.id
-          ) {
-            setExpandedMaterialsLoadingId(null);
-          }
+    } catch (error) {
+      if (isCurrent()) {
+        logger.error('加载订单物料失败:', error);
+        if (loadedExpandedOrderIdRef.current !== order.id) {
+          clearExpandedOrder();
         }
-      };
-
-      if (options?.delay && options.delay > 0) {
-        expandedMaterialsTimerRef.current = setTimeout(() => {
-          expandedMaterialsTimerRef.current = null;
-          void execute();
-        }, options.delay);
-        return;
+        showDetailError('订单明细加载失败，请点击单据重试');
       }
+    } finally {
+      if (isCurrent()) setExpandedMaterialsLoadingId(null);
+    }
+  }, [clearExpandedOrder, showDetailError]);
 
-      await execute();
-    },
-    [clearExpandedMaterialsTimer, setExpandedOrderId, showDetailError]
-  );
-
-  const loadDataForWarehouse = useCallback(async (warehouseId?: string) => {
+  const loadDataForWarehouse = useCallback(async (warehouseId?: string, filter = timeFilter) => {
     const requestId = ++warehouseLoadRequestRef.current;
     const searchId = ++searchRequestRef.current;
-    const isCurrent = () => screenActiveRef.current && requestId === warehouseLoadRequestRef.current;
+    const isCurrent = () => screenActiveRef.current && requestId === warehouseLoadRequestRef.current &&
+      searchId === searchRequestRef.current;
+    if (filter === 'current') {
+      skipSearchEffectKeyRef.current = null;
+      setHistoryLoading(false);
+      await loadCurrentOrder(warehouseId);
+      return;
+    }
+    currentOrderRequestRef.current += 1;
+    setHistoryLoading(true);
     try {
-      const queryTimeFilter = getQueryTimeFilter(timeFilter);
+      const queryTimeFilter = getQueryTimeFilter(filter);
       const searchKey = buildSearchQueryKey({
         text: searchText,
         type: searchType,
@@ -377,33 +435,22 @@ export default function OrdersScreen() {
         timeFilterValue: queryTimeFilter,
       });
       skipSearchEffectKeyRef.current = searchKey;
-      const [allOrdersForWarehouse, filtered] = await Promise.all([
-        getQueryFilteredOrders({
-          warehouseId,
-          timeFilter: 'all',
-        }),
-        runOrderSearch({
-          text: searchText,
-          type: searchType,
-          warehouseId,
-          timeFilterValue: queryTimeFilter,
-        }),
-        loadCurrentOrder(warehouseId),
-      ]);
-
-      if (!isCurrent()) return;
-      if (searchId === searchRequestRef.current) setFilteredOrders(filtered);
-
-      // 如果有展开的订单，刷新其物料列表
-      const currentExpandedId = expandedOrderIdRef.current;
-      if (currentExpandedId) {
-        const expandedOrder = allOrdersForWarehouse.find((o) => o.id === currentExpandedId);
-        if (expandedOrder) {
-          await loadExpandedMaterials(expandedOrder, { warehouseId: expandedOrder.warehouse_id || warehouseId });
-        }
+      const expandedOrder = expandedOrderRef.current;
+      if (expandedOrder && (!warehouseId || expandedOrder.warehouse_id === warehouseId)) {
+        void loadExpandedMaterials(expandedOrder, warehouseId);
       }
+      const filtered = await runOrderSearch({
+        text: searchText,
+        type: searchType,
+        warehouseId,
+        timeFilterValue: queryTimeFilter,
+      });
+
+      if (isCurrent()) setFilteredOrders(filtered);
     } catch (error) {
       logger.error('加载数据失败:', error);
+    } finally {
+      if (isCurrent()) setHistoryLoading(false);
     }
   }, [
     buildSearchQueryKey,
@@ -453,11 +500,12 @@ export default function OrdersScreen() {
 
     searchTimeoutRef.current = setTimeout(
       () => {
-        if (skipSearchEffectKeyRef.current === searchKey) {
-          skipSearchEffectKeyRef.current = null;
-          return;
-        }
+        const alreadyRequested = skipSearchEffectKeyRef.current === searchKey;
+        skipSearchEffectKeyRef.current = null;
+        if (alreadyRequested) return;
         const searchId = ++searchRequestRef.current;
+        const isCurrent = () => isActive && screenActiveRef.current && searchId === searchRequestRef.current;
+        setHistoryLoading(true);
 
         runOrderSearch({
           text: searchText,
@@ -465,11 +513,11 @@ export default function OrdersScreen() {
           warehouseId: currentWarehouse?.id,
           timeFilterValue: getQueryTimeFilter(timeFilter),
         }).then((result) => {
-          if (isActive && screenActiveRef.current && searchId === searchRequestRef.current) {
-            setFilteredOrders(result);
-          }
+          if (isCurrent()) setFilteredOrders(result);
         }).catch((error) => {
           logger.error('搜索订单失败:', error);
+        }).finally(() => {
+          if (isCurrent()) setHistoryLoading(false);
         });
       },
       searchType === 'batch' || searchType === 'trace' ? 220 : 120
@@ -512,8 +560,14 @@ export default function OrdersScreen() {
         const warehouse = await loadWarehouses(isCurrent, preferredWarehouseId);
         if (isCurrent()) {
           appliedTargetRef.current = { key: targetKey, warehouseId: preferredWarehouseId };
-          if (isNewTarget && targetKey) setTimeFilter('current');
-          await loadDataForWarehouseRef.current(warehouse?.id);
+          if (isNewTarget && targetKey) {
+            clearExpandedOrder();
+            setFilteredOrders([]);
+            setTimeFilter('current');
+            await loadDataForWarehouseRef.current(warehouse?.id, 'current');
+          } else {
+            await loadDataForWarehouseRef.current(warehouse?.id);
+          }
         }
       };
 
@@ -522,7 +576,7 @@ export default function OrdersScreen() {
       return () => {
         isMounted = false;
       };
-    }, [loadWarehouses, targetKey, targetWarehouseId])
+    }, [clearExpandedOrder, loadWarehouses, targetKey, targetWarehouseId])
   );
 
   // 处理仓库切换
@@ -543,66 +597,43 @@ export default function OrdersScreen() {
       void AsyncStorage.setItem(STORAGE_KEYS.ORDERS_WAREHOUSE, JSON.stringify(warehouse));
 
       // 清空展开的订单（因为仓库切换后物料列表可能为空）
-      expandedMaterialsRequestRef.current += 1;
-      clearExpandedMaterialsTimer();
-      setExpandedOrderId(null);
-      setExpandedMaterials([]);
-      setExpandedMaterialsLoadingId(null);
+      clearExpandedOrder();
 
       await loadDataForWarehouse(warehouse.id);
     },
-    [clearExpandedMaterialsTimer, currentWarehouse, loadDataForWarehouse, setExpandedOrderId]
+    [clearExpandedOrder, currentWarehouse, loadDataForWarehouse]
   );
 
   const handleTimeFilterChange = useCallback((filter: TimeFilterType) => {
     setTimeFilter(filter);
-    if (filter === 'current') {
-      expandedMaterialsRequestRef.current += 1;
-      clearExpandedMaterialsTimer();
-      setExpandedOrderId(null);
-      setExpandedMaterials([]);
-      setExpandedMaterialsLoadingId(null);
-      void loadCurrentOrder(currentWarehouse?.id);
-    } else {
-      // 切换到 today / all 列表视图时，重新加载订单列表数据
-      // （否则列表还是旧数据甚至为空，用户会以为没切成功）
-      void loadDataForWarehouse(currentWarehouse?.id);
-    }
-  }, [clearExpandedMaterialsTimer, currentWarehouse?.id, loadCurrentOrder, loadDataForWarehouse, setExpandedOrderId]);
+    if (filter === 'current') clearExpandedOrder();
+    void loadDataForWarehouse(currentWarehouse?.id, filter);
+  }, [clearExpandedOrder, currentWarehouse?.id, loadDataForWarehouse]);
 
   // 点击订单 - 展开/收起显示物料列表
-  const handleToggleOrder = async (order: Order) => {
-    if (expandedOrderIdRef.current === order.id) {
-      expandedMaterialsRequestRef.current += 1;
-      clearExpandedMaterialsTimer();
-      setExpandedOrderId(null);
-      setExpandedMaterials([]);
-      setExpandedMaterialsLoadingId(null);
+  const handleToggleOrder = useCallback(async (order: Order) => {
+    if (expandedOrderRef.current?.id === order.id) {
+      clearExpandedOrder();
     } else {
-      setExpandedOrderId(order.id);
-      setExpandedMaterials([]);
-      await loadExpandedMaterials(order, { warehouseId: order.warehouse_id || currentWarehouse?.id });
+      setExpandedOrder(order);
+      setExpandedMaterials(null);
+      await loadExpandedMaterials(order, currentWarehouse?.id);
     }
-  };
+  }, [clearExpandedOrder, currentWarehouse?.id, loadExpandedMaterials, setExpandedOrder]);
 
-  const copyOrderField = async (label: '订单号' | '客户名称', value: string) => {
+  const copyOrderField = useCallback(async (label: '订单号' | '客户名称', value: string) => {
     const visit = screenVisitRef.current;
     const isCurrent = () => screenActiveRef.current && screenVisitRef.current === visit;
     try {
       if (!(await Clipboard.setStringAsync(value))) throw new Error('剪贴板写入失败');
-      if (isCurrent()) alert.showSuccess(`${label}已复制`);
+      if (isCurrent()) showSuccess(`${label}已复制`);
     } catch (error) {
       logger.error('复制订单字段失败:', error);
-      if (isCurrent()) alert.showError('复制失败，请稍后重试');
+      if (isCurrent()) showDetailError('复制失败，请稍后重试');
     }
-  };
+  }, [showDetailError, showSuccess]);
 
-  // 查看物料详情
-  const handleViewMaterial = (material: MaterialRecord) => {
-    router.push('/detail', { id: material.id });
-  };
-
-  const renderMaterialRow = (material: MaterialRecord) => {
+  const renderMaterialRow = useCallback((material: MaterialRecord) => {
     const traceNo = material.traceNo?.trim() || '-';
     return (
       <View key={material.id} style={styles.materialItem}>
@@ -611,7 +642,7 @@ export default function OrdersScreen() {
           accessibilityRole="button"
           accessibilityLabel={`查看扫码记录，追溯码：${traceNo}`}
           activeOpacity={0.86}
-          onPress={() => handleViewMaterial(material)}
+          onPress={() => routerRef.current.push('/detail', { id: material.id })}
         >
           <View style={styles.materialScanRow}>
             <Text style={styles.materialIdentity}>
@@ -624,37 +655,25 @@ export default function OrdersScreen() {
 
       </View>
     );
-  };
+  }, [styles, theme.textMuted]);
 
-  const renderMaterialField = (label: string, value: string, primary = false) => (
+  const renderMaterialField = useCallback((label: string, value: string, primary = false) => (
     <View style={styles.materialFieldRow}>
       <Text style={[styles.materialFieldLabel, primary && styles.materialModel]}>{label}：</Text>
       <Text style={[styles.materialFieldValue, primary && styles.materialModel]}>{value || '-'}</Text>
     </View>
-  );
+  ), [styles]);
 
-  const renderMaterialGroup = (group: OrderMaterialGroup) => (
-    <View key={group.key} style={styles.materialGroup}>
-      {renderMaterialField('型号', group.model, true)}
-      {renderMaterialField('编码', group.inventoryCode)}
-      {renderMaterialField('版本号', group.version)}
-      {renderMaterialField('封装', group.package)}
-      <View style={styles.materialSummaryRow}>
-        <Text style={styles.materialFieldLabel}>合计：</Text>
-        <Text style={[styles.materialDetails, { flexShrink: 1 }]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>
-          {`${group.quantity.toLocaleString('zh-CN')} PCS`}
-        </Text>
-        <Text style={[styles.materialDetails, { marginLeft: 'auto', paddingLeft: 12, flexShrink: 1, textAlign: 'right' }]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>
-          {`扫码记录：${group.recordCount} 条`}
-        </Text>
+  const renderMaterialListRow = useCallback((item: OrderMaterialRow) => {
+    if (item.kind === 'material') return (
+      <View style={[styles.materialGroup, item.lastInGroup && styles.materialGroupEnd]}>
+        {renderMaterialRow(item.material)}
       </View>
-      <View style={styles.batchRow}>
-        <Text style={styles.batchCell}>批次</Text><Text style={styles.batchCell}>生产日期</Text>
-        <Text style={styles.batchQuantity}>数量</Text><View style={{ width: 16 }} />
-      </View>
-      {group.batches.map(batch => {
-        const expanded = expandedBatchKeys.has(batch.key);
-        return <View key={batch.key}>
+    );
+    if (item.kind === 'batch') {
+      const { batch, expanded, lastInGroup } = item;
+      return (
+        <View style={[styles.materialGroup, lastInGroup && styles.materialGroupEnd]}>
           <TouchableOpacity feedback="none" style={styles.batchRow} accessibilityRole="button"
             accessibilityLabel={`批次 ${batch.batch || '未填写'}，生产日期 ${batch.productionDate || '未填写'}，数量 ${batch.quantity}，${expanded ? '收起' : '展开'}扫码记录`}
             accessibilityState={{ expanded }} onPress={() => setExpandedBatchKeys(previous => {
@@ -665,94 +684,72 @@ export default function OrdersScreen() {
             <Text style={styles.batchCell}>{batch.batch || '未填写'}</Text>
             <Text style={styles.batchCell}>{batch.productionDate || '未填写'}</Text>
             <Text style={styles.batchQuantity}>{batch.quantity.toLocaleString('zh-CN')}</Text>
-            <Feather name={expanded ? "chevron-up" : "chevron-down"} size={16} color={theme.textSecondary} />
+            <Feather name={expanded ? 'chevron-up' : 'chevron-down'} size={16} color={theme.textSecondary} />
           </TouchableOpacity>
-          <View>{expanded && batch.records.map(renderMaterialRow)}</View>
-        </View>;
-      })}
-    </View>
-  );
-
-  const renderOrderItem = ({ item: order }: { item: Order }) => {
-    const expanded = expandedOrderId === order.id;
-    const keyword = searchType === 'trace' ? searchText.trim().toLowerCase() : '';
-    const traceMatches = keyword ? order.traceMatches?.filter(match => match.traceNo.toLowerCase().includes(keyword)) : undefined;
-    const customerName = order.customer_name?.trim();
-    const toggleOrder = () => handleToggleOrder(order);
+        </View>
+      );
+    }
+    const { group } = item;
     return (
-      <View>
-        <AnimatedCard disablePressAnimation onPress={toggleOrder}>
-          <View
-            style={[styles.orderItem, expanded && styles.orderItemExpanded]}
-          >
-            <View style={styles.orderHeader}>
-              <View style={styles.orderHeaderLeft}>
-                {expandedMaterialsLoadingId === order.id ? <ActivityIndicator size="small" color={theme.primary} /> : <Feather name={expanded ? "chevron-down" : "chevron-right"} size={18} color={theme.textSecondary} />}
-                <TouchableOpacity style={styles.orderNoTarget} feedback="none"
-                  accessibilityRole="button" accessibilityLabel={`订单号，${order.order_no}`}
-                  accessibilityHint="点击展开或收起，长按复制"
-                  onPress={toggleOrder} onLongPress={() => copyOrderField('订单号', order.order_no)}>
-                  <Text style={styles.orderNo} numberOfLines={expanded ? undefined : 1} ellipsizeMode="tail">{order.order_no}</Text>
-                </TouchableOpacity>
-              </View>
-              <Text style={styles.orderDate}>{formatDate(order.created_at)}</Text>
-            </View>
-
-            <View style={styles.orderContent}>
-              {customerName ? (
-                <TouchableOpacity style={styles.orderInfo} feedback="none"
-                  accessibilityRole="button" accessibilityLabel={`客户名称，${customerName}`}
-                  accessibilityHint="点击展开或收起，长按复制"
-                  onPress={toggleOrder} onLongPress={() => copyOrderField('客户名称', customerName)}>
-                  <Text style={styles.customerName} numberOfLines={expanded ? undefined : 1}>
-                    {order.operation_type === 'sales_return' ? `销售退货 · ${customerName}` : customerName}
-                  </Text>
-                </TouchableOpacity>
-              ) : (
-                <View style={styles.orderInfo}>
-                  <Text style={styles.noCustomer} numberOfLines={1}>暂无客户名称</Text>
-                </View>
-              )}
-            </View>
-          </View>
-        </AnimatedCard>
-
-        {<View>{expanded && expandedMaterialsLoadingId !== order.id && (
-          <View testID="order-expanded-details" style={styles.materialsList}>
-            {traceMatches?.length ? (
-              <>
-                <Text style={styles.materialDetails}>匹配的追溯码</Text>
-                {traceMatches.map(match => (
-                  <View key={JSON.stringify([match.materialId, match.traceNo])} style={styles.materialItem}>
-                    <TouchableOpacity style={styles.materialMainInfo} feedback="none" accessibilityRole="button"
-                      accessibilityLabel={`查看扫码记录，追溯码：${match.traceNo}`}
-                      onPress={() => router.push('/detail', { id: match.materialId })}>
-                      <View style={styles.materialScanRow}>
-                        <Text style={styles.materialIdentity}>{`追溯码：${match.traceNo}`}</Text>
-                        <Feather name="chevron-right" size={14} color={theme.textMuted} />
-                      </View>
-                      <Text style={styles.materialDetails}>{match.model || '未知型号'} · 批次 {match.batch || '-'}</Text>
-                    </TouchableOpacity>
-                  </View>
-                ))}
-              </>
-            ) : expandedMaterialGroups.length === 0 ? (
-              <View style={styles.noMaterials}>
-                <Text style={styles.noMaterialsText}>{batchKeyword ? '该订单暂无匹配批次' : '该订单暂无物料记录'}</Text>
-              </View>
-            ) : (
-              <>
-                {!!batchKeyword && <Text style={styles.materialDetails}>仅显示批次 {searchText.trim()}</Text>}
-                {expandedMaterialGroups.map(renderMaterialGroup)}
-              </>
-            )}
-          </View>
-        )}</View>}
+      <View style={[styles.materialGroup, styles.materialGroupStart]}>
+        {renderMaterialField('型号', group.model, true)}
+        {renderMaterialField('编码', group.inventoryCode)}
+        {renderMaterialField('版本号', group.version)}
+        {renderMaterialField('封装', group.package)}
+        <View style={styles.materialSummaryRow}>
+          <Text style={styles.materialFieldLabel}>合计：</Text>
+          <Text style={[styles.materialDetails, { flexShrink: 1 }]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>
+            {`${group.quantity.toLocaleString('zh-CN')} PCS`}
+          </Text>
+          <Text style={[styles.materialDetails, { marginLeft: 'auto', paddingLeft: 12, flexShrink: 1, textAlign: 'right' }]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>
+            {`扫码记录：${group.recordCount} 条`}
+          </Text>
+        </View>
+        <View style={styles.batchRow}>
+          <Text style={styles.batchCell}>批次</Text><Text style={styles.batchCell}>生产日期</Text>
+          <Text style={styles.batchQuantity}>数量</Text><View style={{ width: 16 }} />
+        </View>
       </View>
     );
-  };
+  }, [renderMaterialField, renderMaterialRow, styles, theme.textSecondary]);
 
-  const renderCurrentOrderCard = () => {
+  const renderOrderItem = useCallback(({ item }: { item: OrderHistoryRow }) => {
+    if (item.kind === 'order') return <OrderCard order={item.order} expanded={item.expanded}
+      hasDetails={item.hasDetails} loading={item.loading} onToggle={handleToggleOrder} onCopy={copyOrderField}
+      primary={theme.primary} textSecondary={theme.textSecondary} styles={styles} />;
+    const { row, first, last } = item;
+    let body;
+    if (row.kind === 'trace') {
+      const { match } = row;
+      body = (
+        <View style={styles.materialItem}>
+          <TouchableOpacity style={styles.materialMainInfo} feedback="none" accessibilityRole="button"
+            accessibilityLabel={`查看扫码记录，追溯码：${match.traceNo}`}
+            onPress={() => routerRef.current.push('/detail', { id: match.materialId })}>
+            <View style={styles.materialScanRow}>
+              <Text style={styles.materialIdentity}>{`追溯码：${match.traceNo}`}</Text>
+              <Feather name="chevron-right" size={14} color={theme.textMuted} />
+            </View>
+            <Text style={styles.materialDetails}>{match.model || '未知型号'} · 批次 {match.batch || '-'}</Text>
+          </TouchableOpacity>
+        </View>
+      );
+    } else if (row.kind === 'caption') {
+      body = <Text style={styles.materialDetails}>{row.text}</Text>;
+    } else if (row.kind === 'empty') {
+      body = <View style={styles.noMaterials}><Text style={styles.noMaterialsText}>{row.text}</Text></View>;
+    } else {
+      body = renderMaterialListRow(row);
+    }
+    return (
+      <View testID={first ? 'order-expanded-details' : undefined}
+        style={[styles.materialsList, first && styles.materialsListStart, last && styles.materialsListEnd]}>
+        {body}
+      </View>
+    );
+  }, [copyOrderField, handleToggleOrder, renderMaterialListRow, styles, theme.primary, theme.textMuted, theme.textSecondary]);
+
+  const renderCurrentOrderCard = useCallback(() => {
     if (!currentOrder) {
       return null;
     }
@@ -789,9 +786,10 @@ export default function OrdersScreen() {
         </AnimatedCard>
       </View>
     );
-  };
+  }, [currentOrder, styles, theme.textSecondary]);
 
-  const renderCurrentMaterialItem = ({ item }: { item: OrderMaterialGroup }) => renderMaterialGroup(item);
+  const renderCurrentMaterialItem = useCallback(({ item }: { item: OrderMaterialRow }) =>
+    renderMaterialListRow(item), [renderMaterialListRow]);
 
   const renderCurrentEmpty = useCallback(() => {
     if (currentOrderLoading) {
@@ -818,7 +816,7 @@ export default function OrdersScreen() {
           <TouchableOpacity
             style={styles.emptyActionBtn}
             activeOpacity={0.86}
-            onPress={() => router.push('/outbound')}
+            onPress={() => routerRef.current.push('/outbound')}
           >
             <Text style={styles.emptyActionText}>去扫码出库</Text>
           </TouchableOpacity>
@@ -838,7 +836,7 @@ export default function OrdersScreen() {
           <TouchableOpacity
             style={styles.emptyActionBtn}
             activeOpacity={0.86}
-            onPress={() => router.push('/outbound')}
+            onPress={() => routerRef.current.push('/outbound')}
           >
             <Text style={styles.emptyActionText}>重新扫码</Text>
           </TouchableOpacity>
@@ -855,13 +853,25 @@ export default function OrdersScreen() {
     currentOrder,
     currentOrderLoading,
     currentOrderNo,
-    router,
     styles.emptyActionBtn,
     styles.emptyActionText,
     styles.emptyContainer,
     styles.noMaterials,
     styles.noMaterialsText,
   ]);
+
+  const hasSearchText = Boolean(searchText);
+  const hasBatchKeyword = Boolean(batchKeyword);
+  const historyEmpty = useMemo(() => historyLoading ? (
+    <AppEmptyState icon="loader" title="正在加载订单" loading compact style={styles.emptyContainer} />
+  ) : (
+    <AppEmptyState
+      icon="file-text"
+      title={hasSearchText ? '未找到匹配订单' : '暂无订单'}
+      description={hasBatchKeyword ? '请核对完整批次号' : hasSearchText ? '请尝试其他关键词' : '扫码出库后会自动生成订单'}
+      style={styles.emptyContainer}
+    />
+  ), [historyLoading, hasSearchText, hasBatchKeyword, styles.emptyContainer]);
 
   return (
     <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
@@ -968,47 +978,32 @@ export default function OrdersScreen() {
 
           {timeFilter === 'current' ? (
             <FlatList
-              data={currentOrder ? currentMaterialGroups : []}
-              keyExtractor={(item) => item.key}
+              data={currentRows}
+              keyExtractor={listRowKey}
               renderItem={renderCurrentMaterialItem}
               ListHeaderComponent={currentOrder ? renderCurrentOrderCard : null}
-              extraData={[currentOrder, currentOrderLoading, expandedBatchKeys]}
               style={styles.ordersList}
-              contentContainerStyle={[
-                styles.ordersListContent,
-                { paddingBottom: insets.bottom + 100 },
-              ]}
+              contentContainerStyle={listContent}
               keyboardShouldPersistTaps="handled"
               initialNumToRender={12}
               maxToRenderPerBatch={14}
               windowSize={7}
-              removeClippedSubviews={Platform.OS === 'android'}
+              removeClippedSubviews={false}
               ListEmptyComponent={renderCurrentEmpty}
             />
           ) : (
             <FlatList
-              data={filteredOrders}
-              keyExtractor={(item) => item.id}
+              data={historyRows}
+              keyExtractor={listRowKey}
               renderItem={renderOrderItem}
-              extraData={[expandedOrderId, expandedMaterialGroups, expandedBatchKeys, searchText, searchType]}
               style={styles.ordersList}
-              contentContainerStyle={[
-                styles.ordersListContent,
-                { paddingBottom: insets.bottom + 100 },
-              ]}
+              contentContainerStyle={listContent}
               keyboardShouldPersistTaps="handled"
               initialNumToRender={10}
               maxToRenderPerBatch={12}
               windowSize={7}
-              removeClippedSubviews={Platform.OS === 'android'}
-              ListEmptyComponent={
-                <AppEmptyState
-                  icon="file-text"
-                  title={searchText ? '未找到匹配订单' : '暂无订单'}
-                  description={batchKeyword ? '请核对完整批次号' : searchText ? '请尝试其他关键词' : '扫码出库后会自动生成订单'}
-                  style={styles.emptyContainer}
-                />
-              }
+              removeClippedSubviews={false}
+              ListEmptyComponent={historyRows.length ? null : historyEmpty}
             />
           )}
         </View>

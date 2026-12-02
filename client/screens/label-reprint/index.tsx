@@ -234,6 +234,8 @@ export default function LabelReprintScreen() {
       modalOpenRef.current = false;
       quantityModeRef.current = false;
       correctionScanPendingRef.current = false;
+      setDraft(null);
+      setRelabelError('');
       setProcessing(false);
       setTasks([]);
       setShowTasks(false);
@@ -299,6 +301,7 @@ export default function LabelReprintScreen() {
         const editor = openRelabel(prepared);
         clearScannerInput();
         Keyboard.dismiss();
+        modalOpenRef.current = true;
         setRelabelError('');
         setDraft(editor);
         setFeedback('');
@@ -370,6 +373,18 @@ export default function LabelReprintScreen() {
     focusScanner(80);
   };
 
+  const closeRelabelEditor = () => {
+    if (busyRef.current) return;
+    Keyboard.dismiss();
+    clearScannerInput();
+    modalOpenRef.current = false;
+    correctionScanPendingRef.current = false;
+    setDraft(null);
+    setRelabelError('');
+    setFeedback('已取消改标，本次未打印');
+    focusScanner(80);
+  };
+
   const printEdited = async (input: { values: string[]; serial: boolean; count: string } | { job: RelabelJob; action: ResumeAction }) => {
     if (!activeRef.current || busyRef.current) return;
     const session = sessionRef.current;
@@ -396,6 +411,7 @@ export default function LabelReprintScreen() {
       if ('job' in input) job = input.job;
       else {
         if (!draft) return;
+        Keyboard.dismiss();
         const records = await buildRelabelRecords(draft, input.values, input.serial, input.count);
         target = await preflightRelabel(records, options);
         if (!current()) return;
@@ -403,7 +419,7 @@ export default function LabelReprintScreen() {
         staged = true;
         if (!current()) return;
         setDraft(null);
-        Keyboard.dismiss();
+        modalOpenRef.current = false;
         setFeedback('正在按份提交改标任务');
       }
       setPrintingJobId(job.id);
@@ -751,8 +767,6 @@ export default function LabelReprintScreen() {
             }} />
           </View>
         </View>
-        {draft ? <RelabelEditor key={draft.source.id} draft={draft} busy={processing} error={relabelError}
-          onPrint={(values, serial, count) => { void printEdited({ values, serial, count }); }} /> : <>
         <View style={styles.scanArea}>
           <WarehouseScanInput inputRef={scannerRef} value={inputValue} onChangeText={handleInputChange}
             placeholder={relabelMode ? '扫描需要改标的供应商原标签' : quantityMode ? '扫描需要修改数量的标签' : '扫描需要补打的标签'} active processing={processing}
@@ -783,8 +797,14 @@ export default function LabelReprintScreen() {
               <Text style={styles.emptyDescription}>扫描原标签二维码，即可补打</Text>
             </View>
           )}
-        </ScrollView></>}
+        </ScrollView>
       </View>
+      <Modal transparent statusBarTranslucent navigationBarTranslucent visible={Boolean(draft)}
+        animationType="fade" onRequestClose={closeRelabelEditor}>
+        {draft ? <RelabelEditor key={draft.source.id} draft={draft} busy={processing} error={relabelError}
+          onClose={closeRelabelEditor} onDraftChange={() => setRelabelError('')}
+          onPrint={(values, serial, count) => { void printEdited({ values, serial, count }); }} /> : null}
+      </Modal>
       {showInternalForm ? <InternalLabelForm styles={styles} overlayPadding={taskOverlayPadding} modalHeight={modalHeightLimit}
         onClose={closeInternalForm} onPrint={printInternalLabels} /> : null}
       {<Modal transparent visible={Boolean(correctionTask)} animationType="fade"

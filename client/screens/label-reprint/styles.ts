@@ -63,6 +63,8 @@ export const createStyles = (theme: Theme) => StyleSheet.create({
   packageRemove: { width: 'auto', minWidth: 0, minHeight: 32, height: 32, paddingHorizontal: Spacing.xs },
 });
 
+export const RELABEL_MAX_WIDTH = 520;
+
 export function createRelabelStyles(theme: Theme, width: number, fontScale: number) {
   // The measured form width is in dp. A keyboard opening changes its height only.
   const scale = Math.max(0.9, Math.min(1.4, width / 320));
@@ -77,9 +79,14 @@ export function createRelabelStyles(theme: Theme, width: number, fontScale: numb
     borderRadius: BorderRadius.sm, paddingHorizontal: size(6), paddingVertical: 2,
   };
   return StyleSheet.create({
-    editor: { flex: 1, minHeight: 0, paddingHorizontal: size(6) },
-    pin: { paddingVertical: gap },
-    grid: { gap, paddingBottom: gap },
+    overlay: { flex: 1, backgroundColor: theme.overlay },
+    editor: { width: '100%', maxWidth: RELABEL_MAX_WIDTH, height: '100%', maxHeight: 720, minHeight: 0, gap },
+    card: {
+      flex: 1, minHeight: 0, overflow: 'hidden', backgroundColor: theme.backgroundElevated,
+      borderColor: theme.border, borderWidth: BorderWidth.normal, borderRadius: BorderRadius.md,
+    },
+    header: { flexShrink: 0, paddingHorizontal: size(9), paddingVertical: gap },
+    grid: { gap, paddingHorizontal: size(6), paddingBottom: size(8) },
     scroll: { flex: 1, minHeight: 0 },
     pair: { flexDirection: 'row', alignItems: 'flex-start', gap },
     stack: { gap },
@@ -91,7 +98,11 @@ export function createRelabelStyles(theme: Theme, width: number, fontScale: numb
     changed: { borderColor: theme.primary },
     note: { fontSize: size(11), lineHeight: size(15), color: theme.textSecondary },
     error: { fontSize: size(13), lineHeight: size(18), color: theme.error },
-    footer: { paddingVertical: gap, gap: 2, borderTopWidth: BorderWidth.normal, borderTopColor: theme.border },
+    footer: {
+      flexShrink: 0, zIndex: 1, gap: 2, paddingVertical: gap, paddingHorizontal: size(6),
+      borderWidth: BorderWidth.normal, borderColor: theme.border, borderRadius: BorderRadius.md,
+      backgroundColor: theme.backgroundElevated,
+    },
     actions: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap },
     toggle: { flexDirection: 'row', alignItems: 'center', gap, minHeight: controlHeight },
     icon: { width: size(18) },

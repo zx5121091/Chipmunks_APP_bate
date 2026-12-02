@@ -3,6 +3,7 @@ import { STORAGE_KEYS } from '@/constants/config';
 import { syncExcelToComputer } from '@/utils/excel';
 import { buildInboundSheets, buildInboundExportFileNameFromNo } from '@/utils/inboundExport';
 import { buildInventorySheets, buildInventoryExportFileNameFromNo } from '@/utils/inventoryExport';
+import { Fragment } from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { ActivityIndicator, FlatList, Text } from 'react-native';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
@@ -91,6 +92,15 @@ const variants = [
 ];
 const list = (root: TestRenderer.ReactTestRenderer) => root.root.findAllByType(FlatList)
   .find(node => node.props.refreshControl)!;
+const renderDocumentRows = (root: TestRenderer.ReactTestRenderer, target: Row) => {
+  const { data, keyExtractor, renderItem } = list(root).props;
+  return data.filter((item: Row | { document: Row }) => {
+    const owner = 'document' in item ? item.document : item;
+    return owner.warehouse_id === target.warehouse_id && owner.inbound_no === target.inbound_no && owner.check_no === target.check_no;
+  }).map((item: Row | { document: Row }) => (
+    <Fragment key={keyExtractor(item)}>{renderItem({ item })}</Fragment>
+  ));
+};
 const pressText = async (root: TestRenderer.ReactTestRenderer, text: string) => {
   const button = root.root.findAllByType(TouchableOpacity).find(node =>
     node.findAllByType(Text).some(label => label.props.children === text));
@@ -186,10 +196,11 @@ describe.each(variants)('$name document request ownership', variant => {
       .map(label => [label.props.children].flat().join(''));
     const groups = () => row.root.findAllByType(TouchableOpacity)
       .filter(node => labels(node).some(label => label.startsWith('型号：')));
+    const render = () => renderDocumentRows(root, document('A'));
     try {
-      await act(async () => { row = TestRenderer.create(list(root).props.renderItem({ item: document('A') })); });
+      await act(async () => { row = TestRenderer.create(<>{render()}</>); });
       await act(async () => { row.root.findByType('Card').props.onPress(); });
-      await act(async () => { row.update(list(root).props.renderItem({ item: document('A') })); });
+      await act(async () => { row.update(<>{render()}</>); });
       expect(groups()).toHaveLength(5);
       const sameVersion = groups().find(node => {
         const text = labels(node);
@@ -199,7 +210,7 @@ describe.each(variants)('$name document request ownership', variant => {
       expect(labels(sameVersion)[4]).toBe(variant.name === 'inventory' ? '7' : '30');
       expect(groups().some(node => labels(node).includes('版本号：-'))).toBe(true);
       await act(async () => { sameVersion.props.onPress(); });
-      await act(async () => { row.update(list(root).props.renderItem({ item: document('A') })); });
+      await act(async () => { row.update(<>{render()}</>); });
       const details = row.root.findAllByType(TouchableOpacity).filter(node => Boolean(node.props.onLongPress));
       expect(details).toHaveLength(2);
       expect(labels(details[0])).toEqual([
@@ -259,6 +270,41 @@ describe.each(variants)('$name document request ownership', variant => {
       expect(row.root.findAllByProps({ testID: 'document-expanded-details' }).length).toBeGreaterThan(0);
     } finally {
       if (row) await act(async () => { row.unmount(); });
+    }
+  });
+
+  it('virtualizes a long history and an expanded document with many scans in the same list', async () => {
+    const documents = Array.from({ length: 1200 }, (_, index) => document(String(index)));
+    const records = Array.from({ length: 400 }, (_, index) => ({
+      id: String(index), inventory_code: 'INV', scan_model: 'MODEL', version: '1', quantity: 1,
+    } as InboundRecord & InventoryCheckRecord));
+    jest.mocked(variant.query).mockResolvedValue(documents);
+    jest.mocked(variant.read).mockResolvedValueOnce(records);
+    await act(async () => { root = TestRenderer.create(<variant.Screen />); });
+
+    const collapsed = list(root).props.data;
+    expect(collapsed).toBe(documents);
+    expect(variant.read).not.toHaveBeenCalled();
+    expect(list(root).props.removeClippedSubviews).toBe(false);
+    const summary = list(root).props.renderItem({ item: documents[0] });
+    await act(async () => { summary.props.onPress(); });
+    expect(list(root).props.data).toHaveLength(documents.length + 1);
+
+    let group!: TestRenderer.ReactTestRenderer;
+    try {
+      const groupItem = list(root).props.data[1];
+      await act(async () => { group = TestRenderer.create(list(root).props.renderItem({ item: groupItem })); });
+      await act(async () => { group.root.findByType(TouchableOpacity).props.onPress(); });
+      const expanded = list(root).props.data;
+      expect(expanded).toHaveLength(documents.length + 1 + records.length);
+      expect(expanded.slice(2, 2 + records.length).map((item: { record: InboundRecord }) => item.record)).toEqual(records);
+      expect(new Set(expanded.map(list(root).props.keyExtractor)).size).toBe(expanded.length);
+      expect(expanded[2 + records.length]).toBe(documents[1]);
+      expect(variant.read).toHaveBeenCalledTimes(1);
+      await act(async () => { summary.props.onPress(); });
+      expect(list(root).props.data).toBe(collapsed);
+    } finally {
+      if (group) await act(async () => { group.unmount(); });
     }
   });
 
@@ -566,8 +612,22 @@ describe.each(variants)('$name repeat document sync', variant => {
     expect(syncExcelToComputer).toHaveBeenCalledTimes(1);
     jest.mocked(variant.read).mockResolvedValue([savedRow('AFTER-UPLOAD', 50)]);
     await act(async () => { upload.resolve({ success: true }); });
-    const row = JSON.stringify(render().props.children);
+    const row = JSON.stringify(renderDocumentRows(root, document('A')));
     expect(row).toContain('AFTER-UPLOAD');
+    expect(row).not.toContain('"OLD"');
+  });
+
+  it('keeps the expanded rows visible while their refresh is in flight', async () => {
+    await mount();
+    const render = () => list(root).props.renderItem({ item: document('A') });
+    await act(async () => { render().props.onPress(); });
+    const pending = deferred<(InboundRecord & InventoryCheckRecord)[]>();
+    jest.mocked(variant.read).mockImplementationOnce(() => pending.promise);
+    await refresh(root);
+    expect(JSON.stringify(renderDocumentRows(root, document('A')))).toContain('OLD');
+    await act(async () => { pending.resolve([savedRow('FRESH', 50)]); });
+    const row = JSON.stringify(renderDocumentRows(root, document('A')));
+    expect(row).toContain('FRESH');
     expect(row).not.toContain('"OLD"');
   });
 

@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, type RefObject } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, type RefObject } from 'react';
 import { Animated, Modal, type ModalProps } from 'react-native';
 import { ModalMotionContext, useMotionPresence, useRetainedValue } from '@/components/AppMotion';
 import { useOverlayPresence } from '@/hooks/useOverlayActivity';
@@ -26,13 +26,20 @@ export function AppModal({ visible = true, children, animationType, onRequestClo
     onShow?.(event);
   }, [initialFocusRef, onShow, visible]);
 
+  const motionStyle = useMemo(() => ({
+    flex: 1,
+    opacity: progress,
+    transform: present && animationType === 'slide'
+      ? [{ translateY: progress.interpolate({ inputRange: [0, 1], outputRange: [24, 0] }) }]
+      : [],
+  }), [animationType, present, progress]);
+
   if (!present) return null;
   return <Modal {...props} visible animationType="none"
     onShow={initialFocusRef ? handleShow : onShow}
     onRequestClose={event => { if (visible) onRequestClose?.(event); }}>
     <ModalMotionContext.Provider value={progress}>
-      <Animated.View pointerEvents={visible ? 'auto' : 'none'} accessibilityElementsHidden={!visible} style={{ flex: 1, opacity: progress,
-        transform: animationType === 'slide' ? [{ translateY: progress.interpolate({ inputRange: [0, 1], outputRange: [24, 0] }) }] : [] }}>
+      <Animated.View pointerEvents={visible ? 'auto' : 'none'} accessibilityElementsHidden={!visible} style={motionStyle}>
         {visible && children != null ? children : last}
       </Animated.View>
     </ModalMotionContext.Provider>

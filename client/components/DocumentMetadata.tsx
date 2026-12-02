@@ -1,10 +1,9 @@
 import { Text, View, StyleSheet } from 'react-native';
-import { useTheme } from '@/hooks/useTheme';
+import type { Theme } from '@/constants/theme';
 
-export function DocumentMetadata({ completion, syncLabel, syncColor, date, account }: {
-  completion?: string; syncLabel: string; syncColor: string; date: string; account: string;
+export function DocumentMetadata({ completion, syncLabel, syncColor, date, account, theme }: {
+  completion?: string; syncLabel: string; syncColor: string; date: string; account: string; theme: Theme;
 }) {
-  const { theme } = useTheme();
   // Keep the year for historical records; never reinterpret a document's date/time zone.
   const compactDate = (date || '未记录日期').replace(/^(\d{4})[-/](\d{2})[-/](\d{2}).*$/, '$1-$2-$3');
   return (

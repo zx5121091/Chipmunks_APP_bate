@@ -7,7 +7,7 @@ import { exportOutboundHistoryToComputer } from '@/utils/outboundHistoryExport';
 import OrdersScreen from '../index';
 import InboundRecordsScreen from '@/screens/inbound-records';
 import InventoryRecordsScreen from '@/screens/inventory-records';
-import { getQueryFilteredOrders, getQueryMaterialsByOrder, getQueryOrder, type Order, type MaterialRecord } from '@/utils/database';
+import { getInboundDocumentSummaries, getInventoryCheckDocumentSummaries, getQueryFilteredOrders, getQueryMaterialsByOrder, getQueryOrder, type Order, type MaterialRecord } from '@/utils/database';
 import { MotionCollapse } from '@/components/AppMotion';
 import { STORAGE_KEYS } from '@/constants/config';
 
@@ -42,7 +42,7 @@ jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
 jest.mock('@/components/AnimatedCard', () => ({ AnimatedCard: 'Card' }));
 jest.mock('@/components/AppEmptyState', () => ({ AppEmptyState: 'Empty' }));
 jest.mock('@/components/AppPillToast', () => ({ AppPillToast: 'Notice' }));
-jest.mock('@/components/CustomAlert', () => ({ useCustomAlert: () => mockAlert }));
+jest.mock('@/components/CustomAlert', () => ({ useCustomAlert: () => ({ ...mockAlert }) }));
 jest.mock('expo-clipboard', () => ({ setStringAsync: jest.fn(async () => true) }));
 jest.mock('@/utils/outboundHistoryExport', () => ({ exportOutboundHistoryToComputer: jest.fn() }));
 jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon', FontAwesome6: 'Icon' }));
@@ -160,6 +160,32 @@ describe.each([
   { name: 'inbound records', Screen: InboundRecordsScreen, open: '全部仓库', title: '选择仓库' },
   { name: 'inventory records', Screen: InventoryRecordsScreen, open: '全部账套', title: '选择账套' },
 ])('$name back navigation', variant => {
+  it('keeps the populated history list from rendering when its picker opens and closes', async () => {
+    const summary = {
+      warehouse_id: 'W1', warehouse_name: '仓库 A', created_at: '2026/10/18 10:00',
+      record_count: 1, model_count: 1, total_quantity: 5, sync_status: 'pending' as const,
+    };
+    if (variant.Screen === InboundRecordsScreen) {
+      jest.mocked(getInboundDocumentSummaries).mockResolvedValueOnce([
+        { ...summary, inbound_no: 'II-A', in_date: '2026-10-18' },
+      ]);
+    } else if (variant.Screen === InventoryRecordsScreen) {
+      jest.mocked(getInventoryCheckDocumentSummaries).mockResolvedValueOnce([
+        { ...summary, check_no: 'PD-A', check_date: '2026-10-18', whole_count: 1, partial_count: 0 },
+      ]);
+    }
+    await act(async () => { root = TestRenderer.create(<variant.Screen />); });
+    if (variant.Screen === OrdersScreen) await pressText(root!, '全部');
+    const list = root!.root.findByType(FlatList);
+    expect(list.props.data).toHaveLength(1);
+    const render = jest.spyOn(list.instance, 'render');
+    await pressText(root!, variant.open);
+    expect(textContent(root!)).toContain(variant.title);
+    await pressHardwareBack();
+    expect(textContent(root!)).not.toContain(variant.title);
+    expect(render).not.toHaveBeenCalled();
+  });
+
   it('closes the picker on the first back and leaves the page only on the second back', async () => {
     await act(async () => { root = TestRenderer.create(<variant.Screen />); });
     await pressText(root!, variant.open);
@@ -232,45 +258,31 @@ it.each(['全部', '当天'])('keeps %s, search type, search text and expansion 
   await pressText(root!, '批次');
   await act(async () => { root!.root.findByType(TextInput).props.onChangeText('LOT-A'); });
   await act(async () => { await jest.advanceTimersByTimeAsync(300); });
-  const orderList = root!.root.findByType(FlatList);
-  let row!: TestRenderer.ReactTestRenderer;
-  try {
-    await act(async () => { row = TestRenderer.create(orderList.props.renderItem({ item: order })); });
-    await act(async () => { await row.root.findByType('Card').props.onPress(); });
-    await act(async () => { row.update(root!.root.findByType(FlatList).props.renderItem({ item: order })); });
-    expect(row.root.findAllByType(MotionCollapse)).toHaveLength(0);
-    await act(async () => { row.update(root!.root.findByType(FlatList).props.renderItem({ item: order })); });
-    expect(row.root.findAllByProps({ testID: 'order-expanded-details' }).length).toBeGreaterThan(0);
-    expect(textContent(row)).toContain('仅显示批次 LOT-A');
-    expect(textContent(row)).toContain('合计：5 PCS扫码记录：1 条');
-    expect(textContent(row)).not.toContain('LOT-A0');
-    expect(textContent(row)).not.toContain('MODEL-B');
-    await pressText(row, 'LOT-A');
-    await act(async () => { row.update(root!.root.findByType(FlatList).props.renderItem({ item: order })); });
-    expect(row.root.findAllByType(Text).filter(node => node.props.children === 'MODEL-A')).toHaveLength(1);
-    expect(row.root.findAllByType(Text).filter(node => node.props.children === '2436')).toHaveLength(1);
-    await pressText(row, '追溯码：TRACE-A');
-    expect(mockPush).toHaveBeenCalledWith('/detail', { id: 'material-A' });
-    await changeFocus(false);
-    await changeFocus(true);
-    expect(root!.root.findByType(TextInput).props.value).toBe('LOT-A');
-    expect(root!.root.findByType(FlatList).props.data).toEqual([order]);
-    expect(getQueryFilteredOrders).toHaveBeenLastCalledWith(expect.objectContaining({
-      searchText: 'LOT-A', searchType: 'batch', timeFilter: filter === '全部' ? 'all' : 'today',
-    }));
-    await act(async () => { row.update(root!.root.findByType(FlatList).props.renderItem({ item: order })); });
-    expect(textContent(row)).toContain('MODEL-A');
-    expect(textContent(row)).toContain('追溯码：');
-    expect(root!.root.findByType(FlatList).props.extraData).toContain(order.id);
+  await act(async () => { await root!.root.findByType('Card').props.onPress(); });
+  expect(root!.root.findAllByType(MotionCollapse)).toHaveLength(0);
+  expect(root!.root.findAllByProps({ testID: 'order-expanded-details' }).length).toBeGreaterThan(0);
+  expect(textContent(root!)).toContain('仅显示批次 LOT-A');
+  expect(textContent(root!)).toContain('合计：5 PCS扫码记录：1 条');
+  expect(textContent(root!)).not.toContain('LOT-A0');
+  expect(textContent(root!)).not.toContain('MODEL-B');
+  await pressText(root!, 'LOT-A');
+  expect(root!.root.findAllByType(Text).filter(node => node.props.children === 'MODEL-A')).toHaveLength(1);
+  expect(root!.root.findAllByType(Text).filter(node => node.props.children === '2436')).toHaveLength(1);
+  await pressText(root!, '追溯码：TRACE-A');
+  expect(mockPush).toHaveBeenCalledWith('/detail', { id: 'material-A' });
+  await changeFocus(false);
+  await changeFocus(true);
+  expect(root!.root.findByType(TextInput).props.value).toBe('LOT-A');
+  expect(getQueryFilteredOrders).toHaveBeenLastCalledWith(expect.objectContaining({
+    searchText: 'LOT-A', searchType: 'batch', timeFilter: filter === '全部' ? 'all' : 'today',
+  }));
+  expect(textContent(root!)).toContain('MODEL-A');
+  expect(textContent(root!)).toContain('追溯码：TRACE-A');
 
-    await act(async () => { root!.root.findByType(TextInput).props.onChangeText(''); });
-    await act(async () => { row.update(root!.root.findByType(FlatList).props.renderItem({ item: order })); });
-    expect(textContent(row)).toContain('LOT-A0');
-    expect(textContent(row)).toContain('MODEL-B');
-    expect(textContent(row)).toContain('合计：103 PCS扫码记录：2 条');
-  } finally {
-    if (row) await act(async () => { row.unmount(); });
-  }
+  await act(async () => { root!.root.findByType(TextInput).props.onChangeText(''); });
+  expect(textContent(root!)).toContain('LOT-A0');
+  expect(textContent(root!)).toContain('MODEL-B');
+  expect(textContent(root!)).toContain('合计：103 PCS扫码记录：2 条');
 });
 
 it('copies the complete order number and customer separately without expanding on long press', async () => {
@@ -278,17 +290,16 @@ it('copies the complete order number and customer separately without expanding o
   jest.mocked(getQueryFilteredOrders).mockResolvedValue([result]);
   await act(async () => { root = TestRenderer.create(<OrdersScreen />); });
   await pressText(root!, '全部');
-  const list = root!.root.findByType(FlatList);
   const fields = root!.root.findAllByType(TouchableOpacity).filter(button => button.props.accessibilityHint === '点击展开或收起，长按复制');
   expect(fields.map(field => field.props.accessibilityLabel)).toEqual(['订单号，ORDER-A', '客户名称，客户 A']);
   await act(async () => { await fields[0].props.onLongPress(); });
   await act(async () => { await fields[1].props.onLongPress(); });
   expect(jest.mocked(Clipboard.setStringAsync).mock.calls).toEqual([['ORDER-A'], ['客户 A']]);
   expect(mockAlert.showSuccess.mock.calls).toEqual([['订单号已复制'], ['客户名称已复制']]);
-  expect(list.props.extraData).not.toContain(result.id);
+  expect(root!.root.findAllByProps({ testID: 'order-expanded-details' })).toHaveLength(0);
 
   await act(async () => { await fields[0].props.onPress(); });
-  expect(list.props.extraData).toContain(result.id);
+  expect(root!.root.findAllByProps({ testID: 'order-expanded-details' }).length).toBeGreaterThan(0);
   expect(getQueryMaterialsByOrder).toHaveBeenCalledWith(result.order_no, result.warehouse_id);
   expect(Clipboard.setStringAsync).toHaveBeenCalledTimes(2);
 });
@@ -309,22 +320,11 @@ it('searches by trace and opens a matched split label even if the current scan t
     searchType: 'trace', searchText: 'trace-original', warehouseId: 'W1', timeFilter: 'all',
   });
 
-  let row!: TestRenderer.ReactTestRenderer;
-  const renderResult = () => {
-    const list = root!.root.findByType(FlatList);
-    return list.props.renderItem({ item: list.props.data[0] });
-  };
-  try {
-    await act(async () => { row = TestRenderer.create(renderResult()); });
-    await act(async () => { await row.root.findByType('Card').props.onPress(); });
-    await act(async () => { row.update(renderResult()); });
-    expect(textContent(row)).toContain('匹配的追溯码');
-    expect(textContent(row)).toContain('MODEL-A · 批次 LOT-A');
-    await pressText(row, '追溯码：TRACE-ORIGINAL');
-    expect(mockPush).toHaveBeenCalledWith('/detail', { id: material.id });
-  } finally {
-    if (row) await act(async () => { row.unmount(); });
-  }
+  await act(async () => { await root!.root.findByType('Card').props.onPress(); });
+  expect(textContent(root!)).toContain('匹配的追溯码');
+  expect(textContent(root!)).toContain('MODEL-A · 批次 LOT-A');
+  await pressText(root!, '追溯码：TRACE-ORIGINAL');
+  expect(mockPush).toHaveBeenCalledWith('/detail', { id: material.id });
 });
 
 it.each([undefined, '  ', '-', ' TRACE-NEW '])('keeps the five material lines and displays trace %j without falling back to another identity', async traceNo => {
@@ -333,52 +333,118 @@ it.each([undefined, '  ', '-', ' TRACE-NEW '])('keeps the five material lines an
   }]);
   await act(async () => { root = TestRenderer.create(<OrdersScreen />); });
   await pressText(root!, '全部');
-  let row!: TestRenderer.ReactTestRenderer;
-  try {
-    const renderRow = () => root!.root.findByType(FlatList).props.renderItem({ item: order });
-    await act(async () => { row = TestRenderer.create(renderRow()); });
-    await act(async () => { await row.root.findByType('Card').props.onPress(); });
-    await act(async () => { row.update(renderRow()); });
-    const labels = row.root.findAllByType(Text).map(node => [node.props.children].flat().join(''));
-    const modelLine = labels.indexOf('型号：');
-    expect(labels.slice(modelLine, modelLine + 11)).toEqual([
-      '型号：', 'MODEL-A', '编码：', 'CODE-A', '版本号：', 'V1', '封装：', 'LQFP64', '合计：', '5 PCS', '扫码记录：1 条',
-    ]);
-    await pressText(row, 'LOT-A');
-    await act(async () => { row.update(renderRow()); });
-    const expectedTrace = traceNo?.trim() || '-';
-    expect(textContent(row)).toContain(`追溯码：${expectedTrace}`);
-    expect(textContent(row)).not.toContain('BOX-DO-NOT-USE');
-    expect(row.root.findAllByType(TouchableOpacity).some(node =>
-      node.props.accessibilityLabel === `查看扫码记录，追溯码：${expectedTrace}`)).toBe(true);
-    await pressText(row, `追溯码：${expectedTrace}`);
-    expect(mockPush).toHaveBeenCalledWith('/detail', { id: 'material-A' });
-  } finally {
-    if (row) await act(async () => { row.unmount(); });
-  }
+  await act(async () => { await root!.root.findByType('Card').props.onPress(); });
+  const labels = root!.root.findAllByType(Text).map(node => [node.props.children].flat().join(''));
+  const modelLine = labels.indexOf('型号：');
+  expect(labels.slice(modelLine, modelLine + 11)).toEqual([
+    '型号：', 'MODEL-A', '编码：', 'CODE-A', '版本号：', 'V1', '封装：', 'LQFP64', '合计：', '5 PCS', '扫码记录：1 条',
+  ]);
+  await pressText(root!, 'LOT-A');
+  const expectedTrace = traceNo?.trim() || '-';
+  expect(textContent(root!)).toContain(`追溯码：${expectedTrace}`);
+  expect(textContent(root!)).not.toContain('BOX-DO-NOT-USE');
+  expect(root!.root.findAllByType(TouchableOpacity).some(node =>
+    node.props.accessibilityLabel === `查看扫码记录，追溯码：${expectedTrace}`)).toBe(true);
+  await pressText(root!, `追溯码：${expectedTrace}`);
+  expect(mockPush).toHaveBeenCalledWith('/detail', { id: 'material-A' });
 });
 
 it('retries an order read on the next click after failure, without a timer or animation', async () => {
   await act(async () => { root = TestRenderer.create(<OrdersScreen />); });
   await pressText(root!, '全部');
   jest.mocked(getQueryMaterialsByOrder).mockClear().mockRejectedValueOnce(new Error('read failed')).mockResolvedValueOnce([material]);
-  let row!: TestRenderer.ReactTestRenderer;
-  try {
-    const renderRow = () => root!.root.findByType(FlatList).props.renderItem({ item: order });
-    await act(async () => { row = TestRenderer.create(renderRow()); });
-    await act(async () => { await row.root.findByType('Card').props.onPress(); });
-    await act(async () => { row.update(renderRow()); });
-    expect(mockAlert.showError).toHaveBeenCalledWith('订单明细加载失败，请点击单据重试');
-    expect(row.root.findAllByProps({ testID: 'order-expanded-details' })).toHaveLength(0);
-    await act(async () => { await row.root.findByType('Card').props.onPress(); });
-    await act(async () => { row.update(renderRow()); });
-    expect(getQueryMaterialsByOrder).toHaveBeenCalledTimes(2);
-    expect(textContent(row)).toContain('MODEL-A');
-    expect(row.root.findAllByType(MotionCollapse)).toHaveLength(0);
-    expect(row.root.findByType('Card').props.disablePressAnimation).toBe(true);
-  } finally {
-    if (row) await act(async () => { row.unmount(); });
-  }
+  await act(async () => { await root!.root.findByType('Card').props.onPress(); });
+  expect(mockAlert.showError).toHaveBeenCalledWith('订单明细加载失败，请点击单据重试');
+  expect(root!.root.findAllByProps({ testID: 'order-expanded-details' })).toHaveLength(0);
+  await act(async () => { await root!.root.findByType('Card').props.onPress(); });
+  expect(getQueryMaterialsByOrder).toHaveBeenCalledTimes(2);
+  expect(textContent(root!)).toContain('MODEL-A');
+  expect(root!.root.findAllByType(MotionCollapse)).toHaveLength(0);
+  expect(root!.root.findByType('Card').props.disablePressAnimation).toBe(true);
+});
+
+it('queries only the chosen history scope and mounts only nearby scan rows in a large batch', async () => {
+  const materials = Array.from({ length: 200 }, (_, index) => ({
+    ...material, id: `material-${index}`, traceNo: `TEST-TRACE-${index}`,
+  }));
+  jest.mocked(getQueryMaterialsByOrder).mockResolvedValue(materials);
+  await act(async () => { root = TestRenderer.create(<OrdersScreen />); });
+  expect(getQueryFilteredOrders).not.toHaveBeenCalled();
+  await pressText(root!, '当天');
+  await act(async () => { await jest.advanceTimersByTimeAsync(150); });
+  expect(jest.mocked(getQueryFilteredOrders).mock.calls).toEqual([[
+    { searchText: '', searchType: 'order', warehouseId: 'W1', timeFilter: 'today' },
+  ]]);
+  const list = root!.root.findByType(FlatList);
+  expect(list.props.data).toEqual([expect.objectContaining({ kind: 'order', order })]);
+
+  await act(async () => { await root!.root.findByType('Card').props.onPress(); });
+  await pressText(root!, 'LOT-A');
+  expect(list.props.data).toHaveLength(203);
+  expect(new Set(list.props.data.map(list.props.keyExtractor)).size).toBe(203);
+  expect(textContent(root!)).toContain('TEST-TRACE-0');
+  expect(textContent(root!)).not.toContain('TEST-TRACE-199');
+});
+
+it('shows loading on the first history query and mounts only nearby collapsed orders', async () => {
+  let finishHistory!: (orders: Order[]) => void;
+  const orders = Array.from({ length: 1200 }, (_, index) => ({
+    ...order, id: `history-${index}`, order_no: `HISTORY-${index}`,
+  }));
+  jest.mocked(getQueryFilteredOrders).mockImplementationOnce(() =>
+    new Promise(resolve => { finishHistory = resolve; }));
+  await act(async () => { root = TestRenderer.create(<OrdersScreen />); });
+  await pressText(root!, '全部');
+  const list = root!.root.findByType(FlatList);
+  expect(list.props.ListEmptyComponent.props.title).toBe('正在加载订单');
+  await act(async () => { finishHistory(orders); });
+
+  expect(list.props.data).toHaveLength(1200);
+  expect(textContent(root!)).toContain('HISTORY-0');
+  expect(textContent(root!)).not.toContain('HISTORY-1199');
+  expect(getQueryMaterialsByOrder).not.toHaveBeenCalled();
+});
+
+it('refreshes an expanded order hidden by search without fetching unfiltered history', async () => {
+  jest.mocked(getQueryFilteredOrders).mockImplementation(async ({ searchText }) => searchText ? [] : [order]);
+  await act(async () => { root = TestRenderer.create(<OrdersScreen />); });
+  await pressText(root!, '全部');
+  await act(async () => { await root!.root.findByType('Card').props.onPress(); });
+  await pressText(root!, 'LOT-A');
+  expect(textContent(root!)).toContain('TRACE-A');
+
+  const input = root!.root.findByType(TextInput);
+  await act(async () => { input.props.onChangeText('NO-MATCH'); });
+  await act(async () => { await jest.advanceTimersByTimeAsync(150); });
+  expect(root!.root.findByType(FlatList).props.data).toHaveLength(0);
+
+  jest.mocked(getQueryFilteredOrders).mockClear();
+  jest.mocked(getQueryMaterialsByOrder).mockClear()
+    .mockResolvedValue([{ ...material, traceNo: 'TRACE-FRESH' }]);
+  await changeFocus(false);
+  await changeFocus(true);
+  expect(jest.mocked(getQueryFilteredOrders).mock.calls).toEqual([[
+    { searchText: 'NO-MATCH', searchType: 'order', warehouseId: 'W1', timeFilter: 'all' },
+  ]]);
+  expect(jest.mocked(getQueryMaterialsByOrder).mock.calls).toEqual([['ORDER-A', 'W1']]);
+
+  await act(async () => { input.props.onChangeText(''); });
+  await act(async () => { await jest.advanceTimersByTimeAsync(150); });
+  expect(textContent(root!)).toContain('TRACE-FRESH');
+  expect(textContent(root!)).not.toContain('TRACE-A');
+});
+
+it('keeps the selected history scope when an earlier filter response arrives late', async () => {
+  let finishToday!: (orders: Order[]) => void;
+  const allOrder = { ...order, id: 'all-filter-order', order_no: 'ORDER-ALL' };
+  jest.mocked(getQueryFilteredOrders).mockImplementation(({ timeFilter }) => timeFilter === 'today'
+    ? new Promise(resolve => { finishToday = resolve; })
+    : Promise.resolve([allOrder]));
+  await act(async () => { root = TestRenderer.create(<OrdersScreen />); });
+  await pressText(root!, '当天');
+  await pressText(root!, '全部');
+  await act(async () => { finishToday([order]); });
+  expect(root!.root.findByType(FlatList).props.data).toEqual([expect.objectContaining({ order: allOrder })]);
 });
 
 it('applies a different target order while mounted but does not reset the view for the same target', async () => {
@@ -387,10 +453,19 @@ it('applies a different target order while mounted but does not reset the view f
   await pressText(root!, '全部');
   await act(async () => { root!.update(<OrdersScreen />); });
   expect(root!.root.findAllByType(TextInput)).toHaveLength(1);
+  let finishExpanded!: (materials: MaterialRecord[]) => void;
+  jest.mocked(getQueryMaterialsByOrder).mockImplementationOnce(() =>
+    new Promise(resolve => { finishExpanded = resolve; }));
+  await act(async () => { void root!.root.findByType('Card').props.onPress(); });
   mockParams.orderNo = 'ORDER-B';
   await act(async () => { root!.update(<OrdersScreen />); });
   expect(root!.root.findAllByType(TextInput)).toHaveLength(0);
   expect(getQueryOrder).toHaveBeenLastCalledWith('ORDER-B', 'W1');
+  await act(async () => { finishExpanded([material]); });
+  await pressText(root!, '全部');
+  expect(root!.root.findByType(FlatList).props.data).toEqual([
+    expect.objectContaining({ kind: 'order', expanded: false, order }),
+  ]);
 });
 
 

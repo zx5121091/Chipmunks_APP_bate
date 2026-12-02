@@ -8,6 +8,7 @@ import {
   loadInternalLabelTasks, queryInternalLabelStock, type InternalLabelStock,
 } from '@/utils/internalLabels';
 import LabelReprintScreen from '../index';
+import { RelabelKeyboardInsets } from '../RelabelKeyboardInsets';
 import * as db from '@/utils/database';
 import { preflightRelabel } from '@/utils/labelReprint';
 import {
@@ -125,7 +126,8 @@ describe('label reprint page visit', () => {
       await act(async () => { buttons('改标打印')[0].props.onPress(); });
       await scan(raw);
       expect(submitLabelReprint).not.toHaveBeenCalled();
-      expect(scanners()).toHaveLength(0);
+      expect(scanner().props.editable).toBe(false);
+      expect(scanner().props.autoFocus).toBe(false);
       const field = numberInput('DATE');
       const captionWidth = (caption: string) => StyleSheet.flatten(
         root.root.findAllByType(Text).find(node => node.props.children === caption)!.props.style).width;
@@ -162,8 +164,22 @@ describe('label reprint page visit', () => {
       const toggle = root.root.findAll(node => node.props.accessibilityRole === 'checkbox')[0];
       await act(async () => { toggle.props.onPress(); });
       const count = numberInput('份数');
-      expect(editor.findAllByType(ScrollView).find(node => node.props.testID === 'relabel-fields')!.props)
-        .toMatchObject({ keyboardDismissMode: 'on-drag', keyboardShouldPersistTaps: 'handled' });
+      const fields = editor.findByType(ScrollView);
+      const actions = editor.findAllByType(View).find(node => node.props.testID === 'relabel-print-actions')!;
+      const card = editor.findAllByType(Animated.View).find(node =>
+        StyleSheet.flatten(node.props.style).borderRadius !== undefined)!;
+      expect(fields.props).toMatchObject({ keyboardDismissMode: 'none', keyboardShouldPersistTaps: 'handled' });
+      expect(fields.findAllByType(TextInput).map(node => node.props.accessibilityLabel)).toContain('BOX ID');
+      expect(actions.findByType(TextInput)).toBe(count);
+      expect(actions.findAllByType('Button' as unknown as React.ElementType).map(node => node.props.label)).toEqual(['打印 1 份']);
+      const insets = editor.findByType(RelabelKeyboardInsets);
+      const frame = StyleSheet.flatten(editor.props.style);
+      await act(async () => { insets.props.onChange(220); });
+      expect(StyleSheet.flatten(card.props.style).marginBottom).toBe(220);
+      expect(StyleSheet.flatten(actions.props.style).transform).toEqual([{ translateY: -220 }]);
+      expect(StyleSheet.flatten(editor.props.style)).toEqual(frame);
+      expect(numberInput('DATE')).toBe(field);
+      expect(numberInput('份数')).toBe(count);
       expect(count.props.returnKeyType).toBe('done');
       await act(async () => { count.props.onChangeText('3'); });
       const dismissKeyboard = jest.spyOn(Keyboard, 'dismiss');
@@ -177,10 +193,24 @@ describe('label reprint page visit', () => {
       }
       expect(text()).toContain('ZAVTXH3KPS.04');
       jest.mocked(preflightRelabel).mockRejectedValueOnce(Error('第 3 份超宽'));
-      await act(async () => { buttons('打印 3 份')[0].props.onPress(); });
+      const dismissOnPrint = jest.spyOn(Keyboard, 'dismiss');
+      try {
+        await act(async () => { buttons('打印 3 份')[0].props.onPress(); });
+        expect(dismissOnPrint).toHaveBeenCalledTimes(1);
+      } finally {
+        dismissOnPrint.mockRestore();
+      }
+      await act(async () => { insets.props.onChange(0); });
+      expect(StyleSheet.flatten(card.props.style).marginBottom).toBeUndefined();
+      expect(StyleSheet.flatten(actions.props.style).transform).toBeUndefined();
       expect(text()).toContain('第 3 份超宽');
       expect(numberInput('DATE').props.value).toBe('2201');
       expect(submitLabelReprint).not.toHaveBeenCalled();
+      const restoreDate = editor.findByProps({ accessibilityLabel: '恢复DATE原值' });
+      await act(async () => { restoreDate.props.onPress(); });
+      expect(numberInput('DATE').props.value).toBe('2527');
+      expect(text()).not.toContain('第 3 份超宽');
+      await act(async () => { numberInput('DATE').props.onChangeText('2201'); });
       jest.mocked(preflightRelabel).mockResolvedValueOnce({ validatedSession: 's', syncConfig: { ip: 'localhost', port: '1' } });
       await act(async () => { buttons('打印 3 份')[0].props.onPress(); buttons('打印 3 份')[0].props.onPress(); });
       expect(jest.mocked(submitLabelReprint).mock.calls.map(([t]) => [t.traceNo, t.record.production_date])).toEqual([
@@ -193,6 +223,29 @@ describe('label reprint page visit', () => {
       await act(async () => { buttons('打印任务')[0].props.onPress(); });
       expect(text()).toContain('已处理 3 份');
     } finally { rules.mockRestore(); }
+  });
+
+  it('cancels the draft without printing and accepts a fresh label in relabel mode', async () => {
+    const rule: db.QRCodeRule = { id: 'fixture', name: '供应商', description: '', separator: ',', isActive: true,
+      fieldOrder: ['model', 'quantity', 'traceNo'], created_at: '', updated_at: '' };
+    const prepared = (model: string) => {
+      const raw = `${model},250,TRACE-1`;
+      return task(model, { sourceQr: raw, quantityEditContext: { rule, fields: db.parseWithRule(raw, rule).standardFields } });
+    };
+    const first = prepared('FIRST');
+    const second = prepared('SECOND');
+    jest.mocked(prepareLabelReprint).mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+    await act(async () => { buttons('改标打印')[0].props.onPress(); });
+    await scan(first.sourceQr);
+    await act(async () => { numberInput('QTY').props.onChangeText('12'); });
+    const relabelModal = root.root.findAllByType(Modal)
+      .find(node => node.findAllByProps({ testID: 'relabel-editor' }).length > 0)!;
+    await act(async () => { relabelModal.props.onRequestClose({}); });
+    expect(scanner().props.editable).toBe(true);
+    expect(preflightRelabel).not.toHaveBeenCalled();
+    await scan(second.sourceQr);
+    expect(numberInput('型号').props.value).toBe('SECOND');
+    expect(numberInput('QTY').props.value).toBe('250');
   });
 
   it('keeps a history read failure visible across a successful scan and recovers the missing jobs on retry', async () => {

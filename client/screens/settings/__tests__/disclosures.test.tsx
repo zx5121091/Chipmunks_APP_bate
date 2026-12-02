@@ -1,6 +1,8 @@
 import TestRenderer, { act } from 'react-test-renderer';
-import { ScrollView, Text, TouchableOpacity } from 'react-native';
+import { Dimensions, StyleSheet, ScrollView, Text, TouchableOpacity } from 'react-native';
 import SettingsScreen from '../index';
+import { AnimatedButton } from '@/components/AnimatedButton';
+import { Colors } from '@/constants/theme';
 import { UiListItem } from '@/components/UiRedesign';
 import { MotionCollapse } from '@/components/AppMotion';
 import { AppModal } from '@/components/AppModal';
@@ -31,7 +33,10 @@ jest.mock('expo-router', () => ({
 jest.mock('expo-router/react-navigation', () => ({ useIsFocused: () => mockFocused }));
 const mockPush = jest.fn();
 jest.mock('@/hooks/useSafeRouter', () => ({ useSafeRouter: () => ({ push: mockPush }) }));
-jest.mock('@/hooks/useTheme', () => ({ useTheme: () => ({ theme: require('@/constants/theme').Colors.light, isDark: false }) }));
+let mockDarkTheme = false;
+jest.mock('@/hooks/useTheme', () => ({ useTheme: () => ({
+  theme: require('@/constants/theme').Colors[mockDarkTheme ? 'dark' : 'light'], isDark: mockDarkTheme,
+}) }));
 jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon', FontAwesome6: 'Icon' }));
 jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }));
 jest.mock('@react-native-async-storage/async-storage', () => jest.requireActual('@react-native-async-storage/async-storage/jest/async-storage-mock'));
@@ -188,4 +193,43 @@ it('shows a NAS diagnostic read failure and clears it after a successful return 
   await act(async () => { mockFocused = true; root!.update(<SettingsScreen />); });
   await act(async () => { jest.advanceTimersByTime(1); });
   expect(item('NAS 备份诊断').props.rightText).toBe('暂无成功记录');
+});
+
+it('shares menu styles when a settings group opens and refreshes them with the viewport or theme', async () => {
+  const window = Dimensions.get('window');
+  const screen = Dimensions.get('screen');
+  const narrow = { width: 320, height: 641, scale: 1, fontScale: 1 };
+  const wide = { ...narrow, width: 768, height: 1024 };
+  const setSize = (viewport: typeof narrow) => Dimensions.set({ window: viewport, screen: viewport });
+  const factory = jest.spyOn(StyleSheet, 'create');
+  const menuBuilds = () => factory.mock.calls.filter(([styles]) =>
+    'section' in styles && 'pageHeader' in styles && 'iconBox' in styles).length;
+  const menuStyle = () => StyleSheet.flatten(item('作业与物料').findByType(AnimatedButton).props.style);
+  try {
+    setSize(narrow);
+    await act(async () => { root = TestRenderer.create(<SettingsScreen />); });
+    const narrowStyle = menuStyle();
+    expect(menuBuilds()).toBe(1);
+    factory.mockClear();
+    await act(async () => { press('扫码规则'); });
+    expect(textVisible('解析规则')).toBe(true);
+    expect(menuBuilds()).toBe(0);
+    for (const size of [wide, { ...wide, height: 400 }, { ...wide, height: 400, fontScale: 1.3 },
+      { ...wide, height: 400, fontScale: 1.3, scale: 2 }, narrow]) {
+      factory.mockClear();
+      await act(async () => { setSize(size); });
+      expect(menuBuilds()).toBe(1);
+      if (size === wide) expect(menuStyle().paddingHorizontal).toBeGreaterThan(narrowStyle.paddingHorizontal);
+    }
+    expect(menuStyle()).toEqual(narrowStyle);
+    factory.mockClear();
+    mockDarkTheme = true;
+    await act(async () => { root!.update(<SettingsScreen />); });
+    expect(menuBuilds()).toBe(1);
+    expect(menuStyle().backgroundColor).toBe(Colors.dark.backgroundDefault);
+  } finally {
+    factory.mockRestore();
+    mockDarkTheme = false;
+    await act(async () => { Dimensions.set({ window, screen }); });
+  }
 });

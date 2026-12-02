@@ -1,0 +1,48 @@
+import { useMemo } from 'react';
+import type { DocumentDetails } from '@/hooks/useDocumentDetails';
+
+type DetailGroup<Record> = { key: string; records: Record[] };
+
+export type HistoryDetailRow<Document, Group, Record> =
+  | { kind: 'group'; key: string; document: Document; group: Group; groupKey: string; expanded: boolean; lastInDocument: boolean }
+  | { kind: 'record'; key: string; document: Document; record: Record; firstInGroup: boolean; lastInGroup: boolean; lastInDocument: boolean };
+
+export function useHistoryRows<Document, Record extends { id: string }, Group extends DetailGroup<Record>>({
+  documents, detailsByKey, expandedKeys, expandedGroupKeys, getDocumentKey,
+}: {
+  documents: Document[];
+  detailsByKey: { [key: string]: DocumentDetails<Record, Group> };
+  expandedKeys: ReadonlySet<string>;
+  expandedGroupKeys: ReadonlySet<string>;
+  getDocumentKey: (document: Document) => string;
+}) {
+  return useMemo(() => {
+    const continuedDocumentKeys = new Set<string>();
+    if (!expandedKeys.size) return { rows: documents, continuedDocumentKeys };
+
+    const rows: (Document | HistoryDetailRow<Document, Group, Record>)[] = [];
+    for (const document of documents) {
+      rows.push(document);
+      const documentKey = getDocumentKey(document);
+      const groups = detailsByKey[documentKey]?.groups;
+      if (!expandedKeys.has(documentKey) || !groups?.length) continue;
+
+      continuedDocumentKeys.add(documentKey);
+      groups.forEach((group, groupIndex) => {
+        const groupKey = `${documentKey}::${group.key}`;
+        const expanded = expandedGroupKeys.has(groupKey) && group.records.length > 0;
+        const lastGroup = groupIndex === groups.length - 1;
+        rows.push({ kind: 'group', key: `group:${groupKey}`, document, group, groupKey, expanded,
+          lastInDocument: lastGroup && !expanded });
+        if (!expanded) return;
+
+        group.records.forEach((record, index) => {
+          const lastInGroup = index === group.records.length - 1;
+          rows.push({ kind: 'record', key: `record:${groupKey}::${record.id}`, document, record,
+            firstInGroup: index === 0, lastInGroup, lastInDocument: lastGroup && lastInGroup });
+        });
+      });
+    }
+    return { rows, continuedDocumentKeys };
+  }, [documents, detailsByKey, expandedKeys, expandedGroupKeys, getDocumentKey]);
+}

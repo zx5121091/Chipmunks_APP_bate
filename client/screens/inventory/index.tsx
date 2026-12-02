@@ -187,6 +187,7 @@ export default function InventoryScreen() {
   const router = useSafeRouter();
   const { showToast, ToastContainer } = useToast({ persistentErrors: true });
   const alert = useCustomAlert({ persistentErrors: true });
+  const { showConfirm } = alert;
 
   const [selectedAccount, setSelectedAccount] = useState<ErpAccountConfig>(ERP_ACCOUNTS[0]);
   const selectedAccountRef = useRef<ErpAccountConfig>(ERP_ACCOUNTS[0]);
@@ -555,7 +556,7 @@ export default function InventoryScreen() {
   const handleDeleteRecord = useCallback(
     (record: ScanRecord) => {
       if (saveInProgressRef.current || accountSwitchInProgressRef.current) return;
-      alert.showConfirm(
+      showConfirm(
         '确认删除',
         '确定要删除这条记录吗？',
         () => {
@@ -592,7 +593,7 @@ export default function InventoryScreen() {
         true
       );
     },
-    [alert, beginSaveOperation, blockWhileScanPaused, currentWarehouse, finishSaveOperation, replaceScanRecords, saveCheckRecords, selectedAccount.key, showToast, submitTimerRef]
+    [showConfirm, beginSaveOperation, blockWhileScanPaused, currentWarehouse, finishSaveOperation, replaceScanRecords, saveCheckRecords, selectedAccount.key, showToast, submitTimerRef]
   );
 
   // 自动清理震动和提示音
@@ -1516,6 +1517,16 @@ export default function InventoryScreen() {
     []
   );
 
+  const recordListEmpty = useMemo(() => (
+    <AppEmptyState
+      icon="package"
+      title="暂无扫描记录"
+      description="盘点扫码后的记录会在这里显示"
+      compact
+      style={styles.empty}
+    />
+  ), [styles.empty]);
+
   return (
     <Screen
       backgroundColor={theme.backgroundRoot}
@@ -1644,15 +1655,7 @@ export default function InventoryScreen() {
             maxToRenderPerBatch={16}
             windowSize={7}
             removeClippedSubviews={Platform.OS === 'android'}
-            ListEmptyComponent={
-              <AppEmptyState
-                icon="package"
-                title="暂无扫描记录"
-                description="盘点扫码后的记录会在这里显示"
-                compact
-                style={styles.empty}
-              />
-            }
+            ListEmptyComponent={recordListEmpty}
           />
 
           {/* 操作按钮 */}

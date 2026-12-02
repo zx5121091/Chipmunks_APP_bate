@@ -75,12 +75,13 @@ it('ignores a late warehouse A response after warehouse B has already loaded', a
     await act(async () => { root = TestRenderer.create(<OrdersScreen />); });
     await pressText(root, '仓库');
     await pressText(root, '仓库二');
-    expect(root.root.findAllByType(FlatList).find(node => node.props.data.some((item: unknown) => item && typeof item === "object" && ("model" in item || "order_no" in item)))!.props.data).toEqual([expect.objectContaining({ model: 'MODEL-B', quantity: 2 })]);
+    const currentList = () => root.root.findAllByType(FlatList).find(node => node.props.data[0]?.kind === 'group')!;
+    expect(currentList().props.data[0].group).toMatchObject({ model: 'MODEL-B', quantity: 2 });
     await act(async () => { lateOrder.resolve(orderA); lateMaterials.resolve([]); lateList.resolve([orderA]); });
-    expect(root.root.findAllByType(FlatList).find(node => node.props.data.some((item: unknown) => item && typeof item === "object" && ("model" in item || "order_no" in item)))!.props.data).toEqual([expect.objectContaining({ model: 'MODEL-B', quantity: 2 })]);
+    expect(currentList().props.data[0].group).toMatchObject({ model: 'MODEL-B', quantity: 2 });
     await pressText(root, '全部');
     await act(async () => { await jest.advanceTimersByTimeAsync(250); });
-    expect(root.root.findAllByType(FlatList).find(node => node.props.data.some((item: unknown) => item && typeof item === "object" && ("model" in item || "order_no" in item)))!.props.data).toEqual([orderB]);
+    expect(root.root.findByType(FlatList).props.data).toEqual([expect.objectContaining({ order: orderB })]);
   } finally {
     if (root) await act(async () => { root.unmount(); });
     jest.useRealTimers();
@@ -124,17 +125,17 @@ it('queries independent returns as positive received records and opens their own
     created_at: record.scanned_at, warehouse_id: 'W1', operation_type: 'sales_return' as const };
   jest.mocked(getQueryOrder).mockResolvedValue(order);
   jest.mocked(getQueryMaterialsByOrder).mockResolvedValue([record]);
-  jest.mocked(getQueryFilteredOrders).mockResolvedValue([order]);
+  jest.mocked(getQueryFilteredOrders).mockClear().mockResolvedValue([order]);
   let root!: TestRenderer.ReactTestRenderer;
   try {
     await act(async () => { root = TestRenderer.create(<OrdersScreen />); });
     await act(async () => { await jest.advanceTimersByTimeAsync(500); });
     expect(getQueryOrder).toHaveBeenCalledWith('RETURN-1', 'W1');
     expect(getQueryMaterialsByOrder).toHaveBeenCalledWith('RETURN-1', 'W1');
-    expect(getQueryFilteredOrders).toHaveBeenCalled();
+    expect(getQueryFilteredOrders).not.toHaveBeenCalled();
     expect(root.root.findAllByType(Text).map(node => node.props.children).flat().join(''))
       .toContain('销售退货 · 客户 B');
-    expect(root.root.findAllByType(FlatList).find(node => node.props.data.some((item: unknown) => item && typeof item === "object" && ("model" in item || "order_no" in item)))!.props.data).toEqual([expect.objectContaining({ model: 'MODEL-1', quantity: 80 })]);
+    expect(root.root.findByType(FlatList).props.data[0].group).toMatchObject({ model: 'MODEL-1', quantity: 80 });
     const batchButton = root.root.findAllByType(TouchableOpacity).find(node => node.props.accessibilityLabel?.startsWith('批次 LOT-1'));
     expect(batchButton).toBeDefined();
     await act(async () => { batchButton!.props.onPress(); });

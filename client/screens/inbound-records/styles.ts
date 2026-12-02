@@ -130,7 +130,9 @@ export const createStyles = (theme: Theme) =>
     listContent: {
       paddingHorizontal: Spacing.md,
       paddingTop: Spacing.xs,
-      gap: Spacing.sm,
+    },
+    documentSeparator: {
+      height: Spacing.sm,
     },
     emptyListContent: {
       flexGrow: 1,
@@ -148,6 +150,27 @@ export const createStyles = (theme: Theme) =>
       shadowRadius: 14,
       elevation: 2,
     },
+    documentCardContinued: {
+      paddingBottom: 0,
+      borderBottomWidth: 0,
+      borderBottomLeftRadius: 0,
+      borderBottomRightRadius: 0,
+      shadowOpacity: 0,
+      elevation: 0,
+    },
+    documentContinuation: {
+      paddingHorizontal: Spacing.sm,
+      borderLeftWidth: BorderWidth.normal,
+      borderRightWidth: BorderWidth.normal,
+      borderColor: theme.border,
+      backgroundColor: theme.backgroundElevated,
+    },
+    documentContinuationEnd: {
+      paddingBottom: Spacing.sm,
+      borderBottomWidth: BorderWidth.normal,
+      borderBottomLeftRadius: BorderRadius['2xl'],
+      borderBottomRightRadius: BorderRadius['2xl'],
+    },
     documentHeader: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -163,11 +186,9 @@ export const createStyles = (theme: Theme) =>
       borderWidth: BorderWidth.normal,
       borderColor: withAlpha(theme.primary, theme.isDark ? 0.28 : 0.14),
     },
-    documentTitleBlock: {
+    documentTitleRow: {
       flex: 1,
       minWidth: 0,
-    },
-    documentTitleRow: {
       minHeight: 28,
       flexDirection: 'row',
       alignItems: 'center',
@@ -252,11 +273,18 @@ export const createStyles = (theme: Theme) =>
       color: theme.textMuted,
     },
     detailGroupCard: {
-      overflow: 'hidden',
       borderRadius: BorderRadius.xl,
       backgroundColor: theme.backgroundRoot,
       borderWidth: BorderWidth.normal,
       borderColor: theme.borderLight,
+    },
+    detailGroupOffset: {
+      paddingTop: Spacing.xs,
+    },
+    detailGroupCardContinued: {
+      borderBottomWidth: 0,
+      borderBottomLeftRadius: 0,
+      borderBottomRightRadius: 0,
     },
     detailGroupRow: {
       minHeight: 58,
@@ -304,12 +332,20 @@ export const createStyles = (theme: Theme) =>
       color: theme.primary,
     },
     detailGroupDetails: {
-      gap: Spacing.xs,
       paddingHorizontal: Spacing.xs,
       paddingBottom: Spacing.xs,
-      borderTopWidth: BorderWidth.thin,
-      borderTopColor: theme.borderLight,
+      borderLeftWidth: BorderWidth.normal,
+      borderRightWidth: BorderWidth.normal,
+      borderColor: theme.borderLight,
       backgroundColor: theme.backgroundTertiary,
+    },
+    detailGroupDetailsStart: {
+      borderTopWidth: BorderWidth.thin,
+    },
+    detailGroupDetailsEnd: {
+      borderBottomWidth: BorderWidth.normal,
+      borderBottomLeftRadius: BorderRadius.xl,
+      borderBottomRightRadius: BorderRadius.xl,
     },
     detailRow: {
       flexDirection: 'row',

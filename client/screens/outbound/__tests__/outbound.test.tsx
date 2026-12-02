@@ -1,4 +1,6 @@
 import TestRenderer, { act } from 'react-test-renderer';
+import { AppPressable } from '@/components/AppPressable';
+import * as motion from '@/components/AppMotion';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import PDAScanScreen from '../index';
 import * as database from '@/utils/database';
@@ -59,7 +61,7 @@ jest.mock('@/components/WarehouseScanInput', () => {
 });
 jest.mock('@/components/CustomAlert', () => {
   const alert = { showAlert: jest.fn(), showConfirm: jest.fn(), AlertComponent: null };
-  return { useCustomAlert: () => alert };
+  return { useCustomAlert: jest.fn(() => alert) };
 });
 jest.mock('@/utils/ruleConflictDiagnosis', () => ({
   buildRuleConflictDiagnostic: jest.fn(),
@@ -3200,4 +3202,42 @@ it('header confirmation releases the native guard before leaving a loading order
   await act(async () => { finish(voucher()); });
   await tick();
   expect(mockRouter.back).toHaveBeenCalledTimes(1);
+});
+
+it('keeps the work list from rendering for unsubmitted scanner text edits', async () => {
+  await scan(no);
+  const alertHook = jest.mocked(useCustomAlert);
+  const alert = useCustomAlert();
+  const savedHook = alertHook.getMockImplementation()!;
+  alertHook.mockImplementation(() => ({ ...alert }));
+  const renderList = jest.spyOn(FlatList.prototype, 'render');
+  try {
+    for (const text of ['M', 'MO', 'MOD']) {
+      await act(async () => { root.root.findByType(WarehouseScanInput).props.onChangeText(text); });
+      expect(root.root.findByType(WarehouseScanInput).props.value).toBe(text);
+    }
+    expect(renderList).not.toHaveBeenCalled();
+  } finally {
+    renderList.mockRestore();
+    alertHook.mockImplementation(savedHook);
+  }
+});
+
+it('renders only the expanded ERP row when its sibling rows stay collapsed', async () => {
+  const base = voucher();
+  const lines = ['A', 'B', 'C'].map(inventoryCode => ({
+    ...base.lines[0], inventoryCode, specification: `Model ${inventoryCode}`,
+  }));
+  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValue({ ...base, lines });
+  const chevron = jest.spyOn(motion, 'MotionChevron');
+  try {
+    await scan(no);
+    const rowButtons = root.root.findByType(FlatList).findAllByType(AppPressable);
+    expect(rowButtons).toHaveLength(3);
+    chevron.mockClear();
+    await act(async () => { rowButtons[0].props.onPress(); });
+    expect(chevron.mock.calls.map(([props]) => props.expanded)).toEqual([true]);
+  } finally {
+    chevron.mockRestore();
+  }
 });

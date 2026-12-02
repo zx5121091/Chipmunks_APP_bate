@@ -16,10 +16,11 @@ export function useRetainedValue<T>(visible: boolean, value: T): T {
 
 export function MotionSurface({ children, style }: { children: ReactNode; style?: StyleProp<ViewStyle> }) {
   const progress = useContext(ModalMotionContext);
-  return <Animated.View style={[style, progress && { transform: [
+  const transformStyle = useMemo(() => progress && { transform: [
     { scale: progress.interpolate({ inputRange: [0, 1], outputRange: [0.98, 1] }) },
     { translateY: progress.interpolate({ inputRange: [0, 1], outputRange: [8, 0] }) },
-  ] }]}>{children}</Animated.View>;
+  ] }, [progress]);
+  return <Animated.View style={[style, transformStyle]}>{children}</Animated.View>;
 }
 
 /** Reversible presence. Interrupted exits cannot unmount a newly reopened surface. */

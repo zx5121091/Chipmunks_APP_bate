@@ -2,7 +2,7 @@ import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { MotionChevron } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import React from 'react';
-import { ActivityIndicator, Platform, Pressable, StyleProp, StyleSheet, Text, TextInput, TextInputProps, TextStyle, View, ViewStyle } from 'react-native';
+import { ActivityIndicator, Platform, Pressable, type ScaledSize, StyleProp, StyleSheet, Text, TextInput, TextInputProps, TextStyle, View, ViewStyle } from 'react-native';
 import { Feather } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AnimatedButton } from '@/components/AnimatedButton';
@@ -111,7 +111,7 @@ interface UiPageHeaderProps {
 
 export function UiListSection({ children, style }: UiListSectionProps) {
   const { theme } = useTheme();
-  const styles = useResponsiveStyles(theme, createStyles);
+  const styles = useResponsiveStyles(theme, getMenuStyles);
 
   return <View style={[styles.section, style]}>{children}</View>;
 }
@@ -201,7 +201,7 @@ export function UiListItem({
   onSwitchChange,
 }: UiListItemProps) {
   const { theme } = useTheme();
-  const styles = useResponsiveStyles(theme, createStyles);
+  const styles = useResponsiveStyles(theme, getMenuStyles);
   const isSwitch = typeof switchValue === 'boolean' && onSwitchChange;
   const isDisabled = disabled || loading;
   const handlePress = () => {
@@ -682,3 +682,21 @@ const createStyles = (theme: Theme) =>
       flexShrink: 0,
     },
   });
+
+// Rows mounted together share one style sheet. Keep only the most recent viewport.
+let lastMenuStyles: { theme: Theme; viewport: ScaledSize; styles: ReturnType<typeof createStyles> } | undefined;
+
+function getMenuStyles(theme: Theme, viewport: ScaledSize) {
+  if (
+    lastMenuStyles?.theme === theme &&
+    lastMenuStyles.viewport.width === viewport.width &&
+    lastMenuStyles.viewport.height === viewport.height &&
+    lastMenuStyles.viewport.scale === viewport.scale &&
+    lastMenuStyles.viewport.fontScale === viewport.fontScale
+  ) {
+    return lastMenuStyles.styles;
+  }
+  const styles = createStyles(theme);
+  lastMenuStyles = { theme, viewport, styles };
+  return styles;
+}

@@ -1,0 +1,113 @@
+import { memo, type ReactNode } from 'react';
+import { ActivityIndicator, Text, View } from 'react-native';
+import { Feather } from '@expo/vector-icons';
+import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
+import { DocumentMetadata } from '@/components/DocumentMetadata';
+import type { Theme } from '@/constants/theme';
+import type { DocumentSyncStatus } from '@/utils/database';
+import type { createStyles } from './styles';
+
+const quantityFormatter = new Intl.NumberFormat('zh-CN');
+export const formatHistoryQuantity = (value?: number | string | null) =>
+  quantityFormatter.format(Number(value || 0));
+
+type Summary = {
+  sync_status: DocumentSyncStatus;
+  model_count: number;
+  record_count: number;
+  total_quantity: number;
+};
+
+type Props<T extends Summary> = {
+  item: T;
+  number: string;
+  date: string;
+  accountLabel: string;
+  completion?: string;
+  icon: 'log-in' | 'check-square';
+  quantityLabel: 'PCS' | '实盘';
+  isExpanded: boolean;
+  detailLoading: boolean;
+  hasContinuation: boolean;
+  syncing: boolean;
+  resyncDocument: (document: T) => void;
+  theme: Theme;
+  styles: ReturnType<typeof createStyles>;
+  children: ReactNode;
+};
+
+function HistoryDocumentContentView<T extends Summary>({
+  item, number, date, accountLabel, completion, icon, quantityLabel,
+  isExpanded, detailLoading, hasContinuation, syncing, resyncDocument, theme, styles, children,
+}: Props<T>) {
+  const status = item.sync_status;
+  const syncMeta = status === 'success' ? { label: '已同步', icon: 'check-circle' as const, color: theme.success }
+    : status === 'failed' ? { label: '同步失败', icon: 'alert-circle' as const, color: theme.error }
+      : { label: '待同步', icon: 'clock' as const, color: theme.warning };
+  const syncActionLabel = syncing ? '同步中' : status === 'success' || status === 'failed' ? '重新同步' : '同步到电脑';
+
+  return (
+    <View style={[styles.documentCard, hasContinuation && styles.documentCardContinued]}>
+      <View style={styles.documentHeader}>
+        <View style={styles.documentIcon}>
+          <Feather name={icon} size={18} color={theme.primary} />
+        </View>
+        <View style={styles.documentTitleRow}>
+          <Text style={styles.documentNo} numberOfLines={isExpanded ? undefined : 1}>{number}</Text>
+          <TouchableOpacity
+            feedback="none"
+            style={[
+              styles.syncInlineButton,
+              {
+                backgroundColor: `${syncMeta.color}14`,
+                borderColor: `${syncMeta.color}33`,
+              },
+              syncing && styles.syncInlineButtonDisabled,
+            ]}
+            activeOpacity={0.86}
+            disabled={syncing}
+            accessibilityRole="button"
+            accessibilityLabel={`${syncMeta.label}，${syncActionLabel}`}
+            onPress={(event) => {
+              event.stopPropagation();
+              resyncDocument(item);
+            }}
+          >
+            {syncing ? (
+              <ActivityIndicator size="small" color={syncMeta.color} />
+            ) : (
+              <Feather name={syncMeta.icon} size={12} color={syncMeta.color} />
+            )}
+            <Text style={[styles.syncInlineText, { color: syncMeta.color }]}>
+              {syncActionLabel}
+            </Text>
+          </TouchableOpacity>
+        </View>
+        {detailLoading ? <ActivityIndicator size="small" color={theme.primary} /> : <Feather name={isExpanded ? "chevron-up" : "chevron-down"} size={20} color={theme.textSecondary} />}
+      </View>
+
+      <DocumentMetadata completion={completion} syncLabel={syncMeta.label}
+        syncColor={syncMeta.color} date={date} account={accountLabel} theme={theme} />
+      <View style={styles.statsRow}>
+        <View style={styles.statItem}>
+          <Text style={styles.statValue}>{item.model_count}</Text>
+          <Text style={styles.statLabel}>型号</Text>
+        </View>
+        <View style={styles.statDivider} />
+        <View style={styles.statItem}>
+          <Text style={styles.statValue}>{item.record_count}</Text>
+          <Text style={styles.statLabel}>明细</Text>
+        </View>
+        <View style={styles.statDivider} />
+        <View style={styles.statItem}>
+          <Text style={styles.statValue}>{formatHistoryQuantity(item.total_quantity)}</Text>
+          <Text style={styles.statLabel}>{quantityLabel}</Text>
+        </View>
+      </View>
+
+      {children}
+    </View>
+  );
+}
+
+export const HistoryDocumentContent = memo(HistoryDocumentContentView) as typeof HistoryDocumentContentView;

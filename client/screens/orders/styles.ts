@@ -263,16 +263,23 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       flex: 1,
       gap: Spacing.xs,
     },
-    // 物料列表样式
+    // 物料行共用侧边框，首尾行补齐卡片边线和间距。
     materialsList: {
       backgroundColor: theme.backgroundDefault,
+      borderLeftWidth: BorderWidth.normal,
+      borderRightWidth: BorderWidth.normal,
+      borderColor: theme.border,
+      paddingHorizontal: isCompactScreen ? 6 : Spacing.xs,
+    },
+    materialsListStart: {
+      paddingTop: isCompactScreen ? 6 : Spacing.xs,
+    },
+    materialsListEnd: {
       borderBottomLeftRadius: BorderRadius.sm,
       borderBottomRightRadius: BorderRadius.sm,
-      borderWidth: BorderWidth.normal,
-      borderTopWidth: 0,
-      borderColor: theme.border,
+      borderBottomWidth: BorderWidth.normal,
       marginBottom: Spacing.xs,
-      padding: isCompactScreen ? 6 : Spacing.xs,
+      paddingBottom: isCompactScreen ? 6 : Spacing.xs,
     },
     noMaterials: {
       paddingVertical: Spacing.md,
@@ -296,7 +303,26 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
     materialScanRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
     materialIdentity: { flex: 1, minWidth: 0, fontSize: rf(11), color: theme.textPrimary },
     materialScanQuantity: { flexShrink: 0, fontSize: rf(12), fontWeight: '600', color: theme.textPrimary },
-    materialGroup: { padding: Spacing.sm, marginBottom: Spacing.sm, backgroundColor: theme.backgroundElevated, borderRadius: BorderRadius.md, borderWidth: 1, borderColor: theme.border },
+    materialGroup: {
+      paddingHorizontal: Spacing.sm,
+      backgroundColor: theme.backgroundElevated,
+      borderLeftWidth: 1,
+      borderRightWidth: 1,
+      borderColor: theme.border,
+    },
+    materialGroupStart: {
+      paddingTop: Spacing.sm,
+      borderTopLeftRadius: BorderRadius.md,
+      borderTopRightRadius: BorderRadius.md,
+      borderTopWidth: 1,
+    },
+    materialGroupEnd: {
+      paddingBottom: Spacing.sm,
+      marginBottom: Spacing.sm,
+      borderBottomLeftRadius: BorderRadius.md,
+      borderBottomRightRadius: BorderRadius.md,
+      borderBottomWidth: 1,
+    },
     batchRow: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 44, paddingVertical: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
     batchCell: { flex: 1, minWidth: 0, fontSize: rf(12), fontWeight: '700', color: theme.textPrimary },
     batchQuantity: { flex: 0.8, textAlign: 'right', fontSize: rf(14), fontWeight: '700', color: theme.textPrimary },

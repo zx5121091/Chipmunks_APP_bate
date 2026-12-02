@@ -51,7 +51,7 @@ jest.mock('@/components/WarehouseScanInput', () => {
     return React.createElement('ScanInput', props);
   } };
 });
-jest.mock('@/components/CustomAlert', () => ({ useCustomAlert: () => mockAlert }));
+jest.mock('@/components/CustomAlert', () => ({ useCustomAlert: () => ({ ...mockAlert }) }));
 jest.mock('@/components/AppEmptyState', () => ({ AppEmptyState: 'Empty' }));
 jest.mock('@/components/AggregatedRecordItem', () => ({ AggregatedRecordItem: 'Record' }));
 jest.mock('@/components/UiRedesign', () => ({ UiPageHeader: 'Header', UiSafeBottomBar: 'Bottom', UiToolbarButton: 'Toolbar', UiWorkflowSummary: 'Summary' }));
@@ -785,4 +785,19 @@ it('blocks header, hardware and native exit during scan parsing and releases aft
   expect(mockHardwareBack()).toBe(false);
   await act(async () => { root.root.findByType('Header' as never).props.onBack(); });
   expect(mockRouter.back).toHaveBeenCalledTimes(1);
+});
+
+it('keeps the work list from rendering for unsubmitted scanner text edits', async () => {
+  await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
+  await scan('FIRST/10/TRACE');
+  const renderList = jest.spyOn(FlatList.prototype, 'render');
+  try {
+    for (const text of ['M', 'MO', 'MOD']) {
+      await act(async () => { scanner().onChangeText(text); });
+      expect(scanner().value).toBe(text);
+    }
+    expect(renderList).not.toHaveBeenCalled();
+  } finally {
+    renderList.mockRestore();
+  }
 });

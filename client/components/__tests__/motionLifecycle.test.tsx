@@ -63,6 +63,23 @@ it('does not replay whole-card entrance when its title changes', async () => {
   expect(durations).toHaveLength(started);
 });
 
+it.each(['fade', 'slide'] as const)('reuses %s modal animation nodes when only its body changes', async animationType => {
+  const interpolate = jest.spyOn(Animated.Value.prototype, 'interpolate');
+  const surface = (progress: number) => (
+    <AppModal visible animationType={animationType}>
+      <AppModalCard title="应用更新"><Text testID="progress">{progress}%</Text></AppModalCard>
+    </AppModal>
+  );
+  await act(async () => { root = TestRenderer.create(surface(30)); });
+  expect(interpolate).toHaveBeenCalled();
+  const starts = durations.length;
+  interpolate.mockClear();
+  await act(async () => { root!.update(surface(31)); });
+  expect(root!.root.findAllByProps({ testID: 'progress' })[0].props.children).toEqual([31, '%']);
+  expect(interpolate).not.toHaveBeenCalled();
+  expect(durations).toHaveLength(starts);
+});
+
 it('keeps scanner focus blocked until the final modal has completed dismissal', async () => {
   function Probe() { return <Text>{useOverlayActivity() ? 'blocked' : 'ready'}</Text>; }
   const surface = (visible: boolean) => <><Probe /><AppModal visible={visible}><Text>form</Text></AppModal></>;

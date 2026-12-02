@@ -1,16 +1,19 @@
 import TestRenderer, { act } from 'react-test-renderer';
-import { Text, TextInput, TouchableOpacity } from 'react-native';
+import { FlatList, Text, TextInput, TouchableOpacity } from 'react-native';
 import * as XLSX from 'xlsx';
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
+import { Feather } from '@expo/vector-icons';
 import InventoryBindingScreen from '../index';
 import { AppFormField } from '@/components/AppFormField';
 import { AppModal } from '@/components/AppModal';
 import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalActions } from '@/components/AppModalActions';
+import { AppPressable } from '@/components/AppPressable';
 import { AnimatedButton } from '@/components/AnimatedButton';
-import { UiToolbarButton } from '@/components/UiRedesign';
+import { UiInput, UiToolbarButton } from '@/components/UiRedesign';
+import * as motion from '@/components/AppMotion';
 import { SupplierManager } from '../SupplierManager';
 import { useCustomAlert } from '@/components/CustomAlert';
 import * as database from '@/utils/database';
@@ -19,7 +22,10 @@ jest.mock('expo-router', () => ({
   useFocusEffect: (callback: () => void) => require('react').useEffect(callback, [callback]),
 }));
 jest.mock('@/hooks/useSafeRouter', () => ({ useSafeRouter: () => ({ back: jest.fn() }) }));
-jest.mock('@/hooks/useTheme', () => ({ useTheme: () => ({ theme: {}, isDark: false }) }));
+jest.mock('@/hooks/useTheme', () => {
+  const theme = require('@/constants/theme').Colors.light;
+  return { useTheme: () => ({ theme, isDark: false }) };
+});
 jest.mock('../styles', () => ({ createStyles: () => ({}) }));
 jest.mock('../SupplierManager', () => ({ SupplierManager: 'SupplierPanel' }));
 jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
@@ -31,7 +37,11 @@ jest.mock('@/components/AppModalCard', () => ({
 }));
 jest.mock('@/components/AppModalActions', () => ({ AppModalActions: 'Actions' }));
 jest.mock('@/components/AppFormField', () => ({ AppFormField: 'Field' }));
-jest.mock('@/components/UiRedesign', () => ({ UiToolbarButton: 'Tool', UiInput: 'Input' }));
+jest.mock('@/components/UiRedesign', () => ({
+  UiToolbarButton: 'Tool',
+  UiInput: (props: { leftElement?: import('react').ReactNode; rightElement?: import('react').ReactNode }) =>
+    require('react').createElement('Input', props, props.leftElement, props.rightElement),
+}));
 jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon' }));
 jest.mock('@/utils/logger', () => ({ logger: { error: jest.fn() } }));
 jest.mock('@/utils/feedback', () => ({ feedbackClear: jest.fn() }));
@@ -82,6 +92,72 @@ const visibleModals = () => root.root.findAllByType(AppModal).filter(modal => mo
 async function openExcelTools() {
   await pressTool('数据工具');
 }
+
+it('isolates typing in the search field and expanding a single binding from the other nine cards', async () => {
+  const items = Array.from({ length: 10 }, (_, i) => ({
+    ...binding, id: String(i), scan_model: `MODEL-${i}`,
+  }));
+  jest.mocked(database.getInventoryBindingsPage).mockResolvedValueOnce({ items, total: 10, page: 1, pageSize: 10 });
+  const chevron = jest.spyOn(motion, 'MotionChevron');
+  const listRender = jest.spyOn(FlatList.prototype, 'render');
+  try {
+    await act(async () => { root.unmount(); root = TestRenderer.create(<InventoryBindingScreen />); });
+    expect(root.root.findAllByType(motion.MotionChevron)).toHaveLength(10);
+    chevron.mockClear();
+    listRender.mockClear();
+    jest.mocked(database.getInventoryBindingsPage).mockClear();
+    const search = () => root.root.findByType(UiInput);
+    await act(async () => { search().props.onChangeText('M'); });
+    expect(search().props.value).toBe('M');
+    expect(database.getInventoryBindingsPage).not.toHaveBeenCalled();
+    const rowsRenderedForTyping = chevron.mock.calls.length;
+    const listsRenderedForTyping = listRender.mock.calls.length;
+    chevron.mockClear();
+    const first = root.root.findAllByType(TouchableOpacity).find(button =>
+      button.findAllByType(Text).some(text => text.props.children === items[0].scan_model))!;
+    await act(async () => { first.props.onPress(); });
+    expect({
+      listsRenderedForTyping,
+      rowsRenderedForTyping,
+      rowsRenderedForExpansion: chevron.mock.calls.map(([props]) => props.expanded),
+    }).toEqual({ listsRenderedForTyping: 0, rowsRenderedForTyping: 0, rowsRenderedForExpansion: [true] });
+  } finally {
+    chevron.mockRestore();
+    listRender.mockRestore();
+  }
+});
+
+it('retains the draft across pending searches, displays the latest result and clears back to page one', async () => {
+  const input = root.root.findByType(UiInput);
+  const loadPage = jest.mocked(database.getInventoryBindingsPage);
+  loadPage.mockClear();
+  let finishFirstSearch!: (result: database.InventoryBindingPageResult) => void;
+  loadPage.mockReturnValueOnce(new Promise(resolve => { finishFirstSearch = resolve; }));
+  await act(async () => { input.props.onChangeText('  OLD  '); });
+  await act(async () => { input.props.onSubmitEditing(); });
+  expect(loadPage).toHaveBeenLastCalledWith({ page: 1, pageSize: 10, keyword: 'OLD' });
+  await act(async () => { input.props.onChangeText('  NEW  '); });
+  expect(loadPage).toHaveBeenCalledTimes(1);
+  const latest = { ...binding, scan_model: 'NEW' };
+  loadPage.mockResolvedValueOnce({ items: [latest], total: 1, page: 1, pageSize: 10 });
+  const submit = input.findAllByType(AppPressable).find(button =>
+    button.findAllByType(Text).some(text => text.props.children === '搜索'))!;
+  await act(async () => { submit.props.onPress(); });
+  expect(loadPage).toHaveBeenLastCalledWith({ page: 1, pageSize: 10, keyword: 'NEW' });
+  await act(async () => { finishFirstSearch({ items: [binding], total: 1, page: 1, pageSize: 10 }); });
+  expect(root.root.findByType(UiInput)).toBe(input);
+  expect(input.props.value).toBe('  NEW  ');
+  expect(root.root.findByType(FlatList).props.data).toEqual([latest]);
+  expect(root.root.findAllByType(Text).some(text => text.props.children === latest.scan_model)).toBe(true);
+  const clear = input.findAllByType(AppPressable).find(button =>
+    button.findAllByType(Feather).some(icon => icon.props.name === 'x'))!;
+  await act(async () => { clear.props.onPress(); });
+  expect(root.root.findByType(UiInput)).toBe(input);
+  expect(input.props.value).toBe('');
+  expect(loadPage).toHaveBeenLastCalledWith({ page: 1, pageSize: 10, keyword: '' });
+  expect(root.root.findByType(FlatList).props.data).toEqual([binding]);
+});
+
 it('keeps the three original actions in a single dialog and returns to the binding page on cancel', async () => {
   expect(visibleModals()).toHaveLength(0);
   expect(root.root.findAllByType(UiToolbarButton).map(button => button.props.label)).toEqual(['新增', '维护供应商', '数据工具']);

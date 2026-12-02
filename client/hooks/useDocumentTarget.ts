@@ -41,6 +41,7 @@ export function useDocumentTarget<T>({
   }, [targetKey]);
 
   const visibleDocuments = useMemo(() => {
+    if (!pinnedKey) return documents;
     const index = documents.findIndex(document => getKey(document) === pinnedKey);
     if (index <= 0) return documents;
     return [documents[index], ...documents.slice(0, index), ...documents.slice(index + 1)];
