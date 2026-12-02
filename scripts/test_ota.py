@@ -3,13 +3,17 @@ import io
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 import zipfile
+from ota_cleanup import DAY, PUBLICATION_MARKER, cleanup
 
 
 def load(name, filename):
@@ -101,6 +105,67 @@ class OtaTest(unittest.TestCase):
         with urllib.request.urlopen(urllib.request.Request(self.url + '/manifest', headers=headers)) as response:
             self.assertEqual(response.status, 204)
 
+    def test_superseded_update_expires_while_latest_remains_downloadable(self):
+        self.request('/publish', self.package).close()
+        export = self.root / 'export'
+        (export / 'bundle.hbc').write_bytes(b'new compiled bundle')
+        current_runtime = 'android-' + 'b' * 32
+        package, manifest = publisher.package_export(export, current_runtime, 'Successor')
+        self.request('/publish', package).close()
+        cleanup(server.ROOT, now=time.time() + 8 * DAY)
+        with self.request('/manifest') as response:
+            self.assertEqual(response.status, 204)
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.request('/assets/' + self.manifest['launchAsset']['key'])
+        self.assertEqual(error.exception.code, 404)
+        with self.request('/manifest', runtime=current_runtime) as response:
+            self.assertEqual(json.load(response)['id'], manifest['id'])
+        with self.request('/assets/' + manifest['launchAsset']['key']) as response:
+            self.assertEqual(response.read(), b'new compiled bundle')
+
+    def test_same_runtime_replacement_records_history_and_starts_seven_day_grace(self):
+        old_id = self.manifest['id'].replace('-', '')
+        with patch.object(publisher.uuid, 'uuid4', return_value=old_id):
+            old_package, _ = publisher.package_export(self.root / 'export', self.runtime, 'Old release')
+        self.request('/publish', old_package).close()
+        replaced_at = int(time.time())
+        published_at = replaced_at - 20 * DAY
+        active = server.ROOT / 'active' / (self.runtime + '.json')
+        os.utime(active, (published_at, published_at))
+        expected_marker = str(active.stat().st_mtime_ns)
+
+        export = self.root / 'export'
+        (export / 'bundle.hbc').write_bytes(b'new compiled bundle')
+        package, manifest = publisher.package_export(export, self.runtime, 'Successor')
+        self.request('/publish', package).close()
+        os.utime(active, (replaced_at, replaced_at))
+
+        old = server.ROOT / 'releases' / old_id
+        self.assertEqual((old / PUBLICATION_MARKER).read_text(encoding='ascii').strip(), expected_marker)
+        cleanup(server.ROOT, now=replaced_at + 7 * DAY)
+        self.assertTrue(old.exists())
+        cleanup(server.ROOT, now=replaced_at + 7 * DAY + 1)
+        self.assertFalse(old.exists())
+        with self.request('/manifest') as response:
+            self.assertEqual(json.load(response)['id'], manifest['id'])
+
+    def test_clock_rollback_does_not_change_last_successful_publication(self):
+        first_runtime = 'android-' + 'b' * 32
+        first_package, _ = publisher.package_export(self.root / 'export', first_runtime, 'First')
+        stamp = time.time_ns()
+        with patch.object(server.time, 'time_ns', side_effect=[stamp, stamp - 1_000_000]):
+            self.request('/publish', first_package).close()
+            self.request('/publish', self.package).close()
+
+        active = server.ROOT / 'active'
+        self.assertGreater((active / (self.runtime + '.json')).stat().st_mtime_ns,
+                           (active / (first_runtime + '.json')).stat().st_mtime_ns)
+        cleanup(server.ROOT, now=time.time() + 8 * DAY)
+        with self.request('/manifest', runtime=first_runtime) as response:
+            self.assertEqual(response.status, 204)
+        with self.request('/manifest') as response:
+            self.assertEqual(json.load(response)['id'], self.manifest['id'])
+
     def test_metro_identity_reused_while_storage_hash_is_independent(self):
         export = self.root / 'reuse'
         export.mkdir()
@@ -132,6 +197,11 @@ class OtaTest(unittest.TestCase):
         with urllib.request.urlopen(request) as response:
             self.assertIsNone(response.headers['Content-Encoding'])
             self.assertEqual(response.read(), raw)
+        (server.ROOT / 'assets' / digest).unlink()
+        request = urllib.request.Request(self.url + '/assets/' + digest, headers={'Accept-Encoding': 'gzip'})
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(request)
+        self.assertEqual(error.exception.code, 404)
 
     def test_unauthorized_upload_does_not_publish(self):
         with self.assertRaises(urllib.error.HTTPError) as error:

@@ -67,15 +67,14 @@ def accepts_gzip(header):
 
 def compressed_asset(asset):
     target = asset.with_suffix('.gz')
-    with LOCK:
-        if not target.exists():
-            raw = asset.read_bytes()
-            packed = gzip.compress(raw, compresslevel=6, mtime=0)
-            if len(packed) >= len(raw):
-                return asset
-            temp = target.with_suffix('.gz.tmp')
-            temp.write_bytes(packed)
-            temp.replace(target)
+    if not target.exists():
+        raw = asset.read_bytes()
+        packed = gzip.compress(raw, compresslevel=6, mtime=0)
+        if len(packed) >= len(raw):
+            return asset
+        temp = target.with_suffix('.gz.tmp')
+        temp.write_bytes(packed)
+        temp.replace(target)
     return target
 
 
@@ -156,19 +155,28 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, b'{"ok":true,"service":"warehouse-ota"}')
         if re.fullmatch(r'/assets/[a-f0-9]{64}', self.path):
             asset = ROOT / self.path.lstrip('/')
-            if not asset.is_file():
-                return self.reply(404)
-            selected = compressed_asset(asset) if accepts_gzip(self.headers.get('Accept-Encoding', '')) else asset
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/octet-stream')
-            self.send_header('Content-Length', str(selected.stat().st_size))
-            self.send_header('Vary', 'Accept-Encoding')
-            if selected != asset:
-                self.send_header('Content-Encoding', 'gzip')
-            self.send_header('Cache-Control', 'public, max-age=31536000, immutable')
-            self.end_headers()
             try:
-                with selected.open('rb') as stream:
+                if accepts_gzip(self.headers.get('Accept-Encoding', '')):
+                    with LOCK, storage_lock(ROOT):
+                        if not asset.is_file():
+                            return self.reply(404)
+                        selected = compressed_asset(asset)
+                        stream = selected.open('rb')
+                else:
+                    selected = asset
+                    stream = selected.open('rb')
+            except FileNotFoundError:
+                return self.reply(404)
+            with stream:
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/octet-stream')
+                self.send_header('Content-Length', str(os.fstat(stream.fileno()).st_size))
+                self.send_header('Vary', 'Accept-Encoding')
+                if selected != asset:
+                    self.send_header('Content-Encoding', 'gzip')
+                self.send_header('Cache-Control', 'public, max-age=31536000, immutable')
+                self.end_headers()
+                try:
                     while chunk := stream.read(8192):
                         with RATE_LOCK:
                             now = time.monotonic()
@@ -176,8 +184,8 @@ class Handler(BaseHTTPRequestHandler):
                             NEXT_SEND = scheduled + len(chunk) / 160000
                         time.sleep(max(0, scheduled - time.monotonic()))
                         self.wfile.write(chunk)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
             return
         if self.path != '/manifest':
             return self.reply(404)
@@ -187,9 +195,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get('expo-protocol-version') != '1':
             return self.reply(406)
         pointer = ROOT / 'active' / (runtime + '.json')
-        if not pointer.exists():
+        try:
+            raw = pointer.read_bytes()
+        except FileNotFoundError:
             return self.reply(204)
-        raw = pointer.read_bytes()
         if self.headers.get('expo-current-update-id', '').lower() == json.loads(raw)['id'].lower():
             return self.reply(204)
         self.reply(200, raw, 'application/expo+json')
@@ -219,10 +228,26 @@ class Handler(BaseHTTPRequestHandler):
                         temp.write_bytes(archive.read('assets/' + digest_key))
                         temp.replace(dest)
                 raw = json.dumps(manifest, separators=(',', ':')).encode()
-                (target / 'manifest.json').write_bytes(raw)
+                release_manifest = target / '.manifest.json.tmp'
+                release_manifest.write_bytes(raw)
+                release_manifest.replace(target / 'manifest.json')
                 active = ROOT / 'active' / (manifest['runtimeVersion'] + '.json')
+                if active.is_file():
+                    old_id = json.loads(active.read_bytes())['id']
+                    uuid.UUID(old_id)
+                    old_release = ROOT / 'releases' / old_id
+                    if old_release.is_dir():
+                        # Preserve the last successful publication time before the active pointer disappears.
+                        marker = old_release / 'published-at-ns'
+                        marker_temp = old_release / '.published-at-ns.tmp'
+                        marker_temp.write_text(str(active.stat().st_mtime_ns), encoding='ascii')
+                        marker_temp.replace(marker)
                 temp = active.with_suffix('.tmp')
                 temp.write_bytes(raw)
+                latest_stamp = max((path.stat().st_mtime_ns for path in active.parent.glob('*.json')), default=0)
+                # Keep publication order even when wall-clock readings repeat or go backwards.
+                stamp = max(time.time_ns(), latest_stamp + 1_000)
+                os.utime(temp, ns=(stamp, stamp))
                 temp.replace(active)  # Publish only after every asset is complete.
             self.reply(200, json.dumps({'ok': True, 'id': manifest['id']}).encode())
         except (ValueError, KeyError, zipfile.BadZipFile, OSError):
