@@ -645,6 +645,27 @@ const editSavedRule = async (rule: database.QRCodeRule) => {
     .some(text => text.props.children === rule.name))!.props.onPress(); });
 };
 
+it('edits existing prefixes without rewriting the rest of a rule with a custom separator', async () => {
+  const rule: database.QRCodeRule = {
+    id: 'prefix-rule', name: '旧前缀规则', description: '原有规则说明', separator: 'A(B',
+    fieldOrder: ['model', 'quantity'], fieldPrefixes: { model: 'OLD:', quantity: 'QTY:' },
+    supplierId: 'saved-supplier', supplierName: '原供应商', isActive: true, created_at: '', updated_at: '',
+  };
+  await editSavedRule(rule);
+  await press('字段前缀');
+  expect(root.root.findAllByType(TextInput).find(item => item.props.accessibilityLabel === '第1段前缀')?.props.value)
+    .toBe('OLD:');
+  await input('第1段前缀', 'PN:');
+  await finishSection();
+  await act(async () => { sample().props.onSampleChange('PN:MODEL-A(BQTY:100'); });
+  expect(sample().props.rule.separator).toBe('A(B');
+  expect(database.inspectQRCodeRule(sample().props.sample, sample().props.rule)).toMatchObject({
+    matched: true, values: ['MODEL-', '100'],
+  });
+  await act(async () => { await root.root.findByType(AppModalActions).props.onPrimaryPress(); });
+  expect(database.updateRule).toHaveBeenCalledWith(rule.id, { fieldPrefixes: { model: 'PN:', quantity: 'QTY:' } });
+});
+
 it('lets the operator choose the fields already defined by this rule for package recognition', async () => {
   const rule: database.QRCodeRule = { id: 'packaging', name: '包装规则', description: '', separator: '/',
     fieldOrder: ['model', 'ignore:1', 'batch', 'quantity', 'sourceNo'], packagingFields: ['sourceNo'],

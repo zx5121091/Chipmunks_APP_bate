@@ -53,8 +53,6 @@ const STACK_ROUTES = [
   'rules',
   'rule-diagnostics',
   'custom-fields',
-  'rule-prefixes',
-  'rule-prefix-edit',
   'outbound-order-rules',
   'inventory-binding',
   'detail',

@@ -16,6 +16,7 @@ import { STORAGE_KEYS } from '@/constants/config';
 const mockToast = jest.fn();
 const mockAlert = { visible: false, showConfirm: jest.fn(), showAlert: jest.fn() };
 const mockScannerFocus = jest.fn();
+const mockScannerClear = jest.fn();
 const mockShowScanRejection = jest.fn();
 const mockRouter = { back: jest.fn() };
 let mockFocusCallback: () => (() => void) | void;
@@ -46,7 +47,7 @@ jest.mock('@/components/WarehouseScanInput', () => {
   const React = require('react') as typeof import('react');
   return { WarehouseScanInput: (props: import('@/components/WarehouseScanInput').WarehouseScanInputProps) => {
     React.useImperativeHandle(props.inputRef, () => ({
-      focus: mockScannerFocus, clear: () => undefined, showRejection: mockShowScanRejection,
+      focus: mockScannerFocus, clear: mockScannerClear, showRejection: mockShowScanRejection,
     }));
     return React.createElement('ScanInput', props);
   } };
@@ -605,6 +606,62 @@ it('keeps scanning disabled until the initial draft has been restored', async ()
   expect(feedbackSuccess).not.toHaveBeenCalled();
   await act(async () => { restore.resolve(null); });
   expect(root.root.findByType('ScanInput' as never).props.editable).toBe(true);
+});
+
+it.each(['success', 'failure'] as const)('keeps the scanner steady and isolates scans during an account switch (%s)', async outcome => {
+  const targetScope = 'wuxi-duneng::erp-account:wuxi-duneng';
+  const originalRecord = { id: 'original-draft', traceCode: 'ORIGINAL', model: 'ORIGINAL', quantity: 10, scanTime: '2026-11-19' };
+  const targetRecord = { id: 'target-draft', traceCode: 'TARGET', model: 'TARGET', quantity: 10, scanTime: '2026-11-19' };
+  await AsyncStorage.setItem(DRAFT_KEY, JSON.stringify({ [SCOPE]: [originalRecord], [targetScope]: [targetRecord] }));
+  await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
+
+  const originalScanner = root.root.findByType('ScanInput' as never);
+  const { placeholder, statusLabel } = scanner();
+  const expectSteadyScanner = () => {
+    expect(root.root.findByType('ScanInput' as never)).toBe(originalScanner);
+    expect(scanner()).toMatchObject({ editable: true, actionDisabled: false, actionLoading: false, placeholder, statusLabel });
+  };
+  expectSteadyScanner();
+
+  const restore = deferred<void>();
+  jest.mocked(getExistingInventoryCheckRecordIds).mockImplementationOnce(async () => {
+    await restore.promise;
+    if (outcome === 'failure') throw new Error('target draft unavailable');
+    return new Set();
+  });
+  const targetButton = root.root.findAllByType(TouchableOpacity).find(button =>
+    button.props.accessibilityState?.selected === false &&
+    button.findAllByType(Text).some(label => String(label.props.children).includes('无锡笃能'))
+  )!;
+  mockScannerFocus.mockClear();
+  mockScannerClear.mockClear();
+  await act(async () => { targetButton.props.onPress(); });
+  expect(getExistingInventoryCheckRecordIds).toHaveBeenLastCalledWith(['target-draft']);
+  expectSteadyScanner();
+  await scan('MODEL/10/DURING-SWITCH');
+  await act(async () => { scanner().onActionPress(); await jest.advanceTimersByTimeAsync(600); });
+  expect(detectRule).not.toHaveBeenCalled();
+  expect(mockScannerClear).not.toHaveBeenCalled();
+  expect(mockScannerFocus).not.toHaveBeenCalled();
+  expect(records().flatMap((item: { records: unknown[] }) => item.records)).toEqual([originalRecord]);
+
+  await act(async () => { restore.resolve(); });
+  expectSteadyScanner();
+  expect(mockScannerClear).toHaveBeenCalledWith({ discardPendingSubmits: true });
+  const completed = outcome === 'success';
+  expect(records().flatMap((item: { records: unknown[] }) => item.records)).toEqual([completed ? targetRecord : originalRecord]);
+  if (completed) expect(mockScannerFocus).toHaveBeenCalledWith(120);
+  else expect(mockToast).toHaveBeenCalledWith('切换账套失败，当前盘点暂存未改变', 'error');
+
+  await scan('MODEL/10/AFTER-SWITCH');
+  await act(async () => { await jest.advanceTimersByTimeAsync(1); });
+  expect(detectRule).toHaveBeenCalledTimes(1);
+  const drafts = JSON.parse((await AsyncStorage.getItem(DRAFT_KEY))!);
+  const addedRecord = expect.objectContaining({ traceCode: 'MODEL/10/AFTER-SWITCH' });
+  expect(drafts[SCOPE]).toEqual(expect.arrayContaining(completed ? [originalRecord] : [originalRecord, addedRecord]));
+  expect(drafts[SCOPE]).toHaveLength(completed ? 1 : 2);
+  expect(drafts[targetScope]).toEqual(expect.arrayContaining(completed ? [targetRecord, addedRecord] : [targetRecord]));
+  expect(drafts[targetScope]).toHaveLength(completed ? 2 : 1);
 });
 
 const openActualQuantityEditor = async () => {

@@ -467,7 +467,8 @@ export default function InventoryScreen() {
     nativeMode: 'recent',
     getSession: () => screenActiveRef.current ? inventorySessionRef.current : null,
     canAccept: () => draftReadyRef.current && !quantityModalVisibleRef.current && !saveConfirmRef.current &&
-      !saveInProgressRef.current && !accountSwitchInProgressRef.current,
+      !saveInProgressRef.current && !accountSwitchInProgressRef.current &&
+      selectedAccountRef.current.key === selectedAccount.key,
     resolveCode: (raw, previousNativeText) =>
       recoverConfirmedScannerContent(raw, previousNativeText, activeRulesRef.current ?? []),
     getTiming: (text) => ({
@@ -535,10 +536,10 @@ export default function InventoryScreen() {
   );
 
   useEffect(() => {
-    const scannerFocusBlocked = quantityModalVisible || saveConfirmVisible || saving || switchingAccount || alert.visible;
+    const scannerFocusBlocked = quantityModalVisible || saveConfirmVisible || saving || alert.visible;
     scannerFocusBlockedRef.current = scannerFocusBlocked;
     if (!scannerFocusBlocked) focusScannerInput(80);
-  }, [focusScannerInput, alert.visible, quantityModalVisible, saveConfirmVisible, saving, switchingAccount]);
+  }, [focusScannerInput, alert.visible, quantityModalVisible, saveConfirmVisible, saving]);
 
   // 切换展开/折叠
   const toggleExpand = useCallback((key: string) => {
@@ -672,7 +673,7 @@ export default function InventoryScreen() {
       }
 
       if (blockWhileScanPaused()) return;
-      if (processingRef.current || scanQueueRef.current.length > 0 || submitTimerRef.current) {
+      if (processingRef.current || scanQueueRef.current.length > 0 || submitTimerRef.current || liveInputValueRef.current.trim()) {
         showToast('请等待当前扫码处理完成后再切换账套', 'warning');
         return;
       }
@@ -707,7 +708,6 @@ export default function InventoryScreen() {
         quantityModalVisibleRef.current = false;
         setQuantityModalVisible(false);
         scanQueueRef.current = [];
-        resetScannerInput();
 
         if (!isErpAccountAvailable(nextAccount)) {
           showToast(`${nextAccount.name}账套暂未开放`, 'warning');
@@ -721,13 +721,20 @@ export default function InventoryScreen() {
         showToast('切换账套失败，当前盘点暂存未改变', 'error');
         feedbackError();
       } finally {
+        // Keep native focus while switching, then discard any text and Enter events received under the lock.
+        resetScannerInput({ clearNative: true });
         accountSwitchInProgressRef.current = false;
         setSwitchingAccount(false);
+        if (selectedAccountRef.current.key === nextAccount.key && isErpAccountAvailable(nextAccount)) {
+          focusScannerInput(120);
+        }
       }
     },
     [
       blockWhileScanPaused,
       currentWarehouse,
+      focusScannerInput,
+      liveInputValueRef,
       replaceScanRecords,
       resetScannerInput,
       getDraftRecords,
@@ -1295,8 +1302,6 @@ export default function InventoryScreen() {
       ? ruleConflictPaused ? `规则冲突，待处理 ${pausedScanCount} 条` : `待保存 ${pausedScanCount} 条，点右侧重试`
       : saving
       ? reconciliationProgress || '正在准备库存核对…'
-      : switchingAccount
-      ? '正在切换账套…'
       : !selectedAccountAvailable
       ? `${selectedAccount.name}账套暂未开放`
       : currentInventoryStep === 'scan'
@@ -1592,8 +1597,6 @@ export default function InventoryScreen() {
               ? currentInventoryPlaceholder
               : saving
               ? reconciliationProgress || '正在核对ERP库存'
-              : switchingAccount
-              ? '正在切换账套'
               : !selectedAccountAvailable
               ? '当前账套暂未开放'
               : currentInventoryStep === 'scan'
@@ -1603,7 +1606,7 @@ export default function InventoryScreen() {
                 : '继续扫码或确认盘点'
           }
           value={inputValue}
-          editable={draftReady && selectedAccountAvailable && !saving && !switchingAccount && !saveConfirmVisible}
+          editable={draftReady && selectedAccountAvailable && !saving && !saveConfirmVisible}
           onChangeText={handleInputChange}
           onSubmitEditing={handleSubmitEditing}
           placeholder={currentInventoryPlaceholder}
@@ -1613,9 +1616,10 @@ export default function InventoryScreen() {
           showSoftInputOnFocus={false}
           actionIcon={pausedScanCount > 0 ? 'rotate-cw' : undefined}
           actionLabel={ruleConflictPaused ? '继续处理待盘扫码' : pausedScanCount > 0 ? '重试保存扫码' : '提交盘点扫码内容'}
-          actionDisabled={!draftReady || !selectedAccountAvailable || saving || switchingAccount || (pausedScanCount > 0 && scanBusy)}
-          actionLoading={saving || switchingAccount || (pausedScanCount > 0 && scanBusy)}
+          actionDisabled={!draftReady || !selectedAccountAvailable || saving || (pausedScanCount > 0 && scanBusy)}
+          actionLoading={saving || (pausedScanCount > 0 && scanBusy)}
           onActionPress={() => {
+            if (accountSwitchInProgressRef.current || selectedAccountRef.current.key !== selectedAccount.key) return;
             const conflict = conflictScanRef.current;
             if (conflict && draftReadyRef.current && !processingRef.current && !saveInProgressRef.current && !saveConfirmRef.current) {
               activeRulesRef.current = null;

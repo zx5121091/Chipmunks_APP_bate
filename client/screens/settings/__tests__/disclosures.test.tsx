@@ -132,6 +132,9 @@ it('opens every settings group immediately, including after repeated cross-group
   // Do not advance timers or complete animations between presses.
   await act(async () => { for (let i = 0; i < 21; i++) press('扫码规则'); });
   expect(textVisible('解析规则')).toBe(true);
+  expect(textVisible('前缀配置')).toBe(false);
+  await act(async () => { press('解析规则'); });
+  expect(mockPush).toHaveBeenCalledWith('/rules');
   await act(async () => { press('作业与物料'); });
   expect(textVisible('解析规则')).toBe(false);
   expect(textVisible('物料绑定')).toBe(true);

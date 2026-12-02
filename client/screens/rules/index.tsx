@@ -276,7 +276,7 @@ export default function RulesScreen() {
   };
   const finalEditorSeparator =
     ruleSeparator === 'custom'
-      ? customSeparator.trim()
+      ? (customSeparator === editingRule?.separator ? customSeparator : customSeparator.trim())
       : ruleSeparator === 'special'
         ? customLeftBracket.trim() + customRightBracket.trim()
         : SEPARATOR_VALUES[ruleSeparator] || ruleSeparator;
@@ -445,21 +445,18 @@ export default function RulesScreen() {
       '\x1D',
       '\x1E',
     ];
+    const [leftBracket, rightBracket, ...rest] = Array.from(rule.separator);
     if (presetSeparators.includes(rule.separator)) {
       setRuleSeparator(separatorToDisplay[rule.separator] || rule.separator);
       setCustomSeparator('');
     } else if (
-      rule.separator.includes('{') ||
-      rule.separator.includes('}') ||
-      rule.separator.includes('(') ||
-      rule.separator.includes(')') ||
-      rule.separator.includes('[') ||
-      rule.separator.includes(']')
+      !rest.length && leftBracket?.trim() && rightBracket?.trim() &&
+      leftBracket !== rightBracket && /[{}()[\]]/.test(rule.separator)
     ) {
-      // 特殊格式：包含包裹字符 { } ( ) [ ]
+      // 自定义包裹格式恰好由两个字符组成；更长的分隔符必须按原值保留。
       setRuleSeparator('special');
-      setCustomLeftBracket(rule.separator[0]);
-      setCustomRightBracket(rule.separator[rule.separator.length - 1]);
+      setCustomLeftBracket(leftBracket);
+      setCustomRightBracket(rightBracket);
       setCustomSeparator('');
     } else {
       // 其他分隔符（如 ||、:: 等）→ 自定义
@@ -548,11 +545,7 @@ export default function RulesScreen() {
       return;
     }
 
-    let finalSeparator: string;
-
-    if (ruleSeparator === 'custom') {
-      finalSeparator = customSeparator.trim();
-    } else if (ruleSeparator === 'special') {
+    if (ruleSeparator === 'special') {
       if (!customLeftBracket.trim() || !customRightBracket.trim()) {
         alert.showWarning('请输入左右分隔符');
         return;
@@ -561,11 +554,9 @@ export default function RulesScreen() {
         alert.showWarning('左右分隔符不能相同');
         return;
       }
-      finalSeparator = customLeftBracket.trim() + customRightBracket.trim();
-    } else {
-      finalSeparator = SEPARATOR_VALUES[ruleSeparator] || ruleSeparator;
     }
 
+    const finalSeparator = finalEditorSeparator;
     if (!finalSeparator) {
       alert.showWarning('请输入分隔符');
       return;
@@ -633,12 +624,22 @@ export default function RulesScreen() {
       ...ruleData,
       id: editingRule?.id ?? '__draft__',
     };
+    const prefixesOnly = editingRule && selectedFields.some(field =>
+      (editingRule.fieldPrefixes?.[field] || '') !== (fieldPrefixes[field] || '')
+    ) && ruleData.name === editingRule.name.trim() && ruleData.separator === editingRule.separator &&
+      ruleData.terminator === (editingRule.terminator || '') &&
+      ruleData.supplierName === (editingRule.supplierName?.trim() || '') &&
+      ruleData.supplierId === (editingRule.supplierId || '') &&
+      ruleData.folderId === (editingRule.folderId || '') &&
+      ruleData.conditionMode === (editingRule.conditionMode ?? 'all') &&
+      JSON.stringify([ruleData.fieldOrder, ruleData.matchConditions, ruleData.packagingFields]) ===
+        JSON.stringify([editingRule.fieldOrder, editingRule.matchConditions || [], editingRule.packagingFields || []]);
 
     const persist = async () => {
       setSaving(true);
       try {
         if (editingRule) {
-          await updateRule(editingRule.id, ruleData);
+          await updateRule(editingRule.id, prefixesOnly ? { fieldPrefixes } : ruleData);
         } else {
           await addRule(ruleData);
         }

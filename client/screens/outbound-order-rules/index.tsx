@@ -10,6 +10,7 @@ import { Screen } from '@/components/Screen';
 import { useCustomAlert } from '@/components/CustomAlert';
 import { useSafeRouter } from '@/hooks/useSafeRouter';
 import { useHardwareBack } from '@/hooks/useHardwareBack';
+import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { useTheme } from '@/hooks/useTheme';
 import { logger } from '@/utils/logger';
 import { feedbackClear, feedbackClearFailed } from '@/utils/feedback';
@@ -31,7 +32,7 @@ import { createStyles } from './styles';
 
 export default function OutboundOrderRulesScreen() {
   const { theme, isDark } = useTheme();
-  const styles = createStyles(theme);
+  const styles = useResponsiveStyles(theme, createStyles);
   const router = useSafeRouter();
   const alert = useCustomAlert();
   const showLoadError = alert.showError;
@@ -252,26 +253,19 @@ export default function OutboundOrderRulesScreen() {
   const renderListHeader = () => (
     <View>
       <View style={styles.configCard}>
-        <View style={styles.configHeader}>
-          <View style={[styles.configIcon, { backgroundColor: `${theme.primary}18` }]}>
-            <Feather name="sliders" size={20} color={theme.primary} />
-          </View>
-          <View style={styles.configTitleWrap}>
-            <Text style={styles.configTitle}>出库单号规则</Text>
-            <Text style={styles.configSubtitle}>
-              每个仓库可保存一个真实出库单号样例。实际出库时使用 ERP 单据上的仓库。
-            </Text>
-          </View>
+        <View style={styles.configIcon}>
+          <Feather name="sliders" size={16} color={theme.primary} />
         </View>
+        <Text style={styles.configSubtitle}>
+          每个仓库可保存一个真实出库单号样例。实际出库时使用 ERP 单据上的仓库。
+        </Text>
       </View>
 
       <View style={styles.sectionHeader}>
-        <View>
-          <Text style={styles.sectionTitle}>仓库绑定</Text>
-          <Text style={styles.sectionDesc}>
-            已配置 {configuredWarehouseCount}/{warehouses.length} 个仓库
-          </Text>
-        </View>
+        <Text style={styles.sectionTitle}>仓库绑定</Text>
+        <Text style={styles.sectionDesc}>
+          已配置 {configuredWarehouseCount}/{warehouses.length} 个仓库
+        </Text>
       </View>
     </View>
   );
@@ -288,33 +282,29 @@ export default function OutboundOrderRulesScreen() {
           activeOpacity={0.86}
           onPress={() => openWarehouseEditor(item)}
         >
-          <View style={styles.warehouseTopRow}>
-            <View style={styles.warehouseNameWrap}>
-              <View style={[styles.warehouseIcon, configured && styles.warehouseIconConfigured]}>
-                <Feather
-                  name={configured ? 'link' : 'box'}
-                  size={16}
-                  color={configured ? theme.buttonPrimaryText : theme.textSecondary}
-                />
-              </View>
-              <View style={styles.warehouseTextWrap}>
-                <View style={styles.warehouseTitleRow}>
-                  <Text style={styles.warehouseName} numberOfLines={1}>
-                    {item.name}
-                  </Text>
-                  {item.is_default ? (
-                    <View style={styles.defaultBadge}>
-                      <Text style={styles.defaultBadgeText}>默认</Text>
-                    </View>
-                  ) : null}
-                </View>
-                <Text style={styles.warehouseDesc} numberOfLines={1}>
-                  {configured ? rule.sample : '点按设置订单号样例'}
-                </Text>
-              </View>
-            </View>
-            <Feather name="chevron-right" size={18} color={theme.textMuted} />
+          <View style={[styles.warehouseIcon, configured && styles.warehouseIconConfigured]}>
+            <Feather
+              name={configured ? 'link' : 'box'}
+              size={16}
+              color={configured ? theme.buttonPrimaryText : theme.textSecondary}
+            />
           </View>
+          <View style={styles.warehouseTextWrap}>
+            <View style={styles.warehouseTitleRow}>
+              <Text style={styles.warehouseName} numberOfLines={2}>
+                {item.name}
+              </Text>
+              {item.is_default ? (
+                <View style={styles.defaultBadge}>
+                  <Text style={styles.defaultBadgeText}>默认</Text>
+                </View>
+              ) : null}
+            </View>
+            <Text style={styles.warehouseDesc} numberOfLines={1}>
+              {configured ? rule.sample : '点按设置订单号样例'}
+            </Text>
+          </View>
+          <Feather name="chevron-right" size={16} color={theme.textMuted} />
         </TouchableOpacity>
       );
     },
@@ -328,16 +318,16 @@ export default function OutboundOrderRulesScreen() {
       styles.warehouseIcon,
       styles.warehouseIconConfigured,
       styles.warehouseName,
-      styles.warehouseNameWrap,
       styles.warehouseTextWrap,
       styles.warehouseTitleRow,
-      styles.warehouseTopRow,
       theme.buttonPrimaryText,
       theme.textMuted,
       theme.textSecondary,
       warehouseRules,
     ]
   );
+
+  const renderItemSeparator = useCallback(() => <View style={styles.itemGap} />, [styles.itemGap]);
 
   if (activeWarehouse) {
     return (
@@ -435,7 +425,7 @@ export default function OutboundOrderRulesScreen() {
           renderItem={renderWarehouse}
           refreshing={loading}
           onRefresh={loadData}
-          ListHeaderComponent={renderListHeader}
+          ListHeaderComponent={renderListHeader()}
           contentContainerStyle={[
             styles.listContent,
             { paddingBottom: 100 },
@@ -449,7 +439,7 @@ export default function OutboundOrderRulesScreen() {
               style={styles.emptyContainer}
             />
           }
-          ItemSeparatorComponent={() => <View style={styles.itemGap} />}
+          ItemSeparatorComponent={renderItemSeparator}
           showsVerticalScrollIndicator={false}
         />
       </View>

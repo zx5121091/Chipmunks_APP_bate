@@ -1,7 +1,7 @@
 import { StyleSheet } from 'react-native';
 import { BorderRadius, BorderWidth, Spacing, Theme } from '@/constants/theme';
 import { withAlpha } from '@/utils/colors';
-import { rf, rs } from '@/utils/responsive';
+import { MIN_TOUCH_TARGET, rf, rs, scaleControlSize } from '@/utils/responsive';
 
 export const createStyles = (theme: Theme) =>
   StyleSheet.create({
@@ -41,43 +41,34 @@ export const createStyles = (theme: Theme) =>
       letterSpacing: 0,
     },
     listContent: {
-      padding: Spacing.md,
-      gap: Spacing.sm,
+      paddingHorizontal: Spacing.md,
+      paddingTop: Spacing.sm,
     },
     emptyListContent: {
       flexGrow: 1,
     },
     configCard: {
-      padding: Spacing.md,
-      marginBottom: Spacing.md,
-      borderRadius: BorderRadius.xl,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: Spacing.sm,
+      padding: Spacing.sm,
+      marginBottom: Spacing.sm,
+      borderRadius: BorderRadius.lg,
       backgroundColor: theme.backgroundDefault,
       borderWidth: BorderWidth.thick,
       borderColor: theme.border,
     },
-    configHeader: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      marginBottom: Spacing.md,
-    },
     configIcon: {
-      width: rs(42),
-      height: rs(42),
-      borderRadius: BorderRadius.lg,
+      width: scaleControlSize(30),
+      height: scaleControlSize(30),
+      borderRadius: BorderRadius.md,
       justifyContent: 'center',
       alignItems: 'center',
-      marginRight: Spacing.sm,
-    },
-    configTitleWrap: {
-      flex: 1,
-    },
-    configTitle: {
-      fontSize: rf(16),
-      fontWeight: '800',
-      color: theme.textPrimary,
-      marginBottom: 3,
+      backgroundColor: withAlpha(theme.primary, 0.09),
     },
     configSubtitle: {
+      flex: 1,
+      minWidth: 0,
       fontSize: rf(12),
       lineHeight: rf(18),
       color: theme.textMuted,
@@ -141,8 +132,10 @@ export const createStyles = (theme: Theme) =>
     },
     sectionHeader: {
       flexDirection: 'row',
+      flexWrap: 'wrap',
       justifyContent: 'space-between',
-      alignItems: 'flex-end',
+      alignItems: 'baseline',
+      columnGap: Spacing.sm,
       marginBottom: Spacing.xs,
     },
     sectionTitle: {
@@ -152,13 +145,18 @@ export const createStyles = (theme: Theme) =>
       letterSpacing: 0,
     },
     sectionDesc: {
-      marginTop: 2,
+      flexShrink: 1,
       fontSize: rf(12),
       color: theme.textMuted,
     },
     warehouseCard: {
-      padding: Spacing.md,
-      borderRadius: BorderRadius.xl,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: Spacing.xs,
+      minHeight: MIN_TOUCH_TARGET,
+      paddingHorizontal: Spacing.sm,
+      paddingVertical: Spacing.xs,
+      borderRadius: BorderRadius.lg,
       backgroundColor: theme.backgroundDefault,
       borderWidth: BorderWidth.thick,
       borderColor: theme.border,
@@ -167,24 +165,12 @@ export const createStyles = (theme: Theme) =>
       borderColor: withAlpha(theme.success, 0.28),
       backgroundColor: withAlpha(theme.success, 0.05),
     },
-    warehouseTopRow: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-    },
-    warehouseNameWrap: {
-      flex: 1,
-      flexDirection: 'row',
-      alignItems: 'center',
-      marginRight: Spacing.sm,
-    },
     warehouseIcon: {
-      width: rs(36),
-      height: rs(36),
+      width: scaleControlSize(28),
+      height: scaleControlSize(28),
       borderRadius: BorderRadius.full,
       justifyContent: 'center',
       alignItems: 'center',
-      marginRight: Spacing.sm,
       backgroundColor: theme.backgroundTertiary,
     },
     warehouseIconConfigured: {
@@ -192,12 +178,13 @@ export const createStyles = (theme: Theme) =>
     },
     warehouseTextWrap: {
       flex: 1,
+      minWidth: 0,
     },
     warehouseTitleRow: {
       flexDirection: 'row',
       alignItems: 'center',
       gap: Spacing.xs,
-      marginBottom: 3,
+      marginBottom: 1,
     },
     warehouseName: {
       flexShrink: 1,
@@ -211,7 +198,7 @@ export const createStyles = (theme: Theme) =>
     },
     defaultBadge: {
       paddingHorizontal: Spacing.xs,
-      paddingVertical: 3,
+      paddingVertical: scaleControlSize(2),
       borderRadius: BorderRadius.full,
       backgroundColor: withAlpha(theme.primary, 0.12),
     },
@@ -221,7 +208,7 @@ export const createStyles = (theme: Theme) =>
       color: theme.primary,
     },
     itemGap: {
-      height: Spacing.sm,
+      height: Spacing.xs,
     },
     emptyContainer: {
       flex: 1,

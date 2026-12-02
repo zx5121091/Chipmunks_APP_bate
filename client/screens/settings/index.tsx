@@ -1286,7 +1286,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
             <View style={styles.settingsGroupPanel}>
               {renderMenuCard(
                 '解析规则',
-                '按分隔符识别二维码字段',
+                '配置二维码分隔符、字段和前缀',
                 'sliders',
                 theme.accent,
                 () => router.push('/rules'),
@@ -1300,13 +1300,6 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
                 'activity',
                 theme.warning,
                 () => router.push('/rule-diagnostics')
-              )}
-              {renderMenuCard(
-                '前缀配置',
-                '自动去除 PART NO.、QTY 等前缀',
-                'type',
-                theme.success,
-                () => router.push('/rule-prefixes')
               )}
               {renderMenuCard('出库单号规则', '配置订单格式与仓库绑定', 'hash', theme.primary, () =>
                 router.push('/outbound-order-rules')
