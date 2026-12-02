@@ -47,7 +47,7 @@
 
 ## 6. 固定约束和验证记录
 
-- `AGENTS.md` 加入必读入口，具体规则放在 `docs/development/ui-change-checklist.md`。按用户要求另保存可检索的本机记忆注记，指向这份项目清单。
+- `AGENTS.md` 加入必读入口，具体规则现位于 [掌上仓库项目开发手册](../development/project-handbook.md)。按用户要求另保存可检索的本机记忆注记，指向同一份手册。
 - 针对检查已覆盖供应商守卫、供应商/物料绑定、补打、扫码输入、相机、规则样本、设置诊断/连接、tokens 和弹窗；失败用例先定位并修复后复跑。
 - 首轮全量在极短弹窗滚动层引入后发现补打旧结构断言 3 项失败，已更新为区分保护层和任务列表。最终全量结果在运行结束后补记，不把首轮失败描述为通过。
 - 最终客户端完整 Jest：109/109 套、1543/1543 项通过，实际退出码 0（407.552 秒）；没有 FAIL、Cannot log after tests are done 或 ExpoModulesCoreJSLogger 收尾异常。原有普通 ExponentConstants 环境警告未被屏蔽。

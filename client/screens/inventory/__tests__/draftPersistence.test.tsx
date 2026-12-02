@@ -608,6 +608,19 @@ it('keeps scanning disabled until the initial draft has been restored', async ()
   expect(root.root.findByType('ScanInput' as never).props.editable).toBe(true);
 });
 
+it('places the account selector immediately before scanning, after the workflow summary', async () => {
+  await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
+  const summary = root.root.findByType('Summary' as never);
+  const input = root.root.findByType('ScanInput' as never);
+  const accountButtons = root.root.findAllByType(TouchableOpacity).filter(button =>
+    typeof button.props.accessibilityState?.selected === 'boolean'
+  );
+
+  expect(accountButtons).toHaveLength(2);
+  expect(root.root.findAll(node => node === summary || node === input || accountButtons.includes(node)))
+    .toEqual([summary, ...accountButtons, input]);
+});
+
 it.each(['success', 'failure'] as const)('keeps the scanner steady and isolates scans during an account switch (%s)', async outcome => {
   const targetScope = 'wuxi-duneng::erp-account:wuxi-duneng';
   const originalRecord = { id: 'original-draft', traceCode: 'ORIGINAL', model: 'ORIGINAL', quantity: 10, scanTime: '2026-11-19' };

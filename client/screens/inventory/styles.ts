@@ -1,5 +1,4 @@
 import { StyleSheet } from 'react-native';
-import { withAlpha } from '@/utils/colors';
 import { Spacing, BorderRadius, BorderWidth, Theme, Typography } from '@/constants/theme';
 import { APP_MODAL_MAX_WIDTH } from '@/constants/modal';
 import { rf } from '@/utils/responsive';
@@ -61,59 +60,39 @@ export const createStyles = (theme: Theme) => StyleSheet.create({
     backgroundColor: theme.backgroundTertiary,
   },
 
-  // 顶栏
-  topBar: {
+  accountPanel: {
     flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: Spacing.md,
-    paddingTop: 0,
-    paddingBottom: Spacing.sm,
-    backgroundColor: 'transparent',
     gap: Spacing.xs,
-  },
-
-  // 盘点类型选择器
-  typeSelector: {
-    flexDirection: 'row',
-    flex: 1,
-    gap: 4,
+    marginHorizontal: Spacing.sm,
+    marginTop: Spacing.sm,
     padding: 4,
-    borderRadius: BorderRadius.xl,
-    backgroundColor: theme.backgroundTertiary,
+    borderRadius: BorderRadius.lg,
+    backgroundColor: theme.backgroundElevated,
     borderWidth: BorderWidth.normal,
     borderColor: theme.border,
   },
 
-  typeBtn: {
+  accountButton: {
     flex: 1,
     minWidth: 0,
-    minHeight: 42,
-    flexDirection: 'row',
+    minHeight: 38,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 6,
-    paddingVertical: Spacing.xs,
-    paddingHorizontal: Spacing.sm,
-    backgroundColor: 'transparent',
-    borderRadius: BorderRadius.lg,
-    borderWidth: BorderWidth.normal,
-    borderColor: 'transparent',
+    borderRadius: BorderRadius.md,
   },
 
-  typeBtnActive: {
+  accountButtonActive: {
     backgroundColor: theme.primary,
-    borderColor: withAlpha(theme.primary, theme.isDark ? 0.48 : 0.3),
   },
 
-  typeBtnText: {
+  accountButtonText: {
     ...Typography.captionMedium,
-    flexShrink: 1,
-    color: theme.textPrimary,
+    color: theme.textSecondary,
   },
 
-  typeBtnTextActive: {
+  accountButtonTextActive: {
     color: theme.buttonPrimaryText,
+    fontWeight: '800',
   },
 
   // 列表

@@ -1551,40 +1551,37 @@ export default function InventoryScreen() {
             onRightPress={() => focusScannerInput(0)}
           />
 
-          {/* 顶栏：ERP账套 */}
-          <View style={styles.topBar}>
-            <View style={styles.typeSelector}>
-              {ERP_ACCOUNTS.map((account) => {
-                const active = selectedAccount.key === account.key;
-                const available = isErpAccountAvailable(account);
-                const contentColor = active ? theme.buttonPrimaryText : theme.textPrimary;
-
-                return (
-                  <TouchableOpacity
-                    key={account.key}
-                    style={[styles.typeBtn, active && styles.typeBtnActive]}
-                    activeOpacity={0.86}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: active, disabled: saving || switchingAccount }}
-                    disabled={!draftReady || saving || switchingAccount}
-                    onPress={() => {
-                      void handleAccountChange(account);
-                    }}
-                  >
-                    <Feather name="briefcase" size={15} color={contentColor} />
-                    <Text
-                      style={[styles.typeBtnText, active && styles.typeBtnTextActive]}
-                      numberOfLines={1}
-                    >
-                      {account.name}{available ? '' : '（未开放）'}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-          </View>
-
           <UiWorkflowSummary items={workflowSummaryItems} />
+        </View>
+
+        <View style={styles.accountPanel}>
+          {ERP_ACCOUNTS.map((account) => {
+            const active = selectedAccount.key === account.key;
+            const available = isErpAccountAvailable(account);
+            const disabled = !draftReady || saving || switchingAccount;
+
+            return (
+              <TouchableOpacity
+                key={account.key}
+                style={[styles.accountButton, active && styles.accountButtonActive]}
+                activeOpacity={0.86}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active, disabled }}
+                disabled={disabled}
+                onPress={() => {
+                  void handleAccountChange(account);
+                }}
+              >
+                <Text
+                  style={[styles.accountButtonText, active && styles.accountButtonTextActive]}
+                  numberOfLines={1}
+                  adjustsFontSizeToFit
+                >
+                  {account.name}{available ? '' : '（未开放）'}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
         </View>
 
         {/* 扫码输入 */}
