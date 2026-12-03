@@ -258,12 +258,20 @@ def main():
         publish(args)
 
 
+def assert_apk_publication_complete():
+    journal = ROOT / 'dist/apk/.chipmunks-publication-apk'
+    if journal.exists() or journal.is_symlink():
+        raise ValueError('APK 上次交付尚未完成，请重新执行 APK 构建以恢复后再发布热更新。')
+
+
 def publish(args):
     print('[1/5] Checking APK compatibility...', flush=True)
+    assert_apk_publication_complete()
     baseline_file = ROOT / 'dist/apk/ota-baseline.json'
     if not baseline_file.exists():
         raise ValueError('请先通过构建工具成功构建并安装启用热更新的新 APK，然后再发布热更新。')
     baseline = json.loads(baseline_file.read_text(encoding='utf-8-sig'))
+    assert_apk_publication_complete()
     runtime = subprocess.check_output(['node', str(ROOT / 'scripts/ota-runtime.cjs')], cwd=ROOT, text=True).strip()
     version = json.loads((ROOT / 'client/version.json').read_text(encoding='utf-8-sig'))
     if baseline['runtimeVersion'] != runtime or baseline['version'] != version['version']:
@@ -284,6 +292,7 @@ def publish(args):
             raise PublicationError('此更新包与当前 APK 原生配置或版本不兼容，请重新生成。')
         print_package_result(package_path, data, manifest)
         print('[4/5] 正在核对并重新上传保存的更新包…', flush=True)
+        assert_apk_publication_complete()
         upload_package(data, manifest, token, retry=True)
         print('[5/5] Server publication confirmed.', flush=True)
         print('PUBLISHED: ' + manifest['id'], flush=True)
@@ -291,7 +300,8 @@ def publish(args):
     notes = Path(args.notes_file).read_text(encoding='utf-8-sig').strip()
     if not notes or len(notes) > 2000:
         raise ValueError('Enter update notes (1-2000 characters).')
-    env = dict(os.environ, NODE_ENV='production', EXPO_NO_DOTENV='1', CI='1')
+    env = dict(os.environ, NODE_ENV='production', EXPO_NO_DOTENV='1', CI='1',
+               WAREHOUSE_OTA_EXPORT_RUNTIME=runtime)
     config = json.loads((ROOT / 'android-build.local').read_text(encoding='utf-8-sig'))
     nas = json.loads(Path(config['updateServerFile']).read_text(encoding='utf-8-sig'))
     # Same private NAS source as APK build, only passed in process environment.
@@ -317,6 +327,7 @@ def publish(args):
     print('热更新包：' + str(package_path), flush=True)
     print_package_result(package_path, data, manifest)
     print('[4/5] Uploading verified package: %.2f MB' % (len(data) / 1000000), flush=True)
+    assert_apk_publication_complete()
     upload_package(data, manifest, token)
     print('[5/5] Server publication confirmed.', flush=True)
     print('PUBLISHED: ' + manifest['id'], flush=True)

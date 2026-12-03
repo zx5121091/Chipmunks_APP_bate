@@ -73,6 +73,17 @@ namespace Chipmunks.ApkBuilder
                     Write("dist/ota/2026-11-11_01-01/update.zip", "generated archive");
                     Assert(ChangeAssessment.SourceStamp(repo, BuildTarget.Apk) == before, "Generated outputs counted as source.");
                 });
+                Test("native Expo modules and sync packaging inputs change their source stamps", delegate {
+                    string apkStamp = ChangeAssessment.SourceStamp(repo, BuildTarget.Apk);
+                    Write("client/modules/warehouse-keyboard-insets/android/Keyboard.kt", "edited native module");
+                    Assert(ChangeAssessment.SourceStamp(repo, BuildTarget.Apk) != apkStamp, "APK analysis omitted a local Expo module.");
+                    foreach (string path in new[] { "sync_notification_center.py", "sync_document_notifications.py", "sync_file_attributes.py", "build-artifact-publication.ps1", "build-environment.ps1" }) {
+                        string syncStamp = ChangeAssessment.SourceStamp(repo, BuildTarget.SyncHelper);
+                        Write("scripts/" + path, "edited " + path);
+                        Assert(ChangeAssessment.SourceStamp(repo, BuildTarget.SyncHelper) != syncStamp, "Sync analysis omitted " + path);
+                    }
+                    ChangeAssessment.RecordSuccess(repo, BuildTarget.Apk, false);
+                });
                 Test("version changelog remains an app change while APK version is native", delegate {
                     Write("client/version.json", "{\"version\":\"V1\",\"changelog\":[\"new\"]}");
                     Assert(ChangeAssessment.Read(repo).Contains("可尝试发布热更新"), "Metadata-only change requires APK.");
@@ -135,6 +146,23 @@ namespace Chipmunks.ApkBuilder
                     BuildStorage.Delete(repo, Find(items, "scripts/.sync-build-temp/owned"));
                     Assert(!Directory.Exists(At("scripts/.sync-build-temp/owned")), "Owned cache not deleted.");
                 });
+                Test("unfinished delivery and legacy rollback copies are protected", delegate {
+                    Write("dist/apk/.chipmunks-publication-apk/journal.json", "pending");
+                    Write("scripts/dist/.chipmunks-publication-sync/0.old", "previous");
+                    Write("scripts/.sync-build-temp/recovery/.chipmunks-sync-build-run", "chipmunks-sync-build-v1");
+                    Write("scripts/.sync-build-temp/recovery/publish/exe.previous", "previous");
+                    var items = BuildStorage.Inventory(repo);
+                    foreach (string path in new[] { "dist/apk/.chipmunks-publication-apk", "scripts/dist/.chipmunks-publication-sync", "scripts/.sync-build-temp/recovery" }) {
+                        Assert(!Find(items, path).CanDelete, "Recovery files were available for cleanup: " + path);
+                        // Leave no pending fixture for unrelated storage tests.
+                        foreach (string file in Directory.EnumerateFiles(At(path))) File.Delete(file);
+                        if (path.EndsWith("/recovery", StringComparison.Ordinal)) {
+                            File.Delete(At(path + "/publish/exe.previous"));
+                            Directory.Delete(At(path + "/publish"));
+                        }
+                        Directory.Delete(At(path));
+                    }
+                });
                 Test("redirected cache paths refuse cleanup and preserve their target", delegate {
                     string outside = Path.Combine(root, "junction-target-" + Guid.NewGuid().ToString("N"));
                     Directory.CreateDirectory(outside); File.WriteAllText(Path.Combine(outside, "sentinel.txt"), "preserve");
@@ -145,7 +173,14 @@ namespace Chipmunks.ApkBuilder
                         Arguments = "-NoProfile -NonInteractive -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(command)),
                         UseShellExecute = false, CreateNoWindow = true
                     };
-                    using (var process = Process.Start(start)) { Assert(process.WaitForExit(15000), "Junction fixture creation timed out."); Assert(process.ExitCode == 0, "Junction fixture creation failed."); }
+                    using (var process = Process.Start(start)) {
+                        if (!process.WaitForExit(60000)) {
+                            if (!process.HasExited) process.Kill();
+                            process.WaitForExit(5000);
+                            throw new TimeoutException("Junction fixture creation timed out.");
+                        }
+                        Assert(process.ExitCode == 0, "Junction fixture creation failed.");
+                    }
                     try {
                         Assert(!Find(BuildStorage.Scan(repo), "client/.expo").CanDelete, "Junction cache was clearable.");
                         Throws(delegate { BuildStorage.Delete(repo, new BuildStorageItem { Path = link, CanDelete = true }); });

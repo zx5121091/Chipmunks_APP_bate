@@ -5,7 +5,8 @@ $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($buildScript, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 Add-Type -AssemblyName System.IO.Compression
-foreach ($name in @('Assert-BuildSources', 'Sync-BuildSourceFolder', 'Assert-FreshEmbeddedUpdateManifest')) {
+foreach ($name in @('Assert-BuildSources', 'Sync-BuildSourceFolder', 'Assert-FreshEmbeddedUpdateManifest',
+    'Test-AndroidBuildCacheEntry', 'Assert-AndroidBuildCacheOwnership', 'Open-AndroidBuildCache')) {
     $definition = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $false))
     if ($definition.Count -ne 1) { throw "Expected one build helper: $name" }
     . ([scriptblock]::Create($definition[0].Extent.Text))
@@ -70,6 +71,48 @@ try {
     foreach ($file in @('pnpm-workspace.yaml', 'pnpm-lock.yaml', '.npmrc')) { [IO.File]::WriteAllText((Join-Path $source $file), '') }
 
     Test-Case 'optional patches are not required build inputs' { Assert-BuildSources $source }
+    Test-Case 'an unmarked directory is never claimed or mutated by the APK build' {
+        Assert-Throws { Open-AndroidBuildCache $cache $source } 'not an owned APK cache'
+        Assert-True (@(Get-ChildItem -LiteralPath $cache -Force).Count -eq 0) 'An unmarked directory was mutated.'
+    }
+    Test-Case 'a legacy APK cache is claimed once and cannot be used by a second checkout' {
+        $marker = Join-Path $cache '.chipmunks-build-cache'
+        $owner = Join-Path $cache '.chipmunks-build-cache-owner'
+        [IO.File]::WriteAllText($marker, 'chipmunks-android-build-v1')
+        Assert-AndroidBuildCacheOwnership $cache $source
+        Assert-True (-not [IO.File]::Exists($owner)) 'Read-only cache validation changed the legacy cache.'
+        $lease = Open-AndroidBuildCache $cache $source
+        try {
+            Assert-True ([IO.File]::ReadAllText($owner) -eq $source) 'The cache did not record its owner.'
+            Assert-Throws { Open-AndroidBuildCache (Join-Path $cache '.') $source } 'Another APK build is using this buildRoot'
+        } finally { $lease.Dispose() }
+        Assert-Throws { Open-AndroidBuildCache $cache (Join-Path $fixture 'another-checkout') } 'another project checkout'
+        $lease = Open-AndroidBuildCache $cache $source
+        $lease.Dispose()
+    }
+    Test-Case 'a new APK cache becomes visible with its marker and owner' {
+        $newCache = Join-Path $fixture 'new-cache'
+        $lease = Open-AndroidBuildCache $newCache $source
+        try {
+            Assert-True ([IO.File]::ReadAllText((Join-Path $newCache '.chipmunks-build-cache')) -eq 'chipmunks-android-build-v1') 'Missing valid cache marker.'
+            Assert-True ([IO.File]::ReadAllText((Join-Path $newCache '.chipmunks-build-cache-owner')) -eq $source) 'Missing cache owner.'
+        } finally { $lease.Dispose() }
+    }
+    Test-Case 'OTA runtime generation writes only inside the selected cache' {
+        $generator = Join-Path $PSScriptRoot 'ota-runtime.cjs'
+        $cacheResources = Join-Path $cache 'client/android/app/src/main/res/values'
+        New-Item -ItemType Directory -Path $cacheResources -Force | Out-Null
+        $sourceRuntime = Join-Path (Split-Path $PSScriptRoot -Parent) 'client/ota-runtime.json'
+        $sourceResource = Join-Path (Split-Path $PSScriptRoot -Parent) 'client/android/app/src/main/res/values/warehouse_ota.xml'
+        $originalHashes = @(Get-FileHash -LiteralPath $sourceRuntime, $sourceResource | ForEach-Object Hash)
+        $runtime = & node $generator --prepare --root $cache
+        Assert-True ($LASTEXITCODE -eq 0 -and $runtime -match '^android-[0-9a-f]{32}$') 'Could not generate the cache runtime.'
+        $cacheRuntime = Get-Content -Raw -LiteralPath (Join-Path $cache 'client/ota-runtime.json') | ConvertFrom-Json
+        Assert-True ($cacheRuntime.runtimeVersion -eq $runtime) 'The cache runtime metadata is incorrect.'
+        Assert-True ([IO.File]::ReadAllText((Join-Path $cacheResources 'warehouse_ota.xml')).Contains($runtime)) 'The cache runtime resource is incorrect.'
+        $sourceHashes = @(Get-FileHash -LiteralPath $sourceRuntime, $sourceResource | ForEach-Object Hash)
+        Assert-True (-not (Compare-Object $originalHashes $sourceHashes)) 'The generated source runtime was modified.'
+    }
     Test-Case 'APK release validates embedded update identity and build time' {
         $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
         $buildStart = $now - 1000
@@ -132,6 +175,18 @@ try {
             $safeJunction = Assert-FixturePath $junction
             [IO.Directory]::Delete($safeJunction)
         }
+    }
+    Test-Case 'obsolete cached patches with a nested junction are left intact' {
+        $redirected = Join-Path $fixture 'nested-redirect-target'
+        $patches = Join-Path $cache 'patches'
+        $junction = Join-Path $patches 'nested-link'
+        New-Item -ItemType Directory -Path $redirected, $patches | Out-Null
+        [IO.File]::WriteAllText((Join-Path $redirected 'sentinel.txt'), 'preserve')
+        New-Item -ItemType Junction -Path $junction -Target $redirected | Out-Null
+        try {
+            Assert-Throws { Sync-BuildSourceFolder $source $cache 'patches' } 'cached patches containing a link'
+            Assert-True ([IO.File]::ReadAllText((Join-Path $redirected 'sentinel.txt')) -eq 'preserve') 'A nested link target was altered.'
+        } finally { [IO.Directory]::Delete((Assert-FixturePath $junction)) }
     }
     Write-Host "PASSED: $passed source synchronization checks (PowerShell $($PSVersionTable.PSVersion)). No APK build was started."
 } finally {

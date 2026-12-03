@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
@@ -93,12 +94,39 @@ namespace Chipmunks.ApkBuilder
                                 catch (ObjectDisposedException) { }
                                 catch (InvalidOperationException) { }
                             }, null, Timeout.Infinite, false);
+                        window.Shown += delegate { RecoverInterruptedTasks(window, repositoryPath); };
                         try { Application.Run(window); }
                         finally { registration.Unregister(null); }
                     }
                     return 0;
                 }
                 finally { if (ownsMutex) instance.ReleaseMutex(); }
+            }
+        }
+
+        private static void RecoverInterruptedTasks(IWin32Window owner, string repository)
+        {
+            try { new SigningStore(repository).RecoverPendingRestore(); }
+            catch (Exception error) {
+                MessageBox.Show(owner, BuildRunner.ProtectOutput(error.Message), "构建配置恢复", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+
+            if (!Directory.Exists(Path.Combine(repository, "dist", "apk", ".chipmunks-publication-apk")) &&
+                !Directory.Exists(Path.Combine(repository, "scripts", "dist", ".chipmunks-publication-sync"))) return;
+            try {
+                string script = Path.Combine(repository, "scripts", "build-artifact-publication.ps1");
+                string executable = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe");
+                var start = new ProcessStartInfo(executable, "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + script + "\" -RecoverRepository \"" + repository + "\"") {
+                    WorkingDirectory = repository, UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true
+                };
+                using (Process recovery = Process.Start(start)) {
+                    string detail = recovery.StandardError.ReadToEnd();
+                    recovery.WaitForExit();
+                    if (recovery.ExitCode != 0) throw new IOException(detail.Trim());
+                }
+            } catch (Exception error) {
+                MessageBox.Show(owner, "构建产物恢复未完成。请关闭正在构建的进程后重新打开工具，或查看失败任务的日志。\r\n\r\n" + BuildRunner.ProtectOutput(error.Message),
+                    "构建产物恢复", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 

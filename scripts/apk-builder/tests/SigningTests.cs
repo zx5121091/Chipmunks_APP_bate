@@ -19,19 +19,21 @@ namespace Chipmunks.ApkBuilder
         private const string FixturePassword = "temporary-signing-fixture-347";
         private const string BackupPassword = "temporary-backup-fixture-782";
         private static readonly List<object> Results = new List<object>();
-        private static string root, repo, managed, keyA, keyB;
+        private static string root, repo, managed, keyA, keyB, verifierSource, javaPath;
         private static SigningStore store;
         [STAThread]
         private static int Main(string[] args)
         {
             if (args.Length != 2) { Console.WriteLine("Usage: SigningTests.exe <isolated-output-root> <keytool-path>"); return 2; }
             root = Path.GetFullPath(args[0]);
+            javaPath = Path.Combine(Path.GetDirectoryName(args[1]), "java.exe");
+            verifierSource = Path.GetFullPath(Path.Combine("scripts", "apk-builder", "VerifyReleaseKey.java"));
             repo = Path.Combine(root, "fixture project 中文"); managed = Path.Combine(root, "managed");
             Directory.CreateDirectory(repo); Directory.CreateDirectory(managed);
             keyA = Path.Combine(root, "temporary-A.p12"); keyB = Path.Combine(root, "temporary-B.p12");
             try { GenerateKey(args[1], keyA, "Fixture-A"); GenerateKey(args[1], keyB, "Fixture-B"); }
             catch { Console.WriteLine("Could not create isolated test certificates."); return 2; }
-            store = new SigningStore(repo, managed);
+            store = TestStore(repo, managed);
 
             Test("initial status is empty and metadata contains no secrets", delegate {
                 SigningStatus status = store.GetStatus(); Assert(!status.IsConfigured && status.ErrorMessage == null, "empty status");
@@ -50,6 +52,11 @@ namespace Chipmunks.ApkBuilder
                 string publicOnly = Path.Combine(root, "public-only.p12"); File.WriteAllBytes(publicOnly, cert.Export(X509ContentType.Cert)); cert.Reset();
                 ExpectFailure(delegate { store.ImportPkcs12(publicOnly, FixturePassword, "release-test", FixturePassword); });
                 Assert(!File.Exists(store.ManagedPath), "no partial managed file");
+            });
+            Test("wrong key alias or private key password fails before writing the profile", delegate {
+                ExpectFailure(delegate { store.ImportPkcs12(keyA, FixturePassword, "wrong-alias", FixturePassword); });
+                ExpectFailure(delegate { store.ImportPkcs12(keyA, FixturePassword, "release-test", "wrong-key-password"); });
+                Assert(!File.Exists(store.ManagedPath), "unusable key rejected");
             });
             Test("first import checks the original configured certificate", delegate {
                 WriteLegacy(keyA);
@@ -94,7 +101,7 @@ namespace Chipmunks.ApkBuilder
                 Assert(!text.Contains(FixturePassword) && !text.Contains("storeBase64") && !text.Contains("certificateSha256"), "no secret payload plaintext");
             });
             Test("portable restore re-encrypts for destination project without legacy config", delegate {
-                var destination = new SigningStore(Path.Combine(root, "new computer project"), Path.Combine(root, "destination-user"));
+                var destination = TestStore(Path.Combine(root, "new computer project"), Path.Combine(root, "destination-user"));
                 SigningStatus restored = destination.RestoreBackup(backup, BackupPassword);
                 Assert(restored.IsConfigured && restored.CertificateSha256 == store.GetStatus().CertificateSha256, "identity restored");
                 Assert(!Equal(File.ReadAllBytes(destination.ManagedPath), File.ReadAllBytes(store.ManagedPath)), "local encryption refreshed");
@@ -130,7 +137,7 @@ namespace Chipmunks.ApkBuilder
                 ExpectFailure(delegate { store.RestoreBackup(path, BackupPassword); });
             });
             Test("valid foreign certificate backup cannot replace existing signing", delegate {
-                var foreign = new SigningStore(Path.Combine(root, "foreign project"), Path.Combine(root, "foreign-user"));
+                var foreign = TestStore(Path.Combine(root, "foreign project"), Path.Combine(root, "foreign-user"));
                 foreign.ImportPkcs12(keyB, FixturePassword, "release-test", FixturePassword);
                 string path = Path.Combine(root, "foreign.cwsign"); foreign.ExportBackup(path, BackupPassword);
                 byte[] before = File.ReadAllBytes(store.ManagedPath);
@@ -145,7 +152,7 @@ namespace Chipmunks.ApkBuilder
                 Assert(Directory.GetFiles(managed, ".signing-*.tmp").Length == 0, "temporary files cleaned");
             });
             Test("corrupted local store reports an error without deleting it", delegate {
-                string destinationRepo = Path.Combine(root, "corrupted project"); var destination = new SigningStore(destinationRepo, managed);
+                string destinationRepo = Path.Combine(root, "corrupted project"); var destination = TestStore(destinationRepo, managed);
                 Directory.CreateDirectory(Path.GetDirectoryName(destination.ManagedPath)); File.WriteAllBytes(destination.ManagedPath, new byte[] { 1, 2, 3 });
                 Assert(!destination.GetStatus().IsConfigured && !String.IsNullOrEmpty(destination.GetStatus().ErrorMessage), "corruption surfaced");
                 ExpectFailure(delegate { destination.ImportPkcs12(keyA, FixturePassword, "release-test", FixturePassword); });
@@ -154,13 +161,14 @@ namespace Chipmunks.ApkBuilder
                 Assert(preview.NeedsIdentityConfirmation && preview.CertificateSha256 == store.GetStatus().CertificateSha256, "recovery preview needs confirmation");
                 ExpectFailure(delegate { destination.RestoreBackup(backup, BackupPassword); });
                 Assert(File.ReadAllBytes(destination.ManagedPath).Length == 3, "unconfirmed restore preserved");
-                destination.RestoreBackup(backup, BackupPassword, true);
+                ExpectFailure(delegate { destination.RestoreBackup(backup, BackupPassword, "different-digest", true); });
+                destination.RestoreBackup(backup, BackupPassword, preview.BackupDigest, true);
                 Assert(destination.GetStatus().IsConfigured, "explicitly confirmed restore works");
             });
             Test("damaged local signing can recover against readable original configuration", delegate {
                 string recoveryRepo = Path.Combine(root, "legacy recovery project"); Directory.CreateDirectory(recoveryRepo);
                 File.Copy(Path.Combine(repo, "android-build.local"), Path.Combine(recoveryRepo, "android-build.local"), true);
-                var destination = new SigningStore(recoveryRepo, managed); File.WriteAllBytes(destination.ManagedPath, new byte[] { 5, 6, 7 });
+                var destination = TestStore(recoveryRepo, managed); File.WriteAllBytes(destination.ManagedPath, new byte[] { 5, 6, 7 });
                 Assert(!destination.InspectBackup(backup, BackupPassword).NeedsIdentityConfirmation, "legacy identity anchors recovery");
                 destination.RestoreBackup(backup, BackupPassword);
                 Assert(destination.GetStatus().CertificateSha256 == store.GetStatus().CertificateSha256, "trusted recovery restored");
@@ -181,7 +189,7 @@ namespace Chipmunks.ApkBuilder
                 foreach (SigningWindow.SigningSecretMode mode in Enum.GetValues(typeof(SigningWindow.SigningSecretMode)))
                 using (var prompt = new SigningWindow.SigningSecretWindow(mode)) { Assert(prompt.PasswordMasked, "password masked"); prompt.ClearSecrets(); }
             });
-            var combined = new SigningStore(Path.Combine(root, "combined-source-project"), Path.Combine(root, "combined-source-store"));
+            var combined = TestStore(Path.Combine(root, "combined-source-project"), Path.Combine(root, "combined-source-store"));
             combined.ImportPkcs12(keyA, FixturePassword, "release-test", FixturePassword);
             const string TokenFixture = "fixture-publish-token-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
             File.WriteAllBytes(combined.PublishTokenPath, ProtectedData.Protect(Encoding.UTF8.GetBytes(TokenFixture), null, DataProtectionScope.CurrentUser));
@@ -191,7 +199,7 @@ namespace Chipmunks.ApkBuilder
                 Assert(combined.InspectBackup(combinedBackup, BackupPassword).HasPublishConnection, "backup includes connection");
                 Assert(!Encoding.UTF8.GetString(File.ReadAllBytes(combinedBackup)).Contains(TokenFixture), "token is encrypted");
             });
-            var combinedDestination = new SigningStore(Path.Combine(root, "combined-combinedDestination-project"), Path.Combine(root, "combined-combinedDestination-store"));
+            var combinedDestination = TestStore(Path.Combine(root, "combined-combinedDestination-project"), Path.Combine(root, "combined-combinedDestination-store"));
             Test("portable combined restore recreates both combinedDestination stores", delegate {
                 combinedDestination.RestoreBackup(combinedBackup, BackupPassword);
                 Assert(combinedDestination.GetStatus().IsConfigured && combinedDestination.GetStatus().HasPublishConnection, "both configured");
@@ -222,13 +230,50 @@ namespace Chipmunks.ApkBuilder
                 Assert(Equal(tokenBefore, File.ReadAllBytes(combinedDestination.PublishTokenPath)), "old payload keeps publishing config");
             });
             Test("connection write failure rolls signing back", delegate {
-                var blocked = new SigningStore(Path.Combine(root, "blocked-project"), Path.Combine(root, "blocked-store"));
+                var blocked = TestStore(Path.Combine(root, "blocked-project"), Path.Combine(root, "blocked-store"));
                 blocked.ImportPkcs12(keyA, FixturePassword, "release-test", FixturePassword);
                 byte[] before = File.ReadAllBytes(blocked.ManagedPath);
                 Directory.CreateDirectory(blocked.PublishTokenPath);
                 ExpectFailure(delegate { blocked.RestoreBackup(combinedBackup, BackupPassword); });
                 Assert(Equal(before, File.ReadAllBytes(blocked.ManagedPath)), "signing rolled back");
                 Assert(Directory.Exists(blocked.PublishTokenPath), "blocking path untouched");
+            });
+            Test("combined recovery replaces empty or oversized previous ciphertext after confirmation", delegate {
+                var damaged = TestStore(Path.Combine(root, "zero-project"), Path.Combine(root, "zero-store"));
+                Directory.CreateDirectory(Path.GetDirectoryName(damaged.ManagedPath));
+                File.WriteAllBytes(damaged.ManagedPath, new byte[0]);
+                using (FileStream stream = File.Create(damaged.PublishTokenPath)) stream.SetLength(65537);
+                SigningStatus preview = damaged.InspectBackup(combinedBackup, BackupPassword);
+                Assert(preview.NeedsIdentityConfirmation, "zero-byte original requires confirmation");
+                damaged.RestoreBackup(combinedBackup, BackupPassword, preview.BackupDigest, true);
+                Assert(damaged.GetStatus().IsConfigured && damaged.ReadPublishToken() == TokenFixture, "both configs replaced");
+            });
+            Test("startup rolls back pending restore and keeps committed restore", delegate {
+                var interrupted = TestStore(Path.Combine(root, "interrupted-project"), Path.Combine(root, "interrupted-store"));
+                Directory.CreateDirectory(Path.GetDirectoryName(interrupted.ManagedPath));
+                File.Copy(combinedDestination.ManagedPath, interrupted.ManagedPath);
+                File.Copy(combinedDestination.PublishTokenPath, interrupted.PublishTokenPath);
+                byte[] originalSigning = File.ReadAllBytes(interrupted.ManagedPath);
+                byte[] originalToken = File.ReadAllBytes(interrupted.PublishTokenPath);
+                foreach (string phase in new[] { "pending", "committed" }) {
+                    File.WriteAllText(interrupted.PublishTokenPath + ".restore.json", new JavaScriptSerializer().Serialize(new {
+                        signingFile = Path.GetFileName(interrupted.ManagedPath), hadSigning = true, hadToken = false, phase = phase
+                    }));
+                    File.Move(interrupted.ManagedPath, interrupted.ManagedPath + ".restore-old");
+                    File.WriteAllBytes(interrupted.ManagedPath, phase == "pending" ? new byte[1] : originalSigning);
+                    Assert(interrupted.GetStatus().IsConfigured, "startup made signing available");
+                    Assert(Equal(File.ReadAllBytes(interrupted.ManagedPath), originalSigning), "original or committed signing preserved");
+                    Assert(!File.Exists(interrupted.PublishTokenPath + ".restore.json"), "journal removed after repair");
+                    if (phase == "pending") {
+                        Assert(!File.Exists(interrupted.PublishTokenPath), "new-only token rolled back");
+                        File.WriteAllBytes(interrupted.PublishTokenPath, originalToken);
+                    } else Assert(interrupted.ReadPublishToken() == TokenFixture, "committed token preserved");
+                }
+            });
+            Test("invalid publish token cannot replace a valid connection", delegate {
+                byte[] original = File.ReadAllBytes(combinedDestination.PublishTokenPath);
+                ExpectFailure(delegate { combinedDestination.SavePublishToken(new string('+', 40)); });
+                Assert(Equal(original, File.ReadAllBytes(combinedDestination.PublishTokenPath)), "original token preserved");
             });
             Test("damaged publishing configuration cannot silently produce incomplete backup", delegate {
                 File.WriteAllBytes(combined.PublishTokenPath, new byte[] { 1, 2, 3 });
@@ -241,6 +286,11 @@ namespace Chipmunks.ApkBuilder
             File.WriteAllText(Path.Combine(root, "results.json"), new JavaScriptSerializer().Serialize(new { total = Results.Count, failed = failures, tests = Results }), new UTF8Encoding(false));
             Console.WriteLine("Signing tests: " + (Results.Count - failures) + "/" + Results.Count + " passed.");
             return failures == 0 ? 0 : 1;
+        }
+
+        private static SigningStore TestStore(string project, string data)
+        {
+            return new SigningStore(project, data, verifierSource, javaPath);
         }
 
         private static void WriteLegacy(string key)

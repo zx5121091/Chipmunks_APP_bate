@@ -1,11 +1,14 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
 namespace Chipmunks.ApkBuilder
@@ -20,6 +23,7 @@ namespace Chipmunks.ApkBuilder
         public string ErrorMessage { get; internal set; }
         public bool NeedsIdentityConfirmation { get; internal set; }
         public bool HasPublishConnection { get; internal set; }
+        internal string BackupDigest { get; set; }
     }
 
     public sealed class SigningStore
@@ -31,7 +35,8 @@ namespace Chipmunks.ApkBuilder
         private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("Chipmunks.Build.Signing.v1");
         private static readonly byte[] BackupMagic = Encoding.ASCII.GetBytes("CHIPMUNKS-SIGNING-BACKUP\r\n");
         private readonly string repository;
-        private readonly string mutexName;
+        private readonly string verifierSource;
+        private readonly string javaOverride;
         public string ManagedPath { get; private set; }
         internal string PublishTokenPath { get; private set; }
 
@@ -39,29 +44,40 @@ namespace Chipmunks.ApkBuilder
             : this(repositoryPath, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ChipmunksBuildTools", "signing")) { PublishTokenPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ChipmunksBuildTools", "ota", "publish-token.bin"); }
 
         // A separate root allows tests to remain completely independent of the user's signing store.
-        internal SigningStore(string repositoryPath, string managedRoot)
+        internal SigningStore(string repositoryPath, string managedRoot, string verifierSource = null, string javaOverride = null)
         {
             if (String.IsNullOrWhiteSpace(repositoryPath)) throw new ArgumentException("项目目录不能为空。");
             repository = Path.GetFullPath(repositoryPath).TrimEnd('\\');
             string identity = Hash(Encoding.UTF8.GetBytes(repository.ToUpperInvariant())).ToUpperInvariant();
             ManagedPath = Path.Combine(Path.GetFullPath(managedRoot), identity + ".dat");
             PublishTokenPath = Path.Combine(Path.GetFullPath(managedRoot), "ota-publish-token.bin");
-            mutexName = "Local\\Chipmunks.Signing." + Hash(Encoding.UTF8.GetBytes(ManagedPath.ToUpperInvariant()));
+            this.verifierSource = verifierSource ?? Path.Combine(repository, "scripts", "apk-builder", "VerifyReleaseKey.java");
+            this.javaOverride = javaOverride;
         }
 
         public SigningStatus GetStatus()
         {
-            var status = new SigningStatus { HasPublishConnection = File.Exists(PublishTokenPath), LegacyConfigurationAvailable = File.Exists(Path.Combine(repository, "android-build.local")) };
-            if (!File.Exists(ManagedPath)) return status;
+            var status = new SigningStatus { LegacyConfigurationAvailable = File.Exists(Path.Combine(repository, "android-build.local")) };
             try
             {
-                Payload data = ReadManaged();
-                status.IsConfigured = true;
-                status.CertificateSha256 = data.certificateSha256;
-                status.ImportedAtUtc = data.importedAtUtc;
+                return Change(delegate {
+                    status.HasPublishConnection = File.Exists(PublishTokenPath);
+                    if (!File.Exists(ManagedPath)) return status;
+                    Payload data = ReadManaged();
+                    status.IsConfigured = true;
+                    status.CertificateSha256 = data.certificateSha256;
+                    status.ImportedAtUtc = data.importedAtUtc;
+                    return status;
+                });
             }
-            catch { status.ErrorMessage = "本机托管签名无法解密或校验。请使用原 Windows 账户，或恢复加密备份；现有文件未修改。"; }
+            catch (InvalidOperationException error) { status.ErrorMessage = error.Message; }
+            catch { status.ErrorMessage = "本机托管签名无法解密或校验。请使用原 Windows 账户，或恢复加密备份。"; }
             return status;
+        }
+
+        public void RecoverPendingRestore()
+        {
+            if (File.Exists(RestoreJournalPath(PublishTokenPath))) Change(delegate { return true; });
         }
 
         public SigningStatus ImportExistingConfiguration()
@@ -69,6 +85,7 @@ namespace Chipmunks.ApkBuilder
             return Change(delegate {
                 Payload data;
                 if (!TryReadLegacy(out data)) throw new InvalidOperationException("无法读取原发布签名配置。请确认原签名文件仍在，或从加密备份恢复。");
+                VerifyReleaseKey(data);
                 VerifyIdentity(data);
                 SaveManaged(data);
                 return Status(data);
@@ -86,6 +103,7 @@ namespace Chipmunks.ApkBuilder
                     importedAtUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture) };
                 try { Validate(data, true); }
                 finally { Array.Clear(bytes, 0, bytes.Length); }
+                VerifyReleaseKey(data);
                 VerifyIdentity(data);
                 SaveManaged(data);
                 return Status(data);
@@ -101,6 +119,7 @@ namespace Chipmunks.ApkBuilder
                 if (String.Equals(Path.GetFullPath(filePath), ManagedPath, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("备份文件不能覆盖本机托管签名。");
                 Payload data = ReadManaged();
+                VerifyReleaseKey(data);
                 data.buildBackupVersion = 1;
                 if (File.Exists(PublishTokenPath)) {
                     byte[] tokenCipher = ReadLimited(PublishTokenPath, 65536, "发布连接配置");
@@ -132,15 +151,17 @@ namespace Chipmunks.ApkBuilder
                 {
                     plain = DecryptBackup(encrypted, backupPassword);
                     Payload data = Decode(plain); Validate(data, false);
+                    VerifyReleaseKey(data);
                     SigningStatus result = Status(data);
                     result.NeedsIdentityConfirmation = CheckRecoveryIdentity(data);
+                    result.BackupDigest = Hash(encrypted);
                     return result;
                 }
                 finally { Array.Clear(encrypted, 0, encrypted.Length); if (plain != null) Array.Clear(plain, 0, plain.Length); }
             });
         }
 
-        public SigningStatus RestoreBackup(string filePath, string backupPassword, bool confirmUnverifiedIdentity = false)
+        public SigningStatus RestoreBackup(string filePath, string backupPassword, string previewDigest = null, bool confirmed = false)
         {
             ValidatePassword(backupPassword);
             return Change(delegate {
@@ -148,10 +169,14 @@ namespace Chipmunks.ApkBuilder
                 byte[] plain = null;
                 try
                 {
+                    string digest = Hash(encrypted);
+                    if (previewDigest != null && !String.Equals(previewDigest, digest, StringComparison.Ordinal))
+                        throw new InvalidOperationException("备份文件在预览后已变化，请重新选择并确认。");
                     plain = DecryptBackup(encrypted, backupPassword);
                     Payload data = Decode(plain);
                     Validate(data, false);
-                    if (CheckRecoveryIdentity(data) && !confirmUnverifiedIdentity)
+                    VerifyReleaseKey(data);
+                    if (CheckRecoveryIdentity(data) && (!confirmed || previewDigest == null))
                         throw new InvalidOperationException("本机旧签名已损坏，且原签名配置不可读取。请先查看备份证书指纹，并明确确认后恢复。");
                     // Keep the historical import date from the authenticated backup.
                     SaveRestoredConfiguration(data);
@@ -169,6 +194,15 @@ namespace Chipmunks.ApkBuilder
 
         private T Change<T>(Func<T> action)
         {
+            return WithConfigurationLock(PublishTokenPath, delegate {
+                FinishInterruptedRestore(Path.GetDirectoryName(ManagedPath), PublishTokenPath);
+                return action();
+            });
+        }
+
+        private static T WithConfigurationLock<T>(string tokenPath, Func<T> action)
+        {
+            string mutexName = "Global\\Chipmunks.Build.Configuration." + Hash(Encoding.UTF8.GetBytes(tokenPath.ToUpperInvariant()));
             using (var mutex = new Mutex(false, mutexName))
             {
                 bool held = false;
@@ -267,39 +301,214 @@ namespace Chipmunks.ApkBuilder
             finally { Array.Clear(plain, 0, plain.Length); if (cipher != null) Array.Clear(cipher, 0, cipher.Length); }
         }
 
+        private static bool IsJdk17(string executable)
+        {
+            if (!File.Exists(executable)) return false;
+            try {
+                string home = Path.GetDirectoryName(Path.GetDirectoryName(executable));
+                return Regex.IsMatch(File.ReadAllText(Path.Combine(home, "release")), "(?m)^JAVA_VERSION=\"17[.\"]");
+            } catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
+        private string FindJava()
+        {
+            if (javaOverride != null) return javaOverride;
+            var candidates = new List<string>();
+            string javaHome = Environment.GetEnvironmentVariable("JAVA_HOME");
+            if (!String.IsNullOrWhiteSpace(javaHome)) candidates.Add(Path.Combine(javaHome.Trim('"'), "bin", "java.exe"));
+            candidates.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ChipmunksBuildTools", "jdk", "current", "bin", "java.exe"));
+            foreach (string path in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)) {
+                if (!String.IsNullOrWhiteSpace(path)) candidates.Add(Path.Combine(path.Trim().Trim('"'), "java.exe"));
+            }
+            string programs = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            foreach (string vendor in new[] { "Eclipse Adoptium", "Microsoft", "Java" }) {
+                string directory = Path.Combine(programs, vendor);
+                if (Directory.Exists(directory)) {
+                    foreach (string home in Directory.GetDirectories(directory, "jdk*17*")) candidates.Add(Path.Combine(home, "bin", "java.exe"));
+                }
+            }
+            foreach (string candidate in candidates) if (IsJdk17(candidate)) return candidate;
+            throw new InvalidOperationException("未找到 JDK 17。请在主窗口选择 APK 并准备环境，再校验发布签名。");
+        }
+
+        private void VerifyReleaseKey(Payload data)
+        {
+            if (!File.Exists(verifierSource)) throw new InvalidOperationException("缺少发布签名校验组件，请恢复完整项目目录。");
+            string executable = FindJava();
+            var start = new ProcessStartInfo(executable, "-Xmx128m \"" + verifierSource + "\"") {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
+                RedirectStandardOutput = true, RedirectStandardError = true,
+            };
+            foreach (string name in new[] { "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH" }) start.EnvironmentVariables.Remove(name);
+            try {
+                using (Process process = Process.Start(start)) {
+                    Task<string> output = process.StandardOutput.ReadToEndAsync();
+                    Task<string> errors = process.StandardError.ReadToEndAsync();
+                    Task send = Task.Run(delegate {
+                        using (var writer = new BinaryWriter(process.StandardInput.BaseStream)) {
+                            WriteVerifierInput(writer, Encoding.UTF8.GetBytes(data.keyAlias));
+                            WriteVerifierInput(writer, Encoding.UTF8.GetBytes(data.storePassword));
+                            WriteVerifierInput(writer, Encoding.UTF8.GetBytes(data.keyPassword));
+                            WriteVerifierInput(writer, Convert.FromBase64String(data.storeBase64));
+                        }
+                    });
+                    if (!process.WaitForExit(30000)) {
+                        process.Kill();
+                        throw new InvalidOperationException("发布签名校验超时，请检查 JDK 17 后重试。");
+                    }
+                    Task.WaitAll(output, errors, send);
+                    if (process.ExitCode != 0 || !String.Equals(output.Result.Trim(), data.certificateSha256, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException("JDK 17 无法使用此发布密钥。请核对 P12 格式、实际密钥别名及密码。");
+                }
+            } catch (InvalidOperationException) { throw; }
+            catch { throw new InvalidOperationException("无法完成 JDK 17 发布密钥校验，请核对别名、密码和 JDK 安装。"); }
+        }
+
+        private static void WriteVerifierInput(BinaryWriter writer, byte[] value)
+        {
+            try { writer.Write(value.Length); writer.Write(value); }
+            finally { Array.Clear(value, 0, value.Length); }
+        }
+
         private static void ValidateConnection(Payload data)
         {
             if (data.buildBackupVersion.HasValue && data.buildBackupVersion != 1)
                 throw new InvalidOperationException("此构建配置备份版本暂不支持，请使用新版工具。");
             if (data.otaPublishToken != null &&
                 (data.otaServerUrl != "https://erp.chipmunks.fun/app-updates" ||
-                 !System.Text.RegularExpressions.Regex.IsMatch(data.otaPublishToken, @"\A[A-Za-z0-9_-]{32,512}\z")))
+                 !IsValidPublishToken(data.otaPublishToken)))
                 throw new InvalidOperationException("备份中的发布连接格式不正确，现有配置未修改。");
         }
+
+        internal static bool IsValidPublishToken(string token) { return token != null && Regex.IsMatch(token, @"\A[A-Za-z0-9_-]{32,512}\z"); }
 
         private void SaveRestoredConfiguration(Payload data)
         {
             if (String.IsNullOrEmpty(data.otaPublishToken)) { SaveManaged(data); return; }
             byte[] token = Encoding.UTF8.GetBytes(data.otaPublishToken);
-            byte[] tokenCipher = null, oldSigning = null, oldToken = null;
-            bool changedSigning = false, changedToken = false;
+            byte[] tokenCipher = null, signingPlain = null, signingCipher = null;
+            string journalPath = RestoreJournalPath(PublishTokenPath);
+            var journal = new RestoreJournal {
+                signingFile = Path.GetFileName(ManagedPath), hadSigning = File.Exists(ManagedPath), hadToken = File.Exists(PublishTokenPath), phase = "pending",
+            };
             try {
                 tokenCipher = ProtectedData.Protect(token, null, DataProtectionScope.CurrentUser);
-                oldSigning = File.Exists(ManagedPath) ? ReadLimited(ManagedPath, MaxBackupBytes, "原签名配置") : null;
-                oldToken = File.Exists(PublishTokenPath) ? ReadLimited(PublishTokenPath, 65536, "原发布配置") : null;
                 data.otaPublishToken = null; data.otaServerUrl = null; data.buildBackupVersion = null;
-                SaveManaged(data); changedSigning = true;
-                AtomicWrite(PublishTokenPath, tokenCipher); changedToken = true;
+                signingPlain = Encode(data);
+                signingCipher = ProtectedData.Protect(signingPlain, Entropy, DataProtectionScope.CurrentUser);
+                AtomicWrite(journalPath, Encoding.UTF8.GetBytes(Serializer().Serialize(journal)));
+                AtomicWrite(RestoreStagePath(ManagedPath), signingCipher);
+                AtomicWrite(RestoreStagePath(PublishTokenPath), tokenCipher);
+                InstallRestoreFile(ManagedPath, journal.hadSigning);
+                InstallRestoreFile(PublishTokenPath, journal.hadToken);
+                journal.phase = "committed";
+                AtomicWrite(journalPath, Encoding.UTF8.GetBytes(Serializer().Serialize(journal)));
             } catch {
                 try {
-                    if (changedToken) { if (oldToken != null) AtomicWrite(PublishTokenPath, oldToken); else File.Delete(PublishTokenPath); }
-                    if (changedSigning) { if (oldSigning != null) AtomicWrite(ManagedPath, oldSigning); else File.Delete(ManagedPath); }
+                    FinishInterruptedRestore(Path.GetDirectoryName(ManagedPath), PublishTokenPath);
                 } catch { throw new InvalidOperationException("恢复过程中磁盘写入或回退失败，请保留备份文件并检查签名与发布连接状态。"); }
                 throw new InvalidOperationException("恢复未完成，原有配置已保留，请检查文件访问权限。");
             } finally {
                 Array.Clear(token, 0, token.Length);
-                foreach (byte[] bytes in new[] { tokenCipher, oldSigning, oldToken }) if (bytes != null) Array.Clear(bytes, 0, bytes.Length);
+                foreach (byte[] bytes in new[] { tokenCipher, signingPlain, signingCipher }) if (bytes != null) Array.Clear(bytes, 0, bytes.Length);
             }
+            FinishInterruptedRestore(Path.GetDirectoryName(ManagedPath), PublishTokenPath);
+        }
+
+        private static string RestoreJournalPath(string tokenPath) { return tokenPath + ".restore.json"; }
+        private static string RestoreStagePath(string target) { return target + ".restore-new"; }
+        private static string RestorePreviousPath(string target) { return target + ".restore-old"; }
+
+        private static void InstallRestoreFile(string target, bool hadOriginal)
+        {
+            if (hadOriginal) File.Replace(RestoreStagePath(target), target, RestorePreviousPath(target));
+            else File.Move(RestoreStagePath(target), target);
+        }
+
+        private static void FinishInterruptedRestore(string signingDirectory, string tokenPath)
+        {
+            string journalPath = RestoreJournalPath(tokenPath);
+            if (!File.Exists(journalPath)) return;
+            try {
+                RestoreJournal journal = Serializer().Deserialize<RestoreJournal>(Encoding.UTF8.GetString(ReadLimited(journalPath, 4096, "构建配置恢复日志")));
+                if (journal == null || !Regex.IsMatch(journal.signingFile ?? "", @"\A[0-9A-F]{64}\.dat\z") ||
+                    (journal.phase != "pending" && journal.phase != "committed")) throw new InvalidDataException();
+                string signingPath = Path.Combine(signingDirectory, journal.signingFile);
+                if (journal.phase == "pending") {
+                    RollBackRestoreFile(tokenPath, journal.hadToken);
+                    RollBackRestoreFile(signingPath, journal.hadSigning);
+                } else if (!File.Exists(signingPath) || !File.Exists(tokenPath)) {
+                    throw new InvalidDataException();
+                }
+                foreach (string target in new[] { signingPath, tokenPath }) {
+                    if (File.Exists(RestorePreviousPath(target))) File.Delete(RestorePreviousPath(target));
+                    if (File.Exists(RestoreStagePath(target))) File.Delete(RestoreStagePath(target));
+                }
+                File.Delete(journalPath);
+            } catch {
+                throw new InvalidOperationException("构建配置上次恢复尚未完成，无法安全继续。请检查本机签名和发布凭据目录的访问权限后重新打开设置。");
+            }
+        }
+
+        private static void RollBackRestoreFile(string target, bool hadOriginal)
+        {
+            string previous = RestorePreviousPath(target);
+            if (File.Exists(previous)) {
+                if (File.Exists(target)) File.Replace(previous, target, null);
+                else File.Move(previous, target);
+            } else if (!hadOriginal && File.Exists(target)) {
+                File.Delete(target);
+            } else if (hadOriginal && !File.Exists(target)) {
+                throw new IOException();
+            }
+        }
+
+        private sealed class RestoreJournal
+        {
+            public RestoreJournal() { }
+            public string signingFile { get; set; }
+            public bool hadSigning { get; set; }
+            public bool hadToken { get; set; }
+            public string phase { get; set; }
+        }
+
+        internal bool HasPublishToken()
+        {
+            return Change(delegate { return File.Exists(PublishTokenPath); });
+        }
+
+        internal string ReadPublishToken()
+        {
+            return Change(delegate {
+                if (!File.Exists(PublishTokenPath)) throw new FileNotFoundException();
+                byte[] cipher = ReadLimited(PublishTokenPath, 65536, "发布凭据");
+                byte[] plain = null;
+                try {
+                    plain = ProtectedData.Unprotect(cipher, null, DataProtectionScope.CurrentUser);
+                    return Encoding.UTF8.GetString(plain);
+                } finally {
+                    Array.Clear(cipher, 0, cipher.Length);
+                    if (plain != null) Array.Clear(plain, 0, plain.Length);
+                }
+            });
+        }
+
+        internal void SavePublishToken(string token)
+        {
+            if (!IsValidPublishToken(token)) throw new InvalidOperationException("发布凭据须为 32～512 个英文字母、数字、下划线或连字符。");
+            Change(delegate {
+                byte[] bytes = Encoding.UTF8.GetBytes(token);
+                byte[] cipher = null;
+                try {
+                    cipher = ProtectedData.Protect(bytes, null, DataProtectionScope.CurrentUser);
+                    AtomicWrite(PublishTokenPath, cipher);
+                } finally {
+                    Array.Clear(bytes, 0, bytes.Length);
+                    if (cipher != null) Array.Clear(cipher, 0, cipher.Length);
+                }
+                return true;
+            });
         }
 
         private static void Validate(Payload data, bool setFingerprint)

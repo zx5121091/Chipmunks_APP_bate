@@ -106,6 +106,25 @@ try {
         function Test-SyncBuildDependencies { return $false }
         Assert-Throws { Ensure-SyncBuildPython $testRoot 'fixture.txt' -CheckOnly } 'Missing/mismatched sync'
     }
+    Run-Test 'Sync Python probe requires a Windows AMD64 build of Python 3.10 to 3.12' {
+        . $library
+        foreach ($platform in @('win32', 'win-arm64', 'linux-x86_64')) {
+            function Invoke-BuildToolProbe { return "BUILD_PYTHON:3.12:$platform" }
+            Assert-Test (-not (Test-CompatibleBuildPythonPath 'C:\fixture\python.exe')) "Incompatible platform accepted: $platform"
+        }
+        function Invoke-BuildToolProbe { return 'BUILD_PYTHON:3.12:win-amd64' }
+        Assert-Test (Test-CompatibleBuildPythonPath 'C:\fixture\python.exe') 'AMD64 Python rejected.'
+    }
+    Run-Test 'Sync Python candidate search continues past the first interpreter without Tk' {
+        . $library
+        $toolRoot = Join-Path $testRoot 'tk-candidate-fixture'
+        $ready = Join-Path $toolRoot 'python312/python.exe'
+        function Get-BuildCommandPath { return 'C:\external\python.exe' }
+        function Test-CompatibleBuildPythonPath { param([string]$Path) return $Path -in @('C:\external\python.exe', $ready) }
+        function Test-SyncBuildTkRuntime { param([string]$Python) return $Python -eq $ready }
+        function Test-SyncBuildDependencies { return $true }
+        Assert-Test ((Ensure-SyncBuildPython $toolRoot 'fixture.txt' -CheckOnly) -eq $ready) 'A usable interpreter after the PATH candidate was not selected.'
+    }
     Run-Test 'Matching Python packages bypass pip and venv preparation' {
         . $library
         function Get-CompatibleBuildPython { return 'C:\fixture\python.exe' }
@@ -135,7 +154,7 @@ try {
     }
     Run-Test 'Missing Tk stops read-only checks without preparing or downloading' {
         . $library
-        function Get-CompatibleBuildPython { return 'C:\fixture\python.exe' }
+        function Get-CompatibleBuildPython { param([string]$Root,[switch]$RequireTk) if (-not $RequireTk) { return 'C:\fixture\python.exe' } }
         function Test-SyncBuildTkRuntime { return $false }
         function Get-VerifiedBuildDownload { throw 'No download may run' }
         function Start-Process { throw 'No installer may run' }
@@ -146,7 +165,11 @@ try {
         . $library
         $root = Join-Path $testRoot 'reuse-tk-fixture'
         $expected = Join-Path $root 'python312/python.exe'
-        function Get-CompatibleBuildPython { return 'C:\external\python.exe' }
+        function Get-CompatibleBuildPython {
+            param([string]$Root,[switch]$RequireTk)
+            if (-not $RequireTk) { return 'C:\external\python.exe' }
+            if (Test-CompatibleBuildPythonPath $expected) { return $expected }
+        }
         function Test-CompatibleBuildPythonPath { param([string]$Path) return ($Path -eq $expected) }
         function Test-SyncBuildTkRuntime { param([string]$Python) return ($Python -eq $expected) }
         function Test-SyncBuildDependencies { return $true }
@@ -163,7 +186,7 @@ try {
             $expected = Join-Path $root 'python312/python.exe'
             $script:tkReady = $false
             $script:installerCalls = 0
-            function Get-CompatibleBuildPython { if ($repair) { return $expected }; return $null }
+            function Get-CompatibleBuildPython { param([string]$Root,[switch]$RequireTk) if ($repair -and -not $RequireTk) { return $expected } }
             function Test-CompatibleBuildPythonPath { param([string]$Path) return ($Path -eq $expected -and ($repair -or $script:tkReady)) }
             function Test-SyncBuildTkRuntime { return $script:tkReady }
             function Test-SyncBuildDependencies { return $true }

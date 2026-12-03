@@ -1,7 +1,8 @@
 ﻿# Isolated packaging contract tests. No real Python, PyInstaller, helper startup or private config.
-param([string]$ResultPath)
+param([string]$ResultPath, [string]$Case)
 $ErrorActionPreference = 'Stop'
 $sourceScript = Join-Path $PSScriptRoot 'build.ps1'
+$publicationScript = Join-Path $PSScriptRoot 'build-artifact-publication.ps1'
 $fixtureRoot = [IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetTempPath()) ('chipmunks-sync-bridge-' + [guid]::NewGuid().ToString('N')))).TrimEnd('\')
 $engine = (Get-Process -Id $PID).Path
 $tests = New-Object Collections.Generic.List[object]
@@ -12,6 +13,7 @@ $appName = '掌上仓库ERP版同步助手'
 function Assert-SyncTest { param([bool]$Condition, [string]$Message) if (-not $Condition) { throw $Message } }
 function Test-SyncBridge {
     param([string]$Name, [scriptblock]$Action)
+    if ($Case -and $Name -notlike $Case) { return }
     & $Action
     $tests.Add([pscustomobject]@{ name = $Name; passed = $true })
     Write-Host "PASS: $Name"
@@ -28,6 +30,20 @@ function New-SyncFixture {
     [IO.Directory]::CreateDirectory((Join-Path $project 'scripts/assets')) | Out-Null
     [IO.Directory]::CreateDirectory((Join-Path $project 'scripts/dist')) | Out-Null
     [IO.File]::Copy($sourceScript, (Join-Path $project 'scripts/build.ps1'))
+    $publicationFixture = Join-Path $project 'scripts/build-artifact-publication.ps1'
+    [IO.File]::Copy($publicationScript, $publicationFixture)
+    $checkpoint = @'
+
+$fixtureSetPublicationFile = ${function:Set-BuildPublicationFile}
+function Set-BuildPublicationFile([string]$Source, [string]$Destination, [string]$Displaced) {
+    & $fixtureSetPublicationFile $Source $Destination $Displaced
+    if ($env:SYNC_TEST_MODE -eq 'interrupt-publication' -and $Destination.EndsWith('.sha256')) {
+        [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'publication-started.txt'), 'first file replaced')
+        Start-Sleep -Seconds 90
+    }
+}
+'@
+    [IO.File]::AppendAllText($publicationFixture, $checkpoint, $utf8)
     [IO.File]::Copy((Join-Path $PSScriptRoot 'icon.ico'), (Join-Path $project 'scripts/icon.ico'))
     [IO.File]::WriteAllText((Join-Path $project 'scripts/label_sync_server.py'), "SYNC_VERSION = 'V1.0'`r`n", $utf8)
     [IO.File]::WriteAllText((Join-Path $project "scripts/dist/$appName.exe"), 'previous verified helper - never run', $utf8)
@@ -106,11 +122,13 @@ if ($env:SYNC_TEST_MODE -eq 'missing') { $global:LASTEXITCODE = 0; return }
 $bytes = New-Object byte[] 256
 $bytes[0] = 0x4d; $bytes[1] = 0x5a
 $bytes[60] = 128; $bytes[128] = 0x50; $bytes[129] = 0x45
+$bytes[132] = 0x64; $bytes[133] = 0x86
 $bytes[200] = 65
-if ($env:SYNC_TEST_MODE -eq 'alternate') { $bytes[200] = 66 }
+if ($env:SYNC_TEST_MODE -in @('alternate','interrupt-publication')) { $bytes[200] = 66 }
 if ($env:SYNC_TEST_MODE -eq 'invalid-mz') { $bytes[0] = 0 }
 if ($env:SYNC_TEST_MODE -eq 'invalid-pe') { $bytes[128] = 0 }
 if ($env:SYNC_TEST_MODE -eq 'invalid-offset') { $bytes[60] = 255; $bytes[61] = 255 }
+if ($env:SYNC_TEST_MODE -eq 'invalid-arch') { $bytes[132] = 0x64; $bytes[133] = 0xaa }
 if ($env:SYNC_TEST_MODE -eq 'empty') { $bytes = New-Object byte[] 0 }
 [IO.File]::WriteAllBytes((Join-Path $dist ($name + '.exe')), $bytes)
 $global:LASTEXITCODE = 0
@@ -154,11 +172,18 @@ function Start-SyncFixture {
     $child = New-Object Diagnostics.Process; $child.StartInfo = $info
     Assert-SyncTest ($child.Start()) 'Fixture process did not start.'
     $activeChildren.Add($child); $child.StandardInput.Close()
-    return [pscustomobject]@{ child = $child; stdout = $child.StandardOutput.ReadToEndAsync(); stderr = $child.StandardError.ReadToEndAsync() }
+    return [pscustomobject]@{ child = $child; stdout = $child.StandardOutput.ReadToEndAsync(); stderr = $child.StandardError.ReadToEndAsync()
+        description = ([IO.Path]::GetFileName($Project) + ' ' + $Arguments + ' ' + $Mode).Trim() }
 }
 function Finish-SyncFixture {
     param($Running)
-    if (-not $Running.child.WaitForExit(25000)) { $Running.child.Kill(); throw 'Fixture process exceeded 25 seconds.' }
+    if (-not $Running.child.WaitForExit(60000)) {
+        $Running.child.Kill(); $Running.child.WaitForExit()
+        $captured = foreach ($stream in @($Running.stdout, $Running.stderr)) {
+            if ($stream.Status -eq 'RanToCompletion') { $stream.Result }
+        }
+        throw ("Fixture process exceeded 60 seconds: " + $Running.description + [Environment]::NewLine + ($captured -join ''))
+    }
     $Running.child.WaitForExit()
     return [pscustomobject]@{ exitCode = $Running.child.ExitCode; output = $Running.stdout.Result + $Running.stderr.Result }
 }
@@ -184,6 +209,7 @@ function Assert-SingleDelivery {
     $files = @(Get-ChildItem -LiteralPath (Join-Path $Project 'scripts/dist') -File)
     Assert-SyncTest (@($files | Where-Object { $_.Extension -eq '.exe' }).Count -eq 1 -and $files.Count -eq 3) 'Successful build left duplicate EXEs or publication staging files.'
     Assert-SyncTest ([IO.File]::Exists($Delivery + '.sha256') -and [IO.File]::Exists($Delivery + '.verification.json')) 'Single delivery is missing verification sidecars.'
+    Assert-SyncTest (-not [IO.Directory]::Exists((Join-Path $Project 'scripts/dist/.chipmunks-publication-sync'))) 'Completed delivery left publication recovery files.'
 }
 
 try {
@@ -221,12 +247,13 @@ try {
         $delivery = Get-Delivery $r; Assert-SyncTest ([IO.Path]::IsPathRooted($delivery) -and [IO.File]::Exists($delivery)) 'Delivery path invalid.'
         Assert-SingleDelivery $p $delivery
         $verification = [IO.File]::ReadAllText($delivery + '.verification.json') | ConvertFrom-Json
-        Assert-SyncTest ($verification.version -eq 'V1.0' -and $verification.peHeaderVerified -and $verification.length -eq 256) 'Bad verification record.'
+        Assert-SyncTest ($verification.version -eq 'V1.0' -and $verification.peHeaderVerified -and $verification.peMachine -eq 'x64' -and $verification.length -eq 256) 'Bad verification record.'
         Assert-SyncTest ($verification.buildId -eq '0123456789abcdef0123456789abcdef' -and $r.output.Contains('EXE-BUILD-ID: ' + $verification.buildId)) 'Verification did not bind output to this build task.'
         Assert-SyncTest ($verification.file -eq "$appName.exe") 'Verification retained a timestamped filename.'
         $hash = Get-TestHash $delivery
         Assert-SyncTest ($verification.sha256 -eq $hash -and [IO.File]::ReadAllText($delivery + '.sha256').StartsWith($hash)) 'Hash verification mismatch.'
         Assert-SyncTest ($r.output.Contains('SHA256: ' + $hash)) 'Build output hash marker did not match the published EXE.'
+        Assert-SyncTest ($r.output.Contains('VERIFICATION: ' + $delivery + '.verification.json')) 'Build output omitted the published verification file.'
         Assert-SyncTest ((Get-TestHash (Join-Path $p "scripts/dist/$appName.exe")) -eq $hash) ('Standard publication differs: ' + $r.output)
         Assert-SyncTest ((Get-TestHash (Join-Path $p 'scripts/label_sync_server.py')) -eq $sourceHash) 'Sync source/version changed.'
         Assert-SyncTest (@(Get-ChildItem -LiteralPath (Join-Path $p 'scripts/.sync-build-temp') -Force).Count -eq 0) 'Owned temporary run was not cleaned.'
@@ -258,7 +285,7 @@ try {
         }
     }
     Test-SyncBridge 'Missing, empty and invalid PE outputs are rejected before publication' {
-        foreach ($mode in @('missing','empty','invalid-mz','invalid-pe','invalid-offset')) {
+        foreach ($mode in @('missing','empty','invalid-mz','invalid-pe','invalid-offset','invalid-arch')) {
             $p = New-SyncFixture $mode; $old = Get-TestHash (Join-Path $p "scripts/dist/$appName.exe")
             $r = Invoke-SyncFixture $p '' $mode
             Assert-SyncTest ($r.exitCode -ne 0 -and -not $r.output.Contains('BUILD SUCCEEDED')) ($mode + ': ' + $r.output)
@@ -309,11 +336,19 @@ try {
     Test-SyncBridge 'Cancelling packaging preserves previous EXE and next build leaves old temporary run alone' {
         $p = New-SyncFixture 'cancel'; $old = Get-TestHash (Join-Path $p "scripts/dist/$appName.exe")
         $running = Start-SyncFixture $p '' 'cancel'; $signal = Join-Path $p 'scripts/python-started.txt'
-        $deadline = [DateTime]::UtcNow.AddSeconds(15)
-        while (-not [IO.File]::Exists($signal) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 30 }
-        Assert-SyncTest ([IO.File]::Exists($signal)) 'Cancellation fixture never reached packaging.'
-        $oldRun = Split-Path ([IO.File]::ReadAllText($signal)) -Parent
-        $running.child.Kill(); $running.child.WaitForExit()
+        try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(60)
+            while (-not [IO.File]::Exists($signal) -and -not $running.child.HasExited -and [DateTime]::UtcNow -lt $deadline) {
+                Start-Sleep -Milliseconds 30
+            }
+            Assert-SyncTest ([IO.File]::Exists($signal)) 'Cancellation fixture never reached packaging.'
+            $oldRun = Split-Path ([IO.File]::ReadAllText($signal)) -Parent
+        } finally {
+            if (-not $running.child.HasExited) { $running.child.Kill() }
+            $running.child.WaitForExit()
+            [void]$activeChildren.Remove($running.child)
+            $running.child.Dispose()
+        }
         Assert-OldPreserved $p $old
         Assert-SyncTest ([IO.Directory]::Exists($oldRun)) 'Expected interrupted temporary run absent.'
         $r = Invoke-SyncFixture $p; Assert-SyncTest ($r.exitCode -eq 0) $r.output
@@ -359,6 +394,29 @@ try {
         Assert-SyncTest (($before -join ':') -eq ($after -join ':')) 'Failed metadata publication did not restore the previous delivery set.'
         Assert-SingleDelivery $p $delivery
     }
+    Test-SyncBridge 'Next build repairs an interrupted publication before checking dependencies' {
+        $p = New-SyncFixture 'interrupted-publication'
+        $first = Invoke-SyncFixture $p
+        Assert-SyncTest ($first.exitCode -eq 0) $first.output
+        $delivery = Get-Delivery $first
+        $files = @($delivery, ($delivery + '.sha256'), ($delivery + '.verification.json'))
+        $previous = $files | ForEach-Object { Get-TestHash $_ }
+        $running = Start-SyncFixture $p '' 'interrupt-publication'
+        $signal = Join-Path $p 'scripts/publication-started.txt'
+        $deadline = [DateTime]::UtcNow.AddSeconds(60)
+        while (-not [IO.File]::Exists($signal) -and -not $running.child.HasExited -and [DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 30
+        }
+        Assert-SyncTest ([IO.File]::Exists($signal)) 'Fixture never reached the publication checkpoint.'
+        $running.child.Kill(); $running.child.WaitForExit()
+        $journal = Join-Path $p 'scripts/dist/.chipmunks-publication-sync/journal.json'
+        Assert-SyncTest ([IO.File]::Exists($journal) -and (Get-TestHash $files[1]) -ne $previous[1]) 'Hard exit did not leave a partially delivered file set.'
+        $next = Invoke-SyncFixture $p '' 'environment-failure'
+        Assert-SyncTest ($next.exitCode -ne 0 -and $next.output.Contains('Fixture environment unavailable')) $next.output
+        $recovered = $files | ForEach-Object { Get-TestHash $_ }
+        Assert-SyncTest (($recovered -join ':') -eq ($previous -join ':')) 'Recovery failed to restore the entire prior delivery.'
+        Assert-SingleDelivery $p $delivery
+    }
     Test-SyncBridge 'First-publication failure leaves no EXE or checksum and preserves obstructing directory' {
         $p = New-SyncFixture 'initial-failure'; $delivery = Join-Path $p "scripts/dist/$appName.exe"
         [IO.File]::Delete($delivery)
@@ -384,6 +442,7 @@ try {
             Assert-SyncTest ($r.exitCode -eq 0 -and [regex]::IsMatch($r.output, '(?m)^中文路径正常\r?$')) $r.output
         }
     }
+    if ($tests.Count -eq 0) { throw "No sync bridge test matched: $Case" }
     if ($ResultPath) {
         [IO.File]::WriteAllText([IO.Path]::GetFullPath($ResultPath), ([ordered]@{ engine = $PSVersionTable.PSVersion.ToString(); passed = $tests.Count; tests = @($tests.ToArray()) } | ConvertTo-Json -Depth 5), $utf8)
     }

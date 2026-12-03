@@ -135,7 +135,13 @@ config.server = {
     return connect()
       .use((req, res, next) => {
         const previewSession = process.env.CHIPMUNKS_WEB_PREVIEW_SESSION;
-        if (previewSession) res.setHeader('X-Chipmunks-Preview-Session', previewSession);
+        if (previewSession && req.method === 'GET' && req.url === '/_chipmunks/preview') {
+          res.setHeader('X-Chipmunks-Preview-Session', previewSession);
+          res.setHeader('X-Chipmunks-Preview-Project', process.env.CHIPMUNKS_WEB_PREVIEW_PROJECT || '');
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          res.end('<html><title>Chipmunks Web preview</title></html>');
+          return;
+        }
         if (shouldProxyToBackend(req.url)) {
           logMetroProxy(`[Metro Proxy] Forwarding ${req.method} ${req.url}`);
 

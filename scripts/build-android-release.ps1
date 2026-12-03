@@ -6,6 +6,7 @@ try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $OutputEncoding = [System.Text.Encoding]::UTF8
 $repo = Split-Path $PSScriptRoot -Parent
 $lock = $null
+$cacheLock = $null
 $transcript = $false
 $hadUpdateServerEnv = Test-Path Env:UPDATE_SERVER_URL
 $previousUpdateServerEnv = $env:UPDATE_SERVER_URL
@@ -128,6 +129,16 @@ function Sync-BuildSourceFolder {
         if ($Folder -ne 'patches') { throw "Missing required source directory: $Folder" }
         # Match the source tree instead of keeping obsolete patches in the dedicated cache.
         if (Test-Path -LiteralPath $target) {
+            $pending = [Collections.Generic.Stack[string]]::new()
+            $pending.Push($target)
+            while ($pending.Count) {
+                foreach ($entry in Get-ChildItem -LiteralPath ($pending.Pop()) -Force) {
+                    if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                        throw "Refusing to remove cached patches containing a link: $($entry.FullName)"
+                    }
+                    if ($entry.PSIsContainer) { $pending.Push($entry.FullName) }
+                }
+            }
             Remove-Item -LiteralPath $target -Recurse -Force
         }
         Write-Host 'Optional patches directory is absent; no dependency patches to synchronize.'
@@ -136,6 +147,101 @@ function Sync-BuildSourceFolder {
     }
     & robocopy.exe $source $target /MIR /XJ /XD node_modules build .cxx .gradle .expo .git /XF .env .env.* *.log *.tsbuildinfo local.properties /NFL /NDL /NJH /NJS /NP
     if ($LASTEXITCODE -ge 8) { throw "Source synchronization failed: $Folder" }
+}
+
+function Test-AndroidBuildCacheEntry {
+    param([string]$Path, [switch]$Directory)
+    try { $attributes = [IO.File]::GetAttributes($Path) }
+    catch [IO.FileNotFoundException] { return $false }
+    catch [IO.DirectoryNotFoundException] { return $false }
+    if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing a redirected build cache entry: $Path"
+    }
+    if ([bool]($attributes -band [IO.FileAttributes]::Directory) -ne [bool]$Directory) {
+        throw "Unexpected build cache entry type: $Path"
+    }
+    return $true
+}
+
+function Assert-AndroidBuildCacheOwnership {
+    param([string]$CacheRoot, [string]$RepositoryPath)
+    if (-not (Test-AndroidBuildCacheEntry $CacheRoot -Directory)) { return }
+    $marker = Join-Path $CacheRoot '.chipmunks-build-cache'
+    if (-not (Test-AndroidBuildCacheEntry $marker) -or
+        [IO.File]::ReadAllText($marker).Trim() -ne 'chipmunks-android-build-v1') {
+        throw 'Build directory is not an owned APK cache. Choose a new empty path in android-build.local.'
+    }
+    $owner = Join-Path $CacheRoot '.chipmunks-build-cache-owner'
+    $repository = [IO.Path]::GetFullPath($RepositoryPath).TrimEnd('\')
+    if ((Test-AndroidBuildCacheEntry $owner) -and
+        -not [string]::Equals([IO.File]::ReadAllText($owner), $repository, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'APK cache belongs to another project checkout. Choose a separate buildRoot in android-build.local.'
+    }
+}
+
+function Open-AndroidBuildCache {
+    param([string]$CacheRoot, [string]$RepositoryPath)
+    $cache = [IO.Path]::GetFullPath($CacheRoot).TrimEnd('\')
+    $repository = [IO.Path]::GetFullPath($RepositoryPath).TrimEnd('\')
+    $markerName = '.chipmunks-build-cache'
+    $ownerName = '.chipmunks-build-cache-owner'
+    if (-not (Test-AndroidBuildCacheEntry $cache -Directory)) {
+        # A new cache becomes visible only after its marker and owner are in place.
+        $initial = $cache + '.init-' + [guid]::NewGuid().ToString('N')
+        [IO.Directory]::CreateDirectory($initial) | Out-Null
+        try {
+            [IO.File]::WriteAllText((Join-Path $initial $markerName), 'chipmunks-android-build-v1')
+            [IO.File]::WriteAllText((Join-Path $initial $ownerName), $repository)
+            try { [IO.Directory]::Move($initial, $cache) }
+            catch [IO.IOException] {
+                if (-not (Test-AndroidBuildCacheEntry $cache -Directory)) { throw }
+            }
+        } finally {
+            if (Test-AndroidBuildCacheEntry $initial -Directory) {
+                [IO.File]::Delete((Join-Path $initial $markerName))
+                [IO.File]::Delete((Join-Path $initial $ownerName))
+                [IO.Directory]::Delete($initial)
+            }
+        }
+    }
+
+    Assert-AndroidBuildCacheOwnership $cache $repository
+    $lockPath = Join-Path $cache '.chipmunks-build-cache.lock'
+    Test-AndroidBuildCacheEntry $lockPath | Out-Null
+    # The lock is in the actual cache directory, so aliases still contend on one file.
+    try { $handle = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None') }
+    catch [IO.IOException] { throw 'Another APK build is using this buildRoot. Wait for it to finish.' }
+    try {
+        Assert-AndroidBuildCacheOwnership $cache $repository
+        $owner = Join-Path $cache $ownerName
+        if (-not (Test-AndroidBuildCacheEntry $owner)) {
+            # Claim a legacy v1 cache once, while holding the same exclusive lock as the mirror.
+            $pendingOwner = $owner + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+            try {
+                [IO.File]::WriteAllText($pendingOwner, $repository)
+                [IO.File]::Move($pendingOwner, $owner)
+            } finally { [IO.File]::Delete($pendingOwner) }
+        }
+        return $handle
+    } catch {
+        $handle.Dispose()
+        throw
+    }
+}
+
+function Invoke-ApkPublicationGuard {
+    param([string]$BuildId, [scriptblock]$Action)
+    $mutex = [Threading.Mutex]::new($false, ('Local\ChipmunksApkPublish_' + $BuildId))
+    $ownsMutex = $false
+    try {
+        try { $ownsMutex = $mutex.WaitOne(30000) }
+        catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
+        if (-not $ownsMutex) { throw 'Could not enter the APK publication section.' }
+        & $Action
+    } finally {
+        if ($ownsMutex) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
 }
 
 try {
@@ -172,18 +278,10 @@ try {
         $repo.StartsWith($buildRoot + '\', [StringComparison]::OrdinalIgnoreCase) -or $repo -eq $buildRoot) {
         throw 'Unsafe buildRoot. Use a dedicated directory such as D:\cw-android, outside the project.'
     }
-    $marker = Join-Path $buildRoot '.chipmunks-build-cache'
-    if (Test-Path -LiteralPath $buildRoot) {
-        if (-not (Test-Path -LiteralPath $marker) -or
-            (Get-Content -Raw -LiteralPath $marker).Trim() -ne 'chipmunks-android-build-v1') {
-            throw 'Build directory is not an owned APK cache. Choose a new empty path in android-build.local.'
-        }
-    }
-    foreach ($directory in @($buildRoot, (Join-Path $buildRoot 'client'), (Join-Path $buildRoot 'server'), (Join-Path $buildRoot 'patches'))) {
-        if ((Test-Path -LiteralPath $directory) -and
-            ((Get-Item -Force -LiteralPath $directory).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "Refusing a redirected build directory: $directory"
-        }
+    Assert-AndroidBuildCacheOwnership $buildRoot $repo
+    if (-not $CheckOnly) { $cacheLock = Open-AndroidBuildCache $buildRoot $repo }
+    foreach ($directory in @('client', 'server', 'patches')) {
+        Test-AndroidBuildCacheEntry (Join-Path $buildRoot $directory) -Directory | Out-Null
     }
     $sdk = $env:ANDROID_HOME
     if (-not $sdk) { $sdk = $env:ANDROID_SDK_ROOT }
@@ -201,18 +299,29 @@ try {
         $managedLibrary = Join-Path $PSScriptRoot 'managed-signing.ps1'
         if (-not (Test-Path -LiteralPath $managedLibrary -PathType Leaf)) { throw 'Missing managed-signing.ps1. Restore the complete build tool project.' }
         . $managedLibrary
-        $managedSigning = Get-ManagedSigning -RepositoryPath $repo -MetadataOnly:$CheckOnly
+        $javaPath = Join-Path $env:JAVA_HOME 'bin/java.exe'
+        $managedSigning = Get-ManagedSigning -RepositoryPath $repo -JavaPath $javaPath -MetadataOnly:$CheckOnly
         if ($managedSigning) {
             $signing = $managedSigning.Signing
+            $expectedSigningCertificate = $managedSigning.CertificateSha256
             Write-Host '[SIGNING] Using the verified signing profile managed by the build tool.'
         } else {
-            try { $signing = Get-Content -Raw -Encoding UTF8 -LiteralPath $config.signingFile | ConvertFrom-Json }
+            try {
+                $signingConfigPath = [IO.Path]::GetFullPath($(if ([IO.Path]::IsPathRooted($config.signingFile)) { $config.signingFile } else { Join-Path $repo $config.signingFile }))
+                $signing = Get-Content -Raw -Encoding UTF8 -LiteralPath $signingConfigPath | ConvertFrom-Json
+            }
             catch { throw 'Cannot read release signing. Import the existing signing configuration in the build tool.' }
+            foreach ($field in @('storeFile', 'storePassword', 'keyAlias', 'keyPassword')) {
+                if ([string]::IsNullOrWhiteSpace($signing.$field)) { throw "Missing signing field: $field" }
+            }
+            if (-not [IO.Path]::IsPathRooted($signing.storeFile)) { $signing.storeFile = Join-Path ([IO.Path]::GetDirectoryName($signingConfigPath)) $signing.storeFile }
+            $storeInfo = [IO.FileInfo]::new($signing.storeFile)
+            if (-not $storeInfo.Exists -or $storeInfo.Length -le 0 -or $storeInfo.Length -gt 4MB) { throw 'Release keystore is missing, empty or too large.' }
+            $storeBytes = [IO.File]::ReadAllBytes($storeInfo.FullName)
+            try {
+                $expectedSigningCertificate = Get-VerifiedReleaseCertificate -JavaPath $javaPath -KeyBytes $storeBytes -Alias $signing.keyAlias -StorePassword $signing.storePassword -KeyPassword $signing.keyPassword -AllowJks
+            } finally { [Array]::Clear($storeBytes, 0, $storeBytes.Length) }
         }
-        foreach ($field in @('storeFile', 'storePassword', 'keyAlias', 'keyPassword')) {
-            if ([string]::IsNullOrWhiteSpace($signing.$field)) { throw "Missing signing field: $field" }
-        }
-        if (-not (Test-Path -LiteralPath $signing.storeFile)) { throw 'Release keystore was not found.' }
         $releaseUpdateServer = Get-PrivateNasUpdateServer -ConfigPath $config.updateServerFile
         if ($CheckOnly) {
             Write-Host "CHECK PASSED: ARM64 release; cache=$buildRoot; source inputs, local signing and private NAS authentication available. No build started."
@@ -220,18 +329,36 @@ try {
         }
     }
 
-    Invoke-Checked 'node' @((Join-Path $repo 'scripts/ota-runtime.cjs'), '--prepare')
+    if (-not $SyncOnly) {
+        $buildId = $env:CHIPMUNKS_BUILD_TASK_ID
+        if ([string]::IsNullOrWhiteSpace($buildId)) { $buildId = [guid]::NewGuid().ToString('N') }
+        if ($buildId -notmatch '^[0-9a-f]{32}$') { throw 'Invalid APK build task identifier.' }
+        $output = Join-Path $repo 'dist/apk'
+        Test-AndroidBuildCacheEntry (Split-Path $output -Parent) -Directory | Out-Null
+        Test-AndroidBuildCacheEntry $output -Directory | Out-Null
+        . (Join-Path $PSScriptRoot 'build-artifact-publication.ps1')
+        Repair-BuildArtifactPublication -OutputDirectory $output -Kind 'apk'
+    }
     Write-Host '[1/5] Synchronizing latest source into the dedicated build cache...'
-    New-Item -ItemType Directory -Force -Path $buildRoot | Out-Null
-    [IO.File]::WriteAllText($marker, 'chipmunks-android-build-v1')
     foreach ($file in @('package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc')) {
-        Copy-Item -LiteralPath (Join-Path $repo $file) -Destination (Join-Path $buildRoot $file)
+        $target = Join-Path $buildRoot $file
+        Test-AndroidBuildCacheEntry $target | Out-Null
+        Copy-Item -LiteralPath (Join-Path $repo $file) -Destination $target
     }
     New-Item -ItemType Directory -Force -Path (Join-Path $buildRoot 'server') | Out-Null
+    Test-AndroidBuildCacheEntry (Join-Path $buildRoot 'server/package.json') | Out-Null
     Copy-Item -LiteralPath (Join-Path $repo 'server/package.json') -Destination (Join-Path $buildRoot 'server/package.json')
     foreach ($folder in @('client', 'patches')) {
         Sync-BuildSourceFolder -SourceRoot $repo -CacheRoot $buildRoot -Folder $folder
     }
+    foreach ($directory in @('client/android', 'client/android/app', 'client/android/app/src',
+        'client/android/app/src/main', 'client/android/app/src/main/res', 'client/android/app/src/main/res/values')) {
+        Test-AndroidBuildCacheEntry (Join-Path $buildRoot $directory) -Directory | Out-Null
+    }
+    foreach ($file in @('client/ota-runtime.json', 'client/android/app/src/main/res/values/warehouse_ota.xml', 'client/android/local.properties')) {
+        Test-AndroidBuildCacheEntry (Join-Path $buildRoot $file) | Out-Null
+    }
+    Invoke-Checked 'node' @((Join-Path $repo 'scripts/ota-runtime.cjs'), '--prepare', '--root', $buildRoot)
     [IO.File]::WriteAllText((Join-Path $buildRoot 'client/android/local.properties'), "sdk.dir=$($sdk.Replace('\', '/'))`n")
     if ($SyncOnly) {
         Write-Host "SYNC PASSED: latest source synchronized to $buildRoot. No dependency installation or APK build started."
@@ -253,12 +380,6 @@ try {
     $env:CHIPMUNKS_RELEASE_STORE_PASSWORD = $signing.storePassword
     $env:CHIPMUNKS_RELEASE_KEY_ALIAS = $signing.keyAlias
     $env:CHIPMUNKS_RELEASE_KEY_PASSWORD = $signing.keyPassword
-    if ($managedSigning) {
-        $keytool = Join-Path $env:JAVA_HOME 'bin/keytool.exe'
-        $aliasCheck = & $keytool -list -keystore $signing.storeFile -storepass:env CHIPMUNKS_RELEASE_STORE_PASSWORD -alias $signing.keyAlias 2>&1
-        if ($LASTEXITCODE -ne 0) { throw 'Managed signing key alias could not be verified. Open signing management and check the original key alias and password.' }
-        $aliasCheck = $null
-    }
     Write-Host '[3/5] Checking launch resources, NAS backup schema and building signed ARM64 APK...'
     Invoke-Checked $node @('client/scripts/check-android-launch.cjs')
     Invoke-Checked $node @('client/scripts/check-android-backup.cjs')
@@ -280,7 +401,12 @@ try {
     Write-Host '[4/5] Verifying APK signature, package, version and CPU architecture...'
     $signer = Join-Path $buildTools 'apksigner.bat'
     $signature = & $signer verify --verbose --print-certs $apk 2>&1
-    if ($LASTEXITCODE -ne 0 -or ($signature -join "`n") -match 'CN=Android Debug') { throw 'APK release signature verification failed.' }
+    $signatureText = $signature -join "`n"
+    if ($LASTEXITCODE -ne 0 -or $signatureText -match 'CN=Android Debug') { throw 'APK release signature verification failed.' }
+    $signerDigests = [regex]::Matches($signatureText, '(?im)^Signer #\d+ certificate SHA-256 digest:\s*([a-f\d:]+)[ \t]*$')
+    if ($signerDigests.Count -ne 1 -or $signerDigests[0].Groups[1].Value.Replace(':', '') -ne $expectedSigningCertificate) {
+        throw 'APK release certificate does not match the key verified before the build.'
+    }
     $version = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $buildRoot 'client/version.json') | ConvertFrom-Json
     $badging = (& (Join-Path $buildTools 'aapt.exe') dump badging $apk) -join "`n"
     if ($LASTEXITCODE -ne 0 -or $badging -notmatch "name='com.chipmunks.traceability'" -or
@@ -360,18 +486,49 @@ try {
         }
     } finally { $zip.Dispose() }
     Write-Host '[5/5] Saving verified APK...'
-    $output = Join-Path $repo 'dist/apk'
-    New-Item -ItemType Directory -Force -Path $output | Out-Null
-    $destination = Join-Path $output "$($version.appName)_$($version.version)_arm64_$stamp.apk"
-    if (Test-Path -LiteralPath $destination) { throw 'Output APK already exists; refusing to overwrite it.' }
-    Copy-Item -LiteralPath $apk -Destination $destination
-    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $destination).Hash
-    [IO.File]::WriteAllText("$destination.sha256", "$hash  $([IO.Path]::GetFileName($destination))`n")
-    [IO.File]::WriteAllText((Join-Path $output "$stamp-verification.txt"), "$badging`n$($signature -join "`n")`nSHA256=$hash`n")
+    $apkName = "$($version.appName)_$($version.version)_arm64_$stamp.apk"
+    if ($apkName.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0) { throw 'Invalid output APK filename.' }
+    $destination = Join-Path $output $apkName
+    $reportName = "$stamp-verification.txt"
+    $verificationName = "$apkName.verification.json"
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $apk).Hash.ToLowerInvariant()
+    $stage = Join-Path $buildRoot '.chipmunks-apk-metadata'
+    Test-AndroidBuildCacheEntry $stage -Directory | Out-Null
+    [IO.Directory]::CreateDirectory($stage) | Out-Null
+    $stagedSha = Join-Path $stage 'sha256'
+    $stagedReport = Join-Path $stage 'verification.txt'
+    $stagedVerification = Join-Path $stage 'verification.json'
+    $stagedBaseline = Join-Path $stage 'ota-baseline.json'
+    foreach ($file in @($stagedSha, $stagedReport, $stagedVerification, $stagedBaseline)) {
+        Test-AndroidBuildCacheEntry $file | Out-Null
+    }
+    [IO.File]::WriteAllText($stagedSha, "$hash  $apkName`n")
+    [IO.File]::WriteAllText($stagedReport, "$badging`n$($signature -join "`n")`nSHA256=$hash`n")
+    $verification = [ordered]@{ version = $version.version; versionCode = $version.versionCode;
+        buildId = $buildId; builtAt = (Get-Date).ToString('o'); file = $apkName;
+        length = ([IO.FileInfo]$apk).Length; sha256 = $hash }
+    [IO.File]::WriteAllText($stagedVerification, ($verification | ConvertTo-Json))
     $otaBaseline = Get-Content (Join-Path $buildRoot 'client/ota-runtime.json') -Raw | ConvertFrom-Json
     $otaBaseline | Add-Member -NotePropertyName version -NotePropertyValue $version.version
-    $otaBaseline | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $output 'ota-baseline.json')
-    Write-Host "BUILD SUCCEEDED`nAPK: $destination`nSHA256: $hash`nLog: $logDir\$stamp.log" -ForegroundColor Green
+    [IO.File]::WriteAllText($stagedBaseline, ($otaBaseline | ConvertTo-Json))
+    Invoke-ApkPublicationGuard $buildId {
+        Test-AndroidBuildCacheEntry (Split-Path $output -Parent) -Directory | Out-Null
+        foreach ($name in @($apkName, "$apkName.sha256", $reportName, $verificationName)) {
+            if (Test-Path -LiteralPath (Join-Path $output $name)) {
+                throw 'Output APK or verification file already exists; refusing to overwrite it.'
+            }
+        }
+        Publish-BuildArtifactSet -OutputDirectory $output -Kind 'apk' -Files @(
+            @{ Source = $stagedSha; Name = "$apkName.sha256" },
+            @{ Source = $stagedReport; Name = $reportName },
+            @{ Source = $stagedVerification; Name = $verificationName },
+            @{ Source = $apk; Name = $apkName; ExpectedHash = $hash },
+            @{ Source = $stagedBaseline; Name = 'ota-baseline.json' }
+        )
+        Write-Host "APK: $destination`nAPK-BUILD-ID: $buildId`nSHA256: $hash"
+        Write-Host "VERIFICATION: $(Join-Path $output $verificationName)`nLog: $logDir\$stamp.log"
+        Write-Host 'BUILD SUCCEEDED' -ForegroundColor Green
+    }
 } catch {
     Write-Host ("BUILD FAILED: " + (Protect-BuildOutput $_.Exception.Message)) -ForegroundColor Red
     if ($_.Exception.Message.Contains('[GUI:ATTENTION:SDK_LICENSE]')) { exit 2 }
@@ -391,6 +548,7 @@ try {
     else { Remove-Item -LiteralPath Env:COREPACK_ENABLE_DOWNLOAD_PROMPT -ErrorAction SilentlyContinue }
     $ProgressPreference = $previousProgressPreference
     if ($transcript) { Stop-Transcript | Out-Null }
+    if ($cacheLock) { $cacheLock.Dispose() }
     if ($lock) { $lock.Dispose() }
     Set-Location -LiteralPath $repo
 }

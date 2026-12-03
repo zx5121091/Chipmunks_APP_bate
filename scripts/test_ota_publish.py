@@ -141,10 +141,12 @@ class OtaPublishingWorkflowTest(unittest.TestCase):
                 return self.runtime
             if command[1] == '-p':
                 return 'fake-expo-cli'
+            self.assertEqual(kwargs['env']['WAREHOUSE_OTA_EXPORT_RUNTIME'], self.runtime)
             return json.dumps({'version': self.version})
 
         def export_command(command, **kwargs):
             events.append('export')
+            self.assertEqual(kwargs['env']['WAREHOUSE_OTA_EXPORT_RUNTIME'], self.runtime)
             folder = Path(command[command.index('--output-dir') + 1])
             for name in ['metadata.json', 'bundle.hbc', 'picture']:
                 shutil.copyfile(self.export / name, folder / name)
@@ -205,6 +207,22 @@ class OtaPublishingWorkflowTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'APK'):
             self.invoke_main(['--package-file', str(self.package)], check_publish_connection=preflight)
         preflight.assert_not_called()
+
+    def test_interrupted_apk_delivery_blocks_ota_before_contacting_server(self):
+        (self.root / 'dist/apk/.chipmunks-publication-apk').mkdir()
+        preflight = mock.Mock()
+        with self.assertRaisesRegex(ValueError, 'APK 上次交付尚未完成'):
+            self.invoke_main(['--package-file', str(self.package)], check_publish_connection=preflight)
+        preflight.assert_not_called()
+
+    def test_apk_delivery_started_after_ota_preflight_blocks_upload(self):
+        journal = self.root / 'dist/apk/.chipmunks-publication-apk'
+        preflight = mock.Mock(side_effect=lambda _token: journal.mkdir())
+        upload = mock.Mock()
+        with self.assertRaisesRegex(ValueError, 'APK 上次交付尚未完成'):
+            self.invoke_main(['--package-file', str(self.package)], check_publish_connection=preflight,
+                             upload_package=upload)
+        upload.assert_not_called()
 
     def test_valid_saved_archive_passes_and_corrupt_or_traversal_archive_fails(self):
         self.assertEqual(publisher.validate_saved_package(self.data), self.manifest)

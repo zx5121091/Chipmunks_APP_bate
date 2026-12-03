@@ -5,8 +5,7 @@ try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 $OutputEncoding = [Text.Encoding]::UTF8
 $repo = Split-Path $PSScriptRoot -Parent
 $NonInteractive = $NonInteractive -or $env:CHIPMUNKS_BUILD_GUI -eq '1' -or $env:CHIPMUNKS_APK_GUI -eq '1'
-$lock = $null; $transcript = $false; $runRoot = $null; $retainRun = $false
-$publishedFiles = New-Object Collections.Generic.List[object]
+$lock = $null; $transcript = $false; $runRoot = $null
 $publicationMutex = $null; $ownsPublicationMutex = $false
 $previousProgressPreference = $ProgressPreference
 $hadPythonUtf8 = Test-Path Env:PYTHONUTF8
@@ -42,11 +41,12 @@ function Assert-SyncExecutable {
     if (-not [IO.File]::Exists($Path)) { throw 'PyInstaller did not produce an executable.' }
     $stream = [IO.File]::OpenRead($Path); $reader = New-Object IO.BinaryReader($stream)
     try {
-        if ($stream.Length -lt 68 -or $reader.ReadUInt16() -ne 0x5a4d) { throw 'Sync executable verification failed: missing MZ header.' }
+        if ($stream.Length -lt 70 -or $reader.ReadUInt16() -ne 0x5a4d) { throw 'Sync executable verification failed: missing MZ header.' }
         $stream.Position = 60; $peOffset = $reader.ReadInt32()
-        if ($peOffset -lt 64 -or $peOffset -gt $stream.Length - 4) { throw 'Sync executable verification failed: invalid PE offset.' }
+        if ($peOffset -lt 64 -or $peOffset -gt $stream.Length - 6) { throw 'Sync executable verification failed: invalid PE offset.' }
         $stream.Position = $peOffset
         if ($reader.ReadUInt32() -ne 0x4550) { throw 'Sync executable verification failed: missing PE signature.' }
+        if ($reader.ReadUInt16() -ne 0x8664) { throw 'Sync executable verification failed: expected Windows x64 architecture.' }
     } finally { $reader.Dispose(); $stream.Dispose() }
 }
 
@@ -82,6 +82,11 @@ try {
         catch { throw 'Another sync build or preparation is running. Wait for it to finish.' }
         $stamp = Get-Date -Format 'yyyyMMdd_HHmmss_fff'
         Start-Transcript -Path (Join-Path $logDir "$stamp.log") | Out-Null; $transcript = $true
+    }
+    if (-not $CheckOnly -and -not $PrepareOnly) {
+        . (Join-Path $PSScriptRoot 'build-artifact-publication.ps1')
+        $dist = Assert-SyncDirectory (Join-Path $PSScriptRoot 'dist')
+        Repair-BuildArtifactPublication -OutputDirectory $dist -Kind 'sync'
     }
     Write-Host '[1/4] Preparing verified sync build dependencies...'
     . (Join-Path $PSScriptRoot 'build-environment.ps1')
@@ -142,9 +147,7 @@ try {
         throw 'Embedded sync image resource verification failed. The previous sync executable was preserved.'
     }
     $hash = Get-SyncHash $packagedExe
-    $dist = Assert-SyncDirectory (Join-Path $PSScriptRoot 'dist')
-    [IO.Directory]::CreateDirectory($dist) | Out-Null
-    # Publish one stable filename. Stage and recovery files stay outside the delivery folder.
+    # Delivery keeps one stable filename. The transaction keeps its own recovery copies.
     $delivery = Join-Path $dist "$appName.exe"
     $shaFile = $delivery + '.sha256'; $verificationFile = $delivery + '.verification.json'
     $buildId = $env:CHIPMUNKS_BUILD_TASK_ID
@@ -158,13 +161,13 @@ try {
     $stagedSha = $stagedExe + '.sha256'; $stagedVerification = $stagedExe + '.verification.json'
     [IO.File]::WriteAllText($stagedSha, ($hash + '  ' + [IO.Path]::GetFileName($delivery) + "`r`n"), [Text.UTF8Encoding]::new($false))
     $verification = [ordered]@{ version = $version; buildId = $buildId; builtAt = (Get-Date).ToString('o'); file = [IO.Path]::GetFileName($delivery);
-        length = ([IO.FileInfo]$stagedExe).Length; sha256 = $hash; peHeaderVerified = $true; source = 'scripts/label_sync_server.py' }
+        length = ([IO.FileInfo]$stagedExe).Length; sha256 = $hash; peHeaderVerified = $true; peMachine = 'x64'; source = 'scripts/label_sync_server.py' }
     [IO.File]::WriteAllText($stagedVerification, ($verification | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
-    # Commit the EXE last; undo metadata replacements if the EXE is locked or publication fails.
+    # Commit the EXE last; the journal can roll the whole set back after a hard exit.
     $publications = @(
-        @{ staged = $stagedSha; destination = $shaFile },
-        @{ staged = $stagedVerification; destination = $verificationFile },
-        @{ staged = $stagedExe; destination = $delivery }
+        @{ Source = $stagedSha; Name = [IO.Path]::GetFileName($shaFile) },
+        @{ Source = $stagedVerification; Name = [IO.Path]::GetFileName($verificationFile) },
+        @{ Source = $stagedExe; Name = [IO.Path]::GetFileName($delivery); ExpectedHash = $hash }
     )
     # The GUI defers cancellation while this brief publication section owns the mutex.
     # Taking the same mutex before terminating the job also closes the entry race.
@@ -173,47 +176,21 @@ try {
     catch [Threading.AbandonedMutexException] { $ownsPublicationMutex = $true }
     if (-not $ownsPublicationMutex) { throw 'Could not enter the sync publication section. The previous EXE was preserved.' }
     try {
-        foreach ($publication in $publications) {
-            $destination = $publication.destination
-            if (([IO.File]::Exists($destination) -or [IO.Directory]::Exists($destination)) -and
-                (([IO.File]::GetAttributes($destination) -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
-                throw 'Refusing a redirected sync delivery file.'
-            }
-            $existed = [IO.File]::Exists($destination)
-            $backup = Join-Path $stageRoot ([guid]::NewGuid().ToString('N') + '.previous')
-            if ($existed) { [IO.File]::Replace($publication.staged, $destination, $backup) }
-            else { [IO.File]::Move($publication.staged, $destination) }
-            $publishedFiles.Add(@{ destination = $destination; existed = $existed; backup = $backup })
-        }
-        Assert-SyncExecutable $delivery
-        if ((Get-SyncHash $delivery) -ne $hash) { throw 'The published sync executable failed hash verification.' }
+        Publish-BuildArtifactSet -OutputDirectory $dist -Kind 'sync' -Files $publications
     } catch {
-        $publicationError = $_.Exception.Message
-        for ($index = $publishedFiles.Count - 1; $index -ge 0; $index--) {
-            $published = $publishedFiles[$index]
-            try {
-                if ($published.existed) {
-                    if ([IO.File]::Exists($published.destination)) { [IO.File]::Replace($published.backup, $published.destination, $published.backup + '.rollback') }
-                    else { [IO.File]::Move($published.backup, $published.destination) }
-                } elseif ([IO.File]::Exists($published.destination)) { [IO.File]::Delete($published.destination) }
-            } catch {
-                $retainRun = $true
-                Write-Host ('[WARN] Recovery files retained in ' + $stageRoot + ': ' + $_.Exception.Message)
-            }
-        }
-        throw ('Could not publish the sync EXE. Close the running sync helper and retry; check file permissions if it is already closed. No alternative EXE was created. Details: ' + $publicationError)
+        throw ('Could not publish the sync EXE. Close the running sync helper and retry; check file permissions if it is already closed. No alternative EXE was created. Details: ' + $_.Exception.Message)
     }
-    Write-Output 'BUILD SUCCEEDED'
     Write-Output "EXE: $delivery"
     Write-Output "SHA256: $hash"
     Write-Output "EXE-BUILD-ID: $buildId"
     Write-Output "VERIFICATION: $verificationFile"
+    Write-Output 'BUILD SUCCEEDED'
     exit 0
 } catch { Write-Host ('BUILD FAILED: ' + $_.Exception.Message); exit 1 }
 finally {
     if ($ownsPublicationMutex) { $publicationMutex.ReleaseMutex() }
     if ($publicationMutex) { $publicationMutex.Dispose() }
-    if ($runRoot -and -not $retainRun) {
+    if ($runRoot) {
         try { Remove-OwnedSyncRun $runRoot $temporaryRoot }
         catch { Write-Host ('[WARN] Temporary files retained: ' + $_.Exception.Message) }
     }

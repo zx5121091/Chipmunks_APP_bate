@@ -301,6 +301,8 @@ namespace Chipmunks.ApkBuilder
             shownDropped = 0;
             logBox.Clear();
             stages.Visible = !PreviewSelected;
+            var layout = (TableLayoutPanel)stages.Parent;
+            layout.RowStyles[1].Height = PreviewSelected ? 0 : layout.RowStyles[2].Height * 42 / 54;
             startButton.Text = PreviewSelected ? "启动预览" : "开始构建";
             checkButton.Text = PreviewSelected ? "打开网页" : "检查环境";
             cancelButton.Text = PreviewSelected ? "停止预览" : "停止任务";
@@ -500,6 +502,7 @@ namespace Chipmunks.ApkBuilder
             progress.MarqueeAnimationSpeed = 0;
             progress.Style = ProgressBarStyle.Blocks;
             progress.Value = result.State == BuildState.Succeeded ? 100 : 0;
+            activity.Text = "用时 " + FormatDuration(DateTime.UtcNow - taskStartedAt);
             currentLog = result.LogPath ?? currentLog;
             currentApk = mode == BuildMode.PublishUpdate || (result.State == BuildState.Succeeded && mode == BuildMode.Build) ? result.ArtifactPath : null;
             stateDetail.ForeColor = resultText.ForeColor = Muted;
@@ -509,9 +512,10 @@ namespace Chipmunks.ApkBuilder
                     stateTitle.Text = mode == BuildMode.PublishUpdate ? "热更新发布成功" : mode == BuildMode.Build ? "构建成功" : mode == BuildMode.PrepareEnvironment ? "环境准备完成" : "环境检查通过";
                     stateTitle.ForeColor = Good;
                     stateDetail.Text = mode == BuildMode.PublishUpdate ? "服务器已确认发布。请在 PDA 检查热更新并应用。" : mode == BuildMode.Build ? "本次" + TargetName + "已完成构建及校验，可以打开文件夹查看。" : "可以开始构建" + TargetName + "。";
+                    if (result.LateCancellation) stateDetail.Text = "收到停止请求时已进入交付。本次" + TargetName + "已提交并校验，可以打开文件夹查看。";
                     resultText.Text = mode == BuildMode.PublishUpdate ? "更新 " + (result.UpdateId ?? "—") + "  ·  " + BuildToolsWindow.SizeText(result.ArtifactBytes) + "  ·  兼容版本 " + (result.Runtime ?? "—") : currentApk ?? "环境就绪，返回主窗口后可开始构建。";
                     if (!String.IsNullOrWhiteSpace(result.WarningMessage)) {
-                        stateDetail.Text = mode == BuildMode.Build ? "本次" + TargetName + "已完成校验；日志收尾异常，详情见下方及完整日志。" : "任务已完成；日志收尾异常，详情见下方及完整日志。";
+                        if (!result.LateCancellation) stateDetail.Text = mode == BuildMode.Build ? "本次" + TargetName + "已完成校验；日志收尾异常，详情见下方及完整日志。" : "任务已完成；日志收尾异常，详情见下方及完整日志。";
                         stateDetail.ForeColor = resultText.ForeColor = Warning;
                         // The result row shares its fixed height with the update
                         // notes entry. Keep the warning visible instead of adding
@@ -658,7 +662,7 @@ namespace Chipmunks.ApkBuilder
 
         internal void StopTask()
         {
-            if (PreviewSelected) { preview.Stop(); errorSummary = null; stateTitle.Text = "网页预览已停止"; progress.Style = ProgressBarStyle.Blocks; SetCommands(); return; }
+            if (PreviewSelected) { preview.Stop(); errorSummary = null; stateTitle.Text = "正在停止网页预览"; progress.Style = ProgressBarStyle.Blocks; SetCommands(); return; }
             if (!busy) return;
             cancelButton.Enabled = false;
             stateTitle.Text = "正在停止任务";

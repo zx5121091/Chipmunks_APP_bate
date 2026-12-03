@@ -1,4 +1,4 @@
-# Contract shared with SigningStore.cs. Never write passwords to disk or output.
+﻿# Contract shared with SigningStore.cs. Never write passwords to disk or output.
 function Get-ManagedSigningPath {
     param([Parameter(Mandatory=$true)][string]$RepositoryPath)
     $normalized = [IO.Path]::GetFullPath($RepositoryPath).TrimEnd('\').ToUpperInvariant()
@@ -8,8 +8,99 @@ function Get-ManagedSigningPath {
     return Join-Path $env:LOCALAPPDATA ("ChipmunksBuildTools/signing/$name.dat")
 }
 
+function Get-ManagedOtaPublishTokenPath {
+    return Join-Path $env:LOCALAPPDATA 'ChipmunksBuildTools/ota/publish-token.bin'
+}
+
+function Invoke-BuildConfigurationRead {
+    param([Parameter(Mandatory=$true)][scriptblock]$Read)
+    $tokenPath = [IO.Path]::GetFullPath((Get-ManagedOtaPublishTokenPath))
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($tokenPath.ToUpperInvariant()))).Replace('-', '').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+    $mutex = [Threading.Mutex]::new($false, "Global\Chipmunks.Build.Configuration.$hash")
+    $held = $false
+    try {
+        try { $held = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held = $true }
+        if (-not $held) { throw '构建配置正在由另一个窗口处理，请稍后重试。' }
+        if ([IO.File]::Exists($tokenPath + '.restore.json')) { throw '构建配置上次恢复尚未完成。请先打开构建工具设置，由设置恢复原配置或完成清理后重试。' }
+        & $Read
+    } finally {
+        if ($held) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+}
+
+function Get-ManagedOtaPublishToken {
+    return Invoke-BuildConfigurationRead {
+        Add-Type -AssemblyName System.Security
+        $path = Get-ManagedOtaPublishTokenPath
+        $file = [IO.FileInfo]::new($path)
+        if (-not $file.Exists -or $file.Length -le 0 -or $file.Length -gt 65536) { throw '本机发布凭据缺失或损坏，请在设置中重新配置。' }
+        $cipher = [IO.File]::ReadAllBytes($path)
+        $plain = $null
+        try {
+            $plain = [Security.Cryptography.ProtectedData]::Unprotect($cipher, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+            $token = [Text.Encoding]::UTF8.GetString($plain)
+            if ($token -cnotmatch '\A[A-Za-z0-9_-]{32,512}\z') { throw '本机发布凭据格式无效，请重新配置。' }
+            return $token
+        } finally {
+            [Array]::Clear($cipher, 0, $cipher.Length)
+            if ($plain) { [Array]::Clear($plain, 0, $plain.Length) }
+        }
+    }
+}
+
+function Get-VerifiedReleaseCertificate {
+    param([string]$JavaPath, [byte[]]$KeyBytes, [string]$Alias, [string]$StorePassword, [string]$KeyPassword, [switch]$AllowJks)
+    $source = Join-Path $PSScriptRoot 'apk-builder/VerifyReleaseKey.java'
+    if (-not ([IO.File]::Exists($JavaPath) -and [IO.File]::Exists($source))) { throw '缺少 JDK 17 或发布签名校验组件，请准备 APK 构建环境并核对项目目录。' }
+    if (-not $KeyBytes -or $KeyBytes.Length -gt 4MB -or $Alias.Length -gt 200 -or $StorePassword.Length -gt 1024 -or $KeyPassword.Length -gt 1024) { throw '缺少签名文件或签名参数超出范围。' }
+    $packet = [IO.MemoryStream]::new($KeyBytes.Length + 9016)
+    $writer = [IO.BinaryWriter]::new($packet, [Text.Encoding]::UTF8, $true)
+    $process = $null
+    try {
+        foreach ($value in @($Alias, $StorePassword, $KeyPassword)) {
+            $bytes = [Text.Encoding]::UTF8.GetBytes($value)
+            try { $writer.Write([int]$bytes.Length); $writer.Write($bytes) }
+            finally { [Array]::Clear($bytes, 0, $bytes.Length) }
+        }
+        $writer.Write([int]$KeyBytes.Length)
+        $writer.Write($KeyBytes)
+        $writer.Flush()
+        $arguments = '-Xmx128m "' + $source + '"'
+        if ($AllowJks) { $arguments += ' --allow-jks' }
+        $start = [Diagnostics.ProcessStartInfo]::new($JavaPath, $arguments)
+        $start.UseShellExecute = $false; $start.CreateNoWindow = $true
+        $start.RedirectStandardInput = $true; $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true
+        foreach ($name in @('JAVA_TOOL_OPTIONS','JDK_JAVA_OPTIONS','_JAVA_OPTIONS','CLASSPATH')) { $start.EnvironmentVariables.Remove($name) }
+        $process = [Diagnostics.Process]::Start($start)
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.ReadToEndAsync()
+        $inputStream = $process.StandardInput.BaseStream
+        $send = $inputStream.WriteAsync($packet.GetBuffer(), 0, [int]$packet.Length)
+        if (-not $send.Wait(30000)) { $process.Kill(); throw '发布签名校验超时，请检查 JDK 17 后重试。' }
+        $inputStream.Dispose()
+        if (-not $process.WaitForExit(30000)) { $process.Kill(); throw '发布签名校验超时，请检查 JDK 17 后重试。' }
+        $fingerprint = $output.GetAwaiter().GetResult().Trim()
+        $null = $errors.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0 -or $fingerprint -cnotmatch '\A[0-9a-f]{64}\z') { throw 'JDK 17 无法使用此发布密钥，请核对签名文件、实际密钥别名及密码。' }
+        return $fingerprint
+    } finally {
+        if ($process) { $process.Dispose() }
+        $buffer = $packet.GetBuffer()
+        [Array]::Clear($buffer, 0, $buffer.Length)
+        $writer.Dispose(); $packet.Dispose()
+    }
+}
+
 function Get-ManagedSigning {
-    param([Parameter(Mandatory=$true)][string]$RepositoryPath, [switch]$MetadataOnly)
+    param([Parameter(Mandatory=$true)][string]$RepositoryPath, [string]$JavaPath, [switch]$MetadataOnly)
+    return Invoke-BuildConfigurationRead { Read-ManagedSigning -RepositoryPath $RepositoryPath -JavaPath $JavaPath -MetadataOnly:$MetadataOnly }
+}
+
+function Read-ManagedSigning {
+    param([string]$RepositoryPath, [string]$JavaPath, [switch]$MetadataOnly)
     $managedPath = Get-ManagedSigningPath $RepositoryPath
     if (-not [IO.File]::Exists($managedPath)) { return $null }
     $plain = $null; $keyBytes = $null; $certificates = $null; $certificate = $null; $work = $null
@@ -34,6 +125,8 @@ function Get-ManagedSigning {
         try { $fingerprint = [BitConverter]::ToString($hash.ComputeHash($certificate.RawData)).Replace('-', '') }
         finally { $hash.Dispose() }
         if ($fingerprint -ne ([string]$profile.certificateSha256).Replace(':','').Replace('-','')) { throw 'Managed certificate identity mismatch.' }
+        $javaFingerprint = Get-VerifiedReleaseCertificate -JavaPath $JavaPath -KeyBytes $keyBytes -Alias $profile.keyAlias -StorePassword $profile.storePassword -KeyPassword $profile.keyPassword
+        if ($javaFingerprint -ne $fingerprint) { throw 'Managed key alias points to a different certificate.' }
         $storeFile = $managedPath
         if (-not $MetadataOnly) {
             $taskId = $env:CHIPMUNKS_SIGNING_TASK_ID

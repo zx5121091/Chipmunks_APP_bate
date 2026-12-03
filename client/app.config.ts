@@ -54,7 +54,7 @@ export default function appConfig({ config }: ConfigContext): ExpoConfig {
     "slug": slugAppName,
     "version": versionConfig.version,
     "orientation": "portrait",
-    runtimeVersion: require('./ota-runtime.json').runtimeVersion,
+    runtimeVersion: process.env.WAREHOUSE_OTA_EXPORT_RUNTIME || require('./ota-runtime.json').runtimeVersion,
     updates: { url: 'https://erp.chipmunks.fun/app-updates/manifest', checkAutomatically: 'NEVER', fallbackToCacheTimeout: 0 },
     "icon": "./assets/images/icon.png",
     "scheme": "chipmunkswarehouse",

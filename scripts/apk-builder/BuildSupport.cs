@@ -107,7 +107,7 @@ namespace Chipmunks.ApkBuilder
 
     public static class ChangeAssessment
     {
-        private static readonly string[] NativeInputs = { "client/android", "client/plugins", "patches", "client/package.json",
+        private static readonly string[] NativeInputs = { "client/android", "client/modules", "client/plugins", "patches", "client/package.json",
             "client/app.config.ts", "client/constants/motionTiming.json", "pnpm-lock.yaml" };
         private static readonly string[] AppInputs = { "client/app", "client/screens", "client/components", "client/hooks", "client/contexts",
             "client/utils", "client/constants", "client/assets", "client/heroui", "client/resources", "client/global.css", "client/metro.config.js", "client/babel.config.js",
@@ -115,7 +115,8 @@ namespace Chipmunks.ApkBuilder
         private static readonly string[] SyncInputs = { "scripts/label_sync_server.py", "scripts/label_templates", "scripts/assets", "scripts/icon.ico",
             "scripts/sync_export_folders.py", "scripts/sync_log_window.py", "scripts/sync_notifications.py", "scripts/sync_connection_qr.py",
             "scripts/sync_pairing_settings.py", "scripts/sync_window_icon.py", "scripts/sync_assets.py", "scripts/build_sync_embedded_assets.py",
-            "scripts/sync-build-requirements.txt", "scripts/build.ps1" };
+            "scripts/sync_document_notifications.py", "scripts/sync_notification_center.py", "scripts/sync_file_attributes.py",
+            "scripts/sync-build-requirements.txt", "scripts/build.ps1", "scripts/build-environment.ps1", "scripts/build-artifact-publication.ps1" };
         private static readonly HashSet<string> IgnoredDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
             "build", ".gradle", ".cxx", "node_modules", ".git", ".expo", "__pycache__", "__tests__", "testFixtures"
         };
@@ -300,6 +301,24 @@ namespace Chipmunks.ApkBuilder
             }
         }
         private static bool IsLink(FileAttributes attributes) { return (attributes & FileAttributes.ReparsePoint) != 0; }
+        private static string GetOwnedAndroidCache(string root)
+        {
+            string localConfig = System.IO.Path.Combine(root, "android-build.local");
+            if (!File.Exists(localConfig)) return null;
+            var config = BuildStateFiles.Read<Dictionary<string, object>>(localConfig);
+            object configuredRoot;
+            if (config == null || !config.TryGetValue("buildRoot", out configuredRoot) || !(configuredRoot is string)) return null;
+            string cache = Full((string)configuredRoot);
+            if (!Regex.IsMatch(cache, @"\A[A-Za-z]:\\cw-[A-Za-z0-9_-]+\z") || IsBelow(cache, root) ||
+                String.Equals(cache, root, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(cache)) return null;
+            if (IsLink(File.GetAttributes(cache))) return null;
+            AssertNoLinks(cache);
+            var marker = new FileInfo(System.IO.Path.Combine(cache, ".chipmunks-build-cache"));
+            if (!marker.Exists || IsLink(marker.Attributes) || File.ReadAllText(marker.FullName).Trim() != "chipmunks-android-build-v1") return null;
+            var owner = new FileInfo(System.IO.Path.Combine(cache, ".chipmunks-build-cache-owner"));
+            return !owner.Exists || (!IsLink(owner.Attributes) && String.Equals(File.ReadAllText(owner.FullName).Trim(), root, StringComparison.OrdinalIgnoreCase))
+                ? cache : null;
+        }
         private static DirectoryInfo SafeDirectory(string path, HashSet<string> verified, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
@@ -355,17 +374,21 @@ namespace Chipmunks.ApkBuilder
             }
             var apkRoot = SafeDirectory(System.IO.Path.Combine(root, "dist", "apk"), verified, token);
             if (apkRoot != null) {
+                string recovery = System.IO.Path.Combine(apkRoot.FullName, ".chipmunks-publication-apk");
+                bool recovering = Directory.Exists(recovery);
+                AddDirectory(list, recovery, "APK 交付恢复", "下次 APK 构建会核对并恢复交付", true, verified, token);
                 var apks = apkRoot.EnumerateFiles("*.apk").OrderByDescending(info => new[] { info.CreationTimeUtc, info.LastWriteTimeUtc }.Max()).ToList();
                 if (apks.Count > 0) protectedPaths.Add(Full(apks[0].FullName));
                 foreach (var info in apks) {
-                    bool keep = protectedPaths.Contains(Full(info.FullName));
+                    bool keep = recovering || protectedPaths.Contains(Full(info.FullName));
                     Add(list, info, "APK", keep ? "保留最近成功或最新 APK" : "历史 APK，可按需清理", keep, verified, token);
                     AddFile(list, info.FullName + ".sha256", "APK 校验", keep ? "保留最新 APK 校验" : "历史 APK 校验", keep, verified, token);
+                    AddFile(list, info.FullName + ".verification.json", "APK 交付凭据", "同一 APK 的构建任务和 SHA256", keep, verified, token);
                 }
                 foreach (var info in apkRoot.EnumerateFiles("*-verification.txt")) {
                     token.ThrowIfCancellationRequested();
                     string stamp = info.Name.Replace("-verification.txt", "");
-                    bool keep = apks.Any(apk => protectedPaths.Contains(Full(apk.FullName)) && System.IO.Path.GetFileNameWithoutExtension(apk.Name).EndsWith("_" + stamp, StringComparison.Ordinal));
+                    bool keep = recovering || apks.Any(apk => protectedPaths.Contains(Full(apk.FullName)) && System.IO.Path.GetFileNameWithoutExtension(apk.Name).EndsWith("_" + stamp, StringComparison.Ordinal));
                     Add(list, info, "APK 校验记录", keep ? "保留最新 APK 验证记录" : "历史安装包验证记录", keep, verified, token);
                 }
             }
@@ -380,6 +403,8 @@ namespace Chipmunks.ApkBuilder
             }
             var syncRoot = SafeDirectory(System.IO.Path.Combine(root, "scripts", "dist"), verified, token);
             if (syncRoot != null) {
+                AddDirectory(list, System.IO.Path.Combine(syncRoot.FullName, ".chipmunks-publication-sync"), "EXE 交付恢复",
+                    "下次同步助手构建会核对并恢复交付", true, verified, token);
                 foreach (var info in syncRoot.EnumerateFiles("*.exe"))
                     Add(list, info, "同步助手 EXE", "保留当前同步助手产物", true, verified, token);
             }
@@ -399,24 +424,16 @@ namespace Chipmunks.ApkBuilder
                     token.ThrowIfCancellationRequested();
                     if (IsLink(info.Attributes)) continue;
                     var marker = new FileInfo(System.IO.Path.Combine(info.FullName, ".chipmunks-sync-build-run"));
-                    if (marker.Exists && !IsLink(marker.Attributes) && File.ReadAllText(marker.FullName).Trim() == "chipmunks-sync-build-v1")
-                        Add(list, info, "EXE 构建缓存", "有本项目任务标记的临时构建目录", false, verified, token);
-                }
-            }
-            string localConfig = System.IO.Path.Combine(root, "android-build.local");
-            if (File.Exists(localConfig)) {
-                var config = BuildStateFiles.Read<Dictionary<string, object>>(localConfig);
-                object configuredRoot;
-                if (config != null && config.TryGetValue("buildRoot", out configuredRoot) && configuredRoot is string) {
-                    string cache = Full((string)configuredRoot);
-                    if (Regex.IsMatch(cache, @"\A[A-Za-z]:\\cw-[A-Za-z0-9_-]+\z") && !IsBelow(cache, root) && !String.Equals(cache, root, StringComparison.OrdinalIgnoreCase)) {
-                        var directory = SafeDirectory(cache, verified, token);
-                        var marker = new FileInfo(System.IO.Path.Combine(cache, ".chipmunks-build-cache"));
-                        if (directory != null && marker.Exists && !IsLink(marker.Attributes) && File.ReadAllText(marker.FullName).Trim() == "chipmunks-android-build-v1")
-                            AddDirectory(list, System.IO.Path.Combine(cache, "client", "android", "app", "build"), "APK 编译缓存", "有构建目录归属标记；下次 APK 构建会重新生成", false, verified, token);
+                    if (marker.Exists && !IsLink(marker.Attributes) && File.ReadAllText(marker.FullName).Trim() == "chipmunks-sync-build-v1") {
+                        var publish = new DirectoryInfo(System.IO.Path.Combine(info.FullName, "publish"));
+                        bool recovery = publish.Exists && (IsLink(publish.Attributes) || publish.EnumerateFiles("*.previous*").Any());
+                        Add(list, info, "EXE 构建缓存", recovery ? "保留旧版交付恢复副本" : "有本项目任务标记的临时构建目录", recovery, verified, token);
                     }
                 }
             }
+            string androidCache = GetOwnedAndroidCache(root);
+            if (androidCache != null) AddDirectory(list, System.IO.Path.Combine(androidCache, "client", "android", "app", "build"),
+                "APK 编译缓存", "有构建目录归属标记；下次 APK 构建会重新生成", false, verified, token);
             token.ThrowIfCancellationRequested();
             return list.OrderByDescending(item => item.CanDelete).ThenBy(item => item.Kind, StringComparer.Ordinal).ThenBy(item => item.Path, StringComparer.OrdinalIgnoreCase).ToList();
         }
@@ -485,6 +502,12 @@ namespace Chipmunks.ApkBuilder
                     string directory = System.IO.Path.Combine(root, "logs", name);
                     AssertNoLinks(directory); Directory.CreateDirectory(directory);
                     string file = System.IO.Path.Combine(directory, name == "ota-publish" ? "publish.lock" : "build.lock");
+                    AssertNoLinks(file);
+                    locks.Add(File.Open(file, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None));
+                }
+                string androidCache = GetOwnedAndroidCache(root);
+                if (androidCache != null) {
+                    string file = System.IO.Path.Combine(androidCache, ".chipmunks-build-cache.lock");
                     AssertNoLinks(file);
                     locks.Add(File.Open(file, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None));
                 }

@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 using Microsoft.Win32.SafeHandles;
 
 namespace Chipmunks.ApkBuilder
@@ -47,8 +48,10 @@ namespace Chipmunks.ApkBuilder
         public int ExitCode { get; internal set; }
         public string ErrorMessage { get; internal set; }
         public string WarningMessage { get; internal set; }
+        public bool LateCancellation { get; internal set; }
         public string ApkPath { get; internal set; }
         public string ArtifactPath { get; internal set; }
+        public string VerificationPath { get; internal set; }
         public BuildTarget Target { get; internal set; }
         public string LogPath { get; internal set; }
         public string AttentionCode { get; internal set; }
@@ -68,6 +71,7 @@ namespace Chipmunks.ApkBuilder
         private readonly object sync = new object();
         private readonly string repositoryPath;
         private readonly string scriptPath;
+        private readonly bool requireApkReceipt;
         private readonly string syncScriptPath;
         private readonly string logDirectory;
         private readonly string powerShellPath;
@@ -81,6 +85,7 @@ namespace Chipmunks.ApkBuilder
         private bool running;
         private bool disposed;
         private bool cancellationRequested;
+        private bool finishingPublication;
         private bool sawPublish;
         private string publishNotesFile;
         private string publishPackageFile;
@@ -91,10 +96,10 @@ namespace Chipmunks.ApkBuilder
         private bool sawSuccess;
         private bool sawCheckSuccess;
         private bool sawPrepareSuccess;
-        private string apkPath;
-        private string apkSha256;
-        private string exeBuildId;
-        private string exeSha256;
+        private string artifactPath;
+        private string artifactHash;
+        private string artifactBuildId;
+        private string verificationPath;
         private string attentionCode;
         private string failureLine;
         private string logFailure;
@@ -107,6 +112,7 @@ namespace Chipmunks.ApkBuilder
             if (options == null) throw new ArgumentNullException("options");
             if (String.IsNullOrWhiteSpace(options.RepositoryPath)) throw new ArgumentException("RepositoryPath is required.");
             repositoryPath = Path.GetFullPath(options.RepositoryPath).TrimEnd(Path.DirectorySeparatorChar);
+            requireApkReceipt = options.ScriptPath == null;
             scriptPath = Path.GetFullPath(options.ScriptPath ?? Path.Combine(repositoryPath, "scripts", "build-android-release.ps1"));
             syncScriptPath = Path.GetFullPath(options.SyncScriptPath ?? Path.Combine(repositoryPath, "scripts", "build.ps1"));
             logDirectory = options.LogDirectory == null ? null : Path.GetFullPath(options.LogDirectory);
@@ -199,7 +205,8 @@ namespace Chipmunks.ApkBuilder
                 if (running) throw new InvalidOperationException("当前构建任务尚未结束。请等待完成或停止后再试。");
                 running = true;
                 cancellationRequested = sawPublish = sawSuccess = sawCheckSuccess = sawPrepareSuccess = false;
-                apkPath = apkSha256 = exeBuildId = exeSha256 = attentionCode = failureLine = logFailure = null;
+                finishingPublication = false;
+                artifactPath = artifactHash = artifactBuildId = verificationPath = attentionCode = failureLine = logFailure = null;
                 otaPath = updateId = updateRuntime = null;
                 if (mode == BuildMode.PublishUpdate) otaPath = publishPackageFile;
                 otaBytes = 0;
@@ -218,30 +225,29 @@ namespace Chipmunks.ApkBuilder
             {
                 if (!running) return;
                 cancellationRequested = true;
-                snapshot.StageText = "正在停止本次任务…";
+                if (!finishingPublication) snapshot.StageText = "正在停止本次任务…";
             }
-            TryTerminateCurrentTask();
+            TryTerminateCurrentTask(true);
         }
 
-        private bool TryTerminateCurrentTask()
+        private bool TryTerminateCurrentTask(bool allowPublicationToFinish = false)
         {
             lock (sync)
             {
                 if (currentJob == null) return true;
+                if (allowPublicationToFinish && finishingPublication) return false;
                 bool ownsPublicationMutex = false;
                 try
                 {
                     if (currentPublicationMutex != null)
                     {
-                        // Never wait on the UI thread. The build worker retries after
-                        // the script finishes the short metadata/EXE commit section.
+                        // Once the short commit begins, let the child also finish writing its receipt and exit.
                         try { ownsPublicationMutex = currentPublicationMutex.WaitOne(0); }
                         catch (AbandonedMutexException) { ownsPublicationMutex = true; }
                         if (!ownsPublicationMutex)
                         {
-                            snapshot.StageText = cancellationRequested
-                                ? "正在完成同步助手文件交付，完成后停止…"
-                                : "正在完成同步助手文件交付，请稍候…";
+                            if (allowPublicationToFinish) finishingPublication = true;
+                            snapshot.StageText = "正在完成文件交付，请稍候…";
                             return false;
                         }
                     }
@@ -340,8 +346,9 @@ namespace Chipmunks.ApkBuilder
                     info.EnvironmentVariables.Remove("CHIPMUNKS_APK_GUI");
                     info.EnvironmentVariables.Remove("CHIPMUNKS_BUILD_GUI");
                 }
-                if (target == BuildTarget.SyncHelper && mode == BuildMode.Build)
-                    publicationMutex = new Mutex(false, @"Local\ChipmunksSyncPublish_" + signingTaskId);
+                if (mode == BuildMode.Build)
+                    publicationMutex = new Mutex(false, (target == BuildTarget.SyncHelper
+                        ? @"Local\ChipmunksSyncPublish_" : @"Local\ChipmunksApkPublish_") + signingTaskId);
                 job = new JobObject();
                 lock (sync) { currentJob = job; currentPublicationMutex = publicationMutex; }
                 if (Cancelled()) { result.State = BuildState.Cancelled; return result; }
@@ -366,10 +373,10 @@ namespace Chipmunks.ApkBuilder
                     process.BeginErrorReadLine();
                     process.StandardInput.Close();
                 }
-                if (Cancelled()) TryTerminateCurrentTask(); else gate.Set();
+                if (Cancelled()) TryTerminateCurrentTask(true); else gate.Set();
                 while (!process.WaitForExit(200))
                 {
-                    if (Cancelled() || HasLogFailure()) TryTerminateCurrentTask();
+                    if (Cancelled() || HasLogFailure()) TryTerminateCurrentTask(true);
                 }
                 result.ExitCode = process.ExitCode;
                 // End only descendants of this task, including any daemon holding a pipe open.
@@ -454,9 +461,16 @@ namespace Chipmunks.ApkBuilder
                     if (logWriter != null)
                     {
                         try { logWriter.Dispose(); }
-                        catch (Exception error) { if (result.State != BuildState.Cancelled) { result.State = BuildState.Failed; result.ErrorMessage = "无法保存任务日志：" + ProtectOutput(error.Message); } }
+                        catch (Exception error) {
+                            string message = "无法保存任务日志：" + ProtectOutput(error.Message);
+                            if (result.State == BuildState.Succeeded && result.VerificationPath != null)
+                                AddWarning(result, message);
+                            else if (result.State != BuildState.Cancelled) { result.State = BuildState.Failed; result.ErrorMessage = message; }
+                        }
                         logWriter = null;
                     }
+                    result.LateCancellation = result.State == BuildState.Succeeded && result.ArtifactPath != null &&
+                        mode == BuildMode.Build && cancellationRequested;
                     snapshot.State = result.State;
                     snapshot.StageText = result.State == BuildState.Succeeded ? "任务完成" : result.State == BuildState.Cancelled ? "已停止" : result.State == BuildState.NeedsAttention ? "需要手动处理" : "任务失败";
                     running = false;
@@ -489,77 +503,147 @@ namespace Chipmunks.ApkBuilder
 
         private BuildResult Evaluate(BuildMode mode, BuildResult result, string expectedBuildId, bool incompleteLog)
         {
+            bool stopped, publishInProgress;
             lock (sync)
             {
-                if (mode == BuildMode.PublishUpdate) {
-                    result.UpdateId = updateId;
-                    result.Runtime = updateRuntime;
-                    if (!String.IsNullOrWhiteSpace(otaPath) && Path.IsPathRooted(otaPath) && File.Exists(otaPath)) {
-                        result.ArtifactPath = otaPath;
-                        result.ArtifactBytes = new FileInfo(otaPath).Length;
-                    } else result.ArtifactBytes = otaBytes;
-                }
-                if (cancellationRequested) { result.State = BuildState.Cancelled; return result; }
-                if (!String.IsNullOrEmpty(logFailure)) { result.ErrorMessage = "无法继续保存构建日志：" + logFailure; return result; }
-                if (!String.IsNullOrEmpty(attentionCode))
-                {
-                    result.State = BuildState.NeedsAttention;
-                    result.AttentionCode = attentionCode;
-                    result.ErrorMessage = "需要手动确认 Android SDK 许可证。请使用“准备环境”打开可见窗口，阅读并确认后重新构建。";
-                    return result;
-                }
-                if (result.ExitCode != 0) { result.ErrorMessage = failureLine ?? ("任务失败，退出码 " + result.ExitCode + "。请查看完整日志。"); return result; }
-                if (mode == BuildMode.PublishUpdate) {
-                    result.State = sawPublish ? BuildState.Succeeded : BuildState.Failed;
-                    result.ErrorMessage = sawPublish ? null : "未收到服务器确认发布成功，请查看日志。";
-                    return result;
-                }
-                if (mode == BuildMode.Build)
-                {
-                    if (!String.IsNullOrEmpty(failureLine)) { result.ErrorMessage = failureLine; return result; }
-                    if (!sawSuccess) { result.ErrorMessage = "进程已退出，但没有构建成功标记。请查看日志，当前不认定为成功。"; return result; }
-                    if (String.IsNullOrWhiteSpace(apkPath) || !Path.IsPathRooted(apkPath) || !File.Exists(apkPath)) { result.ErrorMessage = "收到构建成功标记，但找不到本次产物文件。请查看日志。"; return result; }
-                    FileInfo artifact = new FileInfo(apkPath);
-                    if (artifact.Length == 0) { result.ErrorMessage = "本次产物文件为空，当前不认定为成功。"; return result; }
-                    if (snapshot.Target == BuildTarget.SyncHelper)
-                    {
-                        // File.Replace can preserve the fixed destination's CreationTime.
-                        // Bind this delivery to the current task and verify its actual bytes.
-                        if (!String.Equals(exeBuildId, expectedBuildId, StringComparison.Ordinal)) { result.ErrorMessage = "同步助手交付缺少本次任务标识，或标识不匹配。请查看日志后重新构建。"; return result; }
-                        if (!Regex.IsMatch(exeSha256 ?? String.Empty, @"\A[a-f0-9]{64}\z")) { result.ErrorMessage = "同步助手交付缺少有效的 SHA256 校验值。请查看日志后重新构建。"; return result; }
-                        string actualHash;
-                        using (FileStream stream = new FileStream(apkPath, FileMode.Open, FileAccess.Read, FileShare.Read))
-                        using (SHA256 hash = SHA256.Create())
-                            actualHash = BitConverter.ToString(hash.ComputeHash(stream)).Replace("-", String.Empty).ToLowerInvariant();
-                        if (!String.Equals(actualHash, exeSha256, StringComparison.Ordinal)) { result.ErrorMessage = "同步助手产物的 SHA256 校验不一致，当前不认定为成功。请重新构建。"; return result; }
-                    }
-                    else
-                    {
-                        // Copy-Item preserves LastWriteTime for cached source APKs, while
-                        // a newly delivered target has a new CreationTime.
-                        if (artifact.CreationTimeUtc < snapshot.StartedAtUtc.AddSeconds(-2)) { result.ErrorMessage = "成功提示指向此前已存在的产物，未找到本次新交付的文件。请查看日志。"; return result; }
-                        // Older scripts did not emit a hash. An incomplete log
-                        // cannot use that compatibility path; current scripts
-                        // always emit SHA256 and their bytes must match it.
-                        if (incompleteLog || !String.IsNullOrEmpty(apkSha256))
-                        {
-                            if (!Regex.IsMatch(apkSha256 ?? String.Empty, @"\A[a-f0-9]{64}\z")) { result.ErrorMessage = "产物缺少有效的 SHA256 校验值，当前不认定为成功。请查看日志。"; return result; }
-                            string actualHash;
-                            using (FileStream stream = new FileStream(apkPath, FileMode.Open, FileAccess.Read, FileShare.Read))
-                            using (SHA256 hash = SHA256.Create())
-                                actualHash = BitConverter.ToString(hash.ComputeHash(stream)).Replace("-", String.Empty).ToLowerInvariant();
-                            if (!String.Equals(actualHash, apkSha256, StringComparison.Ordinal)) { result.ErrorMessage = "产物的 SHA256 校验不一致，当前不认定为成功。请重新构建。"; return result; }
-                        }
-                    }
-                    result.ArtifactPath = apkPath;
-                    result.ArtifactBytes = artifact.Length;
-                    result.ApkPath = snapshot.Target == BuildTarget.Apk ? apkPath : null;
-                }
-                else if (mode == BuildMode.CheckEnvironment && !sawCheckSuccess) { result.ErrorMessage = "检查进程已退出，但没有检查通过标记。请查看完整日志。"; return result; }
-                else if (mode == BuildMode.PrepareEnvironment && !sawPrepareSuccess) { result.ErrorMessage = "准备进程已退出，但没有环境准备完成标记。请查看完整日志。"; return result; }
-                result.State = BuildState.Succeeded;
+                stopped = cancellationRequested;
+                publishInProgress = finishingPublication;
+            }
+            if (mode == BuildMode.PublishUpdate) {
+                result.UpdateId = updateId;
+                result.Runtime = updateRuntime;
+                if (!String.IsNullOrWhiteSpace(otaPath) && Path.IsPathRooted(otaPath) && File.Exists(otaPath)) {
+                    result.ArtifactPath = otaPath;
+                    result.ArtifactBytes = new FileInfo(otaPath).Length;
+                } else result.ArtifactBytes = otaBytes;
+            }
+
+            bool requiresReceipt = mode == BuildMode.Build && (result.Target == BuildTarget.SyncHelper || requireApkReceipt ||
+                artifactBuildId != null || verificationPath != null || publishInProgress);
+            if (stopped && !(requiresReceipt && (sawSuccess || publishInProgress))) {
+                result.State = BuildState.Cancelled;
                 return result;
             }
+            if (!String.IsNullOrEmpty(logFailure) && !(requiresReceipt && sawSuccess)) {
+                result.ErrorMessage = "无法继续保存构建日志：" + logFailure;
+                return result;
+            }
+            if (!String.IsNullOrEmpty(attentionCode))
+            {
+                result.State = BuildState.NeedsAttention;
+                result.AttentionCode = attentionCode;
+                result.ErrorMessage = "需要手动确认 Android SDK 许可证。请使用“准备环境”打开可见窗口，阅读并确认后重新构建。";
+                return result;
+            }
+            // Stop can win immediately after the child releases the commit guard.
+            // In that race require the complete receipt and recheck all delivered files.
+            bool stoppedAfterReceipt = stopped && requiresReceipt && sawSuccess && result.ExitCode == JobObject.TerminatedExitCode;
+            if (result.ExitCode != 0 && !stoppedAfterReceipt) {
+                result.ErrorMessage = failureLine ?? ("任务失败，退出码 " + result.ExitCode + "。请查看完整日志。");
+                return result;
+            }
+            if (mode == BuildMode.PublishUpdate) {
+                result.State = sawPublish ? BuildState.Succeeded : BuildState.Failed;
+                result.ErrorMessage = sawPublish ? null : "未收到服务器确认发布成功，请查看日志。";
+                return result;
+            }
+            if (mode == BuildMode.Build)
+            {
+                if (!String.IsNullOrEmpty(failureLine)) { result.ErrorMessage = failureLine; return result; }
+                if (!sawSuccess) { result.ErrorMessage = "进程已退出，但没有构建成功标记。请查看日志，当前不认定为成功。"; return result; }
+                if (String.IsNullOrWhiteSpace(artifactPath) || !Path.IsPathRooted(artifactPath) || !File.Exists(artifactPath)) { result.ErrorMessage = "收到构建成功标记，但找不到本次产物文件。请查看日志。"; return result; }
+                var artifact = new FileInfo(artifactPath);
+                if (requiresReceipt)
+                {
+                    try { result.ArtifactBytes = VerifyDelivery(artifact, expectedBuildId); }
+                    catch (Exception error) {
+                        result.ErrorMessage = "交付核验失败：" + ProtectOutput(error.Message);
+                        return result;
+                    }
+                    result.VerificationPath = Path.GetFullPath(verificationPath);
+                    if (!String.IsNullOrEmpty(logFailure)) AddWarning(result, "构建日志写入不完整：" + logFailure);
+                }
+                else
+                {
+                    // Compatibility for old APK scripts; a log that did not drain
+                    // still requires the actual artifact hash.
+                    if (artifact.Length == 0) { result.ErrorMessage = "本次产物文件为空，当前不认定为成功。"; return result; }
+                    if (artifact.CreationTimeUtc < snapshot.StartedAtUtc.AddSeconds(-2)) { result.ErrorMessage = "成功提示指向此前已存在的产物，未找到本次新交付的文件。请查看日志。"; return result; }
+                    if (incompleteLog || !String.IsNullOrEmpty(artifactHash))
+                    {
+                        using (var stream = artifact.Open(FileMode.Open, FileAccess.Read, FileShare.Read))
+                            CheckArtifactHash(stream, artifactHash == null ? null : artifactHash.ToLowerInvariant());
+                    }
+                    result.ArtifactBytes = artifact.Length;
+                }
+                result.ArtifactPath = artifact.FullName;
+                result.ApkPath = result.Target == BuildTarget.Apk ? result.ArtifactPath : null;
+            }
+            else if (mode == BuildMode.CheckEnvironment && !sawCheckSuccess) { result.ErrorMessage = "检查进程已退出，但没有检查通过标记。请查看完整日志。"; return result; }
+            else if (mode == BuildMode.PrepareEnvironment && !sawPrepareSuccess) { result.ErrorMessage = "准备进程已退出，但没有环境准备完成标记。请查看完整日志。"; return result; }
+            result.State = BuildState.Succeeded;
+            return result;
+        }
+
+        private long VerifyDelivery(FileInfo artifact, string expectedBuildId)
+        {
+            if (!String.Equals(artifactBuildId, expectedBuildId, StringComparison.Ordinal))
+                throw new InvalidDataException("交付回执缺少本次任务标识，或标识不匹配。");
+            if (!Regex.IsMatch(artifactHash ?? String.Empty, @"\A[a-f0-9]{64}\z"))
+                throw new InvalidDataException("交付回执缺少有效的 SHA256 校验值。");
+            string expectedPath = artifact.FullName + ".verification.json";
+            if (String.IsNullOrEmpty(verificationPath) || !Path.IsPathRooted(verificationPath) ||
+                !String.Equals(Path.GetFullPath(verificationPath), expectedPath, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("交付回执缺少正确的验证文件路径。");
+
+            // Keep all three files open until verification completes so publication cannot replace just one of them.
+            using (var executable = artifact.Open(FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var checksum = File.Open(artifact.FullName + ".sha256", FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var receipt = File.Open(expectedPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                CheckArtifactHash(executable, artifactHash);
+                if (!String.Equals(ReadSidecar(checksum).TrimEnd('\r', '\n'), artifactHash + "  " + artifact.Name, StringComparison.Ordinal))
+                    throw new InvalidDataException("交付 SHA256 文件与产物不一致。");
+                var verification = new JavaScriptSerializer().Deserialize<ArtifactVerification>(ReadSidecar(receipt));
+                if (verification == null || verification.buildId != expectedBuildId ||
+                    verification.file != artifact.Name || verification.length != executable.Length || verification.sha256 != artifactHash)
+                    throw new InvalidDataException("交付验证 JSON 与本次任务或产物不一致。");
+                return executable.Length;
+            }
+        }
+
+        private sealed class ArtifactVerification
+        {
+            public ArtifactVerification() { }
+            public string buildId { get; set; }
+            public string file { get; set; }
+            public long length { get; set; }
+            public string sha256 { get; set; }
+        }
+
+        private static string ReadSidecar(FileStream stream)
+        {
+            if (stream.Length <= 0 || stream.Length > 16384) throw new InvalidDataException("交付验证文件大小无效。");
+            using (var reader = new StreamReader(stream, Encoding.UTF8, true, 1024, true))
+                return reader.ReadToEnd();
+        }
+
+        private static void CheckArtifactHash(FileStream stream, string expected)
+        {
+            if (stream.Length == 0) throw new InvalidDataException("本次产物文件为空，当前不认定为成功。");
+            if (!Regex.IsMatch(expected ?? String.Empty, @"\A[a-f0-9]{64}\z"))
+                throw new InvalidDataException("产物缺少有效的 SHA256 校验值，当前不认定为成功。");
+            using (SHA256 hash = SHA256.Create())
+            {
+                string actual = BitConverter.ToString(hash.ComputeHash(stream)).Replace("-", String.Empty).ToLowerInvariant();
+                if (!String.Equals(actual, expected, StringComparison.Ordinal))
+                    throw new InvalidDataException("产物的 SHA256 校验不一致，当前不认定为成功。");
+            }
+        }
+
+        private static void AddWarning(BuildResult result, string message)
+        {
+            result.WarningMessage = String.IsNullOrEmpty(result.WarningMessage) ? message : result.WarningMessage + " " + message;
         }
 
         private bool Cancelled() { lock (sync) { return cancellationRequested; } }
@@ -609,10 +693,10 @@ namespace Chipmunks.ApkBuilder
                 if (trimmed == "BUILD SUCCEEDED") sawSuccess = true;
                 if (trimmed.StartsWith("CHECK PASSED:", StringComparison.Ordinal)) sawCheckSuccess = true;
                 if (trimmed == (snapshot.Target == BuildTarget.Apk ? "APK ENVIRONMENT READY. No APK build started." : "SYNC ENVIRONMENT READY. No EXE build started.")) sawPrepareSuccess = true;
-                if (trimmed.StartsWith(snapshot.Target == BuildTarget.Apk ? "APK:" : "EXE:", StringComparison.Ordinal)) apkPath = trimmed.Substring(4).Trim();
-                if (snapshot.Target == BuildTarget.SyncHelper && trimmed.StartsWith("EXE-BUILD-ID:", StringComparison.Ordinal)) exeBuildId = trimmed.Substring(13).Trim();
-                if (snapshot.Target == BuildTarget.SyncHelper && trimmed.StartsWith("SHA256:", StringComparison.Ordinal)) exeSha256 = trimmed.Substring(7).Trim();
-                if (snapshot.Target == BuildTarget.Apk && trimmed.StartsWith("SHA256:", StringComparison.Ordinal)) apkSha256 = trimmed.Substring(7).Trim().ToLowerInvariant();
+                if (trimmed.StartsWith(snapshot.Target == BuildTarget.Apk ? "APK:" : "EXE:", StringComparison.Ordinal)) artifactPath = trimmed.Substring(4).Trim();
+                if (trimmed.StartsWith(snapshot.Target == BuildTarget.Apk ? "APK-BUILD-ID:" : "EXE-BUILD-ID:", StringComparison.Ordinal)) artifactBuildId = trimmed.Substring(13).Trim();
+                if (trimmed.StartsWith("SHA256:", StringComparison.Ordinal)) artifactHash = trimmed.Substring(7).Trim();
+                if (trimmed.StartsWith("VERIFICATION:", StringComparison.Ordinal)) verificationPath = trimmed.Substring(13).Trim();
                 if (trimmed == "[GUI:ATTENTION:SDK_LICENSE]") attentionCode = "SDK_LICENSE";
                 if (trimmed.StartsWith("BUILD FAILED:", StringComparison.Ordinal)) failureLine = trimmed.Substring(13).Trim();
                 if (trimmed.StartsWith("Publication failed:", StringComparison.Ordinal)) failureLine = trimmed.Substring(19).Trim();
@@ -621,6 +705,7 @@ namespace Chipmunks.ApkBuilder
 
         private sealed class JobObject : IDisposable
         {
+            public const int TerminatedExitCode = 1223;
             private SafeJobHandle handle;
             public bool LastTerminationSucceeded { get; private set; }
             public int LastTerminationError { get; private set; }
@@ -640,7 +725,7 @@ namespace Chipmunks.ApkBuilder
             public void Terminate()
             {
                 try {
-                    LastTerminationSucceeded = !handle.IsClosed && !handle.IsInvalid && TerminateJobObject(handle, 1223);
+                    LastTerminationSucceeded = !handle.IsClosed && !handle.IsInvalid && TerminateJobObject(handle, TerminatedExitCode);
                     LastTerminationError = LastTerminationSucceeded ? 0 : Marshal.GetLastWin32Error();
                 }
                 catch (ObjectDisposedException) { LastTerminationSucceeded = false; LastTerminationError = 6; }

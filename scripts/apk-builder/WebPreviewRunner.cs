@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
-using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -200,6 +199,7 @@ namespace Chipmunks.ApkBuilder
                 catch { try { process.Kill(); } catch { } throw; }
                 process.BeginOutputReadLine(); process.BeginErrorReadLine(); process.StandardInput.Close();
                 token.ThrowIfCancellationRequested(); gate.Set();
+                string[] webAddresses = { "http://127.0.0.1:" + port, "http://[::1]:" + port };
                 Stopwatch watch = Stopwatch.StartNew();
                 long nextReadinessLog = 3000;
                 while (true)
@@ -213,8 +213,8 @@ namespace Chipmunks.ApkBuilder
                     // Expo serves the root document before Metro's enhancer. Its
                     // fallback document passes through our session header middleware;
                     // verify that identity first, then the actual browser root page.
-                    if (proxyReady && IsReady("http://127.0.0.1:" + port + "/_chipmunks/preview", session, true, out reason) &&
-                        IsReady("http://127.0.0.1:" + port + "/", null, true, out reason)) break;
+                    // Node and .NET can choose different loopback families for localhost.
+                    if (proxyReady && IsWebReady(webAddresses, session, out reason)) break;
                     lock (sync) { status = "正在等待" + (proxyReady ? "网页" : "代理") + "就绪：" + reason; }
                     if (watch.ElapsedMilliseconds >= nextReadinessLog) { WriteLine(status); nextReadinessLog = watch.ElapsedMilliseconds + 5000; }
                     if (watch.ElapsedMilliseconds >= startupTimeout) throw new TimeoutException("网页预览启动超时，未收到本次实例的页面与代理就绪确认。请查看日志后重试。");
@@ -266,6 +266,17 @@ namespace Chipmunks.ApkBuilder
             }
         }
 
+        private static bool IsWebReady(string[] addresses, string session, out string reason)
+        {
+            reason = "尚未响应";
+            foreach (string address in addresses)
+            {
+                if (IsReady(address + "/_chipmunks/preview", session, true, out reason))
+                    return IsReady(address + "/", null, true, out reason);
+            }
+            return false;
+        }
+
         private static bool IsReady(string address, string session, bool html, out string reason)
         {
             reason = "尚未响应";
@@ -273,6 +284,7 @@ namespace Chipmunks.ApkBuilder
             {
                 HttpWebRequest request = (HttpWebRequest)WebRequest.Create(address);
                 request.Proxy = null; request.Timeout = request.ReadWriteTimeout = 1500; request.AllowAutoRedirect = false;
+                if (html) request.Host = "localhost:" + request.RequestUri.Port.ToString(CultureInfo.InvariantCulture);
                 using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
                 {
                     if (response.StatusCode != HttpStatusCode.OK) { reason = "HTTP " + (int)response.StatusCode; return false; }
@@ -294,11 +306,10 @@ namespace Chipmunks.ApkBuilder
 
         private static bool PortInUse(int targetPort)
         {
-            using (TcpClient client = new TcpClient())
-            {
-                try { IAsyncResult result = client.BeginConnect("127.0.0.1", targetPort, null, null); if (!result.AsyncWaitHandle.WaitOne(200)) return false; client.EndConnect(result); return true; }
-                catch (SocketException) { return false; }
-            }
+            foreach (IPEndPoint listener in System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners())
+                if (listener.Port == targetPort && (IPAddress.IsLoopback(listener.Address) ||
+                    listener.Address.Equals(IPAddress.Any) || listener.Address.Equals(IPAddress.IPv6Any))) return true;
+            return false;
         }
 
         private void WriteLine(string raw)

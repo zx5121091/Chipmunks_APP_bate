@@ -21,6 +21,7 @@ internal static class WebPreviewTests
         root = Path.GetFullPath(args.Length > 0 ? args[0] : "output/builder-web-preview-tests");
         Directory.CreateDirectory(root);
         Test("verified-ready-reuses-instance-and-low-resource-flags", ReadyAndReuse);
+        if (Socket.OSSupportsIPv6) Test("ipv6-localhost-frontend-reaches-ready", IPv6Frontend);
         Test("default-browser-open-requested-only-after-ready", OpensBrowserAfterReady);
         Test("browser-open-failure-keeps-ready-preview-running", BrowserOpenFailureKeepsPreview);
         Test("occupied-port-preserves-unrelated-server", OccupiedPort);
@@ -126,6 +127,16 @@ internal static class WebPreviewTests
             fixture.Stop();
         }
     }
+
+    private static void IPv6Frontend()
+    {
+        using (Fixture fixture = new Fixture("ipv6"))
+        {
+            Finish(fixture.Runner.StartAsync());
+            Assert(fixture.Runner.IsRunning, "IPv6 localhost frontend did not reach ready state");
+            fixture.Stop();
+        }
+    }
     private static void BrowserOpenFailureKeepsPreview()
     {
         using (Fixture fixture = new Fixture("normal"))
@@ -222,7 +233,8 @@ internal static class WebPreviewTests
         using (Process child = Process.Start(new ProcessStartInfo(Process.GetCurrentProcess().MainModule.FileName, "sleep") { UseShellExecute = false, CreateNoWindow = true }))
         {
             File.WriteAllLines(Path.Combine(directory, "pids.txt"), new[] { Process.GetCurrentProcess().Id.ToString(), child.Id.ToString() });
-            TcpListener front = new TcpListener(IPAddress.Loopback, port), backend = new TcpListener(IPAddress.Loopback, proxy); front.Start(); backend.Start();
+            IPAddress frontendAddress = mode == "ipv6" ? IPAddress.IPv6Loopback : IPAddress.Loopback;
+            TcpListener front = new TcpListener(frontendAddress, port), backend = new TcpListener(IPAddress.Loopback, proxy); front.Start(); backend.Start();
             string session = mode == "wrong-identity" ? "wrong" : Environment.GetEnvironmentVariable("CHIPMUNKS_WEB_PREVIEW_SESSION");
             Thread a = new Thread(new ThreadStart(delegate { Respond(front, session, mode == "wrong-html" ? "application/json" : "text/html", mode == "wrong-html" ? "{}" : "<!doctype html><html><body>fixture</body></html>"); }));
             Thread b = new Thread(new ThreadStart(delegate { Respond(backend, session, "application/json", "{\"service\":\"chipmunks-preview-proxy\",\"ready\":true}"); }));

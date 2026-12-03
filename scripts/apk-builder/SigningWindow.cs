@@ -102,7 +102,7 @@ namespace Chipmunks.ApkBuilder
             var signaturePage = new TabPage("APK 发布签名");
             signaturePage.Controls.Add(layout);
             var connectionPage = new TabPage("热更新发布连接");
-            connectionPanel = new OtaConnectionPanel { Dock = DockStyle.Top };
+            connectionPanel = new OtaConnectionPanel(store) { Dock = DockStyle.Top };
             connectionPage.Controls.Add(connectionPanel);
             connectionPanel.BusyChanged += delegate { settingsTabs.Enabled = !connectionPanel.IsBusy; };
             tabs.TabPages.Add(signaturePage); tabs.TabPages.Add(connectionPage);
@@ -148,15 +148,13 @@ namespace Chipmunks.ApkBuilder
                         string password = prompt.Secret;
                         try
                         {
-                            bool confirmed = false;
                             await Run(async delegate {
                                 SigningStatus preview = await Task.Run(delegate { return store.InspectBackup(picker.FileName, password); });
                                 if (preview.NeedsIdentityConfirmation)
                                 {
-                                    confirmed = MessageBox.Show(this, "本机旧签名已损坏，且无法从原配置核对证书。\r\n\r\n备份证书 SHA256：\r\n" + preview.CertificateSha256 + "\r\n\r\n请确认这是原发布签名。恢复将替换损坏的本机加密文件。", "确认恢复发布签名", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) == DialogResult.OK;
-                                    if (!confirmed) return false;
+                                    if (MessageBox.Show(this, "本机旧签名已损坏，且无法从原配置核对证书。\r\n\r\n备份证书 SHA256：\r\n" + preview.CertificateSha256 + "\r\n\r\n请确认这是原发布签名。恢复将替换损坏的本机加密文件。", "确认恢复发布签名", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return false;
                                 }
-                                await Task.Run(delegate { store.RestoreBackup(picker.FileName, password, confirmed); });
+                                await Task.Run(delegate { store.RestoreBackup(picker.FileName, password, preview.BackupDigest, preview.NeedsIdentityConfirmation); });
                                 return true;
                             }, "构建配置已恢复，签名和备份内的发布连接已使用当前 Windows 用户加密。");
                         }
@@ -185,9 +183,9 @@ namespace Chipmunks.ApkBuilder
             catch (Exception ex)
             {
                 result.ForeColor = Color.FromArgb(190, 63, 63);
-                result.Text = "操作未完成，现有签名未修改。";
+                result.Text = "操作未完成，请查看错误详情。";
                 // SigningStore's public failures contain fixed descriptions, never raw crypto or file content.
-                MessageBox.Show(this, ex is InvalidOperationException ? ex.Message : "操作未完成，请检查文件与访问权限。现有签名未修改。", "签名处理失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, ex is InvalidOperationException ? ex.Message : "操作未完成，请检查当前签名状态、文件及访问权限。", "签名处理失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
             finally { busy = false; settingsTabs.Enabled = true; UseWaitCursor = false; fromExisting.Enabled = fromFile.Enabled = restore.Enabled = done.Enabled = true; RefreshStatus(); }
         }

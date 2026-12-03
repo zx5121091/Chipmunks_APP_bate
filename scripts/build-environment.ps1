@@ -219,12 +219,12 @@ function Ensure-BuildSdk {
 
 function Test-CompatibleBuildPythonPath {
     param([string]$Path)
-    $output = Invoke-BuildToolProbe $Path @('-c', "import sys,struct,venv,ensurepip;print('BUILD_PYTHON:%s.%s:%s' % (sys.version_info[0],sys.version_info[1],struct.calcsize('P')*8))")
-    return ($output -match 'BUILD_PYTHON:3\.(10|11|12):64')
+    $output = Invoke-BuildToolProbe $Path @('-c', "import sys,sysconfig,venv,ensurepip;print('BUILD_PYTHON:%s.%s:%s' % (sys.version_info[0],sys.version_info[1],sysconfig.get_platform()))")
+    return ($output -match '(?m)^BUILD_PYTHON:3\.(10|11|12):win-amd64\r?$')
 }
 
 function Get-CompatibleBuildPython {
-    param([string]$Root)
+    param([string]$Root, [switch]$RequireTk)
     $paths = @((Get-BuildCommandPath 'python.exe'), (Join-Path $Root 'python312/python.exe'))
     foreach ($version in @('312','311','310')) {
         $paths += Join-Path $env:LOCALAPPDATA "Programs/Python/Python$version/python.exe"
@@ -239,8 +239,10 @@ function Get-CompatibleBuildPython {
             }
         }
     }
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($path in $paths) {
-        if (Test-CompatibleBuildPythonPath $path) { return $path }
+        if (-not $path -or -not $seen.Add($path) -or -not (Test-CompatibleBuildPythonPath $path)) { continue }
+        if (-not $RequireTk -or (Test-SyncBuildTkRuntime $path)) { return $path }
     }
     return $null
 }
@@ -273,10 +275,11 @@ function Invoke-SyncBuildPipInstall {
 
 function Ensure-SyncBuildPython {
     param([string]$Root, [string]$RequirementsFile, [switch]$CheckOnly)
-    $python = Get-CompatibleBuildPython $Root
-    if (-not $python -or -not (Test-SyncBuildTkRuntime $python)) {
+    $python = Get-CompatibleBuildPython $Root -RequireTk
+    if (-not $python) {
+        $installedPython = Get-CompatibleBuildPython $Root
         if ($CheckOnly) {
-            if ($python) { throw 'Missing Tcl/Tk runtime for the pairing settings window. Run prepare-build-environment.ps1 -Target Sync to repair a project-owned runtime. For an external Python installation, open its installer, choose Modify, and enable Tcl/Tk and IDLE.' }
+            if ($installedPython) { throw 'Missing Tcl/Tk runtime for the pairing settings window. Run prepare-build-environment.ps1 -Target Sync to repair a project-owned runtime. For an external Python installation, open its installer, choose Modify, and enable Tcl/Tk and IDLE.' }
             throw 'Missing compatible Python 3.10-3.12 x64. Run prepare-build-environment.ps1 -Target Sync.'
         }
         # Leave external Python installations alone. Reuse or prepare our own full
@@ -284,7 +287,7 @@ function Ensure-SyncBuildPython {
         $target = Assert-BuildToolChild $Root (Join-Path $Root 'python312')
         $managedPython = Join-Path $target 'python.exe'
         $managedCompatible = Test-CompatibleBuildPythonPath $managedPython
-        if ($python -and -not $managedCompatible -and [IO.Path]::GetFullPath($python) -ne [IO.Path]::GetFullPath($managedPython)) {
+        if ($installedPython -and -not $managedCompatible -and [IO.Path]::GetFullPath($installedPython) -ne [IO.Path]::GetFullPath($managedPython)) {
             throw 'Missing Tcl/Tk in the existing Python installation. Open the Python installer, choose Modify, and enable Tcl/Tk and IDLE, then rerun. The external Python installation has not been changed.'
         }
         if (-not $managedCompatible -or -not (Test-SyncBuildTkRuntime $managedPython)) {

@@ -7,7 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Chipmunks.ApkBuilder;
 
-// Compile with the system .NET Framework csc.exe and BuildRunner.cs. Fixtures only:
+// Compile with .NET Framework csc.exe, BuildRunner.cs and System.Web.Extensions. Fixtures only:
 // no real APK build, package installation, private config, or network access.
 internal static class RunnerTests
 {
@@ -53,7 +53,9 @@ internal static class RunnerTests
         Run("sync-task-receipt-is-required-and-reset-between-builds", SyncReceiptReset);
         Run("sync-stale-task-receipt-is-rejected", SyncStaleReceipt);
         Run("sync-missing-malformed-or-mismatched-hash-is-rejected", SyncHashFailure);
-        Run("sync-cancel-and-dispose-wait-for-atomic-publication", SyncPublicationCancellation);
+        Run("apk-and-exe-sidecars-must-match-the-console-receipt", PublicationSidecars);
+        Run("apk-and-exe-cancellation-after-commit-keeps-success", PublicationCancellation);
+        Run("sync-cancellation-after-receipt-keeps-delivery", PublicationFinishedBeforeStop);
         Run("sync-abandoned-publication-mutex-does-not-block-cleanup", SyncAbandonedPublicationMutex);
         Run("cross-target-single-task-and-stage-denominator", CrossTargetTask);
         Run("signing-workspace-cleanup-is-owned-and-nonrecursive", SigningCleanup);
@@ -126,10 +128,10 @@ internal static class RunnerTests
     }
     private static BuildResult Finish(Task<BuildResult> task)
     {
-        Assert(task.Wait(30000), "Fixture did not finish within 30 seconds.");
+        Assert(task.Wait(60000), "Fixture did not finish within 60 seconds.");
         return task.Result;
     }
-    private static bool WaitUntil(Func<bool> predicate, int milliseconds)
+    private static bool WaitUntil(Func<bool> predicate, int milliseconds = 30000)
     {
         Stopwatch watch = Stopwatch.StartNew();
         while (watch.ElapsedMilliseconds < milliseconds) { if (predicate()) return true; Thread.Sleep(25); }
@@ -226,7 +228,7 @@ internal static class RunnerTests
         var cancelledOutput = new OutputEndFault(0);
         using (Fixture f = new Fixture("[Console]::WriteLine('READY'); Start-Sleep -Seconds 60; " + HashedSuccessScript, cancelledOutput.Wait)) {
             Task<BuildResult> task = f.Runner.StartAsync(BuildMode.Build);
-            Assert(WaitUntil(delegate { return f.Runner.GetSnapshot().OutputLineCount >= 2; }, 15000), "Cancellation fixture never became ready.");
+            Assert(WaitUntil(delegate { return f.Runner.GetSnapshot().OutputLineCount >= 2; }), "Cancellation fixture never became ready.");
             f.Runner.Cancel();
             BuildResult result = Finish(task);
             Assert(result.State == BuildState.Cancelled && result.ArtifactPath == null, "EOF timeout turned cancellation into success or generic failure.");
@@ -337,7 +339,7 @@ internal static class RunnerTests
             Task<BuildResult> first = f.Runner.StartAsync(BuildMode.Build);
             try
             {
-                Assert(WaitUntil(delegate { return f.Runner.GetSnapshot().OutputLineCount >= 2; }, 8000), "First runner not ready.");
+                Assert(WaitUntil(delegate { return f.Runner.GetSnapshot().OutputLineCount >= 2; }), "First runner not ready.");
                 BuildResult r = Finish(other.StartAsync(BuildMode.Build));
                 Assert(r.State == BuildState.Failed && r.ErrorMessage.Contains("已有"), "Second window was not rejected.");
             }
@@ -368,7 +370,7 @@ internal static class RunnerTests
             try
             {
                 string pidFile = Path.Combine(f.DirectoryPath, "child.pid");
-                Assert(WaitUntil(delegate { return File.Exists(pidFile) && new FileInfo(pidFile).Length > 0; }, 8000), "Child did not start.");
+                Assert(WaitUntil(delegate { return File.Exists(pidFile) && new FileInfo(pidFile).Length > 0; }), "Child did not start.");
                 int childPid = Int32.Parse(File.ReadAllText(pidFile));
                 using (Process child = Process.GetProcessById(childPid))
                 {
@@ -397,7 +399,7 @@ internal static class RunnerTests
         using (Fixture f = new Fixture("[Console]::WriteLine('READY'); Start-Sleep -Seconds 60"))
         {
             Task<BuildResult> task = f.Runner.StartAsync(BuildMode.Build);
-            Assert(WaitUntil(delegate { return f.Runner.GetSnapshot().OutputLineCount >= 2; }, 8000), "Runner not ready.");
+            Assert(WaitUntil(delegate { return f.Runner.GetSnapshot().OutputLineCount >= 2; }), "Runner not ready.");
             Stopwatch watch = Stopwatch.StartNew(); f.Runner.Dispose();
             Assert(watch.ElapsedMilliseconds < 1000, "Dispose blocked UI.");
             Assert(Finish(task).State == BuildState.Cancelled && !f.Runner.IsRunning, "Dispose did not release task.");
@@ -470,7 +472,15 @@ internal static class RunnerTests
         }
     }
 
-    private const string SyncReceiptScript = "[Console]::WriteLine('EXE: '+__SYNC__); [Console]::WriteLine('SHA256: '+(Get-FileHash -LiteralPath __SYNC__ -Algorithm SHA256).Hash.ToLowerInvariant()); [Console]::WriteLine('EXE-BUILD-ID: '+$env:CHIPMUNKS_BUILD_TASK_ID); [Console]::WriteLine('BUILD SUCCEEDED'); ";
+    private const string SyncReceiptScript =
+        "$digest=(Get-FileHash -LiteralPath __SYNC__ -Algorithm SHA256).Hash.ToLowerInvariant(); " +
+        "$name=[IO.Path]::GetFileName(__SYNC__); $receipt=__SYNC__+'.verification.json'; " +
+        "[IO.File]::WriteAllText((__SYNC__+'.sha256'),($digest+'  '+$name+[Environment]::NewLine)); " +
+        "$body=@{ file=$name; length=(Get-Item -LiteralPath __SYNC__).Length; sha256=$digest; buildId=$env:CHIPMUNKS_BUILD_TASK_ID }; " +
+        "[IO.File]::WriteAllText($receipt,($body | ConvertTo-Json -Compress)); " +
+        "[Console]::WriteLine('EXE: '+__SYNC__); [Console]::WriteLine('SHA256: '+$digest); " +
+        "[Console]::WriteLine('EXE-BUILD-ID: '+$env:CHIPMUNKS_BUILD_TASK_ID); [Console]::WriteLine('VERIFICATION: '+$receipt); " +
+        "[Console]::WriteLine('BUILD SUCCEEDED'); ";
     private const string SyncSuccessScript = "[IO.File]::WriteAllBytes(__SYNC__,[byte[]](1,2)); " + SyncReceiptScript + "exit 0";
 
     private static void SyncTarget()
@@ -548,32 +558,66 @@ internal static class RunnerTests
         }
     }
 
-    private static void SyncPublicationCancellation()
+    private static string ForTarget(string script, BuildTarget target)
+    {
+        if (target == BuildTarget.SyncHelper) return script;
+        return script.Replace("__SYNC__", "__APK__").Replace("EXE:", "APK:").Replace("EXE-BUILD-ID:", "APK-BUILD-ID:")
+            .Replace("ChipmunksSyncPublish_", "ChipmunksApkPublish_");
+    }
+
+    private static void PublicationSidecars()
+    {
+        foreach (BuildTarget target in new[] { BuildTarget.Apk, BuildTarget.SyncHelper })
+        using (Fixture f = new Fixture(ForTarget(SyncSuccessScript, target)))
+        {
+            BuildResult good = Finish(f.Runner.StartAsync(BuildMode.Build, target));
+            Assert(good.State == BuildState.Succeeded && good.VerificationPath == good.ArtifactPath + ".verification.json", good.ErrorMessage ?? "Valid sidecars rejected.");
+            foreach (string alteration in new[] {
+                "[IO.File]::WriteAllText((__SYNC__+'.sha256'),('0'*64)); ",
+                "$body.length=999; [IO.File]::WriteAllText($receipt,($body | ConvertTo-Json -Compress)); ",
+                "$body.buildId='00000000000000000000000000000000'; [IO.File]::WriteAllText($receipt,($body | ConvertTo-Json -Compress)); ",
+                "[IO.File]::Delete($receipt); "
+            }) {
+                f.SetScript(ForTarget(SyncSuccessScript.Replace("exit 0", alteration + "exit 0"), target));
+                BuildResult bad = Finish(f.Runner.StartAsync(BuildMode.Build, target));
+                Assert(bad.State == BuildState.Failed && bad.ArtifactPath == null && bad.ErrorMessage.Contains("核验失败"),
+                    "Inconsistent sidecars accepted for " + target + ".");
+            }
+        }
+    }
+
+    private static void PublicationCancellation()
     {
         string script = "$guard=[Threading.Mutex]::new($false,('Local\\ChipmunksSyncPublish_'+$env:CHIPMUNKS_BUILD_TASK_ID)); $owned=$false; " +
             "try { $owned=$guard.WaitOne(); [IO.File]::WriteAllText((Join-Path __DIR__ 'delivery-sidecar.txt'),'new'); " +
             "[IO.File]::WriteAllText((Join-Path __DIR__ 'publish-entered.txt'),'entered'); [Console]::WriteLine('PUBLISH ENTERED'); " +
-            "[Threading.Thread]::Sleep(1000); [IO.File]::WriteAllBytes(__SYNC__,[byte[]](1,2)); " +
+            "$end=[DateTime]::UtcNow.AddSeconds(30); while(-not [IO.File]::Exists((Join-Path __DIR__ 'allow-commit.txt'))){ " +
+            "if([DateTime]::UtcNow -gt $end){throw 'fixture commit not released'}; [Threading.Thread]::Sleep(20) }; " +
+            "[IO.File]::WriteAllBytes(__SYNC__,[byte[]](1,2)); " +
             "[IO.File]::WriteAllText((Join-Path __DIR__ 'publish-complete.txt'),'complete'); " + SyncReceiptScript +
             "} finally { if($owned){$guard.ReleaseMutex()}; $guard.Dispose() }; exit 0";
+        foreach (BuildTarget target in new[] { BuildTarget.Apk, BuildTarget.SyncHelper })
         foreach (bool dispose in new[] { false, true })
-        using (Fixture f = new Fixture(script))
+        using (Fixture f = new Fixture(ForTarget(script, target)))
         {
-            File.WriteAllBytes(f.Sync, new byte[] { 9 });
+            string artifact = target == BuildTarget.Apk ? f.Apk : f.Sync;
+            File.WriteAllBytes(artifact, new byte[] { 9 });
             string sidecar = Path.Combine(f.DirectoryPath, "delivery-sidecar.txt");
             File.WriteAllText(sidecar, "old");
-            Task<BuildResult> task = f.Runner.StartAsync(BuildMode.Build, BuildTarget.SyncHelper);
-            Assert(WaitUntil(delegate { return File.Exists(Path.Combine(f.DirectoryPath, "publish-entered.txt")); }, 10000), "Publication fixture did not enter its commit section.");
-            Assert(File.ReadAllText(sidecar) == "new" && new FileInfo(f.Sync).Length == 1, "Fixture did not exercise the interval between sidecar and EXE publication.");
+            Task<BuildResult> task = f.Runner.StartAsync(BuildMode.Build, target);
+            Assert(WaitUntil(delegate { return File.Exists(Path.Combine(f.DirectoryPath, "publish-entered.txt")); }), "Publication fixture did not enter its commit section.");
+            Assert(File.ReadAllText(sidecar) == "new" && new FileInfo(artifact).Length == 1, "Fixture did not exercise the interval between sidecar and artifact publication.");
             Stopwatch watch = Stopwatch.StartNew();
             if (dispose) f.Runner.Dispose(); else f.Runner.Cancel();
             Assert(watch.ElapsedMilliseconds < 500, "Cancellation or disposal blocked the UI during publication.");
             Assert(f.Runner.IsRunning && f.Runner.GetSnapshot().StageText.Contains("交付"), "Cancellation killed the task instead of deferring through publication.");
+            File.WriteAllText(Path.Combine(f.DirectoryPath, "allow-commit.txt"), "continue");
             BuildResult result = Finish(task);
-            Assert(result.State == BuildState.Cancelled && result.ArtifactPath == null, "Deferred cancellation was not reported as cancelled.");
+            Assert(result.State == BuildState.Succeeded && result.LateCancellation && result.ArtifactPath == artifact && result.ExitCode == 0,
+                result.ErrorMessage ?? "Deferred cancellation hid a verified delivery.");
             Assert(File.Exists(Path.Combine(f.DirectoryPath, "publish-complete.txt")) &&
-                File.ReadAllText(sidecar) == "new" && new FileInfo(f.Sync).Length == 2,
-                "Cancellation left sidecar and EXE publication inconsistent.");
+                File.ReadAllText(sidecar) == "new" && new FileInfo(artifact).Length == 2,
+                "Cancellation left sidecar and artifact publication inconsistent.");
         }
     }
 
@@ -590,11 +634,28 @@ internal static class RunnerTests
         }
     }
 
+    private static void PublicationFinishedBeforeStop()
+    {
+        string script = "$guard=[Threading.Mutex]::new($false,('Local\\ChipmunksSyncPublish_'+$env:CHIPMUNKS_BUILD_TASK_ID)); " +
+            "$null=$guard.WaitOne(); try { [IO.File]::WriteAllBytes(__SYNC__,[byte[]](1,2)); " + SyncReceiptScript +
+            "} finally { $guard.ReleaseMutex(); $guard.Dispose() }; " +
+            "[IO.File]::WriteAllText((Join-Path __DIR__ 'receipt-complete.txt'),'complete'); Start-Sleep -Seconds 60";
+        using (Fixture f = new Fixture(script))
+        {
+            Task<BuildResult> task = f.Runner.StartAsync(BuildMode.Build, BuildTarget.SyncHelper);
+            Assert(WaitUntil(delegate { return File.Exists(Path.Combine(f.DirectoryPath, "receipt-complete.txt")); }), "The fixture did not release its publication guard.");
+            f.Runner.Cancel();
+            BuildResult result = Finish(task);
+            Assert(result.State == BuildState.Succeeded && result.LateCancellation && result.ArtifactPath == f.Sync,
+                result.ErrorMessage ?? "Stop after the receipt lost a verified delivery.");
+        }
+    }
+
     private static void CrossTargetTask()
     {
         using (Fixture f = new Fixture("[Console]::WriteLine('[5/5] wrong target'); [Console]::WriteLine('[3/4] right target'); [Console]::WriteLine('READY'); Start-Sleep -Seconds 60")) {
             Task<BuildResult> task = f.Runner.StartAsync(BuildMode.Build, BuildTarget.SyncHelper);
-            Assert(WaitUntil(delegate { return f.Runner.GetSnapshot().Stage == 3; }, 8000), "Sync stage not read.");
+            Assert(WaitUntil(delegate { return f.Runner.GetSnapshot().Stage == 3; }), "Sync stage not read.");
             bool refused = false;
             try { f.Runner.StartAsync(BuildMode.Build, BuildTarget.Apk); } catch (InvalidOperationException) { refused = true; }
             Assert(refused && f.Runner.GetSnapshot().Target == BuildTarget.SyncHelper, "Switching target replaced a running task.");

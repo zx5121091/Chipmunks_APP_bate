@@ -3,8 +3,8 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const root = path.resolve(__dirname, '..');
-function fingerprint() {
+const repositoryRoot = path.resolve(__dirname, '..');
+function fingerprint(root = repositoryRoot) {
   const files = [];
   function walk(relative) {
     const full = path.join(root, relative);
@@ -22,7 +22,13 @@ function fingerprint() {
   return 'android-' + hash.digest('hex').slice(0, 32);
 }
 if (require.main === module) {
-  const runtimeVersion = fingerprint();
+  const rootIndex = process.argv.indexOf('--root');
+  const rootValue = process.argv[rootIndex + 1];
+  if (rootIndex !== -1 && (!rootValue || !path.isAbsolute(rootValue))) {
+    throw new Error('--root requires an absolute workspace path');
+  }
+  const root = rootIndex === -1 ? repositoryRoot : path.resolve(rootValue);
+  const runtimeVersion = fingerprint(root);
   const target = path.join(root, 'client/ota-runtime.json');
   if (process.argv.includes('--prepare')) {
     fs.writeFileSync(target, JSON.stringify({ runtimeVersion }) + '\n');

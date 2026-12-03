@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$FixtureKeyPath)
+﻿param([Parameter(Mandatory=$true)][string]$FixtureKeyPath)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 . (Join-Path $PSScriptRoot 'managed-signing.ps1')
@@ -14,6 +14,7 @@ try {
     Add-Type -AssemblyName System.Security
     $env:LOCALAPPDATA = Join-Path $fixture 'appdata'
     $fixtureRepo = Join-Path $fixture 'fixture repo'
+    $javaPath = (Get-Command java.exe -ErrorAction Stop).Source
     $profilePath = Get-ManagedSigningPath $fixtureRepo
     [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($profilePath)) | Out-Null
     Check ($null -eq (Get-ManagedSigning $fixtureRepo -MetadataOnly)) 'absent managed profile returns no material'
@@ -23,24 +24,41 @@ try {
     try { $fingerprint = [BitConverter]::ToString($sha.ComputeHash($cert.RawData)).Replace('-','') } finally { $sha.Dispose(); $cert.Dispose() }
     $profile = @{ schemaVersion = 1; storeBase64 = [Convert]::ToBase64String($keyBytes); storeExtension = '.p12'; storePassword = 'temporary-signing-fixture-347'; keyAlias = 'release-test'; keyPassword = 'temporary-signing-fixture-347'; certificateSha256 = $fingerprint; importedAtUtc = [DateTime]::UtcNow.ToString('o') }
     Save-FixtureProfile $profile
-    $metadata = Get-ManagedSigning $fixtureRepo -MetadataOnly
+    $metadata = Get-ManagedSigning $fixtureRepo -JavaPath $javaPath -MetadataOnly
     Check ($metadata.CertificateSha256 -eq $fingerprint -and -not $metadata.TemporaryDirectory) 'metadata validates certificate without writing a temporary key'
     $env:CHIPMUNKS_SIGNING_TASK_ID = [Guid]::NewGuid().ToString('N')
-    $material = Get-ManagedSigning $fixtureRepo
+    $material = Get-ManagedSigning $fixtureRepo -JavaPath $javaPath
     Check ([IO.File]::Exists($material.Signing.storeFile) -and $material.TemporaryDirectory.EndsWith($env:CHIPMUNKS_SIGNING_TASK_ID)) 'materialization belongs to the current task'
     Remove-ManagedSigningWork $material.TemporaryDirectory
     Check (-not [IO.Directory]::Exists($material.TemporaryDirectory)) 'normal cleanup removes only owned temporary key'
     $original = [IO.File]::ReadAllBytes($profilePath)
     [IO.File]::WriteAllBytes($profilePath, [byte[]](1,2,3,4))
-    $rejected = $false; try { Get-ManagedSigning $fixtureRepo -MetadataOnly | Out-Null } catch { $rejected = $_.Exception.Message -like '*Managed signing could not*' }
+    $rejected = $false; try { Get-ManagedSigning $fixtureRepo -JavaPath $javaPath -MetadataOnly | Out-Null } catch { $rejected = $_.Exception.Message -like '*Managed signing could not*' }
     Check $rejected 'corrupt DPAPI profile fails without disclosing secrets'
     [IO.File]::WriteAllBytes($profilePath,$original)
     $profile.certificateSha256 = ('0' * 64); Save-FixtureProfile $profile
-    $rejected = $false; try { Get-ManagedSigning $fixtureRepo -MetadataOnly | Out-Null } catch { $rejected = $true }
+    $rejected = $false; try { Get-ManagedSigning $fixtureRepo -JavaPath $javaPath -MetadataOnly | Out-Null } catch { $rejected = $true }
     Check $rejected 'certificate fingerprint mismatch is rejected'
     [IO.File]::WriteAllBytes($profilePath,$original)
+    $profile.keyAlias = 'wrong-key-alias'; Save-FixtureProfile $profile
+    $rejected = $false; try { Get-ManagedSigning $fixtureRepo -JavaPath $javaPath -MetadataOnly | Out-Null } catch { $rejected = $true }
+    Check $rejected 'check-only rejects a missing private key alias without materializing a key'
+    [IO.File]::WriteAllBytes($profilePath,$original)
+    $journal = (Get-ManagedOtaPublishTokenPath) + '.restore.json'
+    [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($journal)) | Out-Null
+    $fixtureToken = 'fixture-publish-connection-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    $fixtureTokenBytes = [Text.Encoding]::UTF8.GetBytes($fixtureToken)
+    try { [IO.File]::WriteAllBytes((Get-ManagedOtaPublishTokenPath), [Security.Cryptography.ProtectedData]::Protect($fixtureTokenBytes, $null, 'CurrentUser')) }
+    finally { [Array]::Clear($fixtureTokenBytes, 0, $fixtureTokenBytes.Length) }
+    Check ((Get-ManagedOtaPublishToken) -ceq $fixtureToken) 'publishing reader accepts valid DPAPI-protected connection'
+    [IO.File]::WriteAllText($journal,'fixture')
+    $rejected = $false; try { Get-ManagedSigning $fixtureRepo -JavaPath $javaPath -MetadataOnly | Out-Null } catch { $rejected = $true }
+    Check $rejected 'signing reader blocks while combined restore awaits recovery'
+    $rejected = $false; try { Get-ManagedOtaPublishToken | Out-Null } catch { $rejected = $_.Exception.Message -like '*上次恢复*' }
+    Check $rejected 'publishing reader blocks while combined restore awaits recovery'
+    [IO.File]::Delete($journal)
     $env:CHIPMUNKS_SIGNING_TASK_ID = '../outside'
-    $rejected = $false; try { Get-ManagedSigning $fixtureRepo | Out-Null } catch { $rejected = $true }
+    $rejected = $false; try { Get-ManagedSigning $fixtureRepo -JavaPath $javaPath | Out-Null } catch { $rejected = $true }
     Check $rejected 'unsafe task identity cannot select a workspace'
     $foreign = Join-Path ([IO.Path]::GetDirectoryName($profilePath)) ('work-' + [Guid]::NewGuid().ToString('N'))
     [IO.Directory]::CreateDirectory($foreign) | Out-Null

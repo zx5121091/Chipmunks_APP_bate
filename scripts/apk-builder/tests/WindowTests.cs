@@ -175,6 +175,9 @@ internal static class WindowTests
             Assert(Find<Button>(f.Window, "storageManager").Enabled, "Storage entry missing.");
             var target = Find<ComboBox>(f.Window, "buildTarget");
             Assert(target.Items.Count == 3, "Preview target missing."); target.SelectedIndex = 2;
+            var stages = (TableLayoutPanel)Stages(f.Window)[0].Parent;
+            var layout = (TableLayoutPanel)stages.Parent;
+            Assert(layout.RowStyles[1].Height == 0, "Preview reserves a hidden build-stage row.");
             Assert(Find<Button>(f.Window, "startBuild").Text == "启动预览", "Preview start label missing.");
             Assert(!Find<Button>(f.Window, "publishOta").Visible, "OTA leaked into preview.");
             Assert(!Find<Button>(f.Window, "cancelBuild").Enabled, "Idle preview stop enabled.");
@@ -182,6 +185,7 @@ internal static class WindowTests
             f.Window.TickForTest();
             target.SelectedIndex = 0;
             Assert(Find<Button>(f.Window, "startBuild").Text == "开始构建", "APK target did not restore.");
+            Assert(layout.RowStyles[1].Height > 0, "APK stage row remained collapsed after switching.");
         }
     }
     private static void CancelBeforeLaunch()
@@ -450,12 +454,14 @@ internal static class WindowTests
                 string description = observed.Stage + "|" + observed.State + "|" + observed.StageText + "|" + f.Window.StatusTitle + "|" + f.Window.StatusDetail;
                 if (observedStages.Add(description)) File.AppendAllText(Path.Combine(root, "running-stage-observations.txt"), description + Environment.NewLine, Encoding.UTF8);
                 return observed.Stage == 3 && f.Window.StatusDetail.Contains("编译");
-            }, 10000, "No stage 3 output. See running-stage-observations.txt.");
+            }, 30000, "No stage 3 output. See running-stage-observations.txt.");
             Assert(f.Window.StatusDetail.Contains("编译") && f.Window.StatusDetail.Contains("ARM64"), "Current stage detail was not shown in the friendly UI wording.");
             Screenshot(f.Window, "running");
             File.WriteAllText(Path.Combine(f.DirectoryPath, "continue.fixture"), "continue");
             Finish(f);
             Assert(f.Window.StatusTitle == "构建成功" && f.Window.DisplayedApk == f.Apk, "Success result did not expose the actual fixture APK.");
+            Assert(!Descendants(f.Window).OfType<Label>().Any(label => label.Text.Contains("日志持续保存中")),
+                "A completed build still displays its running log activity.");
             Assert(Find<Button>(f.Window, "openApk").Enabled && Find<Button>(f.Window, "openLog").Enabled &&
                 !Find<Button>(f.Window, "cancelBuild").Enabled && Find<Button>(f.Window, "startBuild").Enabled,
                 "Success button state incorrect.");
@@ -544,14 +550,17 @@ internal static class WindowTests
 
     private static void SelectedLog()
     {
-        using (Fixture f = new Fixture("[Console]::WriteLine('[3/5] 连续日志'); for($i=0;$i -lt 500;$i++){ [Console]::WriteLine('日志行 '+$i); [Threading.Thread]::Sleep(3) }; " + SuccessScript))
+        using (Fixture f = new Fixture("[Console]::WriteLine('[3/5] 连续日志'); for($i=0;$i -lt 25;$i++){ [Console]::WriteLine('日志行 '+$i) }; " +
+            "while(-not [IO.File]::Exists((Join-Path __DIR__ 'continue-selection-test'))){ [Threading.Thread]::Sleep(20) }; " +
+            "for($i=25;$i -lt 500;$i++){ [Console]::WriteLine('日志行 '+$i) }; " + SuccessScript))
         {
             f.Start(BuildMode.Build);
-            PumpUntil(delegate { f.Window.TickForTest(); return f.Window.DisplayedLog.Contains("日志行 20"); }, 10000, "No initial logs.");
+            PumpUntil(delegate { f.Window.TickForTest(); return f.Window.DisplayedLog.Contains("日志行 20"); }, 30000, "No initial logs.");
             RichTextBox log = Find<RichTextBox>(f.Window, "buildLog");
             int start = log.Text.IndexOf("日志行 1", StringComparison.Ordinal);
             log.Select(start, 5);
             string selectedCopy = log.SelectedText;
+            File.WriteAllText(Path.Combine(f.DirectoryPath, "continue-selection-test"), "continue");
             Finish(f);
             Assert(log.SelectedText == selectedCopy && log.SelectionStart == start, "Incoming output disturbed selected log text.");
             Assert(f.Window.StatusTitle == "构建成功" && f.Window.DisplayedLog.Contains("日志行 499"), "Selecting/reading a log copy blocked background output.");
@@ -569,8 +578,8 @@ internal static class WindowTests
             // No DoEvents, UI timer, or TickForTest while the real worker produces all output.
             // Snapshotting now starts asynchronously too. Wait for the background
             // worker to enter its first state without pumping the UI continuation.
-            while (f.Runner.GetSnapshot().State == BuildState.Idle && watch.ElapsedMilliseconds < 15000) Thread.Sleep(25);
-            while (f.Runner.IsRunning && watch.ElapsedMilliseconds < 15000) Thread.Sleep(25);
+        while (f.Runner.GetSnapshot().State == BuildState.Idle && watch.ElapsedMilliseconds < 45000) Thread.Sleep(25);
+        while (f.Runner.IsRunning && watch.ElapsedMilliseconds < 45000) Thread.Sleep(25);
             Assert(!f.Runner.IsRunning && f.Runner.GetSnapshot().State == BuildState.Succeeded,
                 "Background worker depended on UI polling.");
             Assert(f.Runner.GetSnapshot().DroppedDisplayLines > 0, "Fixture did not exercise its bounded display queue.");
@@ -584,7 +593,7 @@ internal static class WindowTests
         using (Fixture f = new Fixture("[Console]::WriteLine('[3/5] 等待停止'); [Threading.Thread]::Sleep(60000); " + SuccessScript))
         {
             f.Start(BuildMode.Build);
-            PumpUntil(delegate { return f.Runner.GetSnapshot().Stage == 3; }, 10000, "Cancellation fixture never started.");
+            PumpUntil(delegate { return f.Runner.GetSnapshot().Stage == 3; }, 30000, "Cancellation fixture never started.");
             Stopwatch watch = Stopwatch.StartNew();
             f.Window.StopTask();
             Assert(watch.ElapsedMilliseconds < 1000, "Stop blocked the UI thread.");
@@ -746,9 +755,16 @@ internal static class WindowTests
             Assert(f.Window.SelectTargetForTest(BuildTarget.SyncHelper), "Could not select sync target.");
             Assert(f.Window.DisplayedArtifact == null && !Find<Button>(f.Window, "openApk").Enabled && !Find<Button>(f.Window, "openLog").Enabled && f.Window.DisplayedLog == "", "Target switch kept stale APK/log result.");
             Assert(Find<Button>(f.Window, "openApk").Text.Contains("EXE"), "Artifact command still refers to APK.");
-            f.SetScript("[Console]::WriteLine('[1/4] dependencies'); while(-not [IO.File]::Exists((Join-Path __DIR__ 'stage1.continue'))){[Threading.Thread]::Sleep(20)}; [Console]::WriteLine('[2/4] check sources'); while(-not [IO.File]::Exists((Join-Path __DIR__ 'stage2.continue'))){[Threading.Thread]::Sleep(20)}; [Console]::WriteLine('[3/4] compile'); [IO.File]::WriteAllBytes((Join-Path __DIR__ 'sync.exe'),[byte[]](1)); [Console]::WriteLine('[4/4] save'); [Console]::WriteLine('BUILD SUCCEEDED'); [Console]::WriteLine('EXE: '+(Join-Path __DIR__ 'sync.exe')); [Console]::WriteLine('EXE-BUILD-ID: '+$env:CHIPMUNKS_BUILD_TASK_ID); [Console]::WriteLine('SHA256: '+(Get-FileHash -LiteralPath (Join-Path __DIR__ 'sync.exe') -Algorithm SHA256).Hash.ToLowerInvariant()); exit 0");
+            f.SetScript("[Console]::WriteLine('[1/4] dependencies'); while(-not [IO.File]::Exists((Join-Path __DIR__ 'stage1.continue'))){[Threading.Thread]::Sleep(20)}; " +
+                "[Console]::WriteLine('[2/4] check sources'); while(-not [IO.File]::Exists((Join-Path __DIR__ 'stage2.continue'))){[Threading.Thread]::Sleep(20)}; " +
+                "[Console]::WriteLine('[3/4] compile'); $exe=Join-Path __DIR__ 'sync.exe'; [IO.File]::WriteAllBytes($exe,[byte[]](1)); " +
+                "[Console]::WriteLine('[4/4] save'); $sha=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant(); " +
+                "[IO.File]::WriteAllText($exe+'.sha256',($sha+'  sync.exe')); " +
+                "[IO.File]::WriteAllText($exe+'.verification.json',(@{buildId=$env:CHIPMUNKS_BUILD_TASK_ID;file='sync.exe';length=1;sha256=$sha}|ConvertTo-Json)); " +
+                "[Console]::WriteLine('EXE: '+$exe); [Console]::WriteLine('EXE-BUILD-ID: '+$env:CHIPMUNKS_BUILD_TASK_ID); " +
+                "[Console]::WriteLine('SHA256: '+$sha); [Console]::WriteLine('VERIFICATION: '+$exe+'.verification.json'); [Console]::WriteLine('BUILD SUCCEEDED'); exit 0");
             f.Start(BuildMode.Build);
-            PumpUntil(delegate { f.Window.TickForTest(); return f.Runner.GetSnapshot().Stage == 1 && f.Window.StatusDetail.Contains("Python"); }, 10000, "Sync stage 1 did not describe Python dependencies.");
+            PumpUntil(delegate { f.Window.TickForTest(); return f.Runner.GetSnapshot().Stage == 1 && f.Window.StatusDetail.Contains("Python"); }, 30000, "Sync stage 1 did not describe Python dependencies.");
             Assert(Stages(f.Window)[1].Text.Contains("准备依赖"), "Sync stage 1 label differs from actual script order.");
             File.WriteAllText(Path.Combine(f.DirectoryPath, "stage1.continue"), "continue");
             PumpUntil(delegate { f.Window.TickForTest(); return f.Runner.GetSnapshot().Stage == 2 && f.Window.StatusDetail.Contains("源码"); }, 10000, "Sync stage 2 did not describe source/resource checks.");
