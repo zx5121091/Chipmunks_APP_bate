@@ -1,19 +1,19 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { generateId } from '@/utils/database';
 import { preflightRelabel, submitLabelReprint, type LabelReprintRecord, type LabelReprintSubmitOptions } from '@/utils/labelReprint';
+import { changePortableEntries, getPortableSetting, listPortableEntries, PORTABLE_RELABEL_PREFIXES, setPortableSetting } from '@/utils/portableSettings';
+import { beginRelabelOperation } from './relabelRestoreBarrier';
 
-const prefix = 'relabel_job_v1:';
-const dataKey = (id: string) => 'relabel_records_v1:' + id;
+const [jobPrefix, recordsPrefix] = PORTABLE_RELABEL_PREFIXES;
+const dataKey = (id: string) => recordsPrefix + id;
 const running = new Set<string>();
 export type RelabelJob = {
   id: string; model: string; total: number; next: number; state: 'ready' | 'sending' | 'unknown' | 'done';
   trace: string; box: string; message: string; created: string;
 };
 export type ResumeAction = 'continue' | 'retry' | 'printed';
-const save = (job: RelabelJob) => AsyncStorage.setItem(prefix + job.id, JSON.stringify(job));
 const readJob = (key: string, raw: string | null): RelabelJob => {
   const job: RelabelJob | null = raw && JSON.parse(raw);
-  if (!job || prefix + job.id !== key || !Number.isInteger(job.total) || job.total < 1 || job.total > 99 ||
+  if (!job || jobPrefix + job.id !== key || !Number.isInteger(job.total) || job.total < 1 || job.total > 99 ||
       !Number.isInteger(job.next) || job.next < 0 || job.next > job.total ||
       !['ready', 'sending', 'unknown', 'done'].includes(job.state) || (job.next === job.total) !== (job.state === 'done')) {
     throw new Error('改标任务记录异常，请核对已出纸标签');
@@ -21,44 +21,52 @@ const readJob = (key: string, raw: string | null): RelabelJob => {
   return job;
 };
 export async function loadRelabelJobs() {
-  const keys = (await AsyncStorage.getAllKeys()).filter(key => key.startsWith(prefix));
-  const rows = keys.length ? await AsyncStorage.multiGet(keys) : [];
+  const rows = await listPortableEntries(jobPrefix);
   return rows.map(([key, value]) => readJob(key, value)).sort((a, b) => b.created.localeCompare(a.created));
 }
 
 /** Save the immutable payload once. Only the small cursor is rewritten between print jobs. */
 export async function stageRelabelJob(records: LabelReprintRecord[]) {
   if (!records.length || records.length > 99) throw new Error('改标份数须为 1 至 99');
-  const id = 'relabel-' + generateId();
-  const job: RelabelJob = { id, model: records[0].model, total: records.length, next: 0, state: 'ready',
-    trace: records[0].trace_no, box: records[0].source_no, message: '', created: new Date().toISOString() };
-  await AsyncStorage.multiSet([[dataKey(id), JSON.stringify(records)], [prefix + id, JSON.stringify(job)]]);
-  return job;
+  const finish = beginRelabelOperation();
+  try {
+    const id = 'relabel-' + generateId();
+    const job: RelabelJob = { id, model: records[0].model, total: records.length, next: 0, state: 'ready',
+      trace: records[0].trace_no, box: records[0].source_no, message: '', created: new Date().toISOString() };
+    await changePortableEntries([[dataKey(id), JSON.stringify(records)], [jobPrefix + id, JSON.stringify(job)]]);
+    return job;
+  } finally { finish(); }
 }
 
 export async function runRelabelJob(snapshot: RelabelJob, action: ResumeAction,
   { onProgress, ...options }: LabelReprintSubmitOptions & { onProgress?: (job: RelabelJob) => void },
   validated?: Awaited<ReturnType<typeof preflightRelabel>>) {
   if (running.has(snapshot.id)) throw new Error('此批改标任务正在提交');
+  const finish = beginRelabelOperation();
   running.add(snapshot.id);
   try {
-    let job = readJob(prefix + snapshot.id, await AsyncStorage.getItem(prefix + snapshot.id));
+    const jobKey = jobPrefix + snapshot.id;
+    let job = readJob(jobKey, await getPortableSetting(jobKey));
     const persistProgress = async () => {
-      await save(job);
+      await setPortableSetting(jobKey, JSON.stringify(job));
       onProgress?.(job);
     };
     if (job.state === 'done') return job;
     if (snapshot.next !== job.next || snapshot.state !== job.state) throw new Error('任务进度已更新，请重新查看');
     const uncertain = job.state === 'sending' || job.state === 'unknown';
     if (uncertain === (action === 'continue')) throw new Error('请先核对当前份是否已经出纸');
-    const records: LabelReprintRecord[] = JSON.parse(await AsyncStorage.getItem(dataKey(job.id)) || 'null');
+    const records: LabelReprintRecord[] = JSON.parse(await getPortableSetting(dataKey(job.id)) || 'null');
     if (!Array.isArray(records) || records.length !== job.total) throw new Error('改标数据不完整，请核对已出纸标签');
     const moveNext = async () => {
       const next = job.next + 1;
       job = { ...job, next, state: next === records.length ? 'done' : 'ready', message: '',
         trace: records[next]?.trace_no || '', box: records[next]?.source_no || '' };
-      await persistProgress();
-      if (job.state === 'done') await AsyncStorage.removeItem(dataKey(job.id));
+      if (job.state === 'done') {
+        await changePortableEntries([[jobKey, JSON.stringify(job)], [dataKey(job.id), null]]);
+        onProgress?.(job);
+      } else {
+        await persistProgress();
+      }
     };
     if (action === 'printed') await moveNext();
     if (job.next === job.total) return job;
@@ -82,5 +90,8 @@ export async function runRelabelJob(snapshot: RelabelJob, action: ResumeAction,
       await moveNext();
     }
     return job;
-  } finally { running.delete(snapshot.id); }
+  } finally {
+    running.delete(snapshot.id);
+    finish();
+  }
 }

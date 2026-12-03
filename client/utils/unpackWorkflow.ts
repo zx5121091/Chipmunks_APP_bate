@@ -1,4 +1,3 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { STORAGE_KEYS, type SyncConfig } from '@/constants/config';
 import {
   getSupplierForInventoryBinding,
@@ -7,6 +6,7 @@ import {
 } from '@/utils/database';
 import { formatSyncErrorMessage, syncExcelToComputer } from '@/utils/excel';
 import { safeJsonParseNullable } from '@/utils/json';
+import { getPortableSetting } from '@/utils/portableSettings';
 import { buildUnpackLabelSheet } from '@/utils/labelExport';
 import { internalLabelPackageKey, isInternalLabelPackageKey } from '@/utils/internalLabelCode';
 import { parseQuantity } from '@/utils/quantity';
@@ -59,7 +59,7 @@ const enrichUnpackRecordsWithSuppliers = async (
 };
 
 export const loadLabelSyncConfig = async (): Promise<SyncConfig> => {
-  const savedSyncConfig = await AsyncStorage.getItem(STORAGE_KEYS.SYNC_CONFIG);
+  const savedSyncConfig = await getPortableSetting(STORAGE_KEYS.SYNC_CONFIG);
   const parsedConfig = savedSyncConfig
     ? safeJsonParseNullable<SyncConfig>(savedSyncConfig, 'unpack.syncConfig')
     : null;

@@ -7,7 +7,11 @@ import { STORAGE_KEYS } from '@/constants/config';
 
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'));
-jest.mock('../database', () => ({ getOutboundExportRows: jest.fn(), reserveExportSequence: jest.fn() }));
+jest.mock('../database', () => ({
+  getOutboundExportRows: jest.fn(),
+  getSystemConfigValue: (key: string) => require('@react-native-async-storage/async-storage').getItem(key),
+  reserveExportSequence: jest.fn(),
+}));
 jest.mock('../scanQueue', () => ({ ...jest.requireActual('../scanQueue'), scanQueue: { restoreForReview: jest.fn() } }));
 jest.mock('../excel', () => ({ syncExcelToComputer: jest.fn() }));
 const warehouse = { id: 'A', name: 'A仓库' };

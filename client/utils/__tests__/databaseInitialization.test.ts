@@ -12,6 +12,7 @@ jest.mock('../databaseRestoreJournal', () => ({
   recoverInterruptedDatabaseRestore: () => mockRecoverDatabaseRestore(),
 }));
 jest.mock('../workDraftIsolation', () => ({
+  ...jest.requireActual('../workDraftIsolation'),
   recoverInterruptedWorkDraftIsolation: () => mockRecoverWorkDraftIsolation(),
 }));
 

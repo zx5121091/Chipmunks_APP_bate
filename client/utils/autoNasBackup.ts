@@ -2,7 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as FileSystemLegacy from 'expo-file-system/legacy';
 import { Platform } from 'react-native';
 import { getDatabaseBackupDateString } from './backupNaming';
-import { hasAnyBusinessData } from './database';
+import { getAllRuleFolders, getAllRules, getAllWarehouses, hasAnyBusinessData, hasPortableSettings } from './database';
 import {
   createRealtimeDatabaseBackupToNas,
   getLastNasDatabaseBackupSuccess,
@@ -70,7 +70,7 @@ const AUTO_NAS_BACKUP_REASON_LABELS: Record<AutoNasBackupSkipReason, string> = {
   'in-flight': '已有备份正在执行',
   'failure-backoff': '上次失败后冷却中',
   'not-due': '未到定时备份间隔',
-  'no-business-data': '暂无业务数据',
+  'no-business-data': '暂无业务数据或已保存的配置',
   'native-workmanager-primary': 'Android 后台任务负责自动备份',
 };
 
@@ -85,9 +85,10 @@ const AUTO_NAS_BACKUP_TRIGGER_LABELS: Record<string, string> = {
 
 const NATIVE_AUTO_NAS_BACKUP_REASON_LABELS: Record<string, string> = {
   'database-missing': '数据库文件不存在',
+  'restore-pending': '等待数据库恢复完成',
   'already-current': '今天已有当前数据库备份',
   'interval-not-elapsed': '数据已变化但未满 6 小时间隔',
-  'no-business-data': '暂无业务数据',
+  'no-business-data': '暂无业务数据或已保存的配置',
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -329,6 +330,17 @@ const clearFailure = async (): Promise<void> => {
   await AsyncStorage.removeItem(AUTO_NAS_BACKUP_LAST_FAILURE_AT_KEY);
 };
 
+const hasDatabaseBackupData = async (): Promise<boolean> => {
+  if (await hasAnyBusinessData() || await hasPortableSettings()) return true;
+
+  const [warehouses, folders, rules] = await Promise.all([
+    getAllWarehouses(), getAllRuleFolders(), getAllRules(),
+  ]);
+  return warehouses.length > 0 || folders.length > 0 || rules.some(rule =>
+    rule.id !== 'default_jihai' || rule.updated_at !== rule.created_at
+  );
+};
+
 export const maybeRunAutoNasBackup = async (
   trigger: string
 ): Promise<AutoNasBackupResult> => {
@@ -385,8 +397,8 @@ export const maybeRunAutoNasBackup = async (
     uploadStarted = true;
     logger.log(`[AutoNasBackup] ${trigger} auto backup check passed, preparing upload`);
 
-    if (!(await hasAnyBusinessData())) {
-      logger.log('[AutoNasBackup] No business data, skipping auto NAS backup');
+    if (!(await hasDatabaseBackupData())) {
+      logger.log('[AutoNasBackup] No business data or saved configuration, skipping auto NAS backup');
       return await recordSkipped('no-business-data');
     }
 

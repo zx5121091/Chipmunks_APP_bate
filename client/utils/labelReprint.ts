@@ -1,7 +1,7 @@
 import { beginOtaSensitiveOperation } from '@/utils/otaSafety';
 import { fetchSyncResponse } from './syncRequest';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NETWORK_CONFIG, STORAGE_KEYS, type SyncConfig } from '@/constants/config';
+import { getPortableSetting } from '@/utils/portableSettings';
 import {
   checkInternalLabelPrint,
   detectRule,
@@ -417,7 +417,7 @@ const checkActive = (options: LabelReprintSubmitOptions) => {
 
 /** Reads existing connection settings without updating settings/status storage. */
 const loadConfig = async (): Promise<SyncConfig> => {
-  const serialized = await AsyncStorage.getItem(STORAGE_KEYS.SYNC_CONFIG);
+  const serialized = await getPortableSetting(STORAGE_KEYS.SYNC_CONFIG);
   try {
     const value: unknown = serialized ? JSON.parse(serialized) : null;
     if (

@@ -18,6 +18,23 @@ import {
 
 let mockFocus: () => (() => void) | undefined;
 jest.mock('@react-native-async-storage/async-storage', () => jest.requireActual('@react-native-async-storage/async-storage/jest/async-storage-mock'));
+jest.mock('@/utils/portableSettings', () => {
+  const storage = require('@react-native-async-storage/async-storage');
+  return {
+    PORTABLE_RELABEL_PREFIXES: jest.requireActual('@/utils/portableSettings').PORTABLE_RELABEL_PREFIXES,
+    getPortableSetting: storage.getItem,
+    setPortableSetting: storage.setItem,
+    listPortableEntries: async (prefix: string) => storage.multiGet(
+      (await storage.getAllKeys()).filter((key: string) => key.startsWith(prefix)),
+    ),
+    changePortableEntries: async (entries: [string, string | null][]) => {
+      for (const [key, value] of entries) {
+        if (value === null) await storage.removeItem(key);
+        else await storage.setItem(key, value);
+      }
+    },
+  };
+});
 let mockBlur: (() => void) | undefined;
 jest.mock('expo-router', () => ({
   useFocusEffect: (callback: () => (() => void) | undefined) => require('react').useEffect(() => {

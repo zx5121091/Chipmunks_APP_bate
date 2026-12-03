@@ -21,6 +21,7 @@ jest.mock('@react-native-async-storage/async-storage', () => ({
 jest.mock('../database', () => {
   const mockDetectRule = jest.fn();
   return {
+    getSystemConfigValue: (key: string) => require('@react-native-async-storage/async-storage').default.getItem(key),
     detectRule: mockDetectRule, generateId: jest.fn(), getActiveRules: jest.fn(), getInventoryBindingsByModel: jest.fn(), parseWithRule: jest.fn(),
     checkInternalLabelPrint: jest.fn(), storeInternalLabelPrintTask: jest.fn(),
     getInventorySupplierById: jest.fn(), getInventoryBindingByCode: jest.fn(),

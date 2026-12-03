@@ -1,4 +1,4 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import { getPortableSetting, setPortableSetting } from './portableSettings';
 import { STORAGE_KEYS } from '@/constants/config';
 import { safeJsonParseNullable } from '@/utils/json';
 
@@ -209,7 +209,7 @@ export const normalizeOutboundOrderRule = (
 };
 
 export const loadOutboundOrderRule = async (): Promise<OutboundOrderRuleConfig> => {
-  const saved = await AsyncStorage.getItem(STORAGE_KEYS.OUTBOUND_ORDER_RULE);
+  const saved = await getPortableSetting(STORAGE_KEYS.OUTBOUND_ORDER_RULE);
   const parsed = saved
     ? safeJsonParseNullable<Partial<OutboundOrderRuleConfig> & LegacyOutboundOrderRuleConfig>(
         saved,
@@ -223,7 +223,7 @@ export const loadOutboundOrderRule = async (): Promise<OutboundOrderRuleConfig> 
 
 export const saveOutboundOrderRule = async (rule: OutboundOrderRuleConfig): Promise<void> => {
   const normalized = normalizeOutboundOrderRule(rule);
-  await AsyncStorage.setItem(STORAGE_KEYS.OUTBOUND_ORDER_RULE, JSON.stringify(normalized));
+  await setPortableSetting(STORAGE_KEYS.OUTBOUND_ORDER_RULE, JSON.stringify(normalized));
 };
 
 export const parseSequenceLengthsText = (value: string): number[] => {
@@ -254,7 +254,7 @@ export const normalizeOutboundWarehouseOrderRuleMap = (
 
 export const loadOutboundWarehouseOrderRules =
   async (): Promise<OutboundWarehouseSampleRuleMap> => {
-    const saved = await AsyncStorage.getItem(STORAGE_KEYS.OUTBOUND_WAREHOUSE_ORDER_RULES);
+    const saved = await getPortableSetting(STORAGE_KEYS.OUTBOUND_WAREHOUSE_ORDER_RULES);
     const parsed = saved
       ? safeJsonParseNullable<unknown>(
           saved,
@@ -300,7 +300,7 @@ export const saveOutboundWarehouseOrderRule = async (
     ...current,
     [warehouseId]: normalizeOutboundOrderRule(rule),
   };
-  await AsyncStorage.setItem(STORAGE_KEYS.OUTBOUND_WAREHOUSE_ORDER_RULES, JSON.stringify(next));
+  await setPortableSetting(STORAGE_KEYS.OUTBOUND_WAREHOUSE_ORDER_RULES, JSON.stringify(next));
   return next;
 };
 
@@ -310,7 +310,7 @@ export const clearOutboundWarehouseOrderRule = async (
   const current = await loadOutboundWarehouseOrderRules();
   const next = { ...current };
   delete next[warehouseId];
-  await AsyncStorage.setItem(STORAGE_KEYS.OUTBOUND_WAREHOUSE_ORDER_RULES, JSON.stringify(next));
+  await setPortableSetting(STORAGE_KEYS.OUTBOUND_WAREHOUSE_ORDER_RULES, JSON.stringify(next));
   return next;
 };
 

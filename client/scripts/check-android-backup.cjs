@@ -41,6 +41,12 @@ const { classification, logicalTables } = new Function(ts.transpile(`${backupPol
 // Execute the real JS/Web guard without loading the full Expo database module.
 const createJsBusinessProbe = new Function('isWebPlatform', 'mockTables', 'getDb', 'runDatabaseReadWithRetry', 'logger',
   ts.transpile(`${backupPolicySource}\n${declarationSource('hasAnyBusinessData')}\nreturn hasAnyBusinessData;`));
+const autoBackup = read('utils/autoNasBackup.ts');
+const jsBackupDataProbe = autoBackup.slice(autoBackup.indexOf('const hasDatabaseBackupData ='),
+  autoBackup.indexOf('export const maybeRunAutoNasBackup ='));
+const createJsBackupDataProbe = new Function('hasAnyBusinessData', 'hasPortableSettings',
+  'getAllWarehouses', 'getAllRuleFolders', 'getAllRules',
+  ts.transpile(`${jsBackupDataProbe}\nreturn hasDatabaseBackupData;`));
 const template = read('plugins/AutoDatabaseBackupWorker.kt');
 const native = read('android/app/src/main/java/com/chipmunks/traceability/AutoDatabaseBackupWorker.kt');
 const list = template.match(/val businessTables = listOf\(([^)]+)\)/)?.[1];
@@ -51,12 +57,33 @@ const existsQuery = template.slice(template.indexOf('private fun tableExists'))
 const rowQuery = template.slice(template.indexOf('private fun tableHasRows'))
   .match(/"(SELECT [^"\n]+)"/)?.[1];
 assert.ok(existsQuery && rowQuery, 'Native backup SQL could not be read');
+const configurationTables = [...template.match(/if \(listOf\(([^)]+)\)\.any \{ tableExists/)?.[1]
+  .matchAll(/"([^"]+)"/g)].map(match => match[1]);
+const nativePortableKeyDeclaration = template.match(/private val PORTABLE_DATA_KEYS = arrayOf\(([^)]+)\)/)?.[1];
+const nativePortableKeys = [...nativePortableKeyDeclaration.replace('UPDATE_SERVER_KEY',
+  template.match(/private const val UPDATE_SERVER_KEY = ("[^"]+")/)?.[1]).matchAll(/"([^"]+)"/g)]
+  .map(match => match[1]);
+const nativePortableQuery = template.match(/"""\s*(SELECT 1 FROM \[系统配置\]\n[\s\S]*?LIMIT 1)\s*"""/)?.[1]
+  .replace(/\$\{PORTABLE_DATA_KEYS\.joinToString\(","\) \{ "\?" \}\}/, nativePortableKeys.map(() => '?').join(','));
+assert.ok(nativePortableQuery, 'Native backup portable settings SQL could not be read');
+const fakeBuildDefault = 'https://build-default.example';
 
 // Execute the worker's table probes against SQLite. Scheduling assertions below
 // protect configuration; WorkManager timing and device lifecycle still need a PDA.
 function hasNativeBusinessData(db) {
   return nativeTables.some(name => db.prepare(existsQuery).get(name)
     && Boolean(db.prepare(rowQuery.replace('$tableName', name)).get()));
+}
+
+function hasNativeBackupData(db) {
+  return hasNativeBusinessData(db)
+    || configurationTables.some(name => db.prepare(existsQuery).get(name)
+      && Boolean(db.prepare(rowQuery.replace('$tableName', name)).get()))
+    || (db.prepare(existsQuery).get(tables.qr_code_rules)
+      && db.prepare(`SELECT * FROM [${tables.qr_code_rules}]`).all().some(rule =>
+        rule.id !== 'default_jihai' || rule.created_at !== rule.updated_at))
+    || Boolean(db.prepare(existsQuery).get(tables.system_config)
+      && db.prepare(nativePortableQuery).get(...nativePortableKeys, '@update_server_url', fakeBuildDefault));
 }
 
 function jsProbe(db, mockTables) {
@@ -69,7 +96,11 @@ function jsProbe(db, mockTables) {
 async function withFixture(run) {
   const db = new DatabaseSync(':memory:');
   try {
-    for (const name of Object.values(tables)) db.exec(`CREATE TABLE [${name}] (id TEXT)`);
+    for (const [logical, name] of Object.entries(tables)) {
+      const columns = logical === 'system_config' ? ', key TEXT, value TEXT'
+        : logical === 'qr_code_rules' ? ', created_at TEXT, updated_at TEXT' : '';
+      db.exec(`CREATE TABLE [${name}] (id TEXT${columns})`);
+    }
     await run(db);
   } finally { db.close(); }
 }
@@ -80,7 +111,7 @@ test('native template and checked-in Android worker have identical behavior', ()
 });
 
 test('all native worker entry points share a guard before snapshot, upload and status writes', () => {
-  const work = template.slice(template.indexOf('override suspend fun doWork()'), template.indexOf('private fun hasBusinessData'));
+  const work = template.slice(template.indexOf('override suspend fun doWork()'), template.indexOf('private fun hasBackupData'));
   assert.ok(work.indexOf('backupInProgress.compareAndSet(false, true)') < work.indexOf('AutoDatabaseBackupScheduler.writeStatus'));
   assert.match(work, /if \(!backupInProgress\.compareAndSet\(false, true\)\) \{[\s\S]*?return retryWithinLimit\(\)/);
   assert.match(work, /finally \{\s*backupInProgress\.set\(false\)\s*\}/);
@@ -88,7 +119,7 @@ test('all native worker entry points share a guard before snapshot, upload and s
 });
 
 test('native retries are bounded per execution without disabling periodic, daily or startup recovery', () => {
-  const retry = template.slice(template.indexOf('private fun retryWithinLimit'), template.indexOf('private fun hasBusinessData'));
+  const retry = template.slice(template.indexOf('private fun retryWithinLimit'), template.indexOf('private fun hasBackupData'));
   assert.match(template, /private const val MAX_RETRY_COUNT = 3/);
   assert.match(retry, /if \(runAttemptCount < MAX_RETRY_COUNT\) \{\s*return Result\.retry\(\)/);
   assert.match(retry, /return Result\.failure\(\)/);
@@ -283,13 +314,20 @@ test('snapshot validation rejects actual integrity_check errors when index entri
   });
 });
 
-test('native backup reads the foreground app-private NAS configuration and falls back only before migration', () => {
+test('native backup routes a migrated snapshot from its own NAS configuration', () => {
   const mirror = read('utils/nativeNasBackupConfig.ts');
   const location = mirror.match(/NATIVE_NAS_BACKUP_CONFIG_FILE = '([^']+)'/)?.[1];
   assert.equal(location, 'auto-db-backup/server-config.json');
   assert.ok(template.includes(`File(applicationContext.filesDir, "${location}")`));
-  assert.match(template, /WebDavServer\.from\(readEffectiveUpdateServer\(\)\)/);
+  assert.match(template, /val effectiveUrl = readEffectiveUpdateServer\(databaseFile\)/);
+  assert.match(template, /WebDavServer\.from\(effectiveUrl\)/);
+  assert.match(template, /readEffectiveUpdateServer\(current\.file\) != effectiveUrl/);
+  assert.match(template, /readEffectiveUpdateServer\(databaseFile\) != effectiveUrl/);
+  assert.match(template, /isRestorePending\(databaseFile\) \|\|[\s\S]*putFile\(server, target, current\.file\)/);
+  assert.match(template, /File\("\$\{databaseFile\.absolutePath\}\.backup"\)\.exists\(\)/);
   const reader = template.slice(template.indexOf('private fun readEffectiveUpdateServer'), template.indexOf('private fun remoteFileExists'));
+  assert.match(reader, /readConfigValue\(database, PORTABLE_SETTINGS_MARKER\) == "1"/);
+  assert.match(reader, /return serverUrl\.ifEmpty \{ DEFAULT_UPDATE_SERVER \}[\s\S]*return readLegacyUpdateServerMirror\(\)/);
   assert.match(reader, /if \(!configFile\.exists\(\)\) return DEFAULT_UPDATE_SERVER/);
   assert.match(reader, /config\.optInt\("version"\) != 1/);
   assert.match(reader, /uri\.scheme\?\.lowercase\(Locale.US\) !in listOf\("http", "https"\)/);
@@ -379,8 +417,61 @@ test('empty databases and configuration/supporting-only databases remain skipped
 
 test('a database whose tables have not been created is safely skipped', () => {
   const db = new DatabaseSync(':memory:');
-  try { assert.equal(hasNativeBusinessData(db), false); } finally { db.close(); }
+  try { assert.equal(hasNativeBackupData(db), false); } finally { db.close(); }
 });
+
+test('new and legacy databases are eligible when they have saved configuration', () => withFixture(async db => {
+  assert.deepEqual(configurationTables, [tables.warehouses, tables.qr_rule_folders]);
+  const configRows = () => db.prepare(`SELECT key, value FROM [${tables.system_config}]`).all();
+  const rows = logical => db.prepare(`SELECT * FROM [${tables[logical]}]`).all();
+  const config = db.prepare(`INSERT INTO [${tables.system_config}] (key, value) VALUES (?, ?)`);
+  const rule = db.prepare(`INSERT INTO [${tables.qr_code_rules}] (id, created_at, updated_at) VALUES (?, ?, ?)`);
+  const jsBackupProbe = createJsBackupDataProbe(jsProbe(db),
+    async () => configRows().some(({ key, value }) => {
+      const setting = value?.trim();
+      return (nativePortableKeys.includes(key) || /^(relabel_job_v1|inbound_scan_records|inbound_pending_data):/.test(key))
+        && Boolean(setting && !['[]', '{}', 'null'].includes(setting)
+          && (key !== '@update_server_url' || setting !== fakeBuildDefault));
+    }),
+    async () => rows('warehouses'), async () => rows('qr_rule_folders'), async () => rows('qr_code_rules'));
+  const expectEligible = async expected => {
+    assert.equal(hasNativeBackupData(db), expected);
+    assert.equal(await jsBackupProbe(), expected);
+  };
+
+  rule.run('default_jihai', '2026-01-01', '2026-01-01');
+  config.run('install_id', 'test-install');
+  config.run('portable_pda_settings_v1', '1');
+  config.run('@update_server_url', fakeBuildDefault);
+  config.run('@sync_config', null);
+  config.run('@settings_outbound_warehouse_order_rules', '{}');
+  config.run('@outbound_scan_records', '[]');
+  await expectEligible(false);
+
+  config.run('@settings_sound_enabled', 'false');
+  await expectEligible(true);
+  db.exec(`DELETE FROM [${tables.system_config}]`);
+  await expectEligible(false);
+
+  config.run('relabel_job_v1:test', '{"state":"ready"}');
+  await expectEligible(true);
+  db.exec(`DELETE FROM [${tables.system_config}]`);
+
+  config.run('inbound_pending_data:warehouse', '{"quantity":1}');
+  await expectEligible(true);
+  db.exec(`DELETE FROM [${tables.system_config}]`);
+
+  db.prepare(`UPDATE [${tables.qr_code_rules}] SET updated_at = ? WHERE id = 'default_jihai'`).run('2026-01-02');
+  await expectEligible(true);
+  db.exec(`DELETE FROM [${tables.qr_code_rules}]`);
+  rule.run('legacy-custom', null, null);
+  await expectEligible(true);
+  db.exec(`DELETE FROM [${tables.qr_code_rules}]`);
+  await expectEligible(false);
+
+  db.prepare(`INSERT INTO [${tables.warehouses}] (id) VALUES (?)`).run('legacy-warehouse');
+  await expectEligible(true);
+}));
 
 test('JavaScript business-data SQL responds to new rows without a cached empty result', () => withFixture(async db => {
   const probe = jsProbe(db);

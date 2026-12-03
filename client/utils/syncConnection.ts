@@ -2,6 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NETWORK_CONFIG, STORAGE_KEYS, type ConnectionStatus, type SyncConfig } from '@/constants/config';
 import { getSyncConfigError, normalizeSyncConfig, testConnection } from '@/utils/heartbeat';
 import { logger } from '@/utils/logger';
+import { getPortableSetting, setPortableSetting } from '@/utils/portableSettings';
 
 export interface SyncConnectionSnapshot {
   readonly config: SyncConfig | null;
@@ -283,7 +284,12 @@ export const createSyncConnectionMonitor = (dependencies: SyncConnectionDependen
 };
 
 const monitor = createSyncConnectionMonitor({
-  storage: AsyncStorage,
+  storage: {
+    getItem: getPortableSetting,
+    setItem: (key, value) => key === STORAGE_KEYS.SYNC_CONFIG
+      ? setPortableSetting(key, value)
+      : AsyncStorage.setItem(key, value),
+  },
   checkHealth: testConnection,
   onHealthy: async (config, isCurrent) => {
     const { syncWarehouseDirectories } = await import('./syncWarehouseDirectories');

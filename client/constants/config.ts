@@ -8,6 +8,8 @@ import Constants from 'expo-constants';
  */
 
 // ============== 存储键配置 ==============
+export const PORTABLE_SETTINGS_MARKER = 'portable_pda_settings_v1';
+
 export const STORAGE_KEYS = {
   // 应用配置与连接状态
   SYNC_CONFIG: '@sync_config',

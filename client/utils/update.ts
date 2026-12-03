@@ -5,24 +5,16 @@
  */
 import * as IntentLauncher from 'expo-intent-launcher';
 import * as FileSystemLegacy from 'expo-file-system/legacy';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import { Platform } from 'react-native';
 import { Base64 } from 'js-base64';
 import { UPDATE_CONFIG, STORAGE_KEYS } from '@/constants/config';
 import { logger } from './logger';
 import { syncNativeNasBackupConfiguration } from './nativeNasBackupConfig';
+import { getPortableSetting, removePortableSetting, setPortableSetting } from './portableSettings';
+import { getEffectiveUpdateServer, normalizeLegacyUpdateServerPreference } from './updateServerPreference';
 
 // 这里沿用旧版文件系统的下载接口。
 const FileSystem = FileSystemLegacy;
-const LEGACY_UPDATE_SERVER_HOSTS = new Set(['zx5121091.pw']);
-
-const isLegacyUpdateServerUrl = (url: string): boolean => {
-  try {
-    const parsed = new URL(url);
-    return LEGACY_UPDATE_SERVER_HOSTS.has(parsed.hostname.toLowerCase());
-  } catch {
-    return false;
-  }
-};
 
 /**
  * 从 URL 中提取不含认证信息的显示用 URL
@@ -56,27 +48,6 @@ export const parseAuthFromUrl = (
   } catch {
     return null;
   }
-};
-
-const normalizeUpdateServerIdentity = (url: string): string | null => {
-  try {
-    const parsed = new URL(url);
-    const path = parsed.pathname.replace(/\/+$/, '');
-    return `${parsed.protocol}//${parsed.host.toLowerCase()}${path}${parsed.search}`;
-  } catch {
-    return null;
-  }
-};
-
-const shouldRestoreDefaultServerCredentials = (savedServer: string): boolean => {
-  const defaultAuth = parseAuthFromUrl(UPDATE_CONFIG.DEFAULT_SERVER);
-  if (!defaultAuth || savedServer === UPDATE_CONFIG.DEFAULT_SERVER) {
-    return false;
-  }
-
-  const savedIdentity = normalizeUpdateServerIdentity(savedServer);
-  const defaultIdentity = normalizeUpdateServerIdentity(UPDATE_CONFIG.DEFAULT_SERVER);
-  return Boolean(savedIdentity && defaultIdentity && savedIdentity === defaultIdentity);
 };
 
 /**
@@ -114,16 +85,18 @@ const serializeServerOperation = <T>(operation: () => Promise<T>): Promise<T> =>
 };
 
 export const saveUpdateServer = (url: string): Promise<void> => serializeServerOperation(async () => {
-  const normalized = url.trim();
-  const previous = await AsyncStorage.getItem(STORAGE_KEYS.UPDATE_SERVER_URL);
-  await AsyncStorage.setItem(STORAGE_KEYS.UPDATE_SERVER_URL, normalized);
-  // An empty saved setting means the current application default, as in getUpdateServer.
+  const server = getEffectiveUpdateServer(url);
+  const previous = await getPortableSetting(STORAGE_KEYS.UPDATE_SERVER_URL);
+  if (server !== UPDATE_CONFIG.DEFAULT_SERVER) {
+    await setPortableSetting(STORAGE_KEYS.UPDATE_SERVER_URL, server);
+  } else {
+    await removePortableSetting(STORAGE_KEYS.UPDATE_SERVER_URL);
+  }
   try {
-    await syncNativeNasBackupConfiguration(normalized || UPDATE_CONFIG.DEFAULT_SERVER);
+    await syncNativeNasBackupConfiguration(server);
   } catch (error) {
-    // Keep a failed address change from leaving foreground and background on different destinations.
-    if (previous === null) await AsyncStorage.removeItem(STORAGE_KEYS.UPDATE_SERVER_URL);
-    else await AsyncStorage.setItem(STORAGE_KEYS.UPDATE_SERVER_URL, previous);
+    if (previous === null) await removePortableSetting(STORAGE_KEYS.UPDATE_SERVER_URL);
+    else await setPortableSetting(STORAGE_KEYS.UPDATE_SERVER_URL, previous);
     throw error;
   }
 });
@@ -131,32 +104,14 @@ export const saveUpdateServer = (url: string): Promise<void> => serializeServerO
 /**
  * 获取更新服务器地址
  */
-const resolveUpdateServer = async (): Promise<string> => {
-  const savedServer = (await AsyncStorage.getItem(STORAGE_KEYS.UPDATE_SERVER_URL))?.trim();
-  if (!savedServer) {
-    return UPDATE_CONFIG.DEFAULT_SERVER;
-  }
-
-  if (isLegacyUpdateServerUrl(savedServer)) {
-    logger.warn(
-      '[update] 检测到旧更新服务器地址，已迁移到默认 NAS 地址:',
-      extractDisplayUrl(savedServer)
-    );
-    await AsyncStorage.setItem(STORAGE_KEYS.UPDATE_SERVER_URL, UPDATE_CONFIG.DEFAULT_SERVER);
-    return UPDATE_CONFIG.DEFAULT_SERVER;
-  }
-
-  if (shouldRestoreDefaultServerCredentials(savedServer)) {
-    logger.warn('[update] 更新服务器凭据已同步为当前应用配置');
-    await AsyncStorage.setItem(STORAGE_KEYS.UPDATE_SERVER_URL, UPDATE_CONFIG.DEFAULT_SERVER);
-    return UPDATE_CONFIG.DEFAULT_SERVER;
-  }
-
-  return savedServer;
-};
-
 export const getUpdateServer = (): Promise<string> => serializeServerOperation(async () => {
-  const server = await resolveUpdateServer();
+  let saved = await getPortableSetting(STORAGE_KEYS.UPDATE_SERVER_URL);
+  if (Platform.OS === 'web') {
+    const migrated = normalizeLegacyUpdateServerPreference(saved);
+    if (saved !== null && migrated === null) await removePortableSetting(STORAGE_KEYS.UPDATE_SERVER_URL);
+    saved = migrated;
+  }
+  const server = getEffectiveUpdateServer(saved);
   await syncNativeNasBackupConfiguration(server);
   return server;
 });

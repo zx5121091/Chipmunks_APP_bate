@@ -1,10 +1,10 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { STORAGE_KEYS, type SyncConfig } from '@/constants/config';
 import { getOutboundExportRows, reserveExportSequence, type Warehouse } from '@/utils/database';
 import { syncExcelToComputer } from '@/utils/excel';
 import { buildOutboundExportFileName, buildOutboundSheets } from '@/utils/outboundExport';
 import { getSyncConfigError, normalizeSyncConfig } from '@/utils/heartbeat';
 import { safeJsonParseNullable } from '@/utils/json';
+import { getPortableSetting } from '@/utils/portableSettings';
 import { scanQueue } from '@/utils/scanQueue';
 
 // Serialize history exports even if the page is reopened while a request is running.
@@ -15,7 +15,7 @@ export async function exportOutboundHistoryToComputer(warehouse: Pick<Warehouse,
   if (exportInProgress) throw new Error('历史记录正在导出，请稍候');
   exportInProgress = true;
   try {
-    const saved = await AsyncStorage.getItem(STORAGE_KEYS.SYNC_CONFIG);
+    const saved = await getPortableSetting(STORAGE_KEYS.SYNC_CONFIG);
     const config = saved ? safeJsonParseNullable<SyncConfig>(saved, 'outboundHistory.syncConfig') : null;
     if (!config || typeof config.ip !== 'string' || typeof config.port !== 'string') {
       throw new Error('请先在设置中配置电脑同步助手');

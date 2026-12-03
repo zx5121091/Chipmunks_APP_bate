@@ -1,6 +1,5 @@
 import TestRenderer, { act } from 'react-test-renderer';
 import { Platform, Text } from 'react-native';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as IntentLauncher from 'expo-intent-launcher';
 import * as FileSystem from 'expo-file-system/legacy';
 import SettingsScreen from '../index';
@@ -14,6 +13,7 @@ import { AppModalActions } from '@/components/AppModalActions';
 import { createRealtimeDatabaseBackupToNas } from '@/utils/nasBackup';
 import { syncNativeNasBackupConfiguration } from '@/utils/nativeNasBackupConfig';
 import * as update from '@/utils/update';
+import { getPortableSetting, setPortableSetting } from '@/utils/portableSettings';
 import { STORAGE_KEYS } from '@/constants/config';
 
 // Render the real settings update branch, dialog and route helper. Native I/O,
@@ -42,6 +42,14 @@ jest.mock('@/utils/toast', () => ({ useToast: () => ({ ToastContainer: () => nul
 jest.mock('@/utils/feedback', () => ({ initSoundSetting: jest.fn(), setSoundEnabled: jest.fn(), isSoundEnabled: () => true, subscribeSoundSetting: () => () => undefined, feedbackConfirm: jest.fn(), feedbackCancel: jest.fn() }));
 jest.mock('@/utils/logger', () => ({ logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
 jest.mock('@/utils/database', () => ({ STORAGE_KEYS: {} }));
+jest.mock('@/utils/portableSettings', () => {
+  const settings = new Map<string, string>();
+  return {
+    getPortableSetting: async (key: string) => settings.get(key) ?? null,
+    setPortableSetting: async (key: string, value: string) => { settings.set(key, value); },
+    removePortableSetting: async (key: string) => { settings.delete(key); },
+  };
+});
 jest.mock('@/utils/workDraftIsolation', () => ({}));
 jest.mock('@/utils/nasBackup', () => ({ createRealtimeDatabaseBackupToNas: jest.fn() }));
 jest.mock('@/utils/nativeNasBackupConfig', () => ({ syncNativeNasBackupConfiguration: jest.fn(async () => undefined) }));
@@ -93,8 +101,7 @@ beforeEach(async () => {
   jest.useFakeTimers();
   jest.clearAllMocks();
   Object.defineProperty(Platform, 'OS', { configurable: true, value: 'android' });
-  await AsyncStorage.clear();
-  await AsyncStorage.setItem(STORAGE_KEYS.UPDATE_SERVER_URL, relay);
+  await setPortableSetting(STORAGE_KEYS.UPDATE_SERVER_URL, relay);
   fetchMock = jest.spyOn(globalThis, 'fetch').mockResolvedValue(response());
   jest.spyOn(update, 'saveUpdateServer');
   cachedApk = null;
@@ -161,7 +168,7 @@ it('ignores an old APK check after leaving and returning while a newer check is 
 
 async function expectBackupDestinationUnchanged() {
   expect(update.saveUpdateServer).not.toHaveBeenCalled();
-  expect(await AsyncStorage.getItem(STORAGE_KEYS.UPDATE_SERVER_URL)).toBe(relay);
+  expect(await getPortableSetting(STORAGE_KEYS.UPDATE_SERVER_URL)).toBe(relay);
   expect(syncNativeNasBackupConfiguration).toHaveBeenCalledWith(relay);
   expect(jest.mocked(syncNativeNasBackupConfiguration).mock.calls.every(([destination]) => destination === relay)).toBe(true);
 }

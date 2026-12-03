@@ -72,6 +72,7 @@ import {
 import { useToast } from '@/utils/toast';
 import { workDraftStorage as AsyncStorage } from '@/utils/workDraftIsolation';
 import { safeJsonParseNullable } from '@/utils/json';
+import { getPortableSetting } from '@/utils/portableSettings';
 import { formatDate, getISODateTime } from '@/utils/time';
 import { STORAGE_KEYS, SyncConfig } from '@/constants/config';
 import { formatSyncErrorMessage, syncExcelToComputer } from '@/utils/excel';
@@ -1000,7 +1001,7 @@ export default function InventoryScreen() {
     warehouse: Pick<Warehouse, 'id' | 'name'>,
     checkNo: string
   ): Promise<{ success: boolean; skipped: boolean; fileName?: string; message?: string }> => {
-    const savedSyncConfig = await AsyncStorage.getItem(STORAGE_KEYS.SYNC_CONFIG);
+    const savedSyncConfig = await getPortableSetting(STORAGE_KEYS.SYNC_CONFIG);
     const syncConfig = savedSyncConfig
       ? safeJsonParseNullable<SyncConfig>(savedSyncConfig, 'inventory.syncConfig')
       : null;

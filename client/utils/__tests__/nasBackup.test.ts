@@ -3,12 +3,14 @@ import * as FileSystem from 'expo-file-system/legacy';
 import { APK_UPDATE_ROUTES } from '../apkUpdateRoutes';
 import { exportDatabaseFile } from '../database';
 import { createRealtimeDatabaseBackupToNas, uploadDatabaseBackupToNas } from '../nasBackup';
+import { readSnapshotNasPreference } from '../sqliteSnapshot';
 import { getUpdateServer } from '../update';
 
 jest.mock('@/constants/config', () => ({ UPDATE_CONFIG: { DEFAULT_SERVER: '' } }));
 jest.mock('../database', () => ({ ensureDatabaseConnectionReady: jest.fn(), exportDatabaseFile: jest.fn() }));
 jest.mock('../scanQueue', () => ({ scanQueue: { flushPendingWrites: async () => ({ failed: 0 }) } }));
 jest.mock('../update', () => ({ getUpdateServer: jest.fn(), base64Encode: (value: string) => Buffer.from(value).toString('base64') }));
+jest.mock('../sqliteSnapshot', () => ({ readSnapshotNasPreference: jest.fn() }));
 jest.mock('expo-file-system/legacy', () => ({ uploadAsync: jest.fn(), FileSystemUploadType: { BINARY_CONTENT: 0 } }));
 jest.mock('@react-native-async-storage/async-storage', () => ({ setItem: jest.fn() }));
 
@@ -21,19 +23,25 @@ const put = (status: number) => ({ status, body: '', headers: {}, mimeType: null
 const originalFetch = globalThis.fetch;
 const configured = (base: string) => base.replace('https://', 'https://worker:p%2Bword@');
 const uploadCalls = () => upload.mock.calls.map(([url]) => url);
+const snapshotPreference = jest.mocked(readSnapshotNasPreference);
+const livePreference = jest.mocked(getUpdateServer);
+const configureBoth = (url: string) => {
+  snapshotPreference.mockResolvedValue(url);
+  livePreference.mockResolvedValue(url);
+};
 
 beforeEach(() => {
   jest.resetAllMocks();
   globalThis.fetch = read;
   read.mockResolvedValue(head(404));
   upload.mockResolvedValue(put(201));
-  jest.mocked(getUpdateServer).mockResolvedValue(configured(relay));
+  configureBoth(configured(relay));
   jest.mocked(exportDatabaseFile).mockResolvedValue({ success: true, filePath: localFile });
 });
 afterEach(() => { globalThis.fetch = originalFetch; });
 
 it.each([direct, relay])('uses direct first for the configured NAS %s and shares only its credentials', async base => {
-  jest.mocked(getUpdateServer).mockResolvedValue(configured(base) + '/');
+  configureBoth(configured(base) + '/');
   const result = await uploadDatabaseBackupToNas(localFile);
   const target = direct + '/backup/' + encodeURIComponent(result.fileName);
   const authorization = 'Basic ' + Buffer.from('worker:p+word').toString('base64');
@@ -88,7 +96,7 @@ it('reports both failures in Chinese without leaking URLs or recording success',
 
 it.each(['https://nas.example/custom', direct + '/other', direct + '?token=private',
   direct.replace('5006', '8443'), relay.replace('https:', 'http:')])('keeps the custom destination %s isolated even on failure', async base => {
-  jest.mocked(getUpdateServer).mockResolvedValue(configured(base));
+  configureBoth(configured(base));
   read.mockRejectedValue(new TypeError('Failed to fetch'));
   await expect(uploadDatabaseBackupToNas(localFile)).rejects.toThrow(/^自定义 NAS：连接失败或传输中断$/);
   expect(read).toHaveBeenCalledTimes(1);
@@ -103,5 +111,22 @@ it.each(['https://nas.example/custom', direct + '/other', direct + '?token=priva
 it('requires a completed WebDAV creation instead of treating an HTTP 202 as a completed backup', async () => {
   upload.mockResolvedValue(put(202));
   await expect(uploadDatabaseBackupToNas(localFile)).rejects.toThrow(/直连：.*202.*飞牛中转：.*202/);
+  expect(AsyncStorage.setItem).not.toHaveBeenCalled();
+});
+
+it('refuses to upload a snapshot to a NAS configured after the snapshot was made', async () => {
+  livePreference.mockResolvedValue('https://new-nas.example.invalid/custom');
+  await expect(uploadDatabaseBackupToNas(localFile)).rejects.toThrow('NAS 备份地址已更改');
+  expect(snapshotPreference).toHaveBeenCalledWith(localFile);
+  expect(read).not.toHaveBeenCalled();
+  expect(upload).not.toHaveBeenCalled();
+});
+
+it('rechecks the snapshot destination and credentials after checking the remote file name', async () => {
+  livePreference.mockResolvedValueOnce(configured(relay));
+  livePreference.mockResolvedValue(relay.replace('https://', 'https://worker:rotated@'));
+  await expect(uploadDatabaseBackupToNas(localFile)).rejects.toThrow('NAS 备份地址已更改');
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(upload).not.toHaveBeenCalled();
   expect(AsyncStorage.setItem).not.toHaveBeenCalled();
 });

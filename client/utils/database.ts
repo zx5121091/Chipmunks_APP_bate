@@ -5,7 +5,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as DocumentPicker from 'expo-document-picker';
 import { Base64 } from 'js-base64';
-import { STORAGE_KEYS, ExportType, SyncConfig } from '@/constants/config';
+import { STORAGE_KEYS, UPDATE_CONFIG, ExportType, SyncConfig } from '@/constants/config';
 import { formatDate, getISODateTime, getToday, getTodayLocal } from './time';
 import { parseQuantity } from './quantity';
 import { getTraceIdentity } from './scannerInput';
@@ -30,6 +30,11 @@ import { bindingMatchesVersion, getBindingVersions, normalizeBindingVersions } f
 import { getDatabaseBackupDateString, sanitizeBackupFileName } from './backupNaming';
 import { createValidatedDatabaseSnapshot } from './sqliteSnapshot';
 import {
+  getPortableSetting, PORTABLE_RELABEL_PREFIXES, PORTABLE_SETTING_KEYS, PORTABLE_SETTINGS_MARKER,
+} from './portableSettings';
+import { normalizeLegacyUpdateServerPreference } from './updateServerPreference';
+import { beginRelabelRestoreBarrier } from './relabelRestoreBarrier';
+import {
   isOutboundOrderRuleConfig,
   loadOutboundOrderRule,
   loadOutboundWarehouseOrderRules,
@@ -45,7 +50,7 @@ import {
 } from './internalLabelCode';
 import type { LabelReprintTask } from './labelReprint';
 import {
-  beginWorkDraftIsolation, completeWorkDraftIsolation, recoverInterruptedWorkDraftIsolation,
+  beginWorkDraftIsolation, completeWorkDraftIsolation, isWorkDraftStorageKey, recoverInterruptedWorkDraftIsolation,
   releaseWorkDraftIsolationAttempt, rollbackWorkDraftIsolation,
 } from './workDraftIsolation';
 import {
@@ -3619,6 +3624,7 @@ const performDatabaseInitialization = async (
     targetDbVersion.toString(),
   ]);
   await db.execAsync(`PRAGMA user_version = ${targetDbVersion}`);
+  await migratePortableSettings(db);
   logger.log('[initDatabase] 数据库版本已设置为:', targetDbVersion);
 
   logger.log('[initDatabase] SQLite 数据库初始化成功');
@@ -10778,8 +10784,8 @@ export const exportBackupData = async (): Promise<BackupData> => {
       getAllWarehouses(),
       loadOutboundOrderRule(),
       loadOutboundWarehouseOrderRules(),
-      AsyncStorage.getItem(STORAGE_KEYS.SYNC_CONFIG),
-      AsyncStorage.getItem(STORAGE_KEYS.SOUND_ENABLED),
+      getPortableSetting(STORAGE_KEYS.SYNC_CONFIG),
+      getPortableSetting(STORAGE_KEYS.SOUND_ENABLED),
     ]);
     const { rules, ruleFolders } = organization;
 
@@ -10936,6 +10942,8 @@ export const importBackupData = async (
       .map((row) => row.id)
       .filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
     const preservedLocalWarehouseIds = referencedWarehouseIds.filter((id) => !backupWarehouseIds.has(id));
+    const syncConfigError = backup.syncConfig ? getSyncConfigError(backup.syncConfig) : '';
+    if (syncConfigError) warnings.push(`备份中的同步服务器配置无效，已保留当前配置：${syncConfigError}`);
 
     await runExclusiveWriteTransaction(database, 'importBackupData', async (transactionDatabase) => {
       // 物料绑定由独立的 Excel 导入/导出管理，配置恢复不得清空或覆盖现有绑定。
@@ -11050,93 +11058,38 @@ export const importBackupData = async (
           );
         }
       }
+      const settings: SystemConfigEntry[] = [[STORAGE_KEYS.GLOBAL_WAREHOUSE, null]];
+      if (backup.outboundOrderRule) {
+        settings.push([STORAGE_KEYS.OUTBOUND_ORDER_RULE, JSON.stringify(backup.outboundOrderRule)]);
+      }
+      if (backup.outboundWarehouseOrderRules) {
+        const warehouseRules = Object.fromEntries(Object.entries(backup.outboundWarehouseOrderRules)
+          .map(([id, rule]) => [restoredWarehouseIdMap.get(id) || id, rule]));
+        settings.push([STORAGE_KEYS.OUTBOUND_WAREHOUSE_ORDER_RULES, JSON.stringify(warehouseRules)]);
+      }
+      if (typeof backup.soundEnabled === 'boolean') {
+        settings.push([STORAGE_KEYS.SOUND_ENABLED, String(backup.soundEnabled)]);
+      }
+      if (backup.syncConfig === null || (backup.syncConfig && !syncConfigError)) {
+        settings.push([STORAGE_KEYS.SYNC_CONFIG,
+          backup.syncConfig ? JSON.stringify(normalizeSyncConfig(backup.syncConfig)) : null]);
+      }
+      if (isWebPlatform) {
+        for (const [key, value] of settings) {
+          if (value === null) await AsyncStorage.removeItem(key);
+          else await AsyncStorage.setItem(key, value);
+        }
+      } else {
+        await writeSystemConfigEntries(transactionDatabase, settings);
+      }
     });
 
     if (preservedLocalWarehouseIds.length > 0) {
       warnings.push(`已保留 ${preservedLocalWarehouseIds.length} 个仍被业务数据引用的本地仓库，避免历史记录失去仓库归属。`);
     }
 
-    let syncConfigRestored = false;
-    let outboundWarehouseOrderRulesRestored = false;
-    const restoredWarehouseOrderRules = Object.entries(
-      backup.outboundWarehouseOrderRules || {}
-    ).reduce<OutboundWarehouseSampleRuleMap>((result, [warehouseId, rule]) => {
-      result[restoredWarehouseIdMap.get(warehouseId) || warehouseId] = rule;
-      return result;
-    }, {});
-
-    try {
-      if (backup.outboundOrderRule) {
-        await AsyncStorage.setItem(
-          STORAGE_KEYS.OUTBOUND_ORDER_RULE,
-          JSON.stringify(backup.outboundOrderRule)
-        );
-      } else {
-        await AsyncStorage.removeItem(STORAGE_KEYS.OUTBOUND_ORDER_RULE);
-      }
-      await AsyncStorage.setItem(
-        STORAGE_KEYS.OUTBOUND_WAREHOUSE_ORDER_RULES,
-        JSON.stringify(restoredWarehouseOrderRules)
-      );
-      outboundWarehouseOrderRulesRestored = true;
-    } catch (e) {
-      logger.error('导入出库单号规则失败:', e);
-      warnings.push('出库单号规则未能写入本地存储，请在设置页重新确认样例规则。');
-    }
-
-    try {
-      await AsyncStorage.removeItem(STORAGE_KEYS.GLOBAL_WAREHOUSE);
-    } catch (e) {
-      logger.warn('清理恢复前仓库选择失败:', e);
-      warnings.push('当前仓库选择未能重置，请重新进入业务页面后确认仓库。');
-    }
-
-    if (typeof backup.soundEnabled === 'boolean') {
-      try {
-        await AsyncStorage.setItem(
-          STORAGE_KEYS.SOUND_ENABLED,
-          String(backup.soundEnabled)
-        );
-      } catch (e) {
-        logger.error('导入扫码声音设置失败:', e);
-        warnings.push('扫码声音设置未能恢复，请在设置页重新确认。');
-      }
-    }
-
-    // 6. 导入同步服务器配置
-    if (backup.syncConfig) {
-      const syncConfigError = getSyncConfigError(backup.syncConfig);
-      if (syncConfigError) {
-        try {
-          await AsyncStorage.removeItem(STORAGE_KEYS.SYNC_CONFIG);
-          await AsyncStorage.removeItem(STORAGE_KEYS.CONNECTION_STATUS);
-        } catch (e) {
-          logger.error('清理无效同步配置失败:', e);
-        }
-        warnings.push(`备份中的同步服务器配置无效，未恢复：${syncConfigError}`);
-      } else {
-        try {
-          await AsyncStorage.setItem(
-            STORAGE_KEYS.SYNC_CONFIG,
-            JSON.stringify(normalizeSyncConfig(backup.syncConfig))
-          );
-          await AsyncStorage.removeItem(STORAGE_KEYS.CONNECTION_STATUS);
-          syncConfigRestored = true;
-        } catch (e) {
-          logger.error('导入同步配置失败:', e);
-          warnings.push('同步服务器配置未能写入本地存储，请在设置页重新确认服务器地址和端口。');
-        }
-      }
-    } else {
-      try {
-        await AsyncStorage.removeItem(STORAGE_KEYS.SYNC_CONFIG);
-        await AsyncStorage.removeItem(STORAGE_KEYS.CONNECTION_STATUS);
-        syncConfigRestored = true;
-      } catch (e) {
-        logger.error('清理旧同步配置失败:', e);
-        warnings.push('旧的同步服务器配置未能清理，本地可能仍保留之前的服务器地址。');
-      }
-    }
+    const syncConfigRestored = backup.syncConfig !== undefined && !syncConfigError;
+    if (syncConfigRestored) await AsyncStorage.removeItem(STORAGE_KEYS.CONNECTION_STATUS).catch(() => undefined);
 
     return {
       success: true,
@@ -11149,7 +11102,7 @@ export const importBackupData = async (
         outboundWarehouseOrderRules: Object.keys(backup.outboundWarehouseOrderRules || {}).length,
         hasSyncConfig: !!backup.syncConfig,
         syncConfigRestored,
-        outboundWarehouseOrderRulesRestored,
+        outboundWarehouseOrderRulesRestored: backup.outboundWarehouseOrderRules !== undefined,
       },
     };
   } catch (error) {
@@ -11471,21 +11424,129 @@ export const ensureDatabaseConnectionReady = async (
   );
 };
 
+type SystemConfigEntry = [key: string, value: string | null];
+
+const readPortableSettingEntries = async (database: SQLite.SQLiteDatabase): Promise<SystemConfigEntry[]> => {
+  const rows = await database.getAllAsync<{ key: string; value: string }>(
+    `SELECT key, value FROM system_config WHERE key IN (${PORTABLE_SETTING_KEYS.map(() => '?').join(', ')})`,
+    [...PORTABLE_SETTING_KEYS]
+  );
+  return rows.map(({ key, value }) => [key, value]);
+};
+
+const writeSystemConfigEntries = async (
+  database: SQLite.SQLiteDatabase, entries: readonly SystemConfigEntry[]
+): Promise<void> => {
+  for (const [key, value] of entries) {
+    if (value === null) {
+      await database.runAsync('DELETE FROM system_config WHERE key = ?', [key]);
+    } else {
+      await database.runAsync('INSERT OR REPLACE INTO system_config (key, value) VALUES (?, ?)', [key, value]);
+    }
+  }
+};
+
+const hasPortableSettingsMarker = async (database: SQLite.SQLiteDatabase): Promise<boolean> =>
+  (await database.getFirstAsync<{ value: string }>(
+    'SELECT value FROM system_config WHERE key = ?', [PORTABLE_SETTINGS_MARKER]
+  ))?.value === '1';
+
+const preserveSettingsForLegacyDatabase = async (
+  database: SQLite.SQLiteDatabase, previousSettings: SystemConfigEntry[]
+): Promise<void> => {
+  const savedKeys = new Set((await readPortableSettingEntries(database)).map(([key]) => key));
+  const warehouseRows = await database.getAllAsync<{ id: string }>('SELECT id FROM warehouses');
+  const warehouseIds = new Set(warehouseRows.map(({ id }) => id));
+  const entries: SystemConfigEntry[] = [];
+  for (const [key, value] of previousSettings) {
+    if (value === null || savedKeys.has(key)) continue;
+    if (key === STORAGE_KEYS.GLOBAL_WAREHOUSE || key === STORAGE_KEYS.ORDERS_WAREHOUSE) {
+      const warehouse = safeJsonParseNullable<{ id?: string }>(value, 'restore.selectedWarehouse');
+      if (typeof warehouse?.id !== 'string' || !warehouseIds.has(warehouse.id)) continue;
+    }
+    if (key === STORAGE_KEYS.OUTBOUND_WAREHOUSE_ORDER_RULES) {
+      const rules = safeJsonParseNullable<OutboundWarehouseSampleRuleMap>(value, 'restore.warehouseOrderRules');
+      if (!rules || typeof rules !== 'object' || Array.isArray(rules)) continue;
+      const availableRules = Object.entries(rules).filter(([id]) => warehouseIds.has(id));
+      if (availableRules.length) entries.push([key, JSON.stringify(Object.fromEntries(availableRules))]);
+      continue;
+    }
+    entries.push([key, value]);
+  }
+  await writeSystemConfigEntries(database, [...entries, [PORTABLE_SETTINGS_MARKER, '1']]);
+};
+
+const migratePortableSettings = async (database: SQLite.SQLiteDatabase): Promise<void> => {
+  if (await hasPortableSettingsMarker(database)) return;
+  const additionalKeys = (await AsyncStorage.getAllKeys()).filter(key => isWorkDraftStorageKey(key) ||
+    PORTABLE_RELABEL_PREFIXES.some(prefix => key.startsWith(prefix)));
+  const legacy = await Promise.all([...new Set([...PORTABLE_SETTING_KEYS, ...additionalKeys])]
+    .map(async (key): Promise<SystemConfigEntry> => {
+      const saved = await AsyncStorage.getItem(key);
+      return [key, key === STORAGE_KEYS.UPDATE_SERVER_URL ? normalizeLegacyUpdateServerPreference(saved) : saved];
+    }));
+  await runExclusiveWriteTransaction(database, 'migratePortableSettings', async transaction => {
+    for (const [key, value] of legacy) {
+      if (value !== null) {
+        await transaction.runAsync('INSERT OR IGNORE INTO system_config (key, value) VALUES (?, ?)', [key, value]);
+      }
+    }
+    await writeSystemConfigEntries(transaction, [[PORTABLE_SETTINGS_MARKER, '1']]);
+  });
+};
+
+const ensureSystemConfigDatabase = async (): Promise<void> => {
+  if (!db) await serializedDatabaseOperationQueue;
+  if (initPromise || !db) await initDatabase();
+};
+
+export const getSystemConfigEntries = async (keys: string[]): Promise<SystemConfigEntry[]> => {
+  if (!keys.length) return [];
+  await ensureSystemConfigDatabase();
+  return runSerializedDatabaseOperation('getSystemConfigEntries', async () => {
+    const values = await getDb().getAllAsync<{ key: string; value: string }>(
+      `SELECT key, value FROM system_config WHERE key IN (${keys.map(() => '?').join(', ')})`, keys
+    );
+    const byKey = new Map(values.map(({ key, value }) => [key, value]));
+    return keys.map(key => [key, byKey.get(key) ?? null]);
+  });
+};
+
+export const listSystemConfigEntries = async (prefix: string): Promise<[string, string][]> => {
+  await ensureSystemConfigDatabase();
+  return runSerializedDatabaseOperation('listSystemConfigEntries', async () => {
+    const values = await getDb().getAllAsync<{ key: string; value: string }>(
+      'SELECT key, value FROM system_config WHERE substr(key, 1, length(?)) = ?', [prefix, prefix]
+    );
+    return values.map(({ key, value }) => [key, value]);
+  });
+};
+
+export const changeSystemConfigEntries = async (entries: SystemConfigEntry[]): Promise<void> => {
+  if (!entries.length) return;
+  await ensureSystemConfigDatabase();
+  await runExclusiveWriteTransaction(getDb(), 'changeSystemConfigEntries', transaction =>
+    writeSystemConfigEntries(transaction, entries)
+  );
+};
+
+export const hasPortableSettings = async (): Promise<boolean> => {
+  if (isWebPlatform) return false;
+  const settings = new Set<string>(PORTABLE_SETTING_KEYS);
+  return (await listSystemConfigEntries('')).some(([key, value]) => {
+    const setting = value.trim();
+    if (!setting || ['{}', '[]', 'null'].includes(setting)) return false;
+    if (key === STORAGE_KEYS.UPDATE_SERVER_URL) return setting !== UPDATE_CONFIG.DEFAULT_SERVER;
+    return settings.has(key) || key.startsWith(PORTABLE_RELABEL_PREFIXES[0]) ||
+      (key !== '@outbound_erp_voucher_cache' && isWorkDraftStorageKey(key));
+  });
+};
+
 export const getSystemConfigValue = async (key: string): Promise<string | null> => {
   const trimmedKey = key.trim();
-  if (!trimmedKey) {
-    return null;
-  }
-
-  if (!db) {
-    await initDatabase();
-  }
-
-  const result = await getDb().getFirstAsync<{ value: string }>(
-    'SELECT value FROM system_config WHERE key = ?',
-    [trimmedKey]
-  );
-  return result?.value ?? null;
+  if (!trimmedKey) return null;
+  const [[, value]] = await getSystemConfigEntries([trimmedKey]);
+  return value;
 };
 
 export const setSystemConfigValue = async (key: string, value: string): Promise<void> => {
@@ -11494,17 +11555,7 @@ export const setSystemConfigValue = async (key: string, value: string): Promise<
     throw new Error('system_config key 不能为空');
   }
 
-  if (!db) {
-    await initDatabase();
-  }
-
-  const database = getDb();
-  await runExclusiveWriteTransaction(database, 'setSystemConfigValue', async (transactionDatabase) => {
-    await transactionDatabase.runAsync('INSERT OR REPLACE INTO system_config (key, value) VALUES (?, ?)', [
-      trimmedKey,
-      value,
-    ]);
-  });
+  await changeSystemConfigEntries([[trimmedKey, value]]);
 };
 
 export const removeSystemConfigValue = async (key: string): Promise<void> => {
@@ -11513,14 +11564,7 @@ export const removeSystemConfigValue = async (key: string): Promise<void> => {
     return;
   }
 
-  if (!db) {
-    await initDatabase();
-  }
-
-  const database = getDb();
-  await runExclusiveWriteTransaction(database, 'removeSystemConfigValue', async (transactionDatabase) => {
-    await transactionDatabase.runAsync('DELETE FROM system_config WHERE key = ?', [trimmedKey]);
-  });
+  await changeSystemConfigEntries([[trimmedKey, null]]);
 };
 
 const deleteDatabaseSidecarFiles = async (dbFilePath: string): Promise<void> => {
@@ -11636,10 +11680,11 @@ export const exportDatabaseFile = async (): Promise<{
 };
 
 // 恢复数据库文件
-export const importDatabaseFile = async (): Promise<{
+export const importDatabaseFile = async (pickedAsset?: { uri: string; name?: string }): Promise<{
   success: boolean;
   message: string;
   needRestart?: boolean;
+  missingPortableSettings?: boolean;
   stats?: {
     orders: number;
     materials: number;
@@ -11648,6 +11693,7 @@ export const importDatabaseFile = async (): Promise<{
   };
 }> => {
   let draftIsolationId: string | undefined;
+  let releaseRelabelBarrier: (() => void) | undefined;
   let restoreTouchedDatabase = false;
   try {
     if (isWebPlatform) {
@@ -11657,38 +11703,17 @@ export const importDatabaseFile = async (): Promise<{
       };
     }
 
-    // Android 对 MIME 类型有严格限制，使用多种类型尝试
-    // 优先使用通配符，确保能选择所有文件
-    let documentType: string | string[] = '*/*';
-
-    const Platform = require('react-native').Platform;
-    if (Platform.OS === 'android') {
-      // Android 上使用多种 MIME 类型，提高兼容性
-      documentType = [
-        '*/*', // 允许所有文件
-        'application/x-sqlite3',
-        'application/vnd.sqlite3',
-        'application/octet-stream',
-      ];
-    } else {
-      // iOS 上可以使用 SQLite 类型
-      documentType = 'application/x-sqlite3';
-    }
-
-    // 使用文档选择器选择备份文件
-    const result = await DocumentPicker.getDocumentAsync({
-      type: documentType,
+    const selectedAsset = pickedAsset ?? (await DocumentPicker.getDocumentAsync({
+      type: Platform.OS === 'android' ? '*/*' : 'application/x-sqlite3',
       copyToCacheDirectory: true,
-    });
-
-    if (result.canceled || !result.assets || result.assets.length === 0) {
+    })).assets?.[0];
+    if (!selectedAsset) {
       return {
         success: false,
         message: '未选择文件',
       };
     }
 
-    const selectedAsset = result.assets[0];
     const sourceFileUri = selectedAsset.uri;
     const selectedFileName = getSelectedDatabaseFileName(selectedAsset);
     const hasDbExtension = selectedFileName.toLowerCase().endsWith('.db');
@@ -11712,12 +11737,14 @@ export const importDatabaseFile = async (): Promise<{
     let restoredDatabasePath = '';
     let rollbackDatabasePath = '';
     let hasRollbackDatabase = false;
+    releaseRelabelBarrier = beginRelabelRestoreBarrier();
     // No active work is removed until its complete recovery copy has been persisted.
     draftIsolationId = await beginWorkDraftIsolation(selectedFileName);
     const importResult = await runSerializedDatabaseOperation('importDatabaseFile', async () => {
       restoreTouchedDatabase = true;
       // 关闭当前数据库连接
       const database = db;
+      const previousSettings = database ? await readPortableSettingEntries(database) : [];
       if (database) {
         await checkpointDatabaseForFileBackup(database);
         await database.closeAsync();
@@ -11772,6 +11799,8 @@ export const importDatabaseFile = async (): Promise<{
 
         // 5. 验证数据库结构是否兼容，再获取统计数据
         await validateRestoredDatabaseSchema(db);
+        const missingPortableSettings = !(await hasPortableSettingsMarker(db));
+        if (missingPortableSettings) await preserveSettingsForLegacyDatabase(db, previousSettings);
 
         const orders = await db.getFirstAsync<{ count: number }>(
           'SELECT COUNT(*) as count FROM orders'
@@ -11793,6 +11822,7 @@ export const importDatabaseFile = async (): Promise<{
           success: true,
           message: '数据库文件恢复成功',
           needRestart: true, // 标记需要重启应用
+          missingPortableSettings,
           stats: {
             orders: orders?.count || 0,
             materials: materials?.count || 0,
@@ -11921,12 +11951,12 @@ export const importDatabaseFile = async (): Promise<{
   } catch (error) {
     logger.error('导入数据库文件失败:', error);
 
-    releaseDatabaseRestoreJournal();
+    if (releaseRelabelBarrier) releaseDatabaseRestoreJournal();
     if (draftIsolationId) releaseWorkDraftIsolationAttempt();
 
     // 尝试重新打开数据库
     try {
-      if (!db) {
+      if (restoreTouchedDatabase && !db) {
         await initDatabase();
       }
     } catch (e) {
@@ -11940,7 +11970,8 @@ export const importDatabaseFile = async (): Promise<{
         ? '。未完成作业已保存为恢复前作业副本，请重启后在设置中核对。' : ''}`,
     };
   } finally {
-    releaseDatabaseRestoreJournal();
+    if (releaseRelabelBarrier) releaseDatabaseRestoreJournal();
     if (draftIsolationId) releaseWorkDraftIsolationAttempt();
+    releaseRelabelBarrier?.();
   }
 };

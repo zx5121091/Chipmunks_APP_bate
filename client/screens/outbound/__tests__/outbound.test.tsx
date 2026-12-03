@@ -99,6 +99,10 @@ jest.mock('@/utils/unpackWorkflow', () => ({
 jest.mock('@/utils/erpSaleDispatch', () => ({
   ...jest.requireActual('@/utils/erpSaleDispatch'), fetchSaleDispatchVoucher: jest.fn(),
 }));
+jest.mock('@/utils/portableSettings', () => ({
+  ...jest.requireActual('@/utils/portableSettings'),
+  ...require('@/utils/testing/portableSettingsFixture').portableSettingsFixture,
+}));
 jest.mock('@/utils/database', () => ({
   initDatabase: jest.fn(), upsertOrder: jest.fn(), getOrder: jest.fn(),
   getAllWarehouses: jest.fn(), getDefaultWarehouse: jest.fn(), getMaterialsByOrder: jest.fn(),

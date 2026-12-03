@@ -6,7 +6,6 @@ import { View, Text, TextInput, ActivityIndicator, FlatList } from 'react-native
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect } from 'expo-router';
 import { Feather, FontAwesome6 } from '@expo/vector-icons';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Clipboard from 'expo-clipboard';
 import { useTheme } from '@/hooks/useTheme';
 import { useHardwareBack } from '@/hooks/useHardwareBack';
@@ -29,6 +28,8 @@ import {
   getDefaultWarehouse,
 } from '@/utils/database';
 import { safeJsonParseNullable } from '@/utils/json';
+import { getPortableSetting, setPortableSetting } from '@/utils/portableSettings';
+import { workDraftStorage } from '@/utils/workDraftIsolation';
 import { STORAGE_KEYS } from '@/constants/config';
 import { formatDate } from '@/utils/time';
 import { useSafeRouter, useSafeSearchParams } from '@/hooks/useSafeRouter';
@@ -280,8 +281,8 @@ export default function OrdersScreen() {
     }
 
     // 首次进入沿用作业仓库；后续查询选择只保存在查询页，不能改变出库作业。
-    const savedWarehouse = await AsyncStorage.getItem(STORAGE_KEYS.ORDERS_WAREHOUSE)
-      || await AsyncStorage.getItem(STORAGE_KEYS.GLOBAL_WAREHOUSE);
+    const savedQueryWarehouse = await getPortableSetting(STORAGE_KEYS.ORDERS_WAREHOUSE);
+    const savedWarehouse = savedQueryWarehouse || await getPortableSetting(STORAGE_KEYS.GLOBAL_WAREHOUSE);
     if (!isCurrent()) return null;
     if (savedWarehouse) {
       const warehouse = safeJsonParseNullable<Warehouse>(savedWarehouse, 'orders.warehouse');
@@ -289,10 +290,8 @@ export default function OrdersScreen() {
       const latestWarehouse = warehouse ? list.find((w) => w.id === warehouse.id) : null;
       if (latestWarehouse) {
         setCurrentWarehouse(latestWarehouse);
-        await AsyncStorage.setItem(
-          STORAGE_KEYS.ORDERS_WAREHOUSE,
-          JSON.stringify(latestWarehouse)
-        );
+        const serialized = JSON.stringify(latestWarehouse);
+        if (serialized !== savedQueryWarehouse) await setPortableSetting(STORAGE_KEYS.ORDERS_WAREHOUSE, serialized);
         return latestWarehouse;
       }
     }
@@ -351,7 +350,7 @@ export default function OrdersScreen() {
     try {
       // 查询历史订单仅切换本页展示，不能修改扫码出库的当前单和草稿。
       const savedOrderNo = targetOrderNo ||
-        (await AsyncStorage.getItem(STORAGE_KEYS.OUTBOUND_ORDER_NO))?.trim() || '';
+        (await workDraftStorage.getItem(STORAGE_KEYS.OUTBOUND_ORDER_NO))?.trim() || '';
 
       if (!isCurrent()) {
         return;
@@ -594,7 +593,9 @@ export default function OrdersScreen() {
       setShowWarehousePicker(false);
 
       // 保存到订单管理独立的 Storage Key（不与扫码出库共享）
-      void AsyncStorage.setItem(STORAGE_KEYS.ORDERS_WAREHOUSE, JSON.stringify(warehouse));
+      void setPortableSetting(STORAGE_KEYS.ORDERS_WAREHOUSE, JSON.stringify(warehouse)).catch(error => {
+        logger.warn('保存订单查询仓库失败:', error);
+      });
 
       // 清空展开的订单（因为仓库切换后物料列表可能为空）
       clearExpandedOrder();

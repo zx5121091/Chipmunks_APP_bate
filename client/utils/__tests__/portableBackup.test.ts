@@ -1,0 +1,131 @@
+import { createRequire } from 'node:module';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Platform } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { STORAGE_KEYS } from '@/constants/config';
+import { PORTABLE_SETTINGS_MARKER, getPortableSetting, setPortableSetting } from '../portableSettings';
+import { readSnapshotNasPreference } from '../sqliteSnapshot';
+import {
+  inferOutboundOrderRuleFromSample, loadOutboundOrderRule, loadOutboundWarehouseOrderRules,
+} from '../outboundOrderRule';
+
+jest.mock('@react-native-async-storage/async-storage', () =>
+  require('@react-native-async-storage/async-storage/jest/async-storage-mock'));
+jest.mock('../logger', () => ({ logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
+jest.mock('expo-sqlite', () => ({ openDatabaseAsync: async (name: string, _options: unknown, directory?: string) =>
+  mockOpenDatabase(name, directory) }));
+jest.mock('expo-file-system/legacy', () => {
+  const disk = jest.requireActual<typeof import('node:fs')>('node:fs');
+  const { pathToFileURL, fileURLToPath } = jest.requireActual<typeof import('node:url')>('node:url');
+  const { sep } = jest.requireActual<typeof import('node:path')>('node:path');
+  return {
+    get documentDirectory() { return pathToFileURL(mockDocumentRoot + sep).href; },
+    EncodingType: { Base64: 'base64' },
+    getInfoAsync: async (uri: string) => {
+      const entry = disk.statSync(fileURLToPath(uri), { throwIfNoEntry: false });
+      return entry ? { exists: true, isDirectory: entry.isDirectory(), size: entry.size } : { exists: false };
+    },
+    readDirectoryAsync: async (uri: string) => disk.readdirSync(fileURLToPath(uri)),
+    makeDirectoryAsync: async (uri: string, options: { intermediates: boolean }) =>
+      disk.mkdirSync(fileURLToPath(uri), { recursive: options.intermediates }),
+    readAsStringAsync: async (uri: string, options: { position: number; length: number }) =>
+      disk.readFileSync(fileURLToPath(uri)).subarray(options.position, options.position + options.length).toString('base64'),
+    moveAsync: async ({ from, to }: { from: string; to: string }) => disk.renameSync(fileURLToPath(from), fileURLToPath(to)),
+    copyAsync: async ({ from, to }: { from: string; to: string }) => disk.copyFileSync(fileURLToPath(from), fileURLToPath(to)),
+    deleteAsync: async (uri: string) => disk.rmSync(fileURLToPath(uri), { recursive: true, force: true }),
+  };
+});
+
+const { DatabaseSync } = createRequire(__filename)('node:sqlite') as typeof import('node:sqlite');
+const connections = new Set<InstanceType<typeof DatabaseSync>>();
+const mockOpenDatabase = (name: string, directory = path.join(mockDocumentRoot, 'SQLite')) => {
+  const connection = new DatabaseSync(path.join(directory, name));
+  connections.add(connection);
+  const adapter = {
+    execAsync: async (sql: string) => { connection.exec(sql); },
+    getAllAsync: async (sql: string, params: string[] = []) => connection.prepare(sql).all(...params),
+    getFirstAsync: async (sql: string, params: string[] = []) => connection.prepare(sql).get(...params) ?? null,
+    runAsync: async (sql: string, params: string[] = []) => connection.prepare(sql).run(...params),
+    closeAsync: async () => { connection.close(); connections.delete(connection); },
+    withExclusiveTransactionAsync: async (task: (transaction: unknown) => Promise<void>) => {
+      connection.exec('BEGIN IMMEDIATE');
+      try { await task(adapter); connection.exec('COMMIT'); }
+      catch (error) { connection.exec('ROLLBACK'); throw error; }
+    },
+  };
+  return adapter;
+};
+
+const originalPlatform = Object.getOwnPropertyDescriptor(Platform, 'OS');
+const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-portable-backup-'));
+let mockDocumentRoot = path.join(fixture, 'original');
+const rule = inferOutboundOrderRuleFromSample('MY-2026-12-04-001');
+const sync = { ip: '192.0.2.5', port: '8080', pairingKey: 'test-pairing-key' };
+const restoreAsset = (uri: string) => ({ uri, name: path.basename(fileURLToPath(uri)) });
+
+afterAll(() => {
+  for (const connection of connections) connection.close();
+  if (originalPlatform) Object.defineProperty(Platform, 'OS', originalPlatform);
+  fs.rmSync(fixture, { recursive: true, force: true });
+});
+
+it('migrates an existing device and restores its settings and saved work from one real SQLite snapshot', async () => {
+  Object.defineProperty(Platform, 'OS', { configurable: true, value: 'android' });
+  fs.mkdirSync(path.join(mockDocumentRoot, 'SQLite'), { recursive: true });
+  const savedEntries: [string, string][] = [
+    [STORAGE_KEYS.SOUND_ENABLED, 'false'],
+    [STORAGE_KEYS.SYNC_CONFIG, JSON.stringify(sync)],
+    [STORAGE_KEYS.UPDATE_SERVER_URL, 'https://fixture:fixture-key@backup.example.invalid/release'],
+    [STORAGE_KEYS.OUTBOUND_ORDER_RULE, JSON.stringify(rule)],
+    ['inbound_scan_records:account:W', '[{"id":"draft"}]'],
+    ['relabel_job_v1:job', '{"id":"job"}'],
+  ];
+  await AsyncStorage.multiSet(savedEntries);
+  const database = require('../database') as typeof import('../database');
+  const { workDraftStorage } = require('../workDraftIsolation') as typeof import('../workDraftIsolation');
+  await database.initDatabase();
+  const warehouseId = await database.addWarehouse({ name: '原设备仓库', is_default: true });
+  const warehouseRules = JSON.stringify({ [warehouseId]: rule });
+  await setPortableSetting(STORAGE_KEYS.OUTBOUND_WAREHOUSE_ORDER_RULES, warehouseRules);
+  savedEntries.push([STORAGE_KEYS.OUTBOUND_WAREHOUSE_ORDER_RULES, warehouseRules]);
+  expect(await loadOutboundOrderRule()).toMatchObject({ prefix: 'MY' });
+  expect(await database.getSystemConfigEntries(savedEntries.map(([key]) => key))).toEqual(savedEntries);
+  expect(await workDraftStorage.getItem('inbound_scan_records:account:W')).toBe('[{"id":"draft"}]');
+  expect(await database.hasPortableSettings()).toBe(true);
+  const backup = await database.exportDatabaseFile();
+  expect(backup).toMatchObject({ success: true, filePath: expect.any(String) });
+  expect(await readSnapshotNasPreference(backup.filePath!)).toBe(savedEntries[2][1]);
+
+  await AsyncStorage.clear();
+  mockDocumentRoot = path.join(fixture, 'new-device');
+  fs.mkdirSync(path.join(mockDocumentRoot, 'SQLite'), { recursive: true });
+  await database.reinitializeDatabase();
+  expect(await getPortableSetting(STORAGE_KEYS.SOUND_ENABLED)).toBeNull();
+  expect(await database.hasPortableSettings()).toBe(false);
+  expect(await database.importDatabaseFile(restoreAsset(backup.filePath!))).toMatchObject({
+    success: true, needRestart: true, missingPortableSettings: false,
+  });
+  expect(await database.getDefaultWarehouse()).toMatchObject({ id: warehouseId });
+  expect((await loadOutboundWarehouseOrderRules())[warehouseId]).toMatchObject({ prefix: 'MY' });
+  expect(await database.getSystemConfigEntries(savedEntries.map(([key]) => key))).toEqual(savedEntries);
+  expect((await database.exportBackupData()).syncConfig).toEqual(sync);
+
+  const legacyFile = path.join(fixture, 'old.db');
+  fs.copyFileSync(fileURLToPath(backup.filePath!), legacyFile);
+  const legacy = new DatabaseSync(legacyFile);
+  try {
+    legacy.exec('DELETE FROM [系统配置] WHERE key GLOB \'@*\' OR key GLOB \'inbound_*\' OR key GLOB \'relabel_*\'');
+    legacy.prepare('DELETE FROM [系统配置] WHERE key = ?').run(PORTABLE_SETTINGS_MARKER);
+  } finally { legacy.close(); }
+  await expect(readSnapshotNasPreference(pathToFileURL(legacyFile).href)).rejects.toThrow('备份文件缺少设备设置版本');
+  await setPortableSetting(STORAGE_KEYS.SOUND_ENABLED, 'true');
+  expect(await database.importDatabaseFile(restoreAsset(pathToFileURL(legacyFile).href))).toMatchObject({
+    success: true, missingPortableSettings: true,
+  });
+  expect(await getPortableSetting(STORAGE_KEYS.SOUND_ENABLED)).toBe('true');
+  expect(await getPortableSetting(STORAGE_KEYS.SYNC_CONFIG)).toBe(JSON.stringify(sync));
+  expect(await database.getSystemConfigValue('inbound_scan_records:account:W')).toBeNull();
+});

@@ -6,6 +6,10 @@ jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'));
 jest.mock('../logger', () => ({ logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
 jest.mock('../database', () => ({ generateId: jest.fn(), getMaterialById: jest.fn(), checkMaterialExists: jest.fn() }));
+jest.mock('../portableSettings', () => ({
+  ...jest.requireActual('../portableSettings'),
+  ...require('../testing/portableSettingsFixture').portableSettingsFixture,
+}));
 
 const storageKey = '@outbound_scan_queue_v1';
 const item = (id: string, status = QueueItemStatus.PENDING, traceNo = ''): QueueItem => ({

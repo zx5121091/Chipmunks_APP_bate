@@ -31,6 +31,7 @@ let mockInboundVoucherCode: string | undefined;
 
 jest.mock('@react-native-async-storage/async-storage', () =>
   jest.requireActual('@react-native-async-storage/async-storage/jest/async-storage-mock'));
+jest.mock('@/utils/portableSettings', () => require('@/utils/testing/portableSettingsFixture').portableSettingsFixture);
 jest.mock('expo-router', () => ({
   useFocusEffect: (callback: () => void) => require('react').useEffect(
     () => mockInboundScreenFocused ? callback() : undefined,

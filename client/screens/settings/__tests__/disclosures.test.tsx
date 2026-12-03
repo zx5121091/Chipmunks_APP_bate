@@ -9,9 +9,11 @@ import { AppModal } from '@/components/AppModal';
 import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalActions } from '@/components/AppModalActions';
 import type { AlertButtonType } from '@/components/CustomAlert';
-import { importDatabaseFile } from '@/utils/database';
+import { importBackupData, importDatabaseFile, isBackupDataShape } from '@/utils/database';
 import { listIsolatedWorkDrafts } from '@/utils/workDraftIsolation';
 import { reloadAsync } from 'expo-updates';
+import { getDocumentAsync } from 'expo-document-picker';
+import { readAsStringAsync } from 'expo-file-system/legacy';
 import { readBackupDiagnostic } from '@/utils/backupDiagnostic';
 import { setSoundEnabled } from '@/utils/feedback';
 
@@ -44,11 +46,15 @@ jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
 const mockShowAlert = jest.fn((_title: string, _message: string, _buttons: AlertButtonType[]) => undefined);
 const mockCloseAlert = jest.fn();
 const mockShowError = jest.fn();
-jest.mock('@/components/CustomAlert', () => ({ useCustomAlert: () => ({ showAlert: mockShowAlert, showError: mockShowError, close: mockCloseAlert, AlertComponent: null }) }));
+const mockShowSuccess = jest.fn();
+jest.mock('@/components/CustomAlert', () => ({ useCustomAlert: () => ({
+  showAlert: mockShowAlert, showError: mockShowError, showSuccess: mockShowSuccess, close: mockCloseAlert, AlertComponent: null,
+}) }));
 jest.mock('@/utils/toast', () => ({ useToast: () => ({ ToastContainer: () => null }) }));
 jest.mock('@/utils/feedback', () => ({ initSoundSetting: jest.fn(), setSoundEnabled: jest.fn(), isSoundEnabled: () => true, subscribeSoundSetting: () => () => undefined }));
 jest.mock('@/utils/database', () => ({
   STORAGE_KEYS: { SYNC_CONFIG: 'sync-config' }, importDatabaseFile: jest.fn(),
+  importBackupData: jest.fn(), isBackupDataShape: jest.fn(),
   getConfigStats: async () => ({ rules: 0, inventoryBindings: 0, customFields: 0, warehouses: 0 }),
 }));
 jest.mock('@/utils/workDraftIsolation', () => ({
@@ -72,6 +78,7 @@ jest.mock('@/utils/syncConnection', () => {
   return { getSyncConnectionSnapshot: () => snapshot, subscribeSyncConnection: () => () => undefined, refreshSyncConnection: jest.fn() };
 });
 jest.mock('expo-updates', () => ({ reloadAsync: jest.fn() }));
+jest.mock('expo-file-system/legacy', () => ({ readAsStringAsync: jest.fn(), EncodingType: { UTF8: 'utf8' } }));
 jest.mock('expo-sharing', () => ({}));
 jest.mock('expo-intent-launcher', () => ({}));
 
@@ -101,18 +108,46 @@ it('tells the operator when a sound change could not be saved', async () => {
 });
 
 it('keeps manual restart instructions inside the mandatory dialog when restarting fails', async () => {
-  jest.mocked(importDatabaseFile).mockResolvedValueOnce({ success: true, message: '', needRestart: true });
+  const asset = { uri: 'file:///cache/selected-file', name: 'snapshot.db' };
+  jest.mocked(getDocumentAsync).mockResolvedValueOnce({ canceled: false, assets: [asset] });
+  jest.mocked(importDatabaseFile).mockResolvedValueOnce({ success: true, message: '', needRestart: true, missingPortableSettings: true });
   jest.mocked(reloadAsync).mockRejectedValueOnce(Error('unavailable'));
   await act(async () => { root = TestRenderer.create(<SettingsScreen />); });
   await act(async () => { press('备份与恢复'); });
-  await act(async () => { press('恢复数据库'); });
+  await act(async () => { await press('恢复数据库'); });
+  expect(mockShowAlert).toHaveBeenLastCalledWith('确认恢复数据库', expect.stringContaining('snapshot.db'), expect.any(Array), 'error');
+  expect(importDatabaseFile).not.toHaveBeenCalled();
   const actions = mockShowAlert.mock.calls.at(-1)![2];
   await act(async () => { await actions.find(action => action.text === '导入')!.onPress!(); });
   const restart = () => root!.root.findAllByType(AppModalCard).find(card => card.props.title === '需要重启应用')!;
+  expect(restart().props.subtitle).toContain('这份旧数据库未包含');
   await act(async () => { await restart().findByType(AppModalActions).props.onPrimaryPress(); });
   expect(restart().props.subtitle).toContain('从最近任务中关闭掌上仓库');
   expect(restart().props.onClose).toBeUndefined();
   expect(importDatabaseFile).toHaveBeenCalledTimes(1);
+  expect(importDatabaseFile).toHaveBeenCalledWith(asset);
+});
+
+it('uses the database restore entry to import old JSON without replacing business data', async () => {
+  const backup = { rules: [], customFields: [], warehouses: [], soundEnabled: false };
+  const asset = { uri: 'file:///cache/selected-file', name: '配置备份.JSON' };
+  jest.mocked(getDocumentAsync).mockResolvedValueOnce({ canceled: false, assets: [asset] });
+  jest.mocked(readAsStringAsync).mockResolvedValueOnce(JSON.stringify(backup));
+  jest.mocked(isBackupDataShape).mockReturnValueOnce(true);
+  jest.mocked(importBackupData).mockResolvedValueOnce({ success: true, message: '' });
+  await act(async () => { root = TestRenderer.create(<SettingsScreen />); });
+  await act(async () => { press('备份与恢复'); });
+  expect(item('备份数据库')).toBeDefined();
+  expect(item('备份配置')).toBeUndefined();
+  expect(item('恢复配置')).toBeUndefined();
+  await act(async () => { await press('恢复数据库'); });
+  expect(mockShowAlert).toHaveBeenLastCalledWith('导入旧配置文件', expect.stringContaining('业务记录会保留'), expect.any(Array), 'error');
+  expect(importBackupData).not.toHaveBeenCalled();
+  const actions = mockShowAlert.mock.calls.at(-1)![2];
+  await act(async () => { await actions.find(action => action.text === '导入')!.onPress!(); });
+  expect(importBackupData).toHaveBeenCalledWith(backup);
+  expect(importDatabaseFile).not.toHaveBeenCalled();
+  expect(mockShowSuccess).toHaveBeenCalledWith(expect.stringContaining('旧配置已恢复'));
 });
 
 it('opens every settings group immediately, including after repeated cross-group and batched presses', async () => {

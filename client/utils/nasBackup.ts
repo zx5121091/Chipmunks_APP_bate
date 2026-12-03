@@ -1,6 +1,5 @@
 import * as FileSystemLegacy from 'expo-file-system/legacy';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { UPDATE_CONFIG } from '@/constants/config';
 import { ensureDatabaseConnectionReady, exportDatabaseFile } from './database';
 import { buildDatabaseBackupFileName, getDatabaseBackupDateString } from './backupNaming';
 import { base64Encode, getUpdateServer } from './update';
@@ -8,6 +7,8 @@ import { APK_UPDATE_ROUTES } from './apkUpdateRoutes';
 import { logger } from './logger';
 import { scanQueue } from './scanQueue';
 import { safeJsonParseNullable } from './json';
+import { readSnapshotNasPreference } from './sqliteSnapshot';
+import { getEffectiveUpdateServer } from './updateServerPreference';
 
 const FileSystem = FileSystemLegacy;
 
@@ -116,8 +117,7 @@ const encodePathSegment = (value: string): string => {
   return encodeURIComponent(value).replace(/\+/g, '%20');
 };
 
-const getWebDavServers = async (): Promise<WebDavServer[]> => {
-  const rawServerUrl = (await getUpdateServer()) || UPDATE_CONFIG.DEFAULT_SERVER;
+const getWebDavServers = (rawServerUrl: string): WebDavServer[] => {
   try {
     const base = new URL(rawServerUrl);
     if (!['http:', 'https:'].includes(base.protocol) || !base.hostname) throw new Error();
@@ -145,6 +145,7 @@ const getWebDavServers = async (): Promise<WebDavServer[]> => {
 };
 
 class NasRequestError extends Error {}
+class NasDestinationChanged extends Error {}
 
 const httpFailure = (status: number): NasRequestError => {
   let reason = '服务器请求失败';
@@ -234,7 +235,13 @@ export const uploadDatabaseBackupToNas = async (
 ): Promise<NasDatabaseBackupResult> => {
   const dateStr = typeof options === 'string' ? options : options.dateStr ?? getDatabaseBackupDateString();
   const source = typeof options === 'string' ? 'unknown' : options.source ?? 'unknown';
-  const servers = await getWebDavServers();
+  const snapshotServer = getEffectiveUpdateServer(await readSnapshotNasPreference(fileUri));
+  const servers = getWebDavServers(snapshotServer);
+  const verifyDestination = async () => {
+    const liveServer = getEffectiveUpdateServer(await getUpdateServer());
+    if (liveServer !== snapshotServer) throw new NasDestinationChanged('NAS 备份地址已更改，请重新备份');
+  };
+  await verifyDestination();
   const failures: string[] = [];
   let route = 0;
   let sequence = 1;
@@ -251,6 +258,7 @@ export const uploadDatabaseBackupToNas = async (
         sequence += 1;
         continue;
       }
+      await verifyDestination();
       const status = await uploadToWebDav(fileUri, remoteUrl, server.headers);
       if (status === 412) {
         sequence += 1;
@@ -258,6 +266,7 @@ export const uploadDatabaseBackupToNas = async (
       }
       if (![200, 201, 204].includes(status)) throw httpFailure(status);
     } catch (error) {
+      if (error instanceof NasDestinationChanged) throw error;
       failures.push(`${server.label}：${networkFailureMessage(error)}`);
       route += 1;
       if (route >= servers.length) throw new Error(failures.join('；'));

@@ -348,6 +348,10 @@ class AutoDatabaseBackupWorker(
       AutoDatabaseBackupScheduler.writeStatus(applicationContext, "running", "workmanager")
 
       val databaseFile = AutoDatabaseBackupScheduler.getDatabaseFile(applicationContext)
+      if (isRestorePending(databaseFile)) {
+        AutoDatabaseBackupScheduler.writeStatus(applicationContext, "skipped", "workmanager", "restore-pending")
+        return retryWithinLimit()
+      }
       if (!databaseFile.exists() || databaseFile.length() <= 0L) {
         Log.w(TAG, "SQLite database file does not exist, skip auto backup: ${databaseFile.absolutePath}")
         AutoDatabaseBackupScheduler.markNoData(applicationContext, today)
@@ -395,8 +399,8 @@ class AutoDatabaseBackupWorker(
         return Result.success()
       }
 
-      if (!hasBusinessData(databaseFile)) {
-        Log.w(TAG, "SQLite database has no business data, skip auto backup to avoid overwriting a valid remote file")
+      if (!hasBackupData(databaseFile)) {
+        Log.i(TAG, "SQLite database has no business data or saved configuration, skip auto backup")
         AutoDatabaseBackupScheduler.markNoData(applicationContext, today)
         AutoDatabaseBackupScheduler.writeStatus(
           applicationContext,
@@ -447,7 +451,7 @@ class AutoDatabaseBackupWorker(
     return Result.failure()
   }
 
-  private fun hasBusinessData(databaseFile: File): Boolean {
+  private fun hasBackupData(databaseFile: File): Boolean {
     // Native SQLite bypasses the logical-to-physical name mapping in database.ts.
     val businessTables = listOf(
       "出库单",
@@ -466,8 +470,38 @@ class AutoDatabaseBackupWorker(
       .use { database ->
         return businessTables.any { tableName ->
           tableExists(database, tableName) && tableHasRows(database, tableName)
+        } || hasSavedConfiguration(database)
+      }
+  }
+
+  private fun hasSavedConfiguration(database: SQLiteDatabase): Boolean {
+    if (listOf("仓库", "解析规则文件夹").any { tableExists(database, it) && tableHasRows(database, it) }) return true
+    if (tableExists(database, "扫码解析规则")) {
+      // Read column indexes at runtime because old rule tables may lack timestamps.
+      database.rawQuery("SELECT * FROM [扫码解析规则]", null).use { cursor ->
+        val id = cursor.getColumnIndexOrThrow("id")
+        val created = cursor.getColumnIndex("created_at")
+        val updated = cursor.getColumnIndex("updated_at")
+        while (cursor.moveToNext()) {
+          if (cursor.getString(id) != "default_jihai" ||
+            (created >= 0 && updated >= 0 && cursor.getString(created) != cursor.getString(updated))
+          ) return true
         }
       }
+    }
+    if (!tableExists(database, CONFIG_TABLE)) return false
+    return database.rawQuery(
+      """
+      SELECT 1 FROM [系统配置]
+      WHERE (key IN (${PORTABLE_DATA_KEYS.joinToString(",") { "?" }})
+        OR key GLOB 'relabel_job_v1:*'
+        OR key GLOB 'inbound_scan_records:*'
+        OR key GLOB 'inbound_pending_data:*')
+        AND TRIM(value) NOT IN ('', '[]', '{}', 'null') AND (key <> ? OR TRIM(value) <> ?)
+      LIMIT 1
+      """.trimIndent(),
+      PORTABLE_DATA_KEYS + arrayOf(UPDATE_SERVER_KEY, DEFAULT_UPDATE_SERVER.trim())
+    ).use { it.moveToFirst() }
   }
 
   private fun tableExists(database: SQLiteDatabase, tableName: String): Boolean {
@@ -573,7 +607,8 @@ class AutoDatabaseBackupWorker(
   }
 
   private fun uploadBackup(databaseFile: File, date: String): UploadedBackup {
-    val servers = WebDavServer.from(readEffectiveUpdateServer()).backupRoutes()
+    val effectiveUrl = readEffectiveUpdateServer(databaseFile)
+    val servers = WebDavServer.from(effectiveUrl).backupRoutes()
     // Skip snapshot I/O until a route is reachable and a name is available.
     val snapshot = lazy {
       try {
@@ -592,6 +627,11 @@ class AutoDatabaseBackupWorker(
             val target = "${server.cleanBaseUrl}/backup/${urlEncode(fileName)}${server.query}"
             if (!remoteFileExists(server, target)) {
               val current = snapshot.value
+              // A concurrent restore or connection change can select a different NAS.
+              if (isRestorePending(databaseFile) ||
+                readEffectiveUpdateServer(current.file) != effectiveUrl ||
+                readEffectiveUpdateServer(databaseFile) != effectiveUrl
+              ) throw IllegalStateException("备份地址已更改，将重试")
               if (putFile(server, target, current.file)) {
                 Log.i(TAG, "Database backup uploaded via ${server.label}: $fileName")
                 return UploadedBackup(current.sourceSignature, fileName)
@@ -630,7 +670,23 @@ class AutoDatabaseBackupWorker(
     else -> "服务器请求失败（HTTP $status）"
   })
 
-  private fun readEffectiveUpdateServer(): String {
+  private fun readEffectiveUpdateServer(databaseFile: File): String {
+    SQLiteDatabase.openDatabase(databaseFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { database ->
+      if (tableExists(database, CONFIG_TABLE) && readConfigValue(database, PORTABLE_SETTINGS_MARKER) == "1") {
+        val serverUrl = readConfigValue(database, UPDATE_SERVER_KEY)?.trim().orEmpty()
+        return serverUrl.ifEmpty { DEFAULT_UPDATE_SERVER }
+      }
+    }
+    return readLegacyUpdateServerMirror()
+  }
+
+  private fun isRestorePending(databaseFile: File): Boolean = File("${databaseFile.absolutePath}.backup").exists()
+
+  private fun readConfigValue(database: SQLiteDatabase, key: String): String? = database.rawQuery(
+    "SELECT value FROM [系统配置] WHERE key = ? LIMIT 1", arrayOf(key)
+  ).use { if (it.moveToFirst()) it.getString(0) else null }
+
+  private fun readLegacyUpdateServerMirror(): String {
     // Expo's documentDirectory maps to filesDir. JS publishes with same-directory rename,
     // so a reader sees either the old complete configuration or the new complete one.
     val configFile = File(applicationContext.filesDir, "auto-db-backup/server-config.json")
@@ -774,6 +830,27 @@ class AutoDatabaseBackupWorker(
   companion object {
     private const val TAG = "AutoDbBackup"
     private const val MAX_RETRY_COUNT = 3
+    private const val CONFIG_TABLE = "系统配置"
+    private const val PORTABLE_SETTINGS_MARKER = "portable_pda_settings_v1"
+    private const val UPDATE_SERVER_KEY = "@update_server_url"
+    private val PORTABLE_DATA_KEYS = arrayOf(
+      "@settings_sound_enabled",
+      "@settings_outbound_order_rule",
+      "@settings_outbound_warehouse_order_rules",
+      "@sync_config",
+      UPDATE_SERVER_KEY,
+      "@global_current_warehouse",
+      "@orders_current_warehouse",
+      "@outbound_work_draft",
+      "@outbound_order_no",
+      "@outbound_scan_records",
+      "outbound_scan_records",
+      "@outbound_scan_queue_v1",
+      "inventory_check_records_by_erp_account_v1",
+      "inventory_check_records",
+      "inbound_scan_records",
+      "inbound_pending_data"
+    )
     private val DEFAULT_UPDATE_SERVER = BuildConfig.UPDATE_SERVER_URL
     private val backupInProgress = AtomicBoolean(false)
   }

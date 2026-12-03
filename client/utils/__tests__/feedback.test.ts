@@ -57,6 +57,13 @@ jest.mock('@react-native-async-storage/async-storage', () => ({
   getItem: jest.fn(async () => 'true'),
   setItem: jest.fn(async () => undefined),
 }));
+jest.mock('@/utils/portableSettings', () => {
+  const storage = require('@react-native-async-storage/async-storage');
+  return {
+    getPortableSetting: (key: string) => storage.getItem(key),
+    setPortableSetting: (key: string, value: string) => storage.setItem(key, value),
+  };
+});
 
 describe('feedback speech scheduling', () => {
   beforeEach(async () => {

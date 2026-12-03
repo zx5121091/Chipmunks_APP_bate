@@ -11,6 +11,10 @@ jest.mock('../backendApi', () => ({
   ...jest.requireActual('../backendApi'), backendJsonRequest: jest.fn(),
 }));
 jest.mock('../database', () => ({ getAllWarehouses: async () => [], getInboundDocumentSummaries: jest.fn() }));
+jest.mock('../portableSettings', () => ({
+  ...jest.requireActual('../portableSettings'),
+  ...require('../testing/portableSettingsFixture').portableSettingsFixture,
+}));
 
 const result = (code: string, account: Accounts['ERP_ACCOUNTS'][number]) => ({
   items: [{ accountKey: account.key, code, id: code, partnerCode: '', partnerName: '',

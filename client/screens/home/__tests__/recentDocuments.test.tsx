@@ -21,6 +21,10 @@ jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon' }));
 jest.mock('@/utils/homeWorkspace', () => ({
   loadHomeWorkspaceSnapshot: jest.fn(async () => ({ activeWork: [], pendingReceipts: [], pendingReceiptUpdatedAt: '' })),
 }));
+jest.mock('@/utils/portableSettings', () => ({
+  ...jest.requireActual('@/utils/portableSettings'),
+  ...require('@/utils/testing/portableSettingsFixture').portableSettingsFixture,
+}));
 jest.mock('@/utils/database', () => ({
   addWarehouse: jest.fn(),
   initDatabase: jest.fn(async () => undefined),

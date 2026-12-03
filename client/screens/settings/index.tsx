@@ -13,11 +13,10 @@ import * as Sharing from 'expo-sharing';
 import * as DocumentPicker from 'expo-document-picker';
 import { logger } from '@/utils/logger';
 import {
-  exportBackupData,
   importBackupData,
   getConfigStats,
   importDatabaseFile,
-  BackupData,
+  type BackupData,
   isBackupDataShape,
 } from '@/utils/database';
 import { formatDateTimeExport } from '@/utils/time';
@@ -48,7 +47,6 @@ import {
   SELF_UPDATE_ENABLED,
 } from '@/constants/version';
 import { initSoundSetting, isSoundEnabled, setSoundEnabled, subscribeSoundSetting } from '@/utils/feedback';
-import { safeJsonParseNullable } from '@/utils/json';
 import {
   getSyncConnectionSnapshot,
   refreshSyncConnection,
@@ -140,39 +138,6 @@ const backupDatabaseToNasForUpdate = async (stage: string) => {
   return backupResult;
 };
 
-const getNextDatedFileName = async (
-  directory: string | null | undefined,
-  prefix: string,
-  dateStr: string,
-  extension: string
-): Promise<string> => {
-  const fallbackSequence = '01';
-
-  if (!directory) {
-    return `${prefix}_${dateStr}_${fallbackSequence}.${extension}`;
-  }
-
-  try {
-    const files = await FileSystem.readDirectoryAsync(directory);
-    const sequencePrefix = `${prefix}_${dateStr}_`;
-    const sequenceSuffix = `.${extension}`;
-    const maxSequence = files.reduce((max: number, fileName: string) => {
-      if (!fileName.startsWith(sequencePrefix) || !fileName.endsWith(sequenceSuffix)) {
-        return max;
-      }
-
-      const sequenceText = fileName.slice(sequencePrefix.length, -sequenceSuffix.length);
-      const sequence = Number(sequenceText);
-      return Number.isInteger(sequence) && sequence > max ? sequence : max;
-    }, 0);
-    const nextSequence = String(maxSequence + 1).padStart(2, '0');
-    return `${prefix}_${dateStr}_${nextSequence}.${extension}`;
-  } catch (error) {
-    logger.warn('读取备份目录失败，使用默认序号:', error);
-    return `${prefix}_${dateStr}_${fallbackSequence}.${extension}`;
-  }
-};
-
 export default function SettingsScreen({ updatesOnly = false, tabSelected = true }: { updatesOnly?: boolean; tabSelected?: boolean }) {
   const { theme, isDark } = useTheme();
   const isFocused = useIsFocused();
@@ -201,10 +166,9 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
     inventoryBindings: 0,
     warehouses: 0,
   });
-  const [backupLoading, setBackupLoading] = useState(false);
-  const [restoreLoading, setRestoreLoading] = useState(false);
   const [dbBackupLoading, setDbBackupLoading] = useState(false);
   const [dbRestoreLoading, setDbRestoreLoading] = useState(false);
+  const databaseFileOperation = useRef(false);
   const [backupDiagnostic, setBackupDiagnostic] = useState<BackupDiagnostic | null>(null);
   const [backupDiagnosticFailed, setBackupDiagnosticFailed] = useState(false);
   const diagnosticRequest = useRef(0);
@@ -740,137 +704,9 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
     }
   };
 
-  // 数据备份
-  const handleBackup = async () => {
-    if (backupLoading) return;
-
-    setBackupLoading(true);
-    try {
-      const backupData = await exportBackupData();
-      const backupJson = JSON.stringify(backupData, null, 2);
-
-      const now = new Date();
-      const dateStr = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
-      const fileName = await getNextDatedFileName(
-        FileSystem.cacheDirectory,
-        '掌上仓库备份',
-        dateStr,
-        'json'
-      );
-
-      const filePath = `${FileSystem.cacheDirectory}${fileName}`;
-
-      await FileSystem.writeAsStringAsync(filePath, backupJson, {
-        encoding: FileSystem.EncodingType.UTF8,
-      });
-
-      if (await Sharing.isAvailableAsync()) {
-        await Sharing.shareAsync(filePath, {
-          mimeType: 'application/json',
-          dialogTitle: '保存配置备份',
-          UTI: 'public.json',
-        });
-        alert.showSuccess(
-          `已备份配置:\n• 解析规则: ${backupData.rules?.length || 0} 条\n• 仓库: ${backupData.warehouses?.length || 0} 个\n• 出库单号规则: ${Object.keys(backupData.outboundWarehouseOrderRules || {}).length} 条\n• 操作提示音: ${backupData.soundEnabled === false ? '关闭' : '开启'}\n• 同步服务器: ${backupData.syncConfig ? backupData.syncConfig.ip : '未配置'}\n\n物料绑定可用 Excel 导入或导出。内部标签包号和打印任务请用「备份数据库」保存。`
-        );
-      } else {
-        alert.showError('当前设备不支持文件分享，未能导出配置备份');
-      }
-    } catch (error) {
-      logger.error('备份失败:', error);
-      alert.showError('请重试');
-    } finally {
-      setBackupLoading(false);
-    }
-  };
-
-  // 数据恢复
-  const handleRestore = async () => {
-    if (restoreLoading) return;
-
-    try {
-      // Android 7.0 及以下不支持 application/json 类型，使用 */* 替代
-      const isAndroid7OrBelow =
-        Platform.OS === 'android' && typeof Platform.Version === 'number' && Platform.Version <= 24;
-      const documentType = isAndroid7OrBelow ? '*/*' : 'application/json';
-
-      const result = await DocumentPicker.getDocumentAsync({
-        type: documentType,
-        copyToCacheDirectory: true,
-      });
-
-      if (result.canceled || !result.assets || result.assets.length === 0) {
-        return;
-      }
-
-      const fileUri = result.assets[0].uri;
-
-      // 如果选择的是所有文件，需要检查扩展名
-      if (isAndroid7OrBelow && !fileUri.toLowerCase().endsWith('.json')) {
-        alert.showWarning('请选择 .json 格式的备份文件');
-        return;
-      }
-
-      const fileContent = await FileSystem.readAsStringAsync(fileUri, {
-        encoding: FileSystem.EncodingType.UTF8,
-      });
-
-      const parsedBackupData = safeJsonParseNullable<BackupData>(
-        fileContent,
-        'settings.backupFile',
-        isBackupDataShape
-      );
-
-      if (!parsedBackupData) {
-        alert.showError('无效的备份文件格式');
-        return;
-      }
-      const backupData = parsedBackupData;
-
-      alert.showConfirm(
-        '确认恢复配置',
-        `备份时间: ${formatDateTimeExport(backupData.backupTime)}\n\n即将恢复以下配置:\n• 解析规则: ${backupData.rules?.length || 0} 条\n• 仓库: ${backupData.warehouses?.length || 0} 个\n• 出库单号规则: ${Object.keys(backupData.outboundWarehouseOrderRules || {}).length} 条\n• 操作提示音: ${backupData.soundEnabled === undefined ? '沿用当前设置' : backupData.soundEnabled ? '开启' : '关闭'}\n• 同步服务器: ${backupData.syncConfig ? backupData.syncConfig.ip : '未配置'}\n\n[说明] 旧规则中的占位段将自动转换为忽略段。物料绑定不会恢复或覆盖，请在物料绑定页面使用 Excel 导入。\n[注意] 恢复前会替换上述配置数据，业务数据（订单、物料、拆包记录等）不受影响；被历史业务引用的仓库会保留。此操作不可撤销！`,
-        async () => {
-          setRestoreLoading(true);
-          try {
-            const result = await importBackupData(backupData);
-            if (result.success) {
-              const syncConfigStatus = !result.stats?.hasSyncConfig
-                ? '未配置'
-                : result.stats?.syncConfigRestored
-                  ? '已恢复'
-                  : '恢复失败';
-              const summary = `备份时间: ${formatDateTimeExport(backupData.backupTime)}\n\n恢复成功:\n• 解析规则: ${result.stats?.rules || 0} 条\n• 仓库: ${result.stats?.warehouses || 0} 个\n• 出库单号规则: ${result.stats?.outboundWarehouseOrderRules || 0} 条\n• 同步服务器: ${syncConfigStatus}\n\n物料绑定保持当前数据不变。`;
-
-              if (result.warnings?.length) {
-                alert.showWarning(`${summary}\n\n注意:\n• ${result.warnings.join('\n• ')}`);
-              } else {
-                alert.showSuccess(summary);
-              }
-              await loadData();
-              await getUpdateServer();
-            } else {
-              alert.showError(result.message);
-            }
-          } catch (error) {
-            logger.error('恢复失败:', error);
-            alert.showError('请重试');
-          } finally {
-            setRestoreLoading(false);
-          }
-        },
-        true,
-        '确认恢复'
-      );
-    } catch (error) {
-      logger.error('选择文件失败:', error);
-      alert.showError('无法读取备份文件');
-    }
-  };
-
   // 处理数据库文件备份
   const handleDatabaseBackup = async () => {
-    // Web 平台不支持数据库文件备份
+    if (databaseFileOperation.current) return;
     if (Platform.OS === 'web') {
       alert.showError('Web 平台不支持数据库文件备份，请在 Android 设备上使用此功能');
       return;
@@ -878,8 +714,10 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
 
     alert.showConfirm(
       '备份数据库文件',
-      '即将备份完整的数据库文件（.db）。\n\n• 配置数据：规则、字段、绑定、仓库\n• 业务数据：订单、物料、盘点、拆包记录、内部标签包号和打印任务',
+      '一份 .db 文件包含业务数据、已保存的作业进度、规则、提示音和连接设置。\n\n备份含连接凭据，请仅保存到受限 NAS 或可信设备。',
       async () => {
+        if (databaseFileOperation.current) return;
+        databaseFileOperation.current = true;
         setDbBackupLoading(true);
         try {
           const { localFilePath } = await createRealtimeDatabaseBackupFile({
@@ -927,6 +765,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
           const message = error instanceof Error ? error.message : '备份失败，请重试';
           alert.showError(message);
         } finally {
+          databaseFileOperation.current = false;
           setDbBackupLoading(false);
         }
       },
@@ -934,54 +773,115 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
     );
   };
 
-  // 处理数据库文件恢复
+  const restoreLegacyConfiguration = async (backup: BackupData) => {
+    const result = await importBackupData(backup);
+    if (!result.success) {
+      alert.showError(result.message);
+      return;
+    }
+
+    await loadData();
+    const summary = `旧配置已恢复。解析规则 ${result.stats?.rules ?? 0} 条，仓库 ${result.stats?.warehouses ?? 0} 个。`;
+    if (result.warnings?.length) {
+      alert.showWarning([summary, ...result.warnings].join('\n'));
+    } else {
+      alert.showSuccess(summary);
+    }
+  };
+
+  const restoreDatabaseBackup = async (asset: DocumentPicker.DocumentPickerAsset) => {
+    const result = await importDatabaseFile(asset);
+    if (!result.success) {
+      if (result.needRestart) {
+        setRestartMessage(result.message);
+        setShowRestartModal(true);
+      } else {
+        alert.showError(result.message);
+      }
+      return;
+    }
+
+    const legacyNotice = result.missingPortableSettings
+      ? '\n\n这份旧数据库未包含新版的作业进度、提示音、出库单号规则和连接设置。适用的现有设置会保留。旧配置文件也可在此入口导入。'
+      : '';
+    if (result.needRestart) {
+      setRestartMessage(`数据库已恢复。重启应用后生效。恢复前的未完成作业可在设置的「恢复前作业副本」中核对。${legacyNotice}`);
+      setShowRestartModal(true);
+    } else {
+      alert.showSuccess(result.message + legacyNotice);
+      await loadData();
+    }
+  };
+
   const handleDatabaseRestore = async () => {
-    // Web 平台不支持数据库文件恢复
+    if (databaseFileOperation.current) return;
     if (Platform.OS === 'web') {
       alert.showError('Web 平台不支持数据库文件恢复，请在 Android 设备上使用此功能');
       return;
     }
 
-    alert.showAlert(
-      '恢复数据库文件',
-      '数据库将替换为备份时的状态。已有内部标签按该备份中的包号和版本识别，请先核对备份时间。\n\n恢复前会备份当前数据库，并将未完成作业保存为独立副本。作业副本可在设置中核对后恢复。',
-      [
-        { text: '取消', style: 'cancel' },
-        {
-          text: '导入',
-          style: 'default',
-          onPress: async () => {
-            setDbRestoreLoading(true);
-            try {
-              const result = await importDatabaseFile();
-              if (result.success) {
-                // 检查是否需要重启应用
-                if (result.needRestart) {
-                  setRestartMessage('数据库已恢复。恢复前的未完成作业已单独保留，可重启后在设置的“恢复前作业副本”中核对。');
-                  setShowRestartModal(true);
+    databaseFileOperation.current = true;
+    setDbRestoreLoading(true);
+    try {
+      const selection = await DocumentPicker.getDocumentAsync({ type: '*/*', copyToCacheDirectory: true });
+      if (selection.canceled || !selection.assets.length) return;
+      const asset = selection.assets[0];
+      let legacyBackup: BackupData | undefined;
+      if (/\.json$/i.test(asset.name.trim()) || asset.mimeType === 'application/json') {
+        const contents = await FileSystem.readAsStringAsync(asset.uri, { encoding: FileSystem.EncodingType.UTF8 });
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(contents);
+        } catch {
+          alert.showError('无效的旧配置文件');
+          return;
+        }
+        if (!isBackupDataShape(parsed)) {
+          alert.showError('无效的旧配置文件');
+          return;
+        }
+        legacyBackup = parsed;
+      }
+      const message = legacyBackup
+        ? `文件：${asset.name}\n备份时间：${formatDateTimeExport(legacyBackup.backupTime)}\n\n此文件将恢复旧版配置。订单、物料绑定和其他业务记录会保留。`
+        : `文件：${asset.name}\n\n还原备份中的业务数据、作业进度和设置。请确认文件来源和备份时间。\n\n恢复前会备份当前数据库，并保留本机的未完成作业副本。`;
+      alert.showAlert(
+        legacyBackup ? '导入旧配置文件' : '确认恢复数据库',
+        message,
+        [
+          { text: '取消', style: 'cancel' },
+          {
+            text: '导入',
+            style: 'destructive',
+            onPress: async () => {
+              if (databaseFileOperation.current) return;
+              databaseFileOperation.current = true;
+              setDbRestoreLoading(true);
+              try {
+                if (legacyBackup) {
+                  await restoreLegacyConfiguration(legacyBackup);
                 } else {
-                  alert.showSuccess(
-                    `数据库文件恢复成功！\n\n恢复后的数据统计：\n• 订单: ${result.stats?.orders || 0} 条\n• 物料: ${result.stats?.materials || 0} 条\n• 规则: ${result.stats?.rules || 0} 条\n• 仓库: ${result.stats?.warehouses || 0} 个`
-                  );
-                  await loadData();
+                  await restoreDatabaseBackup(asset);
                 }
-              } else {
-                if (result.needRestart) {
-                  setRestartMessage(result.message);
-                  setShowRestartModal(true);
-                } else alert.showError(result.message);
+              } catch (error) {
+                logger.error('恢复失败:', error);
+                alert.showError('恢复失败，请重试');
+              } finally {
+                databaseFileOperation.current = false;
+                setDbRestoreLoading(false);
               }
-            } catch (error) {
-              logger.error('数据库恢复失败:', error);
-              alert.showError('恢复失败，请重试');
-            } finally {
-              setDbRestoreLoading(false);
-            }
+            },
           },
-        },
-      ],
-      'error'
-    );
+        ],
+        'error'
+      );
+    } catch (error) {
+      logger.error('读取备份文件失败:', error);
+      alert.showError('无法读取备份文件');
+    } finally {
+      databaseFileOperation.current = false;
+      setDbRestoreLoading(false);
+    }
   };
 
   const handleRestoreDraftArchive = () => {
@@ -1317,36 +1217,12 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
           />
           {<MotionCollapse open={Boolean(expandedSettingsGroup === 'backup')}>{expandedSettingsGroup === 'backup' && (
             <View style={styles.settingsGroupPanel}>
-              {renderMenuCard(
-                '备份配置',
-                '备份规则、字段、仓库、单号规则、声音与服务器',
-                'save',
-                theme.cyan,
-                handleBackup,
-                false,
-                backupLoading
-              )}
-              {renderMenuCard(
-                '恢复配置',
-                '从配置备份恢复设置',
-                'rotate-ccw',
-                theme.purple,
-                handleRestore,
-                false,
-                restoreLoading
-              )}
-              <UiListItem title="备份数据库" subtitle="导出完整数据库，含内部包号和打印任务"
+              <UiListItem title="备份数据库" subtitle="将业务数据和应用设置保存到同一个文件"
                 icon="database" color={theme.success} compact onPress={handleDatabaseBackup}
-                disabled={dbBackupLoading} loading={dbBackupLoading} />
-              {renderMenuCard(
-                '恢复数据库',
-                '用数据库备份替换当前数据',
-                'hard-drive',
-                theme.warning,
-                handleDatabaseRestore,
-                false,
-                dbRestoreLoading
-              )}
+                disabled={dbBackupLoading || dbRestoreLoading} loading={dbBackupLoading} />
+              <UiListItem title="恢复数据库" subtitle="从备份还原业务数据和应用设置"
+                icon="hard-drive" color={theme.warning} compact onPress={handleDatabaseRestore}
+                disabled={dbBackupLoading || dbRestoreLoading} loading={dbRestoreLoading} />
               {draftArchives.length > 0 && renderMenuCard(
                 '恢复前作业副本',
                 `${draftArchives.length} 份副本，核对后恢复未完成作业`,

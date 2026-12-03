@@ -1,6 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { STORAGE_KEYS } from '@/constants/config';
 import { beginOtaSensitiveOperation } from './otaSafety';
+import { changePortableEntries, getPortableEntries, listPortableEntries } from './portableSettings';
 
 const ARCHIVE_PREFIX = '@database_restore_work_copy_v1:';
 const PENDING_KEY = '@database_restore_work_copy_pending_v1';
@@ -15,18 +16,28 @@ export interface IsolatedWorkDraft {
   createdAt: string;
   databaseFileName: string;
   state: 'isolated' | 'restored' | 'rolled-back';
+  storage?: 'sqlite';
   entries: StoredEntry[];
   lateEntries: StoredEntry[];
 }
 
+const workDraftKeys = [
+  STORAGE_KEYS.OUTBOUND_WORK_DRAFT, STORAGE_KEYS.OUTBOUND_ORDER_NO,
+  STORAGE_KEYS.OUTBOUND_SCAN_RECORDS, 'outbound_scan_records',
+  '@outbound_scan_queue_v1', '@outbound_erp_voucher_cache',
+  'inventory_check_records_by_erp_account_v1', 'inventory_check_records',
+];
+const scopedWorkDraftPrefixes = ['inbound_scan_records', 'inbound_pending_data'];
+
 export const isWorkDraftStorageKey = (key: string): boolean =>
-  [STORAGE_KEYS.OUTBOUND_WORK_DRAFT, STORAGE_KEYS.OUTBOUND_ORDER_NO,
-    STORAGE_KEYS.OUTBOUND_SCAN_RECORDS, 'outbound_scan_records',
-    '@outbound_scan_queue_v1', '@outbound_erp_voucher_cache',
-    'inventory_check_records_by_erp_account_v1', 'inventory_check_records']
-    .some(value => key === value) ||
-  ['inbound_scan_records', 'inbound_pending_data']
-    .some(prefix => key === prefix || key.startsWith(`${prefix}:`));
+  workDraftKeys.includes(key) ||
+  scopedWorkDraftPrefixes.some(prefix => key === prefix || key.startsWith(`${prefix}:`));
+
+const isArchivedStorageKey = (key: string): boolean =>
+  isWorkDraftStorageKey(key) || key === STORAGE_KEYS.GLOBAL_WAREHOUSE;
+
+const isResumableDraftKey = (key: string): boolean =>
+  isWorkDraftStorageKey(key) && key !== '@outbound_erp_voucher_cache';
 
 const serializeStorageOperation = <T,>(operation: () => Promise<T>): Promise<T> => {
   const result = storageOperations.then(operation, operation);
@@ -39,7 +50,7 @@ const serializeStorageOperation = <T,>(operation: () => Promise<T>): Promise<T> 
 // Restore establishes its barrier synchronously, then drains writes which
 // started before that barrier before capturing/removing any active draft keys.
 const mutateDraftStorage = async <T,>(keys: readonly string[], operation: () => Promise<T>): Promise<T> => {
-  if (!keys.some(isWorkDraftStorageKey)) return operation();
+  if (!keys.some(isArchivedStorageKey)) return operation();
   const finish = beginOtaSensitiveOperation();
   try {
     if (isolationActive || draftWriteArchiveId) return await serializeStorageOperation(operation);
@@ -54,11 +65,19 @@ const waitForActiveDraftWrites = async (): Promise<void> => {
   await Promise.allSettled([...activeDraftWrites]);
 };
 
-const captureActiveEntries = async (): Promise<StoredEntry[]> => {
+const captureLegacyEntries = async (): Promise<StoredEntry[]> => {
   const keys = (await AsyncStorage.getAllKeys()).filter(isWorkDraftStorageKey);
   if (!keys.length) return [];
   return (await AsyncStorage.multiGet(keys))
     .filter((entry): entry is StoredEntry => typeof entry[1] === 'string');
+};
+
+const captureActiveEntries = async (): Promise<StoredEntry[]> => {
+  const [fixed, ...scoped] = await Promise.all([
+    getPortableEntries([...workDraftKeys, ...scopedWorkDraftPrefixes, STORAGE_KEYS.GLOBAL_WAREHOUSE]),
+    ...scopedWorkDraftPrefixes.map(prefix => listPortableEntries(`${prefix}:`)),
+  ]);
+  return [...fixed.filter((entry): entry is StoredEntry => entry[1] !== null), ...scoped.flat()];
 };
 
 const readArchive = async (id: string): Promise<IsolatedWorkDraft> => {
@@ -66,12 +85,13 @@ const readArchive = async (id: string): Promise<IsolatedWorkDraft> => {
   const value: unknown = raw ? JSON.parse(raw) : null;
   const validEntries = (entries: unknown): entries is StoredEntry[] =>
     Array.isArray(entries) && entries.every(entry => Array.isArray(entry) && entry.length === 2 &&
-      typeof entry[0] === 'string' && isWorkDraftStorageKey(entry[0]) && typeof entry[1] === 'string');
+      typeof entry[0] === 'string' && isArchivedStorageKey(entry[0]) && typeof entry[1] === 'string');
   if (!value || typeof value !== 'object') throw new Error('恢复前作业副本不存在或已损坏，未改变当前作业');
   const archive = value as Partial<IsolatedWorkDraft>;
   if (archive.id !== id || typeof archive.createdAt !== 'string' ||
     typeof archive.databaseFileName !== 'string' || !validEntries(archive.entries) ||
     !validEntries(archive.lateEntries) ||
+      (archive.storage !== undefined && archive.storage !== 'sqlite') ||
     !['isolated', 'restored', 'rolled-back'].includes(archive.state || '')) {
     throw new Error('恢复前作业副本格式无效，未改变当前作业');
   }
@@ -82,64 +102,82 @@ const saveArchive = async (archive: IsolatedWorkDraft): Promise<void> => {
   await AsyncStorage.setItem(`${ARCHIVE_PREFIX}${archive.id}`, JSON.stringify(archive));
 };
 
+const readDraftEntries = async (keys: readonly string[]): Promise<[string, string | null][]> => {
+  const portableKeys = keys.filter(isArchivedStorageKey);
+  const localKeys = keys.filter(key => !isArchivedStorageKey(key));
+  const [portable, local] = await Promise.all([
+    draftWriteArchiveId
+      ? readArchive(draftWriteArchiveId).then(archive => [...archive.entries, ...archive.lateEntries])
+      : getPortableEntries(portableKeys),
+    localKeys.length ? AsyncStorage.multiGet(localKeys) : [],
+  ]);
+  const values = new Map([...portable, ...local]);
+  return keys.map(key => [key, values.get(key) ?? null]);
+};
+
 /** Shared by the operation pages so a late save cannot republish pre-restore work. */
 export const workDraftStorage: typeof AsyncStorage = {
   ...AsyncStorage,
-  getItem: key => {
-    if (!isWorkDraftStorageKey(key) || (!isolationActive && !draftWriteArchiveId)) return AsyncStorage.getItem(key);
-    return serializeStorageOperation(async () => {
-      if (!draftWriteArchiveId) return AsyncStorage.getItem(key);
-      const archive = await readArchive(draftWriteArchiveId);
-      return new Map([...archive.entries, ...archive.lateEntries]).get(key) ?? null;
-    });
+  getItem: async key => {
+    if (!isArchivedStorageKey(key)) return AsyncStorage.getItem(key);
+    const [[, value]] = await workDraftStorage.multiGet([key]);
+    return value;
   },
-  multiGet: keys => !keys.some(isWorkDraftStorageKey) || (!isolationActive && !draftWriteArchiveId)
-    ? AsyncStorage.multiGet(keys)
-    : serializeStorageOperation(async () => {
-    const values = new Map(await AsyncStorage.multiGet(keys));
-    if (draftWriteArchiveId) {
-      const archive = await readArchive(draftWriteArchiveId);
-      const shadow = new Map([...archive.entries, ...archive.lateEntries]);
-      for (const key of keys) if (isWorkDraftStorageKey(key)) values.set(key, shadow.get(key) ?? null);
-    }
-    return keys.map(key => [key, values.get(key) ?? null]);
-  }),
-  setItem: (key, value) => mutateDraftStorage([key], async () => {
-    if (isWorkDraftStorageKey(key) && draftWriteArchiveId) {
-      const archive = await readArchive(draftWriteArchiveId);
-      archive.lateEntries.push([key, value]);
-      await saveArchive(archive);
-    } else await AsyncStorage.setItem(key, value);
-  }),
+  getAllKeys: async () => {
+    const readKeys = async () => {
+      const [drafts, local] = await Promise.all([
+        draftWriteArchiveId
+          ? readArchive(draftWriteArchiveId).then(archive => [...archive.entries, ...archive.lateEntries])
+          : captureActiveEntries(),
+        AsyncStorage.getAllKeys(),
+      ]);
+      return [...new Set([...drafts.map(([key]) => key), ...local.filter(key => !isArchivedStorageKey(key))])];
+    };
+    return isolationActive || draftWriteArchiveId ? serializeStorageOperation(readKeys) : readKeys();
+  },
+  multiGet: keys => !keys.some(isArchivedStorageKey) ? AsyncStorage.multiGet(keys)
+    : isolationActive || draftWriteArchiveId
+      ? serializeStorageOperation(() => readDraftEntries(keys))
+      : readDraftEntries(keys),
+  setItem: (key, value) => isArchivedStorageKey(key)
+    ? workDraftStorage.multiSet([[key, value]])
+    : AsyncStorage.setItem(key, value),
   multiSet: entries => mutateDraftStorage(entries.map(([key]) => key), async () => {
-    const active: StoredEntry[] = [];
-    const isolated: StoredEntry[] = [];
-    for (const [key, value] of entries) {
-      (isWorkDraftStorageKey(key) && draftWriteArchiveId ? isolated : active).push([key, value]);
+    const portable = entries.filter(([key]) => isArchivedStorageKey(key))
+      .map(([key, value]): StoredEntry => [key, value]);
+    const local = entries.filter(([key]) => !isArchivedStorageKey(key));
+    if (portable.length) {
+      if (draftWriteArchiveId) {
+        const archive = await readArchive(draftWriteArchiveId);
+        archive.lateEntries.push(...portable);
+        await saveArchive(archive);
+      } else {
+        await changePortableEntries(portable);
+      }
     }
-    if (isolated.length && draftWriteArchiveId) {
-      const archive = await readArchive(draftWriteArchiveId);
-      archive.lateEntries.push(...isolated);
-      await saveArchive(archive);
-    }
-    if (active.length) await AsyncStorage.multiSet(active);
+    if (local.length) await AsyncStorage.multiSet(local);
   }),
-  removeItem: key => mutateDraftStorage([key], async () => {
-    if (!isWorkDraftStorageKey(key) || !draftWriteArchiveId) await AsyncStorage.removeItem(key);
-  }),
+  removeItem: key => isArchivedStorageKey(key)
+    ? workDraftStorage.multiRemove([key])
+    : AsyncStorage.removeItem(key),
   multiRemove: keys => mutateDraftStorage(keys, async () => {
-    const active = keys.filter(key => !isWorkDraftStorageKey(key) || !draftWriteArchiveId);
-    if (active.length) await AsyncStorage.multiRemove(active);
+    if (!draftWriteArchiveId) {
+      await changePortableEntries(keys.filter(isArchivedStorageKey).map(key => [key, null]));
+    }
+    const local = keys.filter(key => !isArchivedStorageKey(key));
+    if (local.length) await AsyncStorage.multiRemove(local);
   }),
 };
 
 const finishPendingIsolation = async (id: string): Promise<IsolatedWorkDraft> => {
   const archive = await readArchive(id);
-  if (archive.state !== 'isolated') {
+  if (archive.storage === 'sqlite' || archive.state !== 'isolated') {
+    // The database restore journal has already selected the authoritative file.
+    // Its active drafts must not be captured or removed during app startup.
     await AsyncStorage.removeItem(PENDING_KEY);
     return archive;
   }
-  const lateEntries = await captureActiveEntries();
+  const lateEntries = await captureLegacyEntries();
   if (lateEntries.length) {
     archive.lateEntries.push(...lateEntries);
     // Every late value is saved before its active key is removed.
@@ -163,7 +201,7 @@ export const recoverInterruptedWorkDraftIsolation = async (): Promise<void> => {
   } finally { isolationActive = false; }
 };
 
-/** Save the complete original values before removing active draft keys. */
+/** Save the complete original values before replacing the active database. */
 export const beginWorkDraftIsolation = async (databaseFileName: string): Promise<string> => {
   if (isolationActive) throw new Error('正在恢复数据库，请等待当前操作完成');
   isolationActive = true;
@@ -176,12 +214,11 @@ export const beginWorkDraftIsolation = async (databaseFileName: string): Promise
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       const archive: IsolatedWorkDraft = {
         id, createdAt: new Date().toISOString(), databaseFileName,
-        state: 'isolated', entries, lateEntries: [],
+        state: 'isolated', storage: 'sqlite', entries, lateEntries: [],
       };
       await saveArchive(archive);
       await AsyncStorage.setItem(PENDING_KEY, id);
       draftWriteArchiveId = id;
-      await AsyncStorage.multiRemove(entries.map(([key]) => key));
       return id;
     });
   } catch (error) {
@@ -204,10 +241,9 @@ export const rollbackWorkDraftIsolation = async (id: string): Promise<void> => {
   try {
     await serializeStorageOperation(async () => {
       const archive = await readArchive(id);
-      const entries = new Map([...archive.entries, ...archive.lateEntries]);
       const current = await captureActiveEntries();
-      for (const [key, value] of current) entries.set(key, value);
-      if (entries.size) await AsyncStorage.multiSet([...entries]);
+      const entries = new Map([...archive.entries, ...current, ...archive.lateEntries]);
+      await changePortableEntries([...entries]);
       await saveArchive({ ...archive, state: 'rolled-back' });
       draftWriteArchiveId = null;
       await AsyncStorage.removeItem(PENDING_KEY);
@@ -219,7 +255,7 @@ export const listIsolatedWorkDrafts = async (): Promise<IsolatedWorkDraft[]> => 
   const keys = (await AsyncStorage.getAllKeys()).filter(key => key.startsWith(ARCHIVE_PREFIX));
   const archives = await Promise.all(keys.map(key => readArchive(key.slice(ARCHIVE_PREFIX.length))));
   return archives.filter(archive => archive.state === 'isolated' &&
-    (archive.entries.length > 0 || archive.lateEntries.length > 0))
+    [...archive.entries, ...archive.lateEntries].some(([key]) => isResumableDraftKey(key)))
     .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
 };
 
@@ -238,20 +274,19 @@ export const restoreIsolatedWorkDraft = async (id: string): Promise<void> => {
       const entries = new Map([...archive.entries, ...archive.lateEntries]
         .filter(([key]) => key !== '@outbound_erp_voucher_cache'));
       const current = await captureActiveEntries();
-      if (current.some(([key, value]) => key !== '@outbound_erp_voucher_cache' &&
+      if (current.some(([key, value]) => isResumableDraftKey(key) &&
         value.trim() && !['[]', '{}', 'null'].includes(value.trim()) &&
         entries.get(key) !== value)) {
         throw new Error('当前已有其他未完成作业，请先处理后再恢复这份副本');
       }
+      await changePortableEntries([...entries]);
       try {
-        if (entries.size) await AsyncStorage.multiSet([...entries]);
         await saveArchive({ ...archive, state: 'restored' });
         draftWriteArchiveId = null;
       } catch (error) {
         // Retain the isolated copy and put back the pre-action active values.
-        await AsyncStorage.multiRemove([...entries.keys()]);
-        const previousValues = current.filter(([key]) => entries.has(key));
-        if (previousValues.length) await AsyncStorage.multiSet(previousValues);
+        const previous = new Map(current);
+        await changePortableEntries([...entries.keys()].map(key => [key, previous.get(key) ?? null]));
         throw error;
       }
     });

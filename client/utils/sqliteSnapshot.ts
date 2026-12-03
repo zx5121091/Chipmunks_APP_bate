@@ -1,11 +1,13 @@
 import * as SQLite from 'expo-sqlite';
 import * as FileSystem from 'expo-file-system/legacy';
+import { PORTABLE_SETTINGS_MARKER, STORAGE_KEYS } from '@/constants/config';
 
 export const SQLITE_BACKUP_SCHEMA_SQL = "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name, tbl_name";
 
 export interface SnapshotDatabase {
   execAsync(sql: string): Promise<void>;
   getAllAsync<T>(sql: string): Promise<T[]>;
+  getAllAsync<T>(sql: string, params: string[]): Promise<T[]>;
 }
 export interface SnapshotFileSystem {
   getInfoAsync(uri: string): Promise<{ exists: boolean; isDirectory?: boolean; size?: number }>;
@@ -45,6 +47,30 @@ async function openSnapshotConnection(uri: string): Promise<SnapshotConnection> 
   const path = nativeFilePath(uri);
   const split = path.lastIndexOf('/');
   return SQLite.openDatabaseAsync(path.slice(split + 1), { useNewConnection: true }, path.slice(0, split));
+}
+
+/** Read the destination that is actually stored in the file that will be uploaded. */
+export async function readSnapshotNasPreference(
+  uri: string,
+  options: { fileSystem?: Pick<SnapshotFileSystem, 'getInfoAsync'>; openSnapshot?: (uri: string) => Promise<SnapshotConnection> } = {},
+): Promise<string | null> {
+  const fs = options.fileSystem ?? FileSystem;
+  const info = await fs.getInfoAsync(uri);
+  if (!info.exists || info.isDirectory || !info.size) throw new Error('备份文件不存在或为空');
+  const snapshot = await (options.openSnapshot ?? openSnapshotConnection)(uri);
+  try {
+    await snapshot.execAsync('PRAGMA query_only = ON');
+    const rows = await snapshot.getAllAsync<{ key: string; value: string }>(
+      'SELECT key, value FROM [系统配置] WHERE key IN (?, ?)',
+      [PORTABLE_SETTINGS_MARKER, STORAGE_KEYS.UPDATE_SERVER_URL],
+    );
+    if (!rows.some(row => row.key === PORTABLE_SETTINGS_MARKER && row.value === '1')) {
+      throw new Error('备份文件缺少设备设置版本，请重新备份');
+    }
+    return rows.find(row => row.key === STORAGE_KEYS.UPDATE_SERVER_URL)?.value ?? null;
+  } finally {
+    await snapshot.closeAsync();
+  }
 }
 
 /**

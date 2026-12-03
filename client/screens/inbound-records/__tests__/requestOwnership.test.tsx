@@ -60,6 +60,7 @@ jest.mock('@/utils/erpAccounts', () => ({ ERP_ACCOUNTS: [
   { key: 'shanghai-chipmunk', name: '账套 A' }, { key: 'wuxi-duneng', name: '账套 B' },
 ] }));
 jest.mock('@/utils/database', () => ({
+  getSystemConfigValue: (key: string) => require('@react-native-async-storage/async-storage').getItem(key),
   getAllWarehouses: jest.fn(async () => [{ id: 'W1', name: '仓库 A' }, { id: 'W2', name: '仓库 B' }]),
   getInboundDocumentSummaries: jest.fn(), getInventoryCheckDocumentSummaries: jest.fn(),
   getInboundRecordsByNo: jest.fn(async () => []), getInventoryCheckRecordsByNo: jest.fn(async () => []), getInventoryCheckArchiveId: jest.fn(async () => 'archive-1'),

@@ -73,6 +73,10 @@ jest.mock('@/utils/unpackWorkflow', () => ({
   getUnpackSyncFailureMessage: jest.fn(),
 }));
 jest.mock('@/utils/erpSaleDispatch', () => ({ ...jest.requireActual('@/utils/erpSaleDispatch'), fetchSaleDispatchVoucher: jest.fn() }));
+jest.mock('@/utils/portableSettings', () => ({
+  ...jest.requireActual('@/utils/portableSettings'),
+  ...require('@/utils/testing/portableSettingsFixture').portableSettingsFixture,
+}));
 jest.mock('@/utils/database', () => {
   const actual = jest.requireActual('@/utils/database');
   return {

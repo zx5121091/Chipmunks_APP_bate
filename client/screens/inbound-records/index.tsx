@@ -4,7 +4,6 @@ import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { MotionPresence } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { FlatList, RefreshControl, Text, View } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import { Feather, FontAwesome6 } from '@expo/vector-icons';
@@ -40,6 +39,7 @@ import {
 } from '@/utils/inboundExport';
 import { STORAGE_KEYS, type SyncConfig } from '@/constants/config';
 import { safeJsonParseNullable } from '@/utils/json';
+import { getPortableSetting } from '@/utils/portableSettings';
 import {
   buildInboundModelKey,
   deduplicateInboundRowsById,
@@ -84,7 +84,7 @@ const isSyncConfig = (value: unknown): value is SyncConfig => {
 };
 
 const getStoredSyncConfig = async (): Promise<SyncConfig | null> => {
-  const saved = await AsyncStorage.getItem(STORAGE_KEYS.SYNC_CONFIG);
+  const saved = await getPortableSetting(STORAGE_KEYS.SYNC_CONFIG);
   if (!saved) return null;
   return safeJsonParseNullable<SyncConfig>(saved, 'inboundRecords.syncConfig', isSyncConfig);
 };

@@ -5,7 +5,7 @@
 
 import * as Haptics from 'expo-haptics';
 import * as Speech from 'expo-speech';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import { getPortableSetting, setPortableSetting } from './portableSettings';
 import { useEffect } from 'react';
 import { Platform } from 'react-native';
 import { STORAGE_KEYS } from '@/constants/config';
@@ -174,7 +174,7 @@ export async function initSoundSetting() {
   try {
     if (pendingSoundWrite) await pendingSoundWrite;
     if (revision !== soundSettingRevision) return;
-    const value = await AsyncStorage.getItem(STORAGE_KEYS.SOUND_ENABLED);
+    const value = await getPortableSetting(STORAGE_KEYS.SOUND_ENABLED);
     if (revision !== soundSettingRevision) return;
     const enabled = value !== 'false';
     savedSoundEnabled = enabled;
@@ -205,7 +205,7 @@ export function setSoundEnabled(enabled: boolean, onSaveError?: () => void): Pro
   // 快速连续切换时按点击顺序落盘，只有最后一次失败才回退界面。
   const write: Promise<void> = (pendingSoundWrite || Promise.resolve()).then(async () => {
     try {
-      await AsyncStorage.setItem(STORAGE_KEYS.SOUND_ENABLED, String(enabled));
+      await setPortableSetting(STORAGE_KEYS.SOUND_ENABLED, String(enabled));
       savedSoundEnabled = enabled;
     } catch (error) {
       logger.warn('[Feedback] 保存声音开关失败', error);
