@@ -74,6 +74,29 @@ it('confirms the separator then assigns every segment continuously without using
   expect(dismiss).toHaveBeenCalled();
 });
 
+it.each([
+  ['/', ['ICW3667B', 'ICW3667B 2626', 'SOP7L', '8000PCS', 'WW20260429009-01', '2026/07/11 SN']],
+  ['-', ['ICW3667B', 'ICW3667B 2626', 'SOP7L', '8000PCS', 'WW20260429009', '2026-01-01 SN']],
+] as const)('keeps the whole date during new rule mapping with separator %s', async (separator, parts) => {
+  const sample = parts.join(separator);
+  await act(async () => { root = TestRenderer.create(<Harness sample={sample} />); });
+  await press('拆分并逐段分配');
+  expect(picker().props.options).toContainEqual(expect.objectContaining({
+    value: separator, label: `${separator} · 6段（推荐）`,
+  }));
+  await choose(separator);
+  const fields = ['model', '__ignore__', 'package', 'quantity', 'batch', 'productionDate'];
+  for (const [index, field] of fields.entries()) {
+    expect(picker().props.title).toBe(`第${index + 1} / 6段`);
+    expect(picker().props.detail).toBe(parts[index]);
+    await choose(field);
+  }
+  expect(latest().fieldOrder).toEqual(['model', expect.stringMatching(/^ignore:\d+$/), 'package', 'quantity', 'batch', 'productionDate']);
+  expect(parseWithRule(sample, latest()).standardFields).toEqual({
+    model: parts[0], package: parts[2], quantity: parts[3], batch: parts[4], productionDate: parts[5],
+  });
+});
+
 it('uses the lower action to return from field selection and the header close for the full editor flow', async () => {
   const onCloseFlow = jest.fn();
   await act(async () => { root = TestRenderer.create(<Harness sample="A/B/C" onCloseFlow={onCloseFlow} />); });

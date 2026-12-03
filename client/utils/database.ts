@@ -19,7 +19,7 @@ import { assertValidRuleTerminator, stripRuleTerminator } from './ruleTerminator
 import {
   type ConditionOperator, type RuleConditionMode, type RuleConditionGroup,
   isConditionOperator, isRuleConditionMode, isRuleConditionGroup,
-  isIgnoredRuleField, evaluateRuleConditions,
+  isIgnoredRuleField, evaluateRuleConditions, joinRuleDateParts,
 } from './ruleConditions';
 import { migrateLegacyRuleFields } from './legacyRuleFields';
 import { DONGWEI_SUPPLIER, DONGWEI_SIX_RULE_ID, createDongweiSixFallbackRule, getDongweiRuleFieldCount } from './dongweiLabel';
@@ -10278,26 +10278,33 @@ const isLikelyDateValue = (value: string): boolean => {
 
 type QRCodeSplitRule = Pick<QRCodeRule, 'separator' | 'fieldOrder' | 'fieldPrefixes' | 'terminator'>;
 
+const trimExtraEmptyRuleParts = (parts: string[], expectedCount: number): string[] => {
+  let end = parts.length;
+  while (end > expectedCount && parts[end - 1] === '') end -= 1;
+  return end === parts.length ? parts : parts.slice(0, end);
+};
+
 const normalizeSplitPartsForRule = (parts: string[], rule: QRCodeSplitRule): string[] => {
   const fieldOrder = rule.fieldOrder || [];
   const expectedCount = fieldOrder.length;
 
   if (expectedCount === 0) {
-    return parts;
+    return joinRuleDateParts(parts, rule.separator);
   }
 
   // 有些二维码会把分隔符同时当作结束符，例如 "MODEL;LOT;QTY;"。
   // 只忽略末尾多出来的空段，中间空段仍保留原来的字段位置。
-  const effectiveParts = [...parts];
-  while (
-    effectiveParts.length > expectedCount &&
-    effectiveParts[effectiveParts.length - 1] === ''
-  ) {
-    effectiveParts.pop();
-  }
+  const effectiveParts = trimExtraEmptyRuleParts(parts, expectedCount);
 
   if (effectiveParts.length <= expectedCount) {
     return effectiveParts;
+  }
+
+  // 优先保留旧规则正好匹配的段数。识别到完整日期后，邻段仍作为独立字段参与校验。
+  const dateParts = joinRuleDateParts(parts, rule.separator);
+  if (dateParts !== parts) {
+    const dateAwareParts = trimExtraEmptyRuleParts(dateParts, expectedCount);
+    if (dateAwareParts.length >= expectedCount) return dateAwareParts;
   }
 
   const buildParts = (fieldIndex: number, partIndex: number, normalized: string[]): string[] | null => {
@@ -10428,7 +10435,9 @@ export const getQRCodeRuleValueSpans = (content: string, originalRule: QRCodeRul
   if (values.length !== rule.fieldOrder.length) {
     throw new Error('二维码字段数量与解析规则不一致，无法安全修改数量。');
   }
-  while (tokens.length > rule.fieldOrder.length && tokens[tokens.length - 1].value === '') tokens.pop();
+  let requiredEmptyTail = 0;
+  while (values[values.length - 1 - requiredEmptyTail] === '') requiredEmptyTail += 1;
+  while (tokens[tokens.length - 1 - requiredEmptyTail]?.value === '') tokens.pop();
   // Find a unique projection of the parser's normalized date merges back to source offsets.
   const memo = new Map<string, { first: number[] | null; count: number }>();
   const locate = (fieldIndex: number, tokenIndex: number): { first: number[] | null; count: number } => {

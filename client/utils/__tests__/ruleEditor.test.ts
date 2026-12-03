@@ -23,6 +23,16 @@ describe('rule editor diagnostics', () => {
     expect(suggestRuleSeparators('https://example.com/A')).toEqual([]);
   });
 
+  it('only protects complete calendar dates with the selected separator', () => {
+    expect(suggestRuleSeparators('2026/07/11')).toEqual([]);
+    expect(suggestRuleSeparators('MODEL/2024/2/29/LOT')[0]).toEqual({ value: '/', label: '/', fieldCount: 3 });
+    expect(suggestRuleSeparators('MODEL/2026/2/29/LOT')[0].fieldCount).toBe(5);
+    expect(suggestRuleSeparators('MODEL-2026-01-01-LOT')[0]).toEqual({ value: '-', label: '-', fieldCount: 3 });
+    expect(suggestRuleSeparators('MODEL/ID2026/01/01/LOT')[0].fieldCount).toBe(5);
+    expect(suggestRuleSeparators('MODEL/2026/01/013/LOT')[0].fieldCount).toBe(5);
+    expect(suggestRuleSeparators('MODEL/DATE: 2026 / 01 / 01 SN/LOT').find(item => item.value === '/')?.fieldCount).toBe(3);
+  });
+
   it.each(['', '%'])('recommends percent separators for the ten-segment label with ending %j', ending => {
     const content = 'NSI6801EB-DSWFR%H20B55%2634%1000%SOW6%NSI2636068%F%NSI2636068X39%S%NSI6801EB-DSWFRC' + ending;
     expect(suggestRuleSeparators(content)).toEqual([{ value: '%', label: '%', fieldCount: 10 }]);

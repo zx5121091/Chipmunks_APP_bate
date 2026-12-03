@@ -113,6 +113,14 @@ describe('label quantity source rewriting', () => {
     expect(rewriteLabelQrQuantity(raw, configured, 1).sourceQr).toBe('M/2026 / 10 / 19/1/T-100');
   });
 
+  it.each(['/', '-'])('preserves the date and required empty field in quantity-only reprint (%s)', separator => {
+    const configured = rule(['model', 'productionDate', 'quantity', 'traceNo'], separator, { terminator: separator });
+    const date = ['2026 ', ' 01 ', ' 01 SN'].join(separator);
+    const raw = ['MODEL', date, '240PCS', '', ''].join(separator);
+    expect(parseWithRule(raw, configured).standardFields.traceNo).toBe('');
+    expect(rewriteLabelQrQuantity(raw, configured, 1).sourceQr).toBe(['MODEL', date, '1PCS', '', ''].join(separator));
+  });
+
   it.each([';', ';;'])('keeps required empty trace and extra trailing separator (%j)', tail => {
     const configured = rule(['model', 'quantity', 'traceNo'], ';', { terminator: ';' });
     expect(rewriteLabelQrQuantity(`M;5${tail}`, configured, 6)).toEqual({

@@ -11,6 +11,33 @@ import { migrateLegacyRuleFields } from '../legacyRuleFields';
 import { decodeRuleTerminator, displayRuleTerminator, stripRuleTerminator } from '../ruleTerminator';
 
 describe('二维码规则解析', () => {
+  it.each(['/', '-'])('uses the same date boundaries in draft preview, saved rules and scanning (%s)', async separator => {
+    const date = ['2026', '01', '01'].join(separator);
+    const parts = ['MODEL', `DATE: ${date} SN`, '8000PCS', 'TRACE'];
+    const content = parts.join(separator);
+    const rule: QRCodeRule = {
+      id: 'date-boundary', name: '日期分隔符', description: '', separator,
+      fieldOrder: ['model', 'productionDate', 'quantity', 'traceNo'],
+      fieldPrefixes: { productionDate: 'DATE:' },
+      matchConditions: [{ fieldIndex: 3, keyword: 'TRACE', operator: 'equals' }],
+      isActive: true, created_at: '', updated_at: '',
+    };
+    expect(inspectQRCodeRule(content, { ...rule, fieldOrder: [] }).parts).toEqual(parts);
+    expect(inspectQRCodeRule(content, rule)).toMatchObject({ matched: true, parts });
+    await expect(detectRule(content, [rule])).resolves.toBe(rule);
+    const parsed = parseWithRule(content, rule).standardFields;
+    expect(parsed).toEqual({ model: 'MODEL', productionDate: `${date} SN`, quantity: '8000PCS', traceNo: 'TRACE' });
+    expect(parseQuantity(parsed.quantity)).toBe(8000);
+
+    const legacy = { ...rule, fieldOrder: ['model', 'productionDate', 'ignore:1', 'ignore:2', 'quantity', 'traceNo'], matchConditions: [] };
+    expect(inspectQRCodeRule(content, legacy)).toMatchObject({ matched: true, parts: content.split(separator) });
+    expect(parseWithRule(content, legacy).standardFields.productionDate).toBe('2026');
+
+    const short = { ...rule, fieldOrder: ['model', 'productionDate', 'quantity'], matchConditions: [] };
+    expect(inspectQRCodeRule(content, short)).toMatchObject({ matched: false, parts });
+    await expect(detectRule(content, [short])).resolves.toBeNull();
+  });
+
   it.each(['', '%'])('parses ten percent-separated data fields without treating the trailing delimiter as data (%j)', async terminator => {
     const raw = 'NSI6801EB-DSWFR%H20B55%2634%1000%SOW6%NSI2636068%F%NSI2636068X39%S%NSI6801EB-DSWFRC%';
     // A test-only mapping: unknown supplier field meanings remain ignored.

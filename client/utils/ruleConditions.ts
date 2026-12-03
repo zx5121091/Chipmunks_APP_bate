@@ -140,13 +140,34 @@ export const visualizeScanCharacters = (value: string): string => Array.from(val
 
 export interface RuleSeparatorSuggestion { value: string; label: string; fieldCount: number }
 
+export const joinRuleDateParts = (parts: string[], separator: string): string[] => {
+  if ((separator !== '/' && separator !== '-') || parts.length < 3) return parts;
+
+  const joined: string[] = [];
+  for (let index = 0; index < parts.length; index += 1) {
+    const year = parts[index].trim().match(/(?:^|[\s:：=#])(\d{4})$/)?.[1];
+    const month = parts[index + 1]?.trim().match(/^\d{1,2}$/)?.[0];
+    const day = parts[index + 2]?.trim().match(/^(\d{1,2})(?=$|\s)/)?.[1];
+    if (year && month && day && Number(year) >= 1900 && Number(year) <= 2200) {
+      const date = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
+      if (date.getUTCFullYear() === Number(year) && date.getUTCMonth() + 1 === Number(month) && date.getUTCDate() === Number(day)) {
+        joined.push(parts.slice(index, index + 3).map(part => part.trim()).join(separator));
+        index += 2;
+        continue;
+      }
+    }
+    joined.push(parts[index]);
+  }
+  return joined.length === parts.length ? parts : joined;
+};
+
 export const suggestRuleSeparators = (content: string, configured: readonly string[] = []): RuleSeparatorSuggestion[] => {
   if (!content.trim() || /^(?:https?|s?ftp):\/\//i.test(content.trimStart())) return [];
   const text = content.trim();
   const labels: Record<string, string> = { '\r\n': '回车换行', '\r': '回车', '\n': '换行', '\t': '制表符',
     '\x1D': 'GS', '\x1E': 'RS', ' ': '空格', '{}': '{…}', '()': '(…)', '[]': '[…]', '<>': '<…>' };
   const brackets = ['{}', '()', '[]', '<>'];
-  const separators = [...brackets, '\r\n', '\n', '\r', '\t', '\x1D', '\x1E', '||', '|', ';', '&', '#', '*', '/', ',', ':', '%', ' ', ...configured];
+  const separators = [...brackets, '\r\n', '\n', '\r', '\t', '\x1D', '\x1E', '||', '|', ';', '&', '#', '*', '/', ',', ':', '%', '-', ' ', ...configured];
   // 候选项只表示可能的格式，型号或规格里的标点也可能被拆开。
   return [...new Set(separators)].flatMap((value, priority) => {
     if (!value) return [];
@@ -156,7 +177,12 @@ export const suggestRuleSeparators = (content: string, configured: readonly stri
     if (brackets.includes(value)) {
       if (!text.startsWith(value[0]) || !text.endsWith(value[1]) || !text.includes(value[1] + value[0])) return [];
       parts = text.slice(1, -1).split(value[1] + value[0]);
-    } else parts = text.split(value);
+    } else {
+      const rawParts = text.split(value);
+      parts = joinRuleDateParts(rawParts, value);
+      // 横线常用于型号和批次。没有识别到横线日期时，只显示已配置的横线分隔符。
+      if (value === '-' && parts === rawParts && !configured.includes(value)) return [];
+    }
     while (parts.length > 1 && !parts[parts.length - 1].trim()) parts.pop();
     if (parts.length < 2 || parts.length > 128) return [];
     return [{ value, label: labels[value] ?? visualizeScanCharacters(value), fieldCount: parts.length, priority }];
