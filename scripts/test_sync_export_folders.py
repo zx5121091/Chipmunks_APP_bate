@@ -79,10 +79,12 @@ class WarehouseArchiveTest(unittest.TestCase):
         return result
 
     @staticmethod
-    def workbook_bytes(quantity, archive_id=None):
+    def workbook_bytes(quantity, archive_id=None, revision=None):
         workbook = Workbook()
         if archive_id:
             workbook.properties.subject = 'palm-inventory:' + archive_id
+        if revision is not None:
+            workbook.properties.keywords = f'palm-inventory-revision:{revision}'
         workbook.active.append(['数量'])
         workbook.active.append([quantity])
         stream = io.BytesIO()
@@ -273,6 +275,60 @@ class WarehouseArchiveTest(unittest.TestCase):
             workbook = load_workbook(stream)
             self.assertEqual(workbook.active['A2'].value, 4)
             workbook.close()
+
+    def test_old_count_upload_cannot_replace_a_newer_archive(self):
+        args = {'file_name': '盘点.xlsx', 'warehouse_name': '主仓'}
+        endpoint = server.Inventory()
+        first = Path(self.upload(endpoint, body=self.workbook_bytes(12, 'stable-count'), **args)['path'])
+        current = self.workbook_bytes(7, 'stable-count', 3)
+        self.assertEqual(Path(self.upload(endpoint, body=current, **args)['path']), first)
+        saved = first.read_bytes()
+        self.notifications.reset_mock()
+        for revision in (None, 2):
+            with self.subTest(revision=revision):
+                status, result = self.request(endpoint, params=args, body=self.workbook_bytes(12, 'stable-count', revision),
+                                              content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+                self.assertEqual(status, 200)
+                self.assertEqual(result['code'], 'INVENTORY_ARCHIVE_STALE')
+                self.assertEqual(first.read_bytes(), saved)
+        self.notifications.reset_mock()
+        self.assertEqual(self.upload(endpoint, body=current, **args)['message'], '此版本已归档')
+        self.notifications.assert_not_called()
+        self.assertEqual(first.read_bytes(), saved)
+        workbook = load_workbook(first)
+        try:
+            self.assertEqual(workbook.active['A2'].value, 7)
+        finally:
+            workbook.close()
+
+        legacy = Workbook()
+        legacy.active.title = '旧版整包'
+        legacy.active.append(['数量'])
+        legacy.active.append([12])
+        legacy.create_sheet('旧版拆包')
+        stream = io.BytesIO()
+        legacy.save(stream)
+        legacy.close()
+        result = self.upload(endpoint, body=stream.getvalue(), **args)
+        self.assertNotEqual(Path(result['path']), first)
+        self.assertEqual(first.read_bytes(), saved)
+
+    def test_locked_count_archive_preserves_original_and_saves_new_revision_after_unlock(self):
+        args = {'file_name': '盘点.xlsx', 'warehouse_name': '主仓'}
+        endpoint = server.Inventory()
+        path = Path(self.upload(endpoint, body=self.workbook_bytes(12, 'stable-count', 1), **args)['path'])
+        saved = path.read_bytes()
+        current = self.workbook_bytes(7, 'stable-count', 2)
+        with patch.object(server.os, 'replace', side_effect=PermissionError('sharing violation')):
+            status, result = self.request(endpoint, params=args, body=current,
+                                          content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        self.assertEqual(status, 200)
+        self.assertEqual(result['code'], 'INVENTORY_ARCHIVE_UNAVAILABLE')
+        self.assertIn('关闭电脑上打开的盘点表', result['message'])
+        self.assertEqual(path.read_bytes(), saved)
+        self.assertEqual(list(path.parent.iterdir()), [path])
+        self.assertEqual(Path(self.upload(endpoint, body=current, **args)['path']), path)
+        self.assertNotEqual(path.read_bytes(), saved)
 
     def test_summary_rows_do_not_inflate_the_notification(self):
         for endpoint, category, detail in ((server.Inventory(), 'inventory', '盘点明细'), (server.Inbound(), 'inbound', '入库明细')):

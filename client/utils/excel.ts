@@ -23,8 +23,6 @@ import {
 } from '@/utils/heartbeat';
 import { reportSyncConnectionResult } from '@/utils/syncConnection';
 
-const BACKEND_ACCESS_KEY = process.env.EXPO_PUBLIC_BACKEND_ACCESS_KEY?.trim() || '';
-
 /** Excel Sheet 配置 */
 export type ExcelCellValue = string | number | boolean | null | undefined | Date;
 
@@ -109,6 +107,7 @@ export interface ExportResult {
 export interface SyncExcelOptions {
   accountKey?: string;
   inventoryArchiveId?: string;
+  inventoryArchiveRevision?: number;
   queryParams?: Record<string, string | undefined>;
   warehouse?: { id: string; name: string };
   requireNativePrint?: boolean;
@@ -142,9 +141,14 @@ const setStoredConnectionStatus = async (
 /**
  * 生成 Excel 文件（返回 base64）
  */
-export const generateExcelBase64 = (sheets: ExcelSheet[], inventoryArchiveId?: string): string => {
+export const generateExcelBase64 = (
+  sheets: ExcelSheet[], inventoryArchiveId?: string, inventoryArchiveRevision?: number,
+): string => {
   const wb = XLSX.utils.book_new();
   if (inventoryArchiveId) wb.Props = { Subject: `palm-inventory:${inventoryArchiveId}` };
+  if (wb.Props && inventoryArchiveRevision !== undefined) {
+    wb.Props.Keywords = `palm-inventory-revision:${inventoryArchiveRevision}`;
+  }
 
   for (const sheet of sheets) {
     if (sheet.rows.length === 0) continue;
@@ -278,7 +282,7 @@ export const syncExcelToComputer = async (
 
   try {
     await waitForExportIdle();
-    const base64String = generateExcelBase64(sheets, options?.inventoryArchiveId);
+    const base64String = generateExcelBase64(sheets, options?.inventoryArchiveId, options?.inventoryArchiveRevision);
     const bytes = decodeBase64ToBytes(base64String);
     const body = toBinaryBody(bytes);
 
@@ -315,7 +319,6 @@ export const syncExcelToComputer = async (
         method: 'POST',
         headers: {
           'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-          ...(BACKEND_ACCESS_KEY ? { 'X-Backend-Access-Key': BACKEND_ACCESS_KEY } : {}),
           ...getSyncPairingHeaders(syncConfig),
         },
         body,

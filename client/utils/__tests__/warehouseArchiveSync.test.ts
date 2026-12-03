@@ -36,11 +36,16 @@ it.each([true, false])('sends a stable inventory identity end to end for archive
   fetchMock.mockResolvedValueOnce(reply({ ...health, inventoryArchiveApiVersion: supported ? 1 : undefined }))
     .mockResolvedValueOnce(reply({ success: true, fileName: expected }));
   await expect(syncExcelToComputer(sheets, '/inventory', config, undefined, undefined, undefined,
-    '盘点.xlsx', { warehouse, inventoryArchiveId: 'example123' })).resolves.toMatchObject({ success: true, fileName: expected });
+    '盘点.xlsx', { warehouse, inventoryArchiveId: 'example123', inventoryArchiveRevision: 3 })).resolves.toMatchObject({ success: true, fileName: expected });
   const [rawUrl, init] = fetchMock.mock.calls[1];
+  expect(init.headers).toEqual({
+    'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'X-Sync-Pairing-Key': 'example-key',
+  });
   expect(new URL(rawUrl).searchParams.get('file_name')).toBe(expected);
   const workbook = XLSX.read(new Uint8Array(init.body), { type: 'array' });
   expect(workbook.Props?.Subject).toBe('palm-inventory:example123');
+  expect(workbook.Props?.Keywords).toBe('palm-inventory-revision:3');
 });
 
 it.each([true, false])('passes the warehouse only to helpers supporting archives: %s', async supported => {

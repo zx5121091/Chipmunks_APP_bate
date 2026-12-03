@@ -395,11 +395,32 @@ class CorrectedReprintCompatibilityTest(unittest.TestCase):
     def test_corrected_qr_and_record_cannot_disagree_in_validating_templates(self):
         for key in ('wch', 'dongwei', 'linearin', 'rongpai'):
             with self.subTest(key=key):
-                record = corrected_record(key, 100)
-                record['source_qr'] = fixture(key)['source_qr']
+                record = dict(fixture(key), quantity='100')
                 receipt = server.submit_native_label_reprint(self.payload(record, key))
                 self.assertEqual(receipt['code'], 'INVALID_LABEL_CONTENT')
         self.send.assert_not_called()
+
+    def test_quantity_mismatch_in_standard_qr_is_rejected_by_preflight_and_printing(self):
+        short_boya = dict(fixture('boya'), source_qr='BY25Q128ESSIG(R)/SOP8-208MIL/1500/AP5G751/2620/TP260619006-00100')
+        records = [fixture(key) for key in ('geehy', 'leadcore', 'boya', 'union')] + [short_boya]
+        for index, original in enumerate(records):
+            with self.subTest(supplier=original['supplier'], style=index):
+                record = dict(original, quantity='100')
+                preflight = server.LabelReprintPreflight().handle_payload({'records': [record]})
+                receipt = server.submit_native_label_reprint(self.payload(record, f'MISMATCH-{index}'))
+                self.assertEqual(preflight['code'], 'PREFLIGHT_FAILED')
+                self.assertEqual(receipt['code'], 'INVALID_LABEL_CONTENT')
+                for result in (preflight, receipt):
+                    self.assertIn('原始二维码数量与纸面数量不一致', result['message'])
+        self.send.assert_not_called()
+
+    def test_original_quantity_units_and_leading_zeros_are_preserved(self):
+        for key in ('geehy', 'leadcore', 'boya', 'union'):
+            with self.subTest(key=key):
+                record = fixture(key)
+                token = quantity_token(key, '1500')
+                record['source_qr'] = record['source_qr'].replace(token, quantity_token(key, '001500 PCS'))
+                self.capture_submit(key, record, job=f'UNITS-{key}')
 
     def test_memory_retry_cache_does_not_retain_label_business_fields(self):
         record = corrected_record('rongpai', 100)

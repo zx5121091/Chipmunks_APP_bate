@@ -24,7 +24,7 @@ import {
   deleteInventoryCheckRecord,
   getInventoryCheckDocumentSummaries,
   getInventoryCheckRecordsByNo,
-  getInventoryCheckArchiveId,
+  getInventoryCheckArchiveSnapshot,
   getInternalLabelSpecifications,
   InventoryCheckDocumentSummary,
   InventoryCheckRecord,
@@ -346,6 +346,7 @@ export default function InventoryRecordsScreen() {
       setSyncingKeys((prev) => new Set(prev).add(key));
 
       let computerAccepted = false;
+      let expectedIds: string[] | undefined;
       try {
         const records = await getInventoryCheckRecordsByNo(item.check_no, item.warehouse_id);
         if (!ownsPage()) return;
@@ -355,6 +356,7 @@ export default function InventoryRecordsScreen() {
         }
         const scope = { type: 'inventory' as const, no: item.check_no, warehouseId: item.warehouse_id };
         const ids = records.map(record => record.id);
+        expectedIds = ids;
         const repaired = await repairAcceptedDocument(scope, ids);
         if (!ownsPage()) return;
         if (repaired !== 'none') {
@@ -388,7 +390,7 @@ export default function InventoryRecordsScreen() {
           internalSpecification: record.package_key ? specifications?.get(record.package_key) : undefined,
           account_name: record.erp_account_name || item.erp_account_name || '',
         }));
-        const inventoryArchiveId = await getInventoryCheckArchiveId(item.check_no, item.warehouse_id);
+        const archive = await getInventoryCheckArchiveSnapshot(item.check_no, item.warehouse_id, ids);
         if (!ownsPage()) return;
         const result = await syncExcelToComputer(
           buildInventorySheets(exportRecords),
@@ -398,7 +400,7 @@ export default function InventoryRecordsScreen() {
           undefined,
           undefined,
           fileName,
-          { warehouse: { id: item.warehouse_id, name: item.warehouse_name }, accountKey: item.erp_account_key, inventoryArchiveId },
+          { warehouse: { id: item.warehouse_id, name: item.warehouse_name }, accountKey: item.erp_account_key, ...archive },
         );
 
         computerAccepted = result.success;
@@ -408,7 +410,7 @@ export default function InventoryRecordsScreen() {
           if (receipt === 'saved') showNotice('盘点单已重新同步', 'success');
           else showNotice(receiptWarning(receipt), 'warning');
         } else {
-          await updateInventoryCheckDocumentSyncStatus(scope.no, scope.warehouseId, 'failed', undefined, result.message);
+          await updateInventoryCheckDocumentSyncStatus(scope.no, scope.warehouseId, 'failed', undefined, result.message, ids);
           if (!ownsPage()) return;
           showNotice(`同步失败：${formatSyncErrorMessage(result.message)}`, 'warning');
         }
@@ -425,7 +427,8 @@ export default function InventoryRecordsScreen() {
             item.warehouse_id,
             'failed',
             undefined,
-            error instanceof Error ? error.message : String(error)
+            error instanceof Error ? error.message : String(error),
+            expectedIds,
           );
         } catch {
           // A status-write failure must not swallow the sync error or prevent a retry.

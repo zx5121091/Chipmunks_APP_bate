@@ -21,7 +21,7 @@ SAFE_FAILURE_REASONS = {
 }
 
 
-def workbook_bytes(*, multiple_sheets=False):
+def workbook_bytes(*, multiple_sheets=False, quantity=250, supplier='珠海极海半导体有限公司'):
     workbook = Workbook()
     sheet = workbook.active
     sheet.append([
@@ -29,9 +29,9 @@ def workbook_bytes(*, multiple_sheets=False):
         '存货编码', '箱号', '版本号', '标签类型', '供应商',
     ])
     sheet.append([
-        'private-model', 250, 'private-trace', 'private-batch', '20261019',
+        'private-model', quantity, 'private-trace', 'private-batch', '20261019',
         'private-package', 'private-product', 'private-box', 'V1', '剩余标签',
-        '珠海极海半导体有限公司',
+        supplier,
     ])
     if multiple_sheets:
         other = workbook.create_sheet('其他仓库')
@@ -70,6 +70,7 @@ class BusinessNotificationWiringTest(unittest.TestCase):
         self.dispatcher = Mock()
         stack.enter_context(patch.object(server, 'BUSINESS_NOTIFICATIONS', self.dispatcher))
         stack.enter_context(patch.object(server, 'DATA_ROOT', self.directory))
+        stack.enter_context(patch.object(server, 'NATIVE_PRINT_HISTORY_FILE', os.path.join(self.directory, 'history.json')))
         stack.enter_context(patch.object(server, 'enable_cors'))
         stack.enter_context(patch.object(server, 'log'))
         stack.enter_context(patch.object(server, 'read_sync_pairing_key', return_value=''))
@@ -208,6 +209,85 @@ class BusinessNotificationWiringTest(unittest.TestCase):
         self.assertTrue(result['success'])
         self.assertTrue(result['nativePrintDuplicate'])
         self.dispatcher.publish.assert_not_called()
+
+    def post_unpack(self, job_id, quantity, *, supplier='珠海极海半导体有限公司', retry_confirmed=False):
+        self.body.return_value = workbook_bytes(quantity=quantity, supplier=supplier)
+        with patch.object(server, 'build_native_label', return_value=b'PRINT'), \
+                patch.object(server, 'build_native_unpack_time_label', return_value=b'TIME'):
+            return self.post(server.Labels(), print_mode=self.native_mode, print_job_id=job_id,
+                             retry_confirmed='true' if retry_confirmed else '')
+
+    def shared_workbook_quantity(self):
+        workbook = load_workbook(os.path.join(self.directory, '标签打印.xlsx'), read_only=True)
+        try:
+            return workbook.active['B2'].value
+        finally:
+            workbook.close()
+
+    def test_unpack_retry_or_conflict_cannot_replace_newer_shared_workbook(self):
+        self.send_to_printer.side_effect = None
+        self.send_to_printer.return_value = 17
+        self.assertTrue(self.post_unpack('first', 250)['success'])
+        self.assertTrue(self.post_unpack('second', 500)['success'])
+        self.assertTrue(self.post_unpack('first', 250)['nativePrintDuplicate'])
+        self.assertFalse(self.post_unpack('first', 251)['success'])
+        self.assertEqual(self.shared_workbook_quantity(), 500)
+        self.assertEqual(self.send_to_printer.call_count, 2)
+
+    def test_unpack_confirmed_retry_can_print_without_replacing_newer_workbook(self):
+        def fail_in_windows(_printer, _commands, _name, submission_callback):
+            submission_callback()
+            raise OSError('output interrupted')
+
+        self.send_to_printer.side_effect = fail_in_windows
+        self.assertEqual(self.post_unpack('first', 250)['code'], 'PRINT_RESULT_UNKNOWN')
+        self.assertEqual(self.shared_workbook_quantity(), 250)
+        self.send_to_printer.side_effect = None
+        self.send_to_printer.return_value = 17
+        self.assertTrue(self.post_unpack('second', 500)['success'])
+        self.assertEqual(self.post_unpack('first', 250)['code'], 'PRINT_RESULT_UNKNOWN')
+        self.assertTrue(self.post_unpack('first', 250, retry_confirmed=True)['nativePrint'])
+        self.assertEqual(self.shared_workbook_quantity(), 500)
+        self.assertEqual(self.send_to_printer.call_count, 3)
+
+    def test_latest_unpack_can_retry_an_excel_lock_without_prior_printing(self):
+        self.send_to_printer.side_effect = None
+        self.send_to_printer.return_value = 17
+        with patch.object(server, 'save_workbook_atomically', side_effect=PermissionError('Excel lock')):
+            self.assertFalse(self.post_unpack('first', 250)['success'])
+        self.send_to_printer.assert_not_called()
+        self.assertTrue(self.post_unpack('first', 250)['nativePrint'])
+        self.assertEqual(self.shared_workbook_quantity(), 250)
+        self.send_to_printer.assert_called_once()
+
+    def test_old_unpack_with_failed_excel_save_cannot_replace_next_successful_upload(self):
+        self.send_to_printer.side_effect = None
+        self.send_to_printer.return_value = 17
+        with patch.object(server, 'save_workbook_atomically', side_effect=PermissionError('Excel lock')):
+            self.assertFalse(self.post_unpack('first', 250)['success'])
+        self.assertTrue(self.post_unpack('second', 500)['success'])
+        self.assertTrue(self.post_unpack('first', 250)['nativePrint'])
+        self.assertEqual(self.shared_workbook_quantity(), 500)
+
+    def test_skipped_unpack_and_unfinished_excel_marker_preserve_newer_ordinary_upload(self):
+        self.assertTrue(self.post_unpack('skipped', 125, supplier='其他供应商')['nativePrintSkipped'])
+        save_workbook = server.save_workbook_atomically
+
+        def interrupt_after_save(workbook, path):
+            save_workbook(workbook, path)
+            raise KeyboardInterrupt('interrupted before marking Excel published')
+
+        with patch.object(server, 'save_workbook_atomically', side_effect=interrupt_after_save):
+            with self.assertRaises(KeyboardInterrupt):
+                self.post_unpack('unfinished', 250)
+        self.assertEqual(self.shared_workbook_quantity(), 250)
+        self.body.return_value = workbook_bytes(quantity=500)
+        self.assertTrue(self.post(server.Labels())['success'])
+        self.assertTrue(self.post_unpack('skipped', 125, supplier='其他供应商')['nativePrintSkipped'])
+        self.send_to_printer.side_effect = None
+        self.send_to_printer.return_value = 17
+        self.assertTrue(self.post_unpack('unfinished', 250)['nativePrint'])
+        self.assertEqual(self.shared_workbook_quantity(), 500)
 
     def test_unknown_print_result_gets_unknown_notice_and_retains_unknown_response(self):
         error = server.UnpackPrintOutcomeUnknownError('private-error private-trace')

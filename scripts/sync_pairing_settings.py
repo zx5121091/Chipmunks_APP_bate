@@ -23,6 +23,10 @@ except ImportError:
 PAIRING_ENV = 'PALM_WAREHOUSE_SYNC_PAIRING_KEY'
 
 
+class MissingPairingConfigError(ValueError):
+    pass
+
+
 @dataclass(frozen=True)
 class PairingSettings:
     key: str = field(repr=False)
@@ -40,14 +44,16 @@ def validate_pairing_key(value, *, required=False):
     return key
 
 
-def load_pairing_config(path):
+def load_pairing_config(path, *, require_explicit=False):
     try:
         with open(path, 'r', encoding='utf-8-sig') as source:
             config = json.load(source)
-        if not isinstance(config, dict) or not isinstance(config.get('pairingKey', ''), str):
+        if not isinstance(config, dict) or not isinstance(config.get('pairingKey', None if require_explicit else ''), str):
             raise ValueError('invalid pairing configuration')
         return config
-    except FileNotFoundError:
+    except FileNotFoundError as error:
+        if require_explicit:
+            raise MissingPairingConfigError('配对配置文件缺失，请在电脑上重新保存配对设置。') from error
         return {}
     except (OSError, ValueError) as error:
         raise ValueError('无法读取配对配置，请检查同步目录权限或配置文件；原设置未更改。') from error
@@ -56,7 +62,8 @@ def load_pairing_config(path):
 def read_pairing_settings(path):
     if PAIRING_ENV in os.environ:
         return PairingSettings(validate_pairing_key(os.environ[PAIRING_ENV]), True)
-    return PairingSettings(validate_pairing_key(load_pairing_config(path).get('pairingKey', '')))
+    config = load_pairing_config(path, require_explicit=True)
+    return PairingSettings(validate_pairing_key(config['pairingKey']))
 
 
 def hide_pairing_config(path):
@@ -66,6 +73,8 @@ def hide_pairing_config(path):
 
 def migrate_pairing_config_file(path, legacy_path):
     """Rename the previous pairing-config file while preserving its settings."""
+    if PAIRING_ENV in os.environ:
+        return
     if not os.path.exists(legacy_path):
         hide_pairing_config(path)
         return
@@ -114,10 +123,26 @@ def save_pairing_settings(path, enabled, key):
 
 
 def initialize_pairing_settings(path, *, legacy_installation=False):
-    """Generate a key for a new installation before its HTTP service starts."""
-    if PAIRING_ENV in os.environ or os.path.lexists(path):
+    """Keep a marker so a missing file is distinguishable from a first run."""
+    marker = f'{path}.initialized'
+    if PAIRING_ENV in os.environ:
         return
-    save_pairing_settings(path, not legacy_installation, '' if legacy_installation else secrets.token_urlsafe(24))
+    try:
+        with open(marker, 'xb'):
+            pass
+    except FileExistsError:
+        return
+    hide_windows_file(marker)
+    if not os.path.lexists(path):
+        save_pairing_settings(path, not legacy_installation, '' if legacy_installation else secrets.token_urlsafe(24))
+    else:
+        # Older configs could omit the key entirely to opt out of pairing.
+        try:
+            config = load_pairing_config(path)
+        except ValueError:
+            return  # Keep the malformed file available for inspection and block requests.
+        if 'pairingKey' not in config:
+            save_pairing_settings(path, False, '')
 
 
 class PairingSettingsView:
@@ -132,12 +157,15 @@ class PairingSettingsView:
         self.on_saved = on_saved
         self.saved = False
         self.read_only = False
+        self.missing_config = False
         initial_key = ''
         initial_error = ''
         try:
             settings = read_pairing_settings(config_path)
             self.read_only = settings.managed_by_environment
             initial_key = settings.key
+        except MissingPairingConfigError:
+            self.missing_config = True
         except ValueError as error:
             self.read_only = True
             initial_error = str(error)
@@ -163,7 +191,7 @@ class PairingSettingsView:
         ttk.Label(frame, text='配对设置', style='PairingTitle.TLabel').grid(row=0, column=0, sticky='w')
         ttk.Label(frame, text='控制哪些 APP 可以向这台电脑保存数据和打印标签。', style='Pairing.TLabel', wraplength=450).grid(row=1, column=0, sticky='w', pady=(6, 20))
 
-        self.enabled = tk.BooleanVar(root, value=bool(initial_key))
+        self.enabled = tk.BooleanVar(root, value=bool(initial_key) or self.missing_config)
         self.key = tk.StringVar(root, value=initial_key if not self.read_only else '')
         self.show_key = tk.BooleanVar(root, value=False)
         self.error = tk.StringVar(root, value=initial_error)
@@ -218,7 +246,10 @@ class PairingSettingsView:
                 if PAIRING_ENV in os.environ else '配置读取异常，暂不能保存。请先修复配置后重新打开。'
             ))
         elif active:
-            self.hint.configure(text='请输入 1～128 个英文字母、数字或英文符号。APP 需要填写相同密钥才能连接。')
+            self.hint.configure(text=(
+                '配对配置文件缺失。请重新输入密钥并保存，APP 需要填写相同密钥。'
+                if self.missing_config else '请输入 1～128 个英文字母、数字或英文符号。APP 需要填写相同密钥才能连接。'
+            ))
             if focus:
                 self.entry.focus_set()
         else:

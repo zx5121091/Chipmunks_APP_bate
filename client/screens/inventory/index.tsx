@@ -45,7 +45,7 @@ import {
   getExistingInventoryCheckRecordIds,
   addInventoryCheckRecordsBatch,
   generateCheckNo,
-  getInventoryCheckArchiveId,
+  getInventoryCheckArchiveSnapshot,
   generateId,
   updateInventoryCheckDocumentSyncStatus,
 } from '@/utils/database';
@@ -999,7 +999,8 @@ export default function InventoryScreen() {
     records: InventoryExportRecord[],
     mode: InventoryExportMode,
     warehouse: Pick<Warehouse, 'id' | 'name'>,
-    checkNo: string
+    checkNo: string,
+    recordIds: readonly string[],
   ): Promise<{ success: boolean; skipped: boolean; fileName?: string; message?: string }> => {
     const savedSyncConfig = await getPortableSetting(STORAGE_KEYS.SYNC_CONFIG);
     const syncConfig = savedSyncConfig
@@ -1011,6 +1012,7 @@ export default function InventoryScreen() {
     }
 
     const fileName = buildInventoryExportFileNameFromNo(warehouse.name, mode, checkNo);
+    const archive = await getInventoryCheckArchiveSnapshot(checkNo, warehouse.id, recordIds);
     const result = await syncExcelToComputer(
       buildInventorySheets(records),
       '/inventory',
@@ -1019,7 +1021,7 @@ export default function InventoryScreen() {
       undefined,
       undefined,
       fileName,
-      { warehouse, accountKey: selectedAccount.key, inventoryArchiveId: await getInventoryCheckArchiveId(checkNo, warehouse.id) },
+      { warehouse, accountKey: selectedAccount.key, ...archive },
     );
 
     return {
@@ -1151,7 +1153,8 @@ export default function InventoryScreen() {
           exportRecords,
           exportMode,
           currentWarehouse,
-          checkNo
+          checkNo,
+          batchSaveResult.ids,
         );
       } catch (syncError) {
         logger.warn('[库存盘点] 盘点已保存，但同步流程异常:', syncError);
@@ -1163,7 +1166,7 @@ export default function InventoryScreen() {
       }
       const receipt = syncResult.success
         ? await recordAcceptedDocument({ type: 'inventory' as const, no: checkNo, warehouseId: currentWarehouse.id },
-          allDraftRecords.map(record => record.id), syncResult.fileName)
+          batchSaveResult.ids, syncResult.fileName)
         : null;
       if (!syncResult.success) {
         try {
@@ -1172,7 +1175,8 @@ export default function InventoryScreen() {
             currentWarehouse.id,
             syncResult.skipped ? 'pending' : 'failed',
             syncResult.fileName,
-            syncResult.message
+            syncResult.message,
+            batchSaveResult.ids,
           );
         } catch (statusError) {
           logger.warn('[库存盘点] 盘点单同步状态更新失败:', statusError);

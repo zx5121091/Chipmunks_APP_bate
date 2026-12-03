@@ -43,6 +43,8 @@ class ConnectionQrTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=False):
             os.environ.pop(PAIRING_ENV, None)
             path = os.path.join(directory, 'config.json')
+            save_pairing_settings(path, False, '')
+            initial_modified_at = os.stat(path).st_mtime_ns
             root = tk.Tk(); root.withdraw()
             try:
                 address = Mock(return_value='192.168.1.8')
@@ -54,7 +56,7 @@ class ConnectionQrTests(unittest.TestCase):
                 self.assertLessEqual(view.status.master.winfo_reqheight(), QR_WINDOW_HEIGHT)
                 self.assertLessEqual(view.status.master.winfo_reqwidth(), QR_WINDOW_WIDTH)
                 self.assertEqual((view.photo.width(), view.photo.height()), (QR_IMAGE_SIZE, QR_IMAGE_SIZE))
-                self.assertFalse(os.path.exists(path))
+                self.assertEqual(os.stat(path).st_mtime_ns, initial_modified_at)
                 self.assertFalse(view.refresh())
                 save_pairing_settings(path, True, 'new-key')
                 self.assertTrue(view.refresh())
@@ -76,7 +78,7 @@ class ConnectionQrTests(unittest.TestCase):
                 self.assertIsNone(view._code)
                 self.assertEqual(view.image.cget('image'), '')
                 save_path = path + '.new'
-                with open(save_path, 'w') as output: output.write('{}')
+                with open(save_path, 'w') as output: output.write('{"pairingKey": ""}')
                 os.replace(save_path, path)
                 self.assertTrue(view.refresh())
                 root.update_idletasks()

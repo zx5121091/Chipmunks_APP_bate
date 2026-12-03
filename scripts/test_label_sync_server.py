@@ -21,6 +21,8 @@ from scripts.test_label_code128 import decode_manual_content
 class SyncVersionTest(unittest.TestCase):
     def test_health_reports_v1(self):
         with patch.object(label_sync_server, 'enable_cors'), patch.object(
+            label_sync_server, 'read_sync_pairing_key', return_value='',
+        ), patch.object(
             label_sync_server, 'get_lan_ipv4_addresses', return_value=['192.168.1.10'],
         ):
             response = json.loads(label_sync_server.Health().GET())

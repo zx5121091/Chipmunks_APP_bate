@@ -10,7 +10,9 @@ from .common import (
     get_native_right_aligned_text_x,
     get_native_qr_payload,
     get_native_text_width,
+    get_positional_reprint_quantity,
     normalize_print_value,
+    validate_reprint_quantity,
 )
 from .code128 import build_fitted_reprint_barcode_command, build_reprint_barcode_command, get_reprint_barcode_width
 
@@ -152,6 +154,10 @@ def build_native_apm_label(record, template, copies=NATIVE_LABEL_COPIES, source_
         source_no,
     )
     scan_payload = get_native_qr_payload(scan_payload, source_qr, max_bytes=192)
+    if source_qr is not None:
+        qr_quantity = get_positional_reprint_quantity(scan_payload, '/', 8, 4, ((0, model), (1, batch), (2, package)))
+        if qr_quantity is not None:
+            validate_reprint_quantity(qr_quantity, quantity)
     # Keep enough space for the neighboring fields even for long dates or versions.
     qr_left = 528
     for caption, field, name in (('QTY:', quantity, '数量'), ('DATE:', production_date, '生产日期')):

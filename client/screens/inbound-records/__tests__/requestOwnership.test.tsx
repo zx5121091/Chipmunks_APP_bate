@@ -63,7 +63,8 @@ jest.mock('@/utils/database', () => ({
   getSystemConfigValue: (key: string) => require('@react-native-async-storage/async-storage').getItem(key),
   getAllWarehouses: jest.fn(async () => [{ id: 'W1', name: '仓库 A' }, { id: 'W2', name: '仓库 B' }]),
   getInboundDocumentSummaries: jest.fn(), getInventoryCheckDocumentSummaries: jest.fn(),
-  getInboundRecordsByNo: jest.fn(async () => []), getInventoryCheckRecordsByNo: jest.fn(async () => []), getInventoryCheckArchiveId: jest.fn(async () => 'archive-1'),
+  getInboundRecordsByNo: jest.fn(async () => []), getInventoryCheckRecordsByNo: jest.fn(async () => []),
+  getInventoryCheckArchiveSnapshot: jest.fn(async () => ({ inventoryArchiveId: 'archive-1', inventoryArchiveRevision: 1 })),
   getInternalLabelSpecifications: jest.fn(async () => new Map<string, string>()),
   deleteInboundDocument: jest.fn(async () => undefined), deleteInboundRecord: jest.fn(async () => undefined),
   deleteInventoryCheckDocument: jest.fn(async () => undefined), deleteInventoryCheckRecord: jest.fn(async () => undefined),
@@ -582,7 +583,7 @@ describe.each(variants)('$name repeat document sync', variant => {
       : buildInventoryExportFileNameFromNo('仓库 A', 'complete', no);
     expect(calls.map(call => call[6])).toEqual([fileName, fileName]);
     expect(calls.map(call => call[7])).toEqual([
-      ...Array(2).fill({ warehouse: { id: 'W1', name: '仓库 A' }, accountKey: 'shanghai-chipmunk', ...(variant.name === 'inventory' ? { inventoryArchiveId: 'archive-1' } : {}) }),
+      ...Array(2).fill({ warehouse: { id: 'W1', name: '仓库 A' }, accountKey: 'shanghai-chipmunk', ...(variant.name === 'inventory' ? { inventoryArchiveId: 'archive-1', inventoryArchiveRevision: 1 } : {}) }),
     ]);
     expect(calls[1][1]).toBe(variant.name === 'inbound' ? '/inbound' : '/inventory');
     expect(calls[1][0]).toEqual(variant.name === 'inbound' ? buildInboundSheets(rows) : buildInventorySheets(rows.map(row => ({ ...row, account_name: '账套 A' }))));

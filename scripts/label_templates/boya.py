@@ -8,7 +8,9 @@ from .common import (
     get_native_centered_text_x,
     get_native_image_mask,
     get_native_qr_payload,
+    get_positional_reprint_quantity,
     normalize_print_value,
+    validate_reprint_quantity,
 )
 
 
@@ -37,9 +39,19 @@ def build_native_boya_label(record, _template=None, copies=NATIVE_LABEL_COPIES, 
         for key, field_name, _caption, _y in fields
     ]
     scan_payload = '/'.join(value.replace('/', '-') for value in values)
+    payload = get_native_qr_payload(scan_payload, source_qr, max_bytes=192)
+    if source_qr is not None:
+        parts = payload.split('/')
+        labeled = [value for caption, _, value in (part.partition(':') for part in parts)
+                   if caption.strip().upper() == 'QUANTITY']
+        if labeled:
+            validate_reprint_quantity(labeled[0] if len(labeled) == 1 else '', values[2])
+        else:
+            qr_quantity = get_positional_reprint_quantity(payload, '/', 6, 2, ((0, values[0]), (1, values[1]), (3, values[3])))
+            if qr_quantity is not None:
+                validate_reprint_quantity(qr_quantity, values[2])
     qr = build_reprint_qr_image(
-        get_native_qr_payload(scan_payload, source_qr, max_bytes=192),
-        198, _BOYA_QR_BOUNDS, NATIVE_LABEL_BOYA_QR_X, NATIVE_LABEL_BOYA_QR_Y,
+        payload, 198, _BOYA_QR_BOUNDS, NATIVE_LABEL_BOYA_QR_X, NATIVE_LABEL_BOYA_QR_Y,
     )
 
     header = 'BOYA MICROELECTRONICS'

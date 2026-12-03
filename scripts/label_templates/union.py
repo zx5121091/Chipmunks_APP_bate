@@ -11,6 +11,8 @@ from .common import (
     get_native_image_mask,
     get_native_qr_payload,
     get_native_text_width,
+    get_positional_reprint_quantity,
+    validate_reprint_quantity,
 )
 
 
@@ -91,6 +93,10 @@ def build_native_union_label(record, _template=None, copies=NATIVE_LABEL_COPIES,
     )
     scan_payload = ';'.join(values[key] for key, *_ in _FIELDS)
     scan_payload = get_native_qr_payload(scan_payload, source_qr, max_bytes=_MAX_QR_BYTES)
+    if source_qr is not None:
+        qr_quantity = get_positional_reprint_quantity(scan_payload, ';', 7, 1, ((0, values['model']), (3, values['batch'])))
+        if qr_quantity is not None:
+            validate_reprint_quantity(qr_quantity, values['quantity'])
     qr_image = build_reprint_qr_image(scan_payload, 132, _QR_BOUNDS, 620, 235)
     images += ((qr_image.image, (qr_image.x, qr_image.y)),)
     setup = b'SIZE 100 mm,50 mm\r\nGAP 3 mm,0 mm\r\nDIRECTION 1\r\nCLS\r\n'

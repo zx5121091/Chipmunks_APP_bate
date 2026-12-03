@@ -30,10 +30,9 @@ class PairingSettingsTestCase(unittest.TestCase):
 
 
 class PairingSettingsStorageTest(PairingSettingsTestCase):
-    def test_missing_file_is_off_and_not_created(self):
-        result = settings.read_pairing_settings(self.path)
-        self.assertEqual(result.key, '')
-        self.assertFalse(result.managed_by_environment)
+    def test_missing_file_reports_unavailable_without_creating_file(self):
+        with self.assertRaises(settings.MissingPairingConfigError):
+            settings.read_pairing_settings(self.path)
         self.assertFalse(os.path.exists(self.path))
 
     def test_legacy_key_and_bom_are_loaded(self):
@@ -72,6 +71,23 @@ class PairingSettingsStorageTest(PairingSettingsTestCase):
         with open(legacy_path, 'rb') as source:
             self.assertEqual(source.read(), legacy_bytes)
         self.assertEqual(self.read_bytes(), current_bytes)
+
+    def test_initialized_legacy_config_records_explicit_opt_out_and_preserves_other_settings(self):
+        self.write({'other': {'keep': True}})
+        settings.initialize_pairing_settings(self.path, legacy_installation=True)
+        self.assertEqual(settings.read_pairing_settings(self.path).key, '')
+        with open(self.path, encoding='utf-8') as source:
+            self.assertEqual(json.load(source), {'pairingKey': '', 'other': {'keep': True}})
+
+    def test_environment_override_defers_disk_migration(self):
+        legacy_path = os.path.join(self.directory, 'legacy.json')
+        with open(legacy_path, 'w', encoding='utf-8') as output:
+            output.write('{broken')
+        with patch.dict(os.environ, {settings.PAIRING_ENV: 'environment-key'}):
+            settings.migrate_pairing_config_file(self.path, legacy_path)
+            settings.initialize_pairing_settings(self.path)
+            self.assertEqual(settings.read_pairing_settings(self.path).key, 'environment-key')
+        self.assertEqual(os.listdir(self.directory), ['legacy.json'])
 
     def test_confirm_preserves_other_settings_and_leaves_no_temporary_files(self):
         self.write({'pairingKey': 'old-key', 'other': {'keep': True}})
@@ -171,18 +187,20 @@ class PairingSettingsWidgetTest(PairingSettingsTestCase):
         return settings.PairingSettingsView(self.root, self.path, self.on_saved)
 
     def test_default_off_disables_entry_and_visibility(self):
+        self.write({'pairingKey': ''})
+        original = self.read_bytes()
         view = self.view()
         self.assertFalse(view.enabled.get())
         self.assertTrue(view.entry.instate(['disabled']))
         self.assertTrue(view.visibility.instate(['disabled']))
         self.assertTrue(view.confirm_button.instate(['!disabled']))
-        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(self.read_bytes(), original)
 
     def test_toggle_on_requires_key_and_stays_open_when_invalid(self):
         view = self.view()
-        view.toggle.invoke()
         self.assertTrue(view.enabled.get())
         self.assertTrue(view.entry.instate(['!disabled']))
+        self.assertIn('配对配置文件缺失', view.hint.cget('text'))
         view.confirm_button.invoke()
         self.assertIn('请先输入密钥', view.error.get())
         self.assertFalse(os.path.exists(self.path))
@@ -194,7 +212,6 @@ class PairingSettingsWidgetTest(PairingSettingsTestCase):
 
     def test_valid_confirm_saves_closes_and_notifies_only_enabled_state(self):
         view = self.view()
-        view.toggle.invoke()
         view.key.set('new-secret')
         view.confirm_button.invoke()
         self.assertTrue(view.saved)
@@ -214,7 +231,6 @@ class PairingSettingsWidgetTest(PairingSettingsTestCase):
 
     def test_cancel_first_open_creates_no_file(self):
         view = self.view()
-        view.toggle.invoke()
         view.key.set('discard-me')
         view.cancel()
         self.assertFalse(os.path.exists(self.path))
@@ -286,7 +302,6 @@ class PairingSettingsWidgetTest(PairingSettingsTestCase):
 
     def test_return_on_focused_cancel_does_not_save(self):
         view = self.view()
-        view.toggle.invoke()
         view.key.set('discard-me')
         with patch.object(self.root, 'focus_get', return_value=view.cancel_button):
             self.assertEqual(view.handle_return(None), 'break')
@@ -295,7 +310,6 @@ class PairingSettingsWidgetTest(PairingSettingsTestCase):
 
     def test_validation_error_expands_minimum_height_to_keep_buttons_visible(self):
         view = self.view()
-        view.toggle.invoke()
         view.confirm()
         self.root.update_idletasks()
         self.assertGreaterEqual(self.root.minsize()[1], self.root.winfo_reqheight())

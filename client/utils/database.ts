@@ -3363,6 +3363,7 @@ const performDatabaseInitialization = async (
         check_no TEXT NOT NULL,
         warehouse_id TEXT NOT NULL,
         archive_id TEXT NOT NULL,
+        archive_revision INTEGER NOT NULL DEFAULT 1,
         PRIMARY KEY (check_no, warehouse_id)
       );
 
@@ -3400,6 +3401,10 @@ const performDatabaseInitialization = async (
     `);
 
   await ensureInventoryCheckErpSnapshotColumns(db);
+  const inventoryDocumentColumns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(inventory_check_documents)');
+  if (!inventoryDocumentColumns.some(column => column.name === 'archive_revision')) {
+    await db.execAsync('ALTER TABLE inventory_check_documents ADD COLUMN archive_revision INTEGER NOT NULL DEFAULT 1');
+  }
   const registered = await db.getFirstAsync('SELECT value FROM system_config WHERE key = ?', ['inventory_document_registry_v1']);
   if (!registered) {
     // A retry after interruption keeps all previously assigned identities.
@@ -9097,6 +9102,19 @@ export async function getInventoryCheckArchiveId(checkNo: string, warehouseId: s
   return row.archive_id;
 }
 
+export async function getInventoryCheckArchiveSnapshot(checkNo: string, warehouseId: string, expectedIds: readonly string[]) {
+  const rows = await runDatabaseReadWithRetry('getInventoryCheckArchiveSnapshot', () =>
+    getDb().getAllAsync<{ id: string; archive_id: string; archive_revision: number }>(
+      `SELECT r.id, d.archive_id, d.archive_revision
+       FROM inventory_check_records r
+       JOIN inventory_check_documents d ON d.check_no = r.check_no AND d.warehouse_id = r.warehouse_id
+       WHERE r.check_no = ? AND r.warehouse_id = ?`, [checkNo, warehouseId]));
+  assertSyncReceiptMatches(rows, expectedIds);
+  const { archive_id, archive_revision } = rows[0];
+  if (!archive_id) throw new Error('无法确定盘点单归档标识，请重新打开记录后再同步');
+  return { inventoryArchiveId: archive_id, inventoryArchiveRevision: archive_revision };
+}
+
 // 获取所有盘点记录
 export const getAllInventoryCheckRecords = async (
   warehouseId?: string,
@@ -9514,7 +9532,8 @@ const insertInventoryCheckRecord = async (
   );
 
   await database.runAsync(
-    'INSERT OR IGNORE INTO inventory_check_documents (check_no, warehouse_id, archive_id) VALUES (?, ?, ?)',
+    `INSERT INTO inventory_check_documents (check_no, warehouse_id, archive_id) VALUES (?, ?, ?)
+     ON CONFLICT(check_no, warehouse_id) DO UPDATE SET archive_revision = archive_revision + 1`,
     [record.check_no, record.warehouse_id, generateId()],
   );
   return id;
@@ -9659,6 +9678,10 @@ export const deleteInventoryCheckRecord = async (id: string): Promise<void> => {
       );
       if (!scope) return;
       await transactionDatabase.runAsync('DELETE FROM inventory_check_records WHERE id = ?', [id.trim()]);
+      await transactionDatabase.runAsync(
+        'UPDATE inventory_check_documents SET archive_revision = archive_revision + 1 WHERE check_no = ? AND warehouse_id = ?',
+        [scope.check_no, scope.warehouse_id],
+      );
       await writeDocumentSyncStatus(transactionDatabase, scope, 'pending');
     });
   } catch (error) {
@@ -9682,10 +9705,16 @@ export const deleteInventoryCheckDocument = async (
 
     const database = getDb();
     await runExclusiveWriteTransaction(database, 'deleteInventoryCheckDocument', async (transactionDatabase) => {
-      await transactionDatabase.runAsync(
+      const result = await transactionDatabase.runAsync(
         'DELETE FROM inventory_check_records WHERE check_no = ? AND warehouse_id = ?',
         [trimmedCheckNo, trimmedWarehouseId]
       );
+      if (result.changes) {
+        await transactionDatabase.runAsync(
+          'UPDATE inventory_check_documents SET archive_revision = archive_revision + 1 WHERE check_no = ? AND warehouse_id = ?',
+          [trimmedCheckNo, trimmedWarehouseId],
+        );
+      }
     });
   } catch (error) {
     logger.error('[deleteInventoryCheckDocument] 删除盘点单失败:', error);

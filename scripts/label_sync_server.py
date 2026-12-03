@@ -584,6 +584,10 @@ def open_native_print_ledger():
         with connection:
             connection.execute('CREATE TABLE IF NOT EXISTS metadata (name TEXT PRIMARY KEY, value TEXT NOT NULL)')
             connection.execute('CREATE TABLE IF NOT EXISTS print_jobs (job_id TEXT PRIMARY KEY, receipt TEXT NOT NULL)')
+            connection.execute(
+                'CREATE TABLE IF NOT EXISTS unpack_excel_exports '
+                '(job_id TEXT PRIMARY KEY, previous_file TEXT NOT NULL, published INTEGER NOT NULL DEFAULT 0)'
+            )
             migrated = connection.execute("SELECT value FROM metadata WHERE name = 'legacy_json_imported'").fetchone()
             if not migrated:
                 jobs = {}
@@ -644,6 +648,41 @@ def save_native_print_history(jobs):
         connection.close()
 
 
+def unpack_excel_file_identity(save_path):
+    try:
+        info = os.stat(save_path)
+    except FileNotFoundError:
+        return ''
+    return f'{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}'
+
+
+def publish_unpack_excel_once(job_id, save_path, publish):
+    """Only the latest first-seen print job may replace the shared workbook."""
+    connection = open_native_print_ledger()
+    try:
+        # Keep first-arrival order even if Excel locks the file or the process exits.
+        with connection:
+            connection.execute(
+                'INSERT OR IGNORE INTO unpack_excel_exports (job_id, previous_file) VALUES (?, ?)',
+                (job_id, unpack_excel_file_identity(save_path)),
+            )
+        with connection:
+            connection.execute('BEGIN IMMEDIATE')
+            latest_job, previous_file, published = connection.execute(
+                'SELECT job_id, previous_file, published FROM unpack_excel_exports ORDER BY rowid DESC LIMIT 1'
+            ).fetchone()
+            if latest_job != job_id or published:
+                return
+            # The file may already have been replaced just before a crash, or
+            # another label export may have replaced it while this job waited.
+            if unpack_excel_file_identity(save_path) != previous_file:
+                return
+            publish()
+            connection.execute('UPDATE unpack_excel_exports SET published = 1 WHERE job_id = ?', (job_id,))
+    finally:
+        connection.close()
+
+
 def normalize_native_print_job_id(value):
     job_id = str(value or '').strip()
     if not job_id:
@@ -687,11 +726,15 @@ class InternalLabelLayoutError(RuntimeError):
     """Validated HLS data could not be rendered on the label."""
 
 
-def submit_native_unpack_labels(records, print_job_id, retry_confirmed=False):
-    return submit_durable_native_labels(records, print_job_id, retry_confirmed, unpack=True)
+def submit_native_unpack_labels(records, print_job_id, retry_confirmed=False, *, archive_excel=None):
+    return submit_durable_native_labels(
+        records, print_job_id, retry_confirmed, unpack=True, archive_excel=archive_excel,
+    )
 
 
-def submit_durable_native_labels(records, print_job_id, retry_confirmed=False, *, unpack, copies_per_label=NATIVE_LABEL_COPIES):
+def submit_durable_native_labels(
+    records, print_job_id, retry_confirmed=False, *, unpack, copies_per_label=NATIVE_LABEL_COPIES, archive_excel=None,
+):
     """Submit one physical print operation and persist the receipt for safe retries."""
     action = '拆包' if unpack else '内部标签'
     label_description = '拆包标签' if unpack else '内部标签'
@@ -733,6 +776,11 @@ def submit_durable_native_labels(records, print_job_id, retry_confirmed=False, *
                 'skipped_suppliers': existing.get('skippedSuppliers') or [],
                 'template_names': existing.get('templateNames') or [],
             }
+
+        # Legacy receipts already belong to an earlier upload. New tasks also
+        # need an export marker if layout validation or printing later fails.
+        if archive_excel is not None and existing is None:
+            archive_excel(normalized_job_id)
 
         policy = get_native_print_policy(records)
         printable_records = policy['printable_records']
@@ -922,6 +970,7 @@ def get_safe_reprint_template_error(error):
             return message
         known_messages = {
             '标签补打缺少原始二维码',
+            '原始二维码数量与纸面数量不一致或数量无效，请核对解析规则',
             '原始二维码含无法安全打印的字符，请核对解析规则',
             '原始二维码内容过长，无法完整放入当前标签模板',
             '沁恒原始二维码须包含完整的九个字段',
@@ -1273,11 +1322,26 @@ def save_outbound_history_snapshot(workbook, save_path, request_bytes, history_n
     raise OSError('找不到可用的出库历史导出序号')
 
 
+class InventoryArchiveStaleError(ValueError):
+    pass
+
+
+def inventory_archive_revision(workbook):
+    keywords = workbook.properties.keywords or ''
+    if not keywords.startswith('palm-inventory-revision:'):
+        return None
+    match = re.fullmatch(r'palm-inventory-revision:([1-9][0-9]{0,15})', keywords)
+    if not match:
+        raise ValueError('盘点单归档版本无效，请从盘点记录重新同步。')
+    return int(match.group(1))
+
+
 def save_inventory_document(workbook, save_path, request_bytes):
     # Old clients have no document identity. Only an identical upload can reuse their file.
     marker = workbook.properties.subject
     if not marker or not marker.startswith('palm-inventory:'):
         marker = 'palm-inventory-legacy:' + hashlib.sha256(request_bytes).hexdigest()
+    incoming_revision = inventory_archive_revision(workbook)
     workbook.properties.identifier = marker
     directory, name = os.path.split(save_path)
     stem, extension = os.path.splitext(name)
@@ -1300,15 +1364,23 @@ def save_inventory_document(workbook, save_path, request_bytes):
             except (ValueError, KeyError, SyntaxError, BadZipFile):
                 continue
         if same_document:
+            saved_revision = inventory_archive_revision(existing)
+            if saved_revision is not None:
+                if incoming_revision is None or incoming_revision < saved_revision:
+                    raise InventoryArchiveStaleError('电脑已保存更新的盘点单，请刷新盘点记录后同步最新内容。')
+                if incoming_revision == saved_revision:
+                    return candidate, True
+            if marker.startswith('palm-inventory-legacy:'):
+                return candidate, True
             save_workbook_atomically(workbook, candidate)
-            return candidate
+            return candidate, False
     for index in range(1, 10001):
         candidate = save_path if index == 1 else os.path.join(directory, f'{stem} ({index}){extension}')
         if os.path.lexists(candidate):
             continue
         try:
             save_workbook_atomically(workbook, candidate, replace=False)
-            return candidate
+            return candidate, False
         except FileExistsError:
             continue
     raise OSError('找不到可用的盘点归档文件名')
@@ -1388,7 +1460,7 @@ def apply_excel_styles(sheet):
 
 # ==================== CORS跨域支持 ====================
 def read_sync_pairing_key():
-    """仅读取本地配置；缺失配置保持兼容，配置损坏时禁止写入和打印。"""
+    """读取已初始化的配对设置；配置缺失或损坏时暂停写入和打印。"""
     return read_pairing_settings(SYNC_CONFIG_FILE).key
 
 
@@ -1692,6 +1764,7 @@ class Inventory:
         if denial is not None:
             return denial
         details = {}
+        duplicate = False
         account = ERP_ACCOUNT_NAMES.get(erp_account_key)
         notification_category = 'order_labels' if sanitize_file_name(name_suffix) == '拆包标签' else 'inventory'
         try:
@@ -1724,27 +1797,36 @@ class Inventory:
                 for sheet in workbook.worksheets:
                     apply_excel_styles(sheet)
 
-                if notification_category == 'inventory' and '盘点明细' in workbook.sheetnames:
-                    save_path = save_inventory_document(workbook, save_path, file_content)
-                    filename = os.path.basename(save_path)
-                else:
-                    save_workbook_atomically(workbook, save_path)
-                workbook.close()
+                try:
+                    if notification_category == 'inventory':
+                        save_path, duplicate = save_inventory_document(workbook, save_path, file_content)
+                        filename = os.path.basename(save_path)
+                    else:
+                        save_workbook_atomically(workbook, save_path)
+                finally:
+                    workbook.close()
 
             row_count = count_document_details(workbook, '盘点明细')
             log(f"已保存盘点单: {save_path} ({len(workbook.sheetnames)}个Sheet, 共{row_count}条记录)")
             if notification_category == 'inventory':
                 if account:
                     details['account'] = account
-                publish_business_notification('inventory', 'success', count=row_count, file_name=filename, document_path=save_path, **details)
+                if not duplicate:
+                    publish_business_notification('inventory', 'success', count=row_count, file_name=filename, document_path=save_path, **details)
             else:
                 publish_business_notification(notification_category, 'success', count=row_count, file_name=filename)
             
-            return json_response({'success': True, 'message': '保存成功', 'fileName': filename, 'path': save_path, 'count': row_count})
+            return json_response({'success': True, 'message': '此版本已归档' if duplicate else '保存成功', 'fileName': filename, 'path': save_path, 'count': row_count})
         except Exception as e:
             log(f"错误: {str(e)}")
             publish_business_notification(notification_category, 'failure', reason=get_notification_failure_reason(e),
                                           **({'account': account} if account and notification_category == 'inventory' else {}))
+            if notification_category == 'inventory':
+                if isinstance(e, InventoryArchiveStaleError):
+                    return json_response({'success': False, 'code': 'INVENTORY_ARCHIVE_STALE', 'message': str(e)})
+                if isinstance(e, PermissionError):
+                    return json_response({'success': False, 'code': 'INVENTORY_ARCHIVE_UNAVAILABLE',
+                                          'message': '盘点归档文件或目录无法写入。请关闭电脑上打开的盘点表，或检查目录权限后重试。'})
             return json_response({'success': False, 'message': str(e)})
     
     def GET(self):
@@ -1768,6 +1850,7 @@ class Labels:
             return denial
         temp_file = None
         submitting_print = False
+        workbook = None
         try:
             log("收到标签数据...")
             
@@ -1792,11 +1875,10 @@ class Labels:
                     if print_mode not in SUPPORTED_NATIVE_LABEL_PRINT_MODES:
                         raise ValueError('不支持的原生标签打印模式')
                     native_label_records = get_native_label_records(workbook)
-                save_workbook_atomically(workbook, save_path)
-                remove_file_silent(temp_file)
-            
+                else:
+                    save_workbook_atomically(workbook, save_path)
+
             row_count = sheet.max_row - 1
-            log(f"已保存标签数据: {save_path} ({row_count}条记录)")
             response = {
                 'success': True,
                 'message': '保存成功',
@@ -1805,10 +1887,26 @@ class Labels:
                 'count': row_count,
             }
             if native_label_records is not None:
+                workbook_replaced = False
+
+                def publish_excel():
+                    nonlocal workbook_replaced
+                    save_workbook_atomically(workbook, save_path)
+                    workbook_replaced = True
+                    log(f"已保存标签数据: {save_path} ({row_count}条记录)")
+
+                def archive_excel(job_id):
+                    nonlocal submitting_print
+                    submitting_print = False
+                    with EXCEL_WRITE_LOCK:
+                        publish_unpack_excel_once(job_id, save_path, publish_excel)
+                    submitting_print = True
+
                 submitting_print = True
                 print_result = submit_native_unpack_labels(
                     native_label_records, print_job_id,
                     retry_confirmed=str(retry_confirmed).lower() == 'true',
+                    archive_excel=archive_excel,
                 )
                 printed_count = print_result['printed_count']
                 skipped_count = print_result['skipped_count']
@@ -1819,6 +1917,12 @@ class Labels:
                     if skipped_suppliers
                     else ''
                 )
+                if print_result['duplicate']:
+                    message = '已识别为同一打印任务，请核对已有标签'
+                elif printed_count > 0:
+                    message = '标签已保存并按供应商模板提交原生打印' if workbook_replaced else '本次提交了标签打印，共享标签表已保留'
+                else:
+                    message = '标签已保存；当前供应商不自动打印' if workbook_replaced else '当前供应商不自动打印，共享标签表已保留'
                 response.update({
                     'nativePrint': printed_count > 0,
                     'nativePrintSkipped': skipped_count > 0,
@@ -1830,11 +1934,7 @@ class Labels:
                     'nativePrintSpoolJobId': print_result['spool_job_id'],
                     'nativePrintTimeLabelCount': print_result['time_label_count'],
                     'nativePrintPhysicalLabelCount': print_result['physical_label_count'],
-                    'message': (
-                        '标签已保存并按供应商模板提交原生打印'
-                        if printed_count > 0
-                        else '标签已保存；当前供应商不自动打印'
-                    ),
+                    'message': message,
                 })
                 if not print_result['duplicate']:
                     if printed_count > 0:
@@ -1845,11 +1945,11 @@ class Labels:
                     elif skipped_count > 0:
                         publish_business_notification('unpack', 'skipped', count=skipped_count)
             else:
+                log(f"已保存标签数据: {save_path} ({row_count}条记录)")
                 publish_business_notification('order_labels', 'success', count=row_count, file_name=filename)
 
             return json_response(response)
         except Exception as e:
-            remove_file_silent(temp_file)
             log(f"错误: {str(e)}")
             response = {'success': False, 'message': str(e)}
             if isinstance(e, UnpackPrintOutcomeUnknownError):
@@ -1862,6 +1962,10 @@ class Labels:
             else:
                 publish_business_notification('order_labels', 'failure', reason=get_notification_failure_reason(e))
             return json_response(response)
+        finally:
+            if workbook is not None:
+                workbook.close()
+            remove_file_silent(temp_file)
     
     def GET(self):
         enable_cors()

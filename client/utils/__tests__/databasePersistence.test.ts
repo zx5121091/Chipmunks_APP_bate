@@ -2283,6 +2283,34 @@ it('registers existing count documents when opening a pre-registry database', as
   expect(await database.getInventoryCheckRecordsByNo(no, warehouse.id)).toHaveLength(2);
 });
 
+it('adds a starting revision to an existing archive registry without changing its identity', async () => {
+  const no = 'PD-ARCHIVE-MIGRATION';
+  const id = await database.addInventoryCheckRecord({ ...common, scan_model: 'ARCHIVE', check_no: no,
+    check_type: 'whole', check_date: '2026-11-29' });
+  const archiveId = await database.getInventoryCheckArchiveId(no, warehouse.id);
+  sqlite.exec('ALTER TABLE [盘点单号登记] DROP COLUMN archive_revision');
+  await database.reinitializeDatabase();
+  expect(await database.getInventoryCheckArchiveSnapshot(no, warehouse.id, [id])).toEqual({
+    inventoryArchiveId: archiveId, inventoryArchiveRevision: 1,
+  });
+});
+
+it('keeps a stable archive revision on retries and advances it when a saved count loses a row', async () => {
+  const no = 'PD-ARCHIVE-REVISION';
+  const row = { ...common, scan_model: 'ARCHIVE', check_no: no, check_type: 'whole' as const, check_date: '2026-11-29' };
+  const records = [{ ...row, id: 'ARCHIVE-ROW-A' }, { ...row, id: 'ARCHIVE-ROW-B' }];
+  const { ids } = await database.addInventoryCheckRecordsBatch(records);
+  const original = await database.getInventoryCheckArchiveSnapshot(no, warehouse.id, ids);
+  expect((await database.addInventoryCheckRecordsBatch(records)).reusedExisting).toBe(true);
+  expect(await database.getInventoryCheckArchiveSnapshot(no, warehouse.id, ids)).toEqual(original);
+  await database.deleteInventoryCheckRecord(ids[1]);
+  await database.reinitializeDatabase();
+  await expect(database.getInventoryCheckArchiveSnapshot(no, warehouse.id, ids)).rejects.toThrow('单据明细已变化');
+  expect(await database.getInventoryCheckArchiveSnapshot(no, warehouse.id, [ids[0]])).toEqual({
+    ...original, inventoryArchiveRevision: original.inventoryArchiveRevision + 1,
+  });
+});
+
 it('reopens only the affected completed ERP receipt and allows its missing package to be scanned again', async () => {
   const no = 'II-REOPEN-COMPLETE';
   const rows = ['REOPEN-A', 'REOPEN-B'].map(id => ({ ...receipt, id, traceNo: id, inbound_no: no }));

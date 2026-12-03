@@ -57,14 +57,17 @@ class SyncPairingTest(unittest.TestCase):
             body = b''.join(app(environ, start_response))
         return captured, json.loads(body) if body else None
 
-    def test_missing_configuration_keeps_legacy_compatibility_without_creating_file(self):
-        self.assertEqual(server.read_sync_pairing_key(), '')
+    def test_unavailable_config_blocks_runtime_even_without_initialization_marker(self):
         self.assertEqual(os.listdir(self.directory), [])
-        with patch.object(server, 'read_excel_request_body', side_effect=ValueError('reached upload parser')), \
-                patch.object(server, 'log'):
-            captured, result = self.request(server.Inbound())
-        self.assertEqual(captured['status'], '200 OK')
-        self.assertEqual(result['message'], 'reached upload parser')
+        for endpoint, method in ((server.Health(), 'GET'), (server.Inbound(), 'POST'), (server.LabelReprint(), 'POST')):
+            with self.subTest(endpoint=type(endpoint)), patch.object(server, 'read_excel_request_body') as read, \
+                    patch.object(server, 'submit_native_label_reprint') as submit:
+                captured, result = self.request(endpoint, method)
+                self.assertEqual(captured['status'], '503 Service Unavailable')
+                self.assertEqual(result['code'], 'SYNC_PAIRING_CONFIG_ERROR')
+                read.assert_not_called()
+                submit.assert_not_called()
+        self.assertEqual(os.listdir(self.directory), [])
 
     def test_environment_overrides_file_and_explicit_empty_value_disables_pairing(self):
         self.write_config({'pairingKey': 'file-key'})
@@ -83,6 +86,29 @@ class SyncPairingTest(unittest.TestCase):
         captured, result = self.request(server.LabelReprint())
         self.assertEqual(captured['status'], '401 Unauthorized')
         self.assertEqual(result['code'], 'SYNC_PAIRING_REQUIRED')
+
+    def test_initialized_pairing_file_missing_keeps_uploads_blocked_through_restart(self):
+        self.write_config({'pairingKey': 'previous-key'})
+        initialize_pairing_settings(server.SYNC_CONFIG_FILE, legacy_installation=True)
+        os.unlink(server.SYNC_CONFIG_FILE)
+
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                if restart:
+                    initialize_pairing_settings(server.SYNC_CONFIG_FILE, legacy_installation=True)
+                self.assertFalse(os.path.exists(server.SYNC_CONFIG_FILE))
+                for endpoint, method in ((server.Health(), 'GET'), (server.Inbound(), 'POST')):
+                    with patch.object(server, 'read_excel_request_body') as read_body:
+                        captured, result = self.request(endpoint, method=method)
+                    self.assertEqual(captured['status'], '503 Service Unavailable')
+                    self.assertEqual(result['code'], 'SYNC_PAIRING_CONFIG_ERROR')
+                    read_body.assert_not_called()
+
+        save_pairing_settings(server.SYNC_CONFIG_FILE, True, 'replacement-key')
+        with patch.object(server, 'get_lan_ipv4_addresses', return_value=[]):
+            captured, result = self.request(server.Health(), method='GET', key='replacement-key')
+        self.assertEqual(captured['status'], '200 OK')
+        self.assertTrue(result['pairingAuthenticated'])
 
     def test_upgrade_preserves_legacy_native_connections_but_denies_untrusted_browser_writes(self):
         initialize_pairing_settings(server.SYNC_CONFIG_FILE, legacy_installation=True)
@@ -132,7 +158,7 @@ class SyncPairingTest(unittest.TestCase):
                 self.assertNotIn('pair-SECRET', repr(result))
 
     def test_invalid_config_fails_closed_for_health_and_mutations(self):
-        for config in ({'pairingKey': 123}, {'pairingKey': 'a b'}, {'pairingKey': '中'}, {'pairingKey': 'x' * 129}, []):
+        for config in ({}, {'pairingKey': 123}, {'pairingKey': 'a b'}, {'pairingKey': '中'}, {'pairingKey': 'x' * 129}, []):
             self.write_config(config)
             for endpoint, method in ((server.Health(), 'GET'), (server.LabelReprint(), 'POST')):
                 with self.subTest(config=config, method=method), \

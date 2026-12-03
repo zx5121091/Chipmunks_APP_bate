@@ -77,7 +77,7 @@ jest.mock('@/utils/database', () => ({
   requireActiveInternalLabel: jest.fn(),
   getExistingInventoryCheckRecordIds: jest.fn(),
   getInternalLabelSpecifications: jest.fn(async () => new Map()),
-  getInventoryCheckArchiveId: jest.fn(async () => 'archive-1'),
+  getInventoryCheckArchiveSnapshot: jest.fn(async () => ({ inventoryArchiveId: 'archive-1', inventoryArchiveRevision: 1 })),
   addInventoryCheckRecordsBatch: jest.fn(), generateCheckNo: jest.fn(), updateInventoryCheckDocumentSyncStatus: jest.fn(),
 }));
 
@@ -419,7 +419,7 @@ it('allows leaving after a saved count finishes with a computer sync failure', a
   expect(mockPreventRemove).toBe(false);
   expect(mockHardwareBack()).toBe(false);
   expect(records()).toEqual([]);
-  expect(updateInventoryCheckDocumentSyncStatus).toHaveBeenCalledWith('CHECK-1', expect.any(String), 'failed', undefined, 'computer offline');
+  expect(updateInventoryCheckDocumentSyncStatus).toHaveBeenCalledWith('CHECK-1', expect.any(String), 'failed', undefined, 'computer offline', ['record-1']);
   expect(mockToast).toHaveBeenCalledWith(expect.stringContaining('盘点已保存，稍后可在盘点记录重新同步'), 'warning');
 });
 

@@ -1,6 +1,8 @@
 import datetime
 import os
+import re
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from io import BytesIO
 
@@ -129,6 +131,31 @@ def get_native_qr_payload(default_payload, source_qr=None, max_bytes=None):
             f'本模板最多支持{max_bytes}个字符，无法完整打印'
         )
     return payload
+
+
+def validate_reprint_quantity(qr_value, printed_value):
+    """Compare quantities without rewriting the original QR or its unit suffix."""
+    number = re.fullmatch(r'([0-9]+)\s*(?:pcs?)?', qr_value.strip(), re.IGNORECASE)
+    try:
+        printed = Decimal(printed_value)
+    except InvalidOperation:
+        printed = None
+    if not number or printed is None or not printed.is_finite() or printed <= 0 or Decimal(number[1]) != printed:
+        raise ValueError('原始二维码数量与纸面数量不一致或数量无效，请核对解析规则')
+
+
+def get_positional_reprint_quantity(payload, separator, field_count, quantity_index, anchors):
+    """Identify a supplier layout by its other fields, leaving custom APP rules intact."""
+    fields = payload.split(separator)
+    if len(fields) == field_count + 1 and not fields[-1].strip():
+        fields.pop()
+    if len(fields) != field_count:
+        return None
+    for index, expected in anchors:
+        actual = fields[index].strip() or '-'
+        if actual.casefold() != (expected.strip() or '-').casefold():
+            return None
+    return fields[quantity_index]
 
 
 @dataclass(frozen=True)
