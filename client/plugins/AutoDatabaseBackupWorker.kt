@@ -42,10 +42,13 @@ import org.json.JSONObject
 
 object AutoDatabaseBackupScheduler {
   private const val UNIQUE_WORK_NAME = "auto_database_backup"
+  private const val CLOSING_WORK_NAME = "auto_database_backup_closing"
   private const val PERIODIC_WORK_NAME = "auto_database_backup_periodic"
   private const val PERIODIC_BACKUP_INTERVAL_MINUTES = 6L * 60L
   private const val MIN_CHANGED_BACKUP_INTERVAL_MINUTES = 6L * 60L
   private const val REQUEST_CODE = 5121091
+  private const val CLOSING_REQUEST_CODE = 5121092
+  private const val CLOSING_HOUR_BEIJING = 18
   private const val PREFS_NAME = "auto_database_backup"
   private const val LAST_SUCCESS_FILE_KEY = "last_success_file_name"
   private const val LAST_SUCCESS_DATE_KEY = "last_success_date"
@@ -55,11 +58,14 @@ object AutoDatabaseBackupScheduler {
   private const val LAST_SUCCESS_DATABASE_SIGNATURE_KEY = "last_success_database_signature"
   private const val FORCE_NEXT_BACKUP_KEY = "force_next_backup"
   private const val LAST_NO_DATA_DATE_KEY = "last_no_data_date"
+  private const val LAST_HANDLED_CLOSING_SLOT_KEY = "last_handled_closing_slot_ms"
   val ACTION_RUN_BACKUP = "${BuildConfig.APPLICATION_ID}.AUTO_DATABASE_BACKUP"
+  val ACTION_RUN_CLOSING_BACKUP = "${BuildConfig.APPLICATION_ID}.AUTO_DATABASE_CLOSING_BACKUP"
   private val BEIJING_TIME_ZONE: TimeZone = TimeZone.getTimeZone("Asia/Shanghai")
 
   fun schedule(context: Context) {
     scheduleDailyAlarm(context)
+    scheduleClosingBackup(context)
     enqueuePeriodicBackup(context)
     if (shouldForceNextBackup(context)) {
       enqueueBackup(context)
@@ -82,18 +88,22 @@ object AutoDatabaseBackupScheduler {
     }
   }
 
-  fun enqueueBackup(context: Context) {
+  fun enqueueBackup(context: Context, closing: Boolean = false) {
+    val workName = if (closing) CLOSING_WORK_NAME else UNIQUE_WORK_NAME
     val request = OneTimeWorkRequestBuilder<AutoDatabaseBackupWorker>()
+      .addTag(workName)
       .setConstraints(backupConstraints())
       .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.MINUTES)
       .build()
 
     WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
-      UNIQUE_WORK_NAME,
-      ExistingWorkPolicy.REPLACE,
+      workName,
+      if (closing) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.REPLACE,
       request
     )
   }
+
+  fun isClosingBackupRequest(tags: Set<String>): Boolean = CLOSING_WORK_NAME in tags
 
   private fun enqueuePeriodicBackup(context: Context) {
     val request = PeriodicWorkRequestBuilder<AutoDatabaseBackupWorker>(
@@ -127,7 +137,8 @@ object AutoDatabaseBackupScheduler {
     date: String,
     databaseFile: File,
     sourceSignature: String?,
-    fileName: String
+    fileName: String,
+    closingSlot: Long?
   ) {
     val editor = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
@@ -146,6 +157,7 @@ object AutoDatabaseBackupScheduler {
         .putLong(LAST_SUCCESS_DATABASE_MODIFIED_KEY, databaseFile.lastModified())
         .putLong(LAST_SUCCESS_DATABASE_SIZE_KEY, databaseFile.length())
         .putString(LAST_SUCCESS_DATABASE_SIGNATURE_KEY, sourceSignature)
+      closingSlot?.let { editor.putLong(LAST_HANDLED_CLOSING_SLOT_KEY, it) }
     }
 
     editor.commit()
@@ -178,16 +190,7 @@ object AutoDatabaseBackupScheduler {
     return File(context.filesDir, "SQLite/palm_warehouse_v2.db")
   }
 
-  fun hasSuccessfulBackupForCurrentDatabase(
-    context: Context,
-    date: String,
-    databaseFile: File
-  ): Boolean {
-    return getLastSuccessDate(context) == date &&
-      !hasDatabaseChangedSinceLastSuccess(context, databaseFile)
-  }
-
-  private fun hasDatabaseChangedSinceLastSuccess(context: Context, databaseFile: File): Boolean {
+  fun hasDatabaseChangedSinceLastSuccess(context: Context, databaseFile: File): Boolean {
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     val lastSignature = prefs.getString(LAST_SUCCESS_DATABASE_SIGNATURE_KEY, null)
     if (lastSignature != null) {
@@ -238,6 +241,23 @@ object AutoDatabaseBackupScheduler {
       .edit()
       .putString(LAST_NO_DATA_DATE_KEY, date)
       .remove(FORCE_NEXT_BACKUP_KEY)
+      .commit()
+  }
+
+  fun getPendingClosingSlot(context: Context, now: Long = System.currentTimeMillis()): Long? {
+    val closing = beijingClockAtHour(now, CLOSING_HOUR_BEIJING)
+    if (closing.timeInMillis > now) closing.add(Calendar.DAY_OF_MONTH, -1)
+    val slot = closing.timeInMillis
+    val lastHandled = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .getLong(LAST_HANDLED_CLOSING_SLOT_KEY, -1L)
+    return slot.takeIf { it > lastHandled }
+  }
+
+  fun markClosingSlotHandled(context: Context, slot: Long?) {
+    if (slot == null) return
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putLong(LAST_HANDLED_CLOSING_SLOT_KEY, slot)
       .commit()
   }
 
@@ -300,13 +320,39 @@ object AutoDatabaseBackupScheduler {
   }
 
   private fun nextBeijingMidnightMillis(): Long {
-    return Calendar.getInstance(BEIJING_TIME_ZONE).apply {
+    return beijingClockAtHour(System.currentTimeMillis(), 0).apply {
       add(Calendar.DAY_OF_MONTH, 1)
-      set(Calendar.HOUR_OF_DAY, 0)
+    }.timeInMillis
+  }
+
+  private fun beijingClockAtHour(now: Long, hour: Int): Calendar =
+    Calendar.getInstance(BEIJING_TIME_ZONE).apply {
+      timeInMillis = now
+      set(Calendar.HOUR_OF_DAY, hour)
       set(Calendar.MINUTE, 0)
       set(Calendar.SECOND, 0)
       set(Calendar.MILLISECOND, 0)
-    }.timeInMillis
+    }
+
+  fun scheduleClosingBackup(context: Context) {
+    val now = System.currentTimeMillis()
+    val next = beijingClockAtHour(now, CLOSING_HOUR_BEIJING)
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    if (!prefs.contains(LAST_HANDLED_CLOSING_SLOT_KEY)) {
+      // Start this schedule with today's slot. A pending slot can then survive reboot and midnight.
+      val previousSlot = (next.clone() as Calendar).apply { add(Calendar.DAY_OF_MONTH, -1) }
+      markClosingSlotHandled(context, previousSlot.timeInMillis)
+    }
+    if (next.timeInMillis <= now) next.add(Calendar.DAY_OF_MONTH, 1)
+    val pendingIntent = PendingIntent.getBroadcast(
+      context,
+      CLOSING_REQUEST_CODE,
+      Intent(context, AutoDatabaseBackupReceiver::class.java).setAction(ACTION_RUN_CLOSING_BACKUP),
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+    val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+    alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next.timeInMillis, pendingIntent)
+    if (getPendingClosingSlot(context, now) != null) enqueueBackup(context, closing = true)
   }
 
   fun todayBeijing(): String {
@@ -319,6 +365,7 @@ object AutoDatabaseBackupScheduler {
 class AutoDatabaseBackupReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
     when (intent.action) {
+      AutoDatabaseBackupScheduler.ACTION_RUN_CLOSING_BACKUP -> AutoDatabaseBackupScheduler.scheduleClosingBackup(context)
       AutoDatabaseBackupScheduler.ACTION_RUN_BACKUP,
       Intent.ACTION_BOOT_COMPLETED -> AutoDatabaseBackupScheduler.schedule(context)
       Intent.ACTION_SHUTDOWN,
@@ -336,15 +383,17 @@ class AutoDatabaseBackupWorker(
   workerParams: WorkerParameters
 ) : CoroutineWorker(appContext, workerParams) {
   override suspend fun doWork(): Result {
-    // Periodic and one-time work use different WorkManager names. Their
-    // database snapshot/upload/status steps must still run one at a time.
+    // Periodic, regular one-time and closing work share the same snapshot/upload gate.
     if (!backupInProgress.compareAndSet(false, true)) {
       Log.i(TAG, "Another database backup is running; retry this work later")
       return retryWithinLimit()
     }
     return try {
       val today = AutoDatabaseBackupScheduler.todayBeijing()
-      Log.i(TAG, "Auto database backup worker started for $today")
+      val closingSlot = AutoDatabaseBackupScheduler.getPendingClosingSlot(applicationContext)
+      val closingOnly = AutoDatabaseBackupScheduler.isClosingBackupRequest(tags)
+      if (closingOnly && closingSlot == null) return Result.success()
+      Log.i(TAG, "Auto database backup worker started for $today, closingSlot=$closingSlot")
       AutoDatabaseBackupScheduler.writeStatus(applicationContext, "running", "workmanager")
 
       val databaseFile = AutoDatabaseBackupScheduler.getDatabaseFile(applicationContext)
@@ -361,20 +410,19 @@ class AutoDatabaseBackupWorker(
           "workmanager",
           "database-missing"
         )
-        return Result.success()
+        return if (closingSlot != null) retryWithinLimit() else Result.success()
       }
       Log.i(TAG, "SQLite database file found: ${databaseFile.absolutePath}, size=${databaseFile.length()}")
 
-      val forceBackup = AutoDatabaseBackupScheduler.shouldForceNextBackup(applicationContext)
+      val forceBackup = !closingOnly && AutoDatabaseBackupScheduler.shouldForceNextBackup(applicationContext)
+      val backedUpToday = AutoDatabaseBackupScheduler.getLastSuccessDate(applicationContext) == today
       if (
         !forceBackup &&
-        AutoDatabaseBackupScheduler.hasSuccessfulBackupForCurrentDatabase(
-          applicationContext,
-          today,
-          databaseFile
-        )
+        (backedUpToday || closingOnly) &&
+        !AutoDatabaseBackupScheduler.hasDatabaseChangedSinceLastSuccess(applicationContext, databaseFile)
       ) {
-        Log.i(TAG, "Auto database backup already completed for current database today, skip")
+        AutoDatabaseBackupScheduler.markClosingSlotHandled(applicationContext, closingSlot)
+        Log.i(TAG, "Auto database backup already covers the current database, skip")
         AutoDatabaseBackupScheduler.writeStatus(
           applicationContext,
           "skipped",
@@ -386,7 +434,8 @@ class AutoDatabaseBackupWorker(
 
       if (
         !forceBackup &&
-        AutoDatabaseBackupScheduler.getLastSuccessDate(applicationContext) == today &&
+        closingSlot == null &&
+        backedUpToday &&
         !AutoDatabaseBackupScheduler.hasChangedBackupIntervalElapsed(applicationContext)
       ) {
         Log.i(TAG, "Auto database backup changed too recently, skip until interval elapses")
@@ -402,6 +451,7 @@ class AutoDatabaseBackupWorker(
       if (!hasBackupData(databaseFile)) {
         Log.i(TAG, "SQLite database has no business data or saved configuration, skip auto backup")
         AutoDatabaseBackupScheduler.markNoData(applicationContext, today)
+        AutoDatabaseBackupScheduler.markClosingSlotHandled(applicationContext, closingSlot)
         AutoDatabaseBackupScheduler.writeStatus(
           applicationContext,
           "skipped",
@@ -412,12 +462,17 @@ class AutoDatabaseBackupWorker(
       }
 
       val backupSnapshot = uploadBackup(databaseFile, today)
+      // Saving while the snapshot is made or uploaded leaves the closing slot pending.
+      val coveredClosingSlot = closingSlot?.takeIf {
+        backupSnapshot.sourceSignature == AutoDatabaseBackupScheduler.getDatabaseSignature(databaseFile)
+      }
       AutoDatabaseBackupScheduler.markSuccess(
         applicationContext,
         today,
         databaseFile,
         backupSnapshot.sourceSignature,
-        backupSnapshot.remoteFileName
+        backupSnapshot.remoteFileName,
+        coveredClosingSlot
       )
       AutoDatabaseBackupScheduler.writeStatus(
         applicationContext,
@@ -426,7 +481,7 @@ class AutoDatabaseBackupWorker(
         fileName = backupSnapshot.remoteFileName
       )
       Log.i(TAG, "Auto database backup completed: ${backupSnapshot.remoteFileName}")
-      Result.success()
+      if (closingSlot != null && coveredClosingSlot == null) retryWithinLimit() else Result.success()
     } catch (error: Exception) {
       Log.w(TAG, "Auto database backup failed", error)
       AutoDatabaseBackupScheduler.writeStatus(

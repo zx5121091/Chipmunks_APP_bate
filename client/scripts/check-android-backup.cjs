@@ -127,11 +127,50 @@ test('native retries are bounded per execution without disabling periodic, daily
   assert.match(template, /catch \(error: Exception\) \{[\s\S]*?writeStatus\([\s\S]*?"failed"[\s\S]*?retryWithinLimit\(\)/);
   assert.doesNotMatch(retry, /cancel|markSuccess|markNoData|SharedPreferences|remove/);
   const scheduler = template.slice(0, template.indexOf('class AutoDatabaseBackupWorker('));
-  assert.match(scheduler, /fun schedule\(context: Context\) \{\s*scheduleDailyAlarm\(context\)\s*enqueuePeriodicBackup\(context\)/);
+  assert.match(scheduler, /fun schedule\(context: Context\) \{\s*scheduleDailyAlarm\(context\)\s*scheduleClosingBackup\(context\)\s*enqueuePeriodicBackup\(context\)/);
   assert.match(scheduler, /PERIODIC_BACKUP_INTERVAL_MINUTES = 6L \* 60L/);
   assert.match(scheduler, /ExistingPeriodicWorkPolicy\.UPDATE/);
   assert.match(scheduler, /setRequiredNetworkType\(NetworkType\.CONNECTED\)/);
   assert.match(scheduler, /setBackoffCriteria\(BackoffPolicy\.EXPONENTIAL, 30, TimeUnit\.MINUTES\)/);
+});
+
+test('closing backup has its own 18:00 Beijing alarm and keeps queued work across repeat triggers', () => {
+  assert.match(template, /CLOSING_HOUR_BEIJING = 18/);
+  assert.match(template, /BEIJING_TIME_ZONE: TimeZone = TimeZone.getTimeZone\("Asia\/Shanghai"\)/);
+  const codes = template.match(/REQUEST_CODE = (\d+)\s+private const val CLOSING_REQUEST_CODE = (\d+)/);
+  assert.ok(codes);
+  const [, dailyCode, closingCode] = codes;
+  assert.notEqual(dailyCode, closingCode);
+  const closing = template.slice(template.indexOf('fun scheduleClosingBackup('), template.indexOf('fun todayBeijing('));
+  assert.match(closing, /if \(next\.timeInMillis <= now\) next\.add\(Calendar\.DAY_OF_MONTH, 1\)/);
+  assert.match(closing, /setAndAllowWhileIdle\(AlarmManager\.RTC_WAKEUP, next\.timeInMillis, pendingIntent\)/);
+  assert.match(closing, /getPendingClosingSlot\(context, now\) != null\) enqueueBackup\(context, closing = true\)/);
+  assert.match(template, /ACTION_RUN_CLOSING_BACKUP -> AutoDatabaseBackupScheduler\.scheduleClosingBackup\(context\)/);
+  assert.match(template, /if \(closing\) CLOSING_WORK_NAME else UNIQUE_WORK_NAME/);
+  assert.match(template, /if \(closing\) ExistingWorkPolicy\.KEEP else ExistingWorkPolicy\.REPLACE/);
+});
+
+test('closing backup can pass the six-hour gate but still skips an already covered or empty database', () => {
+  const work = template.slice(template.indexOf('override suspend fun doWork()'), template.indexOf('private fun retryWithinLimit'));
+  assert.match(work, /closingOnly && closingSlot == null\) return Result\.success\(\)/);
+  assert.match(work, /val forceBackup = !closingOnly &&/);
+  assert.match(work, /\(backedUpToday \|\| closingOnly\) &&\s*!AutoDatabaseBackupScheduler\.hasDatabaseChangedSinceLastSuccess/);
+  assert.match(work, /closingSlot == null &&\s*backedUpToday &&\s*!AutoDatabaseBackupScheduler\.hasChangedBackupIntervalElapsed/);
+  assert.ok(work.indexOf('isRestorePending(databaseFile)') < work.indexOf('val backupSnapshot = uploadBackup('));
+  assert.match(work, /if \(!hasBackupData\(databaseFile\)\) \{[\s\S]*?markClosingSlotHandled\(applicationContext, closingSlot\)[\s\S]*?return Result\.success\(\)/);
+});
+
+test('a missed or changed closing snapshot leaves its slot pending until a valid result', () => {
+  const slot = template.slice(template.indexOf('fun getPendingClosingSlot('), template.indexOf('fun writeStatus('));
+  assert.match(slot, /closing\.timeInMillis > now\) closing\.add\(Calendar\.DAY_OF_MONTH, -1\)/);
+  assert.match(slot, /getLong\(LAST_HANDLED_CLOSING_SLOT_KEY, -1L\)/);
+  assert.match(slot, /slot\.takeIf \{ it > lastHandled \}/);
+  const success = template.slice(template.indexOf('fun markSuccess('), template.indexOf('fun requestBackup('));
+  assert.match(success, /closingSlot\?\.let \{ editor\.putLong\(LAST_HANDLED_CLOSING_SLOT_KEY, it\) \}/);
+  const result = template.slice(template.indexOf('val backupSnapshot = uploadBackup('), template.indexOf('private fun retryWithinLimit'));
+  assert.match(result, /coveredClosingSlot = closingSlot\?\.takeIf \{\s*backupSnapshot\.sourceSignature == AutoDatabaseBackupScheduler\.getDatabaseSignature\(databaseFile\)/);
+  assert.match(result, /markSuccess\([\s\S]*?coveredClosingSlot\s*\)/);
+  assert.match(result, /closingSlot != null && coveredClosingSlot == null\) retryWithinLimit\(\)/);
 });
 
 test('native backup keeps remote sequence names separate from per-execution snapshot ownership and cleanup', () => {
