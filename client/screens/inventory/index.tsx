@@ -8,7 +8,7 @@ import { useFocusEffect } from 'expo-router';
 import { usePreventRemove } from 'expo-router/react-navigation';
 import { Feather } from '@expo/vector-icons';
 import { useTheme } from '@/hooks/useTheme';
-import { Spacing, Typography } from '@/constants/theme';
+import { Spacing, Typography, type Theme } from '@/constants/theme';
 import { Screen } from '@/components/Screen';
 import { AppModalActions } from '@/components/AppModalActions';
 import { AppModalCard } from '@/components/AppModalCard';
@@ -161,7 +161,7 @@ const getInventoryWarehouseForAccount = (account: ErpAccountConfig): Warehouse =
 const getDraftScopeKey = (accountKey: ErpAccountKey, warehouseId: string): string =>
   `${accountKey}::${warehouseId}`;
 
-const createQuantityModalStyles = () => ({
+const createQuantityModalStyles = (theme: Theme) => ({
   modalOverlay: {
     flex: 1,
     backgroundColor: 'rgba(0,0,0,0.45)',
@@ -179,6 +179,7 @@ const createQuantityModalStyles = () => ({
     marginTop: 0,
   },
   quantityInput: { minHeight: 44 },
+  quantityError: { ...Typography.formHint, color: theme.error, marginTop: Spacing.xs },
 });
 
 export default function InventoryScreen() {
@@ -432,6 +433,7 @@ export default function InventoryScreen() {
   const quantityModalVisibleRef = useRef(false);
   const [editingRecord, setEditingRecord] = useState<ScanRecord | null>(null);
   const [quantityInput, setQuantityInput] = useState('');
+  const [quantityError, setQuantityError] = useState('');
   const quantityInputRef = useRef<TextInput>(null);
 
   // 保存状态
@@ -945,6 +947,7 @@ export default function InventoryScreen() {
     quantityModalVisibleRef.current = true;
     setEditingRecord(record);
     setQuantityInput(record.actualQuantity?.toString() || record.quantity.toString());
+    setQuantityError('');
     setQuantityModalVisible(true);
   }, [blockWhileScanPaused, showToast, submitTimerRef]);
 
@@ -954,7 +957,7 @@ export default function InventoryScreen() {
 
     const qty = parseQuantity(quantityInput, { min: 0 });
     if (qty === null) {
-      showToast('请输入有效数量', 'warning');
+      setQuantityError('请输入大于或等于 0 的整数');
       return;
     }
 
@@ -969,7 +972,7 @@ export default function InventoryScreen() {
       const saved = await saveCheckRecords(nextRecords, currentWarehouse, selectedAccount.key);
       if (!screenActiveRef.current || session !== inventorySessionRef.current) return;
       if (!saved) {
-        showToast('实盘数量保存失败，原数量未修改，请重试', 'error');
+        setQuantityError('实盘数量保存失败，原数量未修改，请重试');
         feedbackError();
         return;
       }
@@ -1726,11 +1729,14 @@ export default function InventoryScreen() {
                     accessibilityLabel="实际数量"
                     value={quantityInput}
                     editable={!saving}
-                    onChangeText={setQuantityInput}
+                    onChangeText={(value) => { setQuantityInput(value); setQuantityError(''); }}
                     onSubmitEditing={() => void handleConfirmQuantity()}
                     placeholder="实际数量"
                     returnKeyType="done"
                   />
+                  {quantityError ? (
+                    <Text accessibilityRole="alert" style={quantityModalStyles.quantityError}>{quantityError}</Text>
+                  ) : null}
                 </AppFormField>
               )}
             </AppModalCard>

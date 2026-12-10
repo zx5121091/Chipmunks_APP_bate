@@ -2,7 +2,7 @@ import { MotionChevron } from '@/components/AppMotion';
 import { MotionCollapse, MotionContent } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { ActivityIndicator, AppState, Linking, Platform, StyleSheet, Text, TextInput, View, ScrollView } from 'react-native';
+import { ActivityIndicator, AppState, Keyboard, Linking, Platform, StyleSheet, Text, TextInput, View, ScrollView } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import * as IntentLauncher from 'expo-intent-launcher';
 import { Feather } from '@expo/vector-icons';
@@ -31,7 +31,9 @@ export default function SettingsToolsScreen() {
   const snapshot = useSyncExternalStore(subscribeSyncConnection, getSyncConnectionSnapshot, getSyncConnectionSnapshot);
   const [config, setConfig] = useState<SyncConfig>(() => snapshot.config || { ip: '', port: NETWORK_CONFIG.DEFAULT_PORT });
   const [diagnostic, setDiagnostic] = useState<ReturnType<typeof describeBackupDiagnostic> | null>(null);
+  const [diagnosticReadFailed, setDiagnosticReadFailed] = useState(false);
   const [error, setError] = useState('');
+  const [manualError, setManualError] = useState<{ at: 'fields' | 'detect'; message: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [ready, setReady] = useState(mode !== 'sync' || !!snapshot.config);
   const [details, setDetails] = useState(false);
@@ -40,6 +42,10 @@ export default function SettingsToolsScreen() {
   const [scanText, setScanText] = useState('');
   const [notice, setNotice] = useState('');
   const scanRef = useRef<WarehouseScanInputHandle>(null);
+  const scrollRef = useRef<ScrollView>(null);
+  const connectionCard = useRef<View>(null);
+  const cardOffset = useRef(0);
+  const errorText = useRef<Text>(null);
   const scanTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const visit = useRef(0);
   const diagnosticRequest = useRef(0);
@@ -66,7 +72,7 @@ export default function SettingsToolsScreen() {
       if (isCurrent()) {
         const summary = describeBackupDiagnostic(result);
         setDiagnostic(summary);
-        setError('');
+        setDiagnosticReadFailed(false);
         if (summary.awaitingResult) {
           diagnosticTimer.current = setTimeout(() => {
             if (AppState.currentState === 'active') void refreshDiagnostic(false);
@@ -74,7 +80,7 @@ export default function SettingsToolsScreen() {
         }
       }
     } catch {
-      if (isCurrent()) setError('读取备份状态失败，请点击刷新重试');
+      if (isCurrent()) setDiagnosticReadFailed(true);
     } finally {
       if (manualRefresh && isCurrent()) { busyRef.current = false; setBusy(false); }
     }
@@ -86,6 +92,7 @@ export default function SettingsToolsScreen() {
     busyRef.current = false;
     setBusy(false);
     setError('');
+    setManualError(null);
     setNotice('');
     if (mode === 'nas') {
       void readDiagnostic(false);
@@ -111,18 +118,25 @@ export default function SettingsToolsScreen() {
   const change = (key: keyof SyncConfig, value: string) => {
     dirty.current = true;
     setError('');
+    setManualError(null);
     setNotice('');
     setConfig(previous => ({ ...previous, [key]: value }));
   };
-  const detect = async (candidate: SyncConfig = config) => {
+  const detect = async (candidate: SyncConfig, source: 'manual' | 'scan') => {
     if (!active.current || busyRef.current || !ready) return;
+    if (source === 'manual') Keyboard.dismiss();
+    setError('');
+    setManualError(null);
+    setNotice('');
     const normalized = normalizeSyncConfig(candidate);
     const validation = getSyncConfigError(normalized);
-    if (validation) { setError(validation); return; }
+    if (validation) {
+      if (source === 'manual') setManualError({ at: 'fields', message: validation });
+      else setError(validation);
+      return;
+    }
     busyRef.current = true;
     setBusy(true);
-    setError('');
-    setNotice('');
     const expectedVisit = visit.current;
     try {
       await verifySyncPairingConnection(normalized);
@@ -130,7 +144,11 @@ export default function SettingsToolsScreen() {
       await saveSyncConnectionConfig(normalized);
       if (active.current && visit.current === expectedVisit) { setConfig(normalized); dirty.current = false; setNotice('已连接电脑，配置已保存'); }
     } catch (failure) {
-      if (active.current && visit.current === expectedVisit) setError(failure instanceof Error ? failure.message : '连接失败，请重试');
+      if (active.current && visit.current === expectedVisit) {
+        const message = failure instanceof Error ? failure.message : '连接失败，请重试';
+        if (source === 'manual') setManualError({ at: 'detect', message });
+        else setError(message);
+      }
     } finally {
       if (active.current && visit.current === expectedVisit) { busyRef.current = false; setBusy(false); }
     }
@@ -139,10 +157,11 @@ export default function SettingsToolsScreen() {
     clearScanTimer();
     setScanText(''); scanRef.current?.clear();
     if (busyRef.current || !active.current) return;
+    setManualError(null);
     try {
       const candidate = parseSyncPairingCode(raw);
       setConfig(candidate); dirty.current = true;
-      void detect(candidate);
+      void detect(candidate, 'scan');
     } catch (failure) { setError(failure instanceof Error ? failure.message : '无法识别连接二维码'); setNotice(''); }
   };
   const scanChanged = (raw: string) => {
@@ -170,6 +189,21 @@ export default function SettingsToolsScreen() {
   const textStyle = { color: theme.textPrimary };
   const mutedStyle = { color: theme.textSecondary };
 
+  const revealManualError = useCallback(() => {
+    const target = errorText.current;
+    if (!target || !connectionCard.current) return;
+    target.measureLayout(connectionCard.current, (_x, y) => {
+      if (active.current && errorText.current === target) {
+        // Keep the preceding input or detection button in view along with the message.
+        scrollRef.current?.scrollTo({ y: Math.max(0, cardOffset.current + y - 80), animated: false });
+      }
+    });
+  }, []);
+  useEffect(() => {
+    if (manual && manualError) revealManualError();
+  }, [manual, manualError, revealManualError]);
+  const inlineError = manualError && <Text ref={errorText} accessibilityRole="alert" accessibilityLiveRegion="polite"
+    onLayout={revealManualError} style={[styles.connectionNote, { color: theme.error }]}>{manualError.message}</Text>;
 
   return <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'} disableAutoScroll>
     <MotionContent contentKey={camera ? 'camera' : mode} direction="fade" style={{ flex: 1 }}>
@@ -180,9 +214,10 @@ export default function SettingsToolsScreen() {
       }}><Feather name="arrow-left" size={22} color={theme.textPrimary} /></TouchableOpacity>
       <Text style={[styles.title, textStyle]}>{title}</Text>
     </View>
-    <ScrollView keyboardDismissMode="on-drag" contentContainerStyle={[{ flexGrow: 1 }, styles.content, mode === 'nas' && styles.nasContent]} keyboardShouldPersistTaps="handled">
-      {!!error && <Text accessibilityRole="alert" style={[styles.paragraph, { color: theme.error }]}>{error}</Text>}
-      {mode === 'sync' && <View style={[styles.connectionCard, { backgroundColor: theme.backgroundElevated, borderColor: theme.border }]}>
+    <ScrollView ref={scrollRef} keyboardDismissMode="on-drag" contentContainerStyle={[{ flexGrow: 1 }, styles.content, mode === 'nas' && styles.nasContent]} keyboardShouldPersistTaps="handled">
+      {mode !== 'nas' && !!error && <Text accessibilityRole="alert" style={[styles.paragraph, { color: theme.error }]}>{error}</Text>}
+      {mode === 'sync' && <View ref={connectionCard} onLayout={({ nativeEvent }) => { cardOffset.current = nativeEvent.layout.y; }}
+        style={[styles.connectionCard, { backgroundColor: theme.backgroundElevated, borderColor: theme.border }]}>
         <View style={[styles.connectionHeading, { borderBottomColor: theme.border }]}>
           <View style={[styles.connectionIcon, { backgroundColor: theme.backgroundTertiary }]}>
             <Feather name="monitor" size={22} color={theme.primary} />
@@ -202,6 +237,7 @@ export default function SettingsToolsScreen() {
           actionIcon="camera" actionDisabled={!ready} actionLabel="使用相机扫描连接码" onActionPress={() => { clearScanTimer(); setScanText(''); scanRef.current?.clear(); setCamera(true); }} />
         {!!saved?.ip && <Text style={[styles.connectionNote, mutedStyle]}>已保存电脑：{saved.ip}:{saved.port} · {saved.pairingKey ? '已配置配对密钥' : '未配置配对密钥'}</Text>}
         {!!notice && <Text accessibilityRole="alert" style={[styles.connectionNote, { color: theme.success }]}>{notice}</Text>}
+        {!manual && manualError && <Text accessibilityRole="alert" style={[styles.connectionNote, { color: theme.error }]}>{manualError.message}</Text>}
         <TouchableOpacity accessibilityRole="button" accessibilityState={{ expanded: manual }} style={[styles.disclosure, { borderColor: theme.border, marginTop: 16 }]}
           onPress={() => { clearScanTimer(); setManual(value => !value); }}>
           <Text style={[styles.label, textStyle]}>手动配置</Text><MotionChevron expanded={Boolean(manual)} collapsed="down" size={18} color={theme.textSecondary} />
@@ -223,6 +259,7 @@ export default function SettingsToolsScreen() {
               onChangeText={value => change('port', value)} />
           </View>
         </View>
+        {manualError?.at === 'fields' && inlineError}
         <View style={styles.field}>
           <Text style={[styles.label, mutedStyle]}>配对密钥（选填）</Text>
           <TextInput accessibilityLabel="配对密钥" secureTextEntry
@@ -231,15 +268,18 @@ export default function SettingsToolsScreen() {
             placeholder="电脑开启配对时填写" placeholderTextColor={theme.textMuted} maxLength={128}
             onChangeText={value => change('pairingKey', value)} />
         </View>
-        <ActionButton label={checking ? '检测中…' : '检测连接'} onPress={() => void detect()} disabled={checking || !ready} />
+        <ActionButton label={checking ? '检测中…' : '检测连接'} onPress={() => void detect(config, 'manual')} disabled={checking || !ready} />
+        {manualError?.at === 'detect' && inlineError}
         <Text style={[styles.connectionNote, mutedStyle]}>检测连接成功后保存配置。</Text>
         </>}</MotionCollapse>}
         {same && (snapshot.status === 'error' || snapshot.status === 'disconnected') && <Text style={[styles.paragraph, { color: theme.error, marginTop: 12 }]}>请核对 IP、端口及配对密钥，并确认电脑同步助手已启动。应用在前台时会自动尝试重连。</Text>}
       </View>}
       {mode === 'nas' && <>
-        {!diagnostic && !error && <ActivityIndicator color={theme.primary} />}
+        {!diagnostic && !diagnosticReadFailed && <ActivityIndicator color={theme.primary} />}
         {diagnostic && <>
-          <Text style={[styles.status, { color: diagnostic.errors.length ? theme.error : theme.textPrimary }]}>{diagnostic.label}</Text>
+          <Text style={[styles.status, { color: diagnostic.errors.length ? theme.error : theme.textPrimary }]}>
+            {diagnosticReadFailed ? `上次诊断结果：${diagnostic.label}` : diagnostic.label}
+          </Text>
           {!!diagnostic.note && <Text style={[styles.paragraph, mutedStyle]}>{diagnostic.note}</Text>}
           <Text style={[styles.paragraph, mutedStyle]}>最近成功：{diagnostic.latestSuccessText}</Text>
           {diagnostic.errors.map(message => <Text key={message} selectable style={[styles.paragraph, { color: theme.error }]}>{message}</Text>)}
@@ -256,6 +296,9 @@ export default function SettingsToolsScreen() {
             ))}
           </MotionCollapse>
         </>}
+        {diagnosticReadFailed && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={[styles.paragraph, { color: theme.error }]}>
+          {diagnostic ? '本次刷新失败，当前显示上次诊断结果。请点击刷新重试。' : '读取备份状态失败，请点击刷新重试'}
+        </Text>}
         <ActionButton label={busy ? '刷新中…' : '刷新状态'} onPress={() => void readDiagnostic(true)} disabled={busy} />
       </>}
       {mode === 'background' && <>

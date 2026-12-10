@@ -104,7 +104,7 @@ jest.mock('@/utils/portableSettings', () => ({
   ...require('@/utils/testing/portableSettingsFixture').portableSettingsFixture,
 }));
 jest.mock('@/utils/database', () => ({
-  initDatabase: jest.fn(), upsertOrder: jest.fn(), getOrder: jest.fn(),
+  initDatabase: jest.fn(), waitForDatabaseConnectionReady: jest.fn(), upsertOrder: jest.fn(), getOrder: jest.fn(),
   getAllWarehouses: jest.fn(), getDefaultWarehouse: jest.fn(), getMaterialsByOrder: jest.fn(),
   findOutboundOrderWarehouseConflict: jest.fn(),
   getInventoryCodeByModel: jest.fn(), getInventoryBindingMatchByModel: jest.fn(),
@@ -184,6 +184,7 @@ beforeEach(async () => {
   mockScreenFocused = true;
   await AsyncStorage.clear();
   jest.mocked(database.initDatabase).mockReset().mockResolvedValue(undefined);
+  jest.mocked(database.waitForDatabaseConnectionReady).mockReset().mockResolvedValue(undefined);
   jest.mocked(scanQueue.restoreForReview).mockReset().mockResolvedValue([]);
   jest.mocked(scanQueue.acknowledgeRecovered).mockReset().mockResolvedValue(undefined);
   jest.mocked(scanQueue.markReviewFailed).mockReset().mockResolvedValue(undefined);
@@ -1229,6 +1230,34 @@ it('keeps legacy persisted scans in review until an operator explicitly chooses 
   expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
 });
 
+it('keeps a historical scan in review if its order cannot be reopened after standby', async () => {
+  const legacy: QueueItem = {
+    id: 'legacy-standby', scanData: 'Model A/100', timestamp: Date.now(), status: QueueItemStatus.FAILED,
+    parsed: { orderNo: no, model: 'Model A', batch: 'B', quantity: '100', warehouseId: warehouse.id, warehouseName: warehouse.name },
+  };
+  await act(async () => { root.unmount(); });
+  jest.mocked(scanQueue.restoreForReview).mockResolvedValue([legacy]);
+  await act(async () => { root = TestRenderer.create(<PDAScanScreen />); });
+  await tick();
+  await scan(no);
+  await pressAlertButton('发现历史待核对扫码', '查看待核对');
+  jest.mocked(database.waitForDatabaseConnectionReady).mockClear().mockRejectedValueOnce(new Error('database is closed'));
+  await act(async () => { root.root.findByType(UiToolbarButton).props.onPress(); });
+  await tick();
+
+  expect(database.waitForDatabaseConnectionReady).toHaveBeenCalledTimes(1);
+  expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
+  expect(scanQueue.acknowledgeRecovered).not.toHaveBeenCalled();
+  expect(scanQueue.discardReviewed).not.toHaveBeenCalled();
+  expect(jest.mocked(useCustomAlert().showAlert).mock.calls.map(([title]) => title)).not.toContain('待处理扫码已暂停');
+
+  expect(root.root.findByType(AppModalCard).props.title).toBe('历史扫码待核对');
+  await act(async () => { root.root.findByType(UiToolbarButton).props.onPress(); });
+  await tick();
+  expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(1);
+  expect(scanQueue.acknowledgeRecovered).toHaveBeenCalledTimes(1);
+});
+
 it.each([true, false])('revalidates raw legacy scans with current binding rules before manual recovery (bound: %s)', async bound => {
   const legacy: QueueItem = {
     id: 'legacy-review-1', scanData: 'Model A/100', timestamp: Date.now(), status: QueueItemStatus.FAILED,
@@ -1569,6 +1598,38 @@ it('revokes verification on refresh failure and requires successful recovery', a
   expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(1);
 });
 
+it('refreshes the failed first ERP order even when no order is active yet', async () => {
+  const failedOrderNo = 'IO-2026-09-06-002';
+  jest.mocked(fetchSaleDispatchVoucher).mockRejectedValue(new Error('ERP暂时不可用'));
+  await scan(failedOrderNo);
+  expect(summaryValue('order')).toBe('待扫描');
+  expectErpStatus('核验失败');
+
+  jest.mocked(fetchSaleDispatchVoucher).mockReset().mockImplementation(async (_account, orderNo) => voucher(3000, orderNo));
+  await act(async () => { root.root.findByType(UiPageHeader).props.onRightPress(); });
+  await tick();
+
+  expect(jest.mocked(fetchSaleDispatchVoucher).mock.calls.some(([, orderNo]) => orderNo === failedOrderNo)).toBe(true);
+  expect(summaryValue('order')).toBe(failedOrderNo);
+  expectErpStatus('已核验');
+});
+
+it('refreshes the failed new order instead of the previous active order', async () => {
+  await scan(no);
+  const failedOrderNo = 'IO-2026-09-06-002';
+  jest.mocked(fetchSaleDispatchVoucher).mockRejectedValue(new Error('ERP暂时不可用'));
+  await scan(failedOrderNo);
+  expect(summaryValue('order')).toBe(no);
+
+  jest.mocked(fetchSaleDispatchVoucher).mockReset().mockImplementation(async (_account, orderNo) => voucher(3000, orderNo));
+  await act(async () => { root.root.findByType(UiPageHeader).props.onRightPress(); });
+  await tick();
+
+  expect(jest.mocked(fetchSaleDispatchVoucher).mock.calls.some(([, orderNo]) => orderNo === failedOrderNo)).toBe(true);
+  expect(summaryValue('order')).toBe(failedOrderNo);
+  expectErpStatus('已核验');
+});
+
 it('accepts separate identical no-trace scans, caches page configuration, and avoids per-scan draft writes', async () => {
   await scan(no);
   expectMaterialSummary('1 条明细 / 已扫 0 包');
@@ -1585,6 +1646,55 @@ it('accepts separate identical no-trace scans, caches page configuration, and av
   expect(database.getInventoryBindingMatchByModel).toHaveBeenCalledTimes(1);
   expect(jest.mocked(AsyncStorage.multiSet).mock.calls.filter(([entries]) =>
     entries.some(([key]) => key === STORAGE_KEYS.OUTBOUND_WORK_DRAFT))).toHaveLength(writesBefore);
+});
+
+it('waits for database recovery across two long standby periods and saves buffered scans once in order', async () => {
+  await scan(no);
+  const expectedCodes: string[] = [];
+  for (const cycle of [1, 2]) {
+    jest.setSystemTime(Date.now() + 8 * 60 * 60 * 1000);
+    let ready!: () => void;
+    jest.mocked(database.waitForDatabaseConnectionReady).mockImplementationOnce(() => new Promise(resolve => { ready = resolve; }));
+    const writesBefore = expectedCodes.length;
+    const readsBefore = jest.mocked(database.checkMaterialExists).mock.calls.length;
+    const erpReadsBefore = jest.mocked(fetchSaleDispatchVoucher).mock.calls.length;
+    for (const pack of ['FIRST', 'NEXT']) {
+      const code = `Model A/${cycle}-${pack}/100`;
+      expectedCodes.push(code);
+      await scan(code);
+    }
+    expect(database.checkMaterialExists).toHaveBeenCalledTimes(readsBefore);
+    expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(writesBefore);
+    await act(async () => { ready(); });
+    await tick();
+    expect(fetchSaleDispatchVoucher).toHaveBeenCalledTimes(erpReadsBefore + 1);
+    const writes = jest.mocked(database.addMaterialWithOrder).mock.calls.map(([row]) => row);
+    expect(writes.map(row => row.raw_content)).toEqual(expectedCodes);
+    expect(new Set(writes.map(row => row.id)).size).toBe(expectedCodes.length);
+  }
+});
+
+it('keeps a scan that failed the database readiness check for explicit retry before any write', async () => {
+  await scan(no);
+  jest.mocked(database.waitForDatabaseConnectionReady).mockRejectedValueOnce(new Error('database is closed'));
+  await scan('Model A/100');
+  expect(database.checkMaterialExists).not.toHaveBeenCalled();
+  expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
+  expect(useToast().showToast).toHaveBeenCalledWith(expect.stringContaining('本次扫码尚未写入'), 'warning');
+  await pressAlertButton('待处理扫码已暂停', '继续处理');
+  expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(1);
+  expectMaterialSummary('1 条明细 / 已扫 1 包');
+});
+
+it('drops a late database-ready signal after leaving the outbound screen', async () => {
+  await scan(no);
+  let ready!: () => void;
+  jest.mocked(database.waitForDatabaseConnectionReady).mockImplementationOnce(() => new Promise(resolve => { ready = resolve; }));
+  await scan('Model A/100');
+  await act(async () => { mockScreenFocused = false; root.update(<PDAScanScreen />); });
+  await act(async () => { ready(); });
+  expect(database.checkMaterialExists).not.toHaveBeenCalled();
+  expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
 });
 
 it('announces once when the last ERP material is committed', async () => {

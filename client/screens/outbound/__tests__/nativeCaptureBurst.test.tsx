@@ -80,7 +80,7 @@ jest.mock('@/utils/portableSettings', () => ({
 jest.mock('@/utils/database', () => {
   const actual = jest.requireActual('@/utils/database');
   return {
-    initDatabase: jest.fn(), upsertOrder: jest.fn(), getOrder: jest.fn(),
+    initDatabase: jest.fn(), waitForDatabaseConnectionReady: jest.fn().mockResolvedValue(undefined), upsertOrder: jest.fn(), getOrder: jest.fn(),
     getAllWarehouses: jest.fn(), getDefaultWarehouse: jest.fn(), getMaterialsByOrder: jest.fn(),
     findOutboundOrderWarehouseConflict: jest.fn(),
     getInventoryCodeByModel: jest.fn(), getInventoryBindingMatchByModel: jest.fn(),

@@ -10,6 +10,7 @@ import { RuleRowActions } from '../RuleRowActions';
 import { SupplierManager } from '@/screens/inventory-binding/SupplierManager';
 import { AppModalActions } from '@/components/AppModalActions';
 import { AppModalHeader } from '@/components/AppModalHeader';
+import { AppSegmentedOptions } from '@/components/AppSegmentedOptions';
 import { UiSwitch } from '@/components/UiSwitch';
 import * as database from '@/utils/database';
 
@@ -49,7 +50,8 @@ jest.mock('@/utils/toast', () => {
   return { useToast: () => toast };
 });
 jest.mock('@/components/CustomAlert', () => {
-  const alert = { showAlert: jest.fn(), showConfirm: jest.fn(), showError: jest.fn(), showSuccess: jest.fn(), showWarning: jest.fn(), AlertComponent: null };
+  const alert = { showAlert: jest.fn(), showConfirm: jest.fn(), showError: jest.fn(), showSuccess: jest.fn(), showWarning: jest.fn(),
+    AlertComponent: require('react').createElement('RuleFeedback') };
   return { useCustomAlert: () => alert };
 });
 jest.mock('@/utils/database', () => ({ ...jest.requireActual('@/utils/database'),
@@ -261,6 +263,60 @@ it('shows an inline required-name error for empty and whitespace names and clear
   expect(database.addRule).toHaveBeenCalledWith(expect.objectContaining({ name: '有效名称' }));
 });
 
+it('shows save failures inside the active editor and scrolls to the fields or the sample', async () => {
+  await press('新增解析规则');
+  await input('规则名称', '保留的草稿');
+  const editor = () => root.root.findByType(Modal);
+  const issue = () => editor().findAllByType(Text).find(node => node.props.accessibilityRole === 'alert');
+  const save = () => act(async () => { await editor().findByType(AppModalActions).props.onPrimaryPress(); });
+  const feedback = 'RuleFeedback' as unknown as React.ElementType;
+  expect(editor().findByType(feedback)).toBe(root.root.findByType(feedback));
+  await save();
+  expect(editor().findByType(AppModalHeader).props.title).toBe('手动字段顺序');
+  expect(issue()?.props.children).toBe('请至少选择2个字段');
+  await act(async () => { issue()!.props.onLayout({ nativeEvent: { layout: { y: 0 } } }); });
+  expect(mockScrollTo).toHaveBeenLastCalledWith({ y: 0, animated: false });
+  expect(database.addRule).not.toHaveBeenCalled();
+  await finishSection();
+
+  await act(async () => { sample().props.onAssign(0, 'model', 2); });
+  await act(async () => { sample().props.onAssign(1, 'quantity', 2); });
+  await act(async () => { sample().props.onSampleChange('MODEL/100/EXTRA'); });
+  await save();
+  expect(issue()?.props.children).toContain('样本校验未通过');
+  await act(async () => { issue()!.props.onLayout({ nativeEvent: { layout: { y: 412 } } }); });
+  expect(mockScrollTo).toHaveBeenLastCalledWith({ y: 412, animated: false });
+  expect(database.addRule).not.toHaveBeenCalled();
+  await act(async () => { sample().props.onSampleChange('MODEL/100'); });
+  expect(issue()).toBeUndefined();
+  await save();
+  expect(database.addRule).toHaveBeenCalledWith(expect.objectContaining({ name: '保留的草稿' }));
+  expect(require('@/components/CustomAlert').useCustomAlert().showSuccess).toHaveBeenCalledWith('规则已添加');
+});
+
+it('returns to the terminator setting with an editable draft when a custom terminator is empty', async () => {
+  await press('新增解析规则');
+  await input('规则名称', '末尾设置');
+  await act(async () => { sample().props.onAssign(0, 'model', 2); });
+  await act(async () => { sample().props.onAssign(1, 'quantity', 2); });
+  await press('分隔符与结束符');
+  await act(async () => { root.root.findByType(AppSegmentedOptions).props.onChange('custom'); });
+  await finishSection();
+  const save = () => act(async () => { await root.root.findByType(AppModalActions).props.onPrimaryPress(); });
+  await save();
+  const editor = root.root.findByType(Modal);
+  expect(editor.findByType(AppModalHeader).props.title).toBe('分隔符与结束符');
+  const issue = () => editor.findAllByType(Text).find(node => node.props.accessibilityRole === 'alert');
+  expect(issue()?.props.children).toContain('请输入自定义结束符');
+  await act(async () => { issue()!.props.onLayout({ nativeEvent: { layout: { y: 326 } } }); });
+  expect(mockScrollTo).toHaveBeenLastCalledWith({ y: 326, animated: false });
+  await input('规则结束符', 'END');
+  expect(issue()).toBeUndefined();
+  await finishSection();
+  await save();
+  expect(database.addRule).toHaveBeenCalledWith(expect.objectContaining({ name: '末尾设置', terminator: 'END' }));
+});
+
 it('keeps low-frequency controls secondary and saves new-rule prefixes with the sample after returning', async () => {
   await press('新增解析规则');
   await input('规则名称', 'New');
@@ -404,7 +460,7 @@ it('stays in the diagnosis-linked editor on validation or database save failure'
   expect(root.root.findAllByType(Modal)).toHaveLength(0);
   expect(root.root.findAllByType(AppModalActions)).toHaveLength(1);
   expect(sample().props.rule.name).toBe('保留的修改');
-  expect(require('@/components/CustomAlert').useCustomAlert().showError).toHaveBeenCalledWith('数据库暂不可写');
+  expect(root.root.findAllByType(Text).find(node => node.props.accessibilityRole === 'alert')?.props.children).toBe('数据库暂不可写');
 });
 
 it.each(['取消按钮', '标题关闭', '安卓返回'])('returns to diagnosis through %s without saving', async (method) => {
@@ -584,6 +640,13 @@ it('shows a conflict dialog only when the sample cannot distinguish equal-priori
     expect.any(Array),
     'warning'
   );
+  const [, , choices] = alertMock.showAlert.mock.lastCall;
+  expect(choices.map((choice: { text: string }) => choice.text)).toEqual(['返回检查', '仍然保存']);
+  jest.mocked(database.getAllRules).mockRejectedValueOnce(new Error('列表暂时无法读取'));
+  await act(async () => { choices[1].onPress(); });
+  expect(database.addRule).toHaveBeenCalledTimes(1);
+  expect(alertMock.showSuccess).toHaveBeenCalledWith('规则已添加');
+  expect(alertMock.showError).toHaveBeenCalledWith('解析规则加载失败，请重试');
 });
 
 it('requires a unique rule name before saving', async () => {

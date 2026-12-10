@@ -131,8 +131,8 @@ export const createStyles = (theme: Theme) =>
       paddingHorizontal: Spacing.md,
       paddingTop: Spacing.xs,
     },
-    documentSeparator: {
-      height: Spacing.sm,
+    documentGap: {
+      marginTop: Spacing.sm,
     },
     emptyListContent: {
       flexGrow: 1,
@@ -148,7 +148,7 @@ export const createStyles = (theme: Theme) =>
       shadowOffset: { width: 0, height: 8 },
       shadowOpacity: theme.isDark ? 0.16 : 0.05,
       shadowRadius: 14,
-      elevation: 2,
+      overflow: 'visible',
     },
     documentCardContinued: {
       paddingBottom: 0,
@@ -156,7 +156,6 @@ export const createStyles = (theme: Theme) =>
       borderBottomLeftRadius: 0,
       borderBottomRightRadius: 0,
       shadowOpacity: 0,
-      elevation: 0,
     },
     documentContinuation: {
       paddingHorizontal: Spacing.sm,
@@ -185,6 +184,12 @@ export const createStyles = (theme: Theme) =>
       backgroundColor: withAlpha(theme.primary, theme.isDark ? 0.18 : 0.1),
       borderWidth: BorderWidth.normal,
       borderColor: withAlpha(theme.primary, theme.isDark ? 0.28 : 0.14),
+    },
+    disclosureIcon: {
+      width: 20,
+      height: 20,
+      alignItems: 'center',
+      justifyContent: 'center',
     },
     documentTitleRow: {
       flex: 1,

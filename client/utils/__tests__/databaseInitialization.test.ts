@@ -40,16 +40,19 @@ function createHandle(options: {
   schemaError?: Error;
   migrationError?: Error;
   version?: number;
+  existingFixture?: InstanceType<typeof DatabaseSync>;
 } = {}) {
   const label = `connection-${handles.length + 1}`;
-  const fixture = new DatabaseSync(':memory:');
-  fixtures.push(fixture);
-  fixture.exec(`
-    CREATE TABLE [系统配置] (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-    INSERT INTO [系统配置] VALUES ('install_id', 'initialization-test');
-    INSERT INTO [系统配置] VALUES ('db_version', '${options.version ?? 1}');
-    PRAGMA user_version = ${options.version ?? 1};
-  `);
+  const fixture = options.existingFixture ?? new DatabaseSync(':memory:');
+  if (!options.existingFixture) {
+    fixtures.push(fixture);
+    fixture.exec(`
+      CREATE TABLE [系统配置] (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO [系统配置] VALUES ('install_id', 'initialization-test');
+      INSERT INTO [系统配置] VALUES ('db_version', '${options.version ?? 1}');
+      PRAGMA user_version = ${options.version ?? 1};
+    `);
+  }
   const statements: string[] = [];
   const record = (sql: string) => { statements.push(sql); };
   const adapter = {
@@ -198,6 +201,177 @@ it('sets busy_timeout as the first SQL statement before attempting schema or cle
 
   expect(handles[0].statements[0].trim()).toMatch(/^PRAGMA\s+busy_timeout\s*=\s*5000\s*;?$/i);
   expect(handles[0].statements.some(sql => /DELETE FROM \[系统配置\]/.test(sql))).toBe(true);
+});
+
+it('recovers stale native handles in inbound duplicate checks and the home data probe', async () => {
+  await database.initDatabase();
+  mockOpenDatabase.mockImplementation(async () =>
+    createHandle({ existingFixture: fixtures[0] }).adapter as unknown as SQLiteDatabase);
+
+  const checks: Array<() => Promise<unknown>> = [
+    () => database.assertPackageIsNotSplit(inboundPackageKey),
+    () => database.checkInboundPackageExists(inboundPackageKey),
+    () => database.checkInboundTraceNoExists('TRACE-RECOVERY'),
+    () => database.hasAnyMaterials(),
+  ];
+
+  for (const check of checks) {
+    const failedHandle = handles.at(-1)!;
+    failedHandle.adapter.getFirstAsync.mockRejectedValueOnce(new Error('database is closed'));
+    await check();
+    expect(failedHandle.adapter.closeAsync).toHaveBeenCalledTimes(1);
+    expect(handles.at(-1)).not.toBe(failedHandle);
+  }
+});
+
+it('does not report an empty database when the home material probe keeps failing', async () => {
+  await database.initDatabase();
+  handles.at(-1)!.adapter.getFirstAsync.mockRejectedValue(new Error('database is locked'));
+
+  await expect(database.hasAnyMaterials()).rejects.toThrow('database is locked');
+});
+
+const warehouse = { id: 'W1', name: '测试仓' };
+const order = 'SO-RESUME';
+const inboundPackageKey = JSON.stringify(['RULE-RECOVERY', [['sourceNo', 'PACK-RECOVERY']]]);
+const checkTrace = (trace: string) =>
+  database.checkMaterialExists(order, 'MODEL', 'LOT', undefined, trace, '1', warehouse.id);
+
+it('shares a single readiness probe after idle time on a continuously active screen without probing every scan', async () => {
+  let now = Date.now();
+  const clock = jest.spyOn(Date, 'now').mockImplementation(() => now);
+  const minute = 60_000;
+  try {
+    await database.initDatabase();
+    const reads = handles[0].adapter.getFirstAsync;
+    const probeCount = () => reads.mock.calls.filter(([sql]) => /SELECT 1 AS ok/i.test(sql)).length;
+    await database.waitForDatabaseConnectionReady();
+    const initialProbes = probeCount();
+    for (let i = 0; i < 4; i += 1) {
+      now += 14 * minute;
+      await checkTrace(`ACTIVE-${i}`);
+    }
+    expect(probeCount()).toBe(initialProbes);
+
+    now += 15 * minute + 1;
+    const checking = deferred();
+    const release = deferred();
+    const originalRead = reads.getMockImplementation()!;
+    reads.mockImplementationOnce(async (sql, params) => {
+      checking.resolve();
+      await release.promise;
+      return originalRead(sql, params);
+    });
+    const resumed = Promise.all([
+      database.waitForDatabaseConnectionReady(), checkTrace('IDLE-1'), checkTrace('IDLE-2'),
+    ]);
+    try {
+      await checking.promise;
+      expect(probeCount()).toBe(initialProbes + 1);
+    } finally {
+      release.resolve();
+      await resumed;
+    }
+    now += minute;
+    await checkTrace('AFTER-IDLE');
+    expect(probeCount()).toBe(initialProbes + 1);
+    now -= 2 * minute;
+    await database.waitForDatabaseConnectionReady();
+    expect(probeCount()).toBe(initialProbes + 2);
+    expect(mockOpenDatabase).toHaveBeenCalledTimes(1);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it('keeps the first scan waiting for one shared reconnect across successive days in the same process', async () => {
+  await database.initDatabase();
+  // A new native handle still opens the same warehouse database.
+  mockOpenDatabase.mockImplementation(async () =>
+    createHandle({ existingFixture: fixtures[0] }).adapter as unknown as SQLiteDatabase);
+  const day = 24 * 60 * 60 * 1000;
+  const started = Date.now();
+  const clock = jest.spyOn(Date, 'now');
+  try {
+    for (let cycle = 1; cycle <= 3; cycle += 1) {
+      clock.mockReturnValue(started + cycle * day);
+      const oldHandle = handles[cycle - 1].adapter;
+      const closing = deferred();
+      const releaseClose = deferred();
+      oldHandle.getFirstAsync.mockRejectedValueOnce(new Error('database is closed'));
+      oldHandle.closeAsync.mockImplementationOnce(async () => { closing.resolve(); await releaseClose.promise; });
+      const trace = `TRACE-${cycle}`;
+      const gate = database.ensureDatabaseConnectionReady('wake');
+      await closing.promise;
+      const pending = Promise.all([
+        database.waitForDatabaseConnectionReady(), database.ensureDatabaseConnectionReady('overlapping wake'),
+        checkTrace(trace), checkTrace(trace), database.initDatabase(),
+      ]);
+      const settled = pending.then(() => undefined, () => undefined);
+      try {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(oldHandle.closeAsync).toHaveBeenCalledTimes(1);
+        expect(mockOpenDatabase).toHaveBeenCalledTimes(cycle);
+      } finally {
+        releaseClose.resolve();
+        await Promise.all([gate, settled]);
+      }
+      const [, , first, second] = await pending;
+      expect([first.material, second.material]).toEqual([null, null]);
+      expect(mockOpenDatabase).toHaveBeenCalledTimes(cycle + 1);
+      const id = `EVENT-${cycle}`;
+      await database.addMaterialWithOrder({
+        id, model: 'MODEL', batch: 'LOT', traceNo: trace, raw_content: trace,
+        quantity: 1, order_no: order, customer_name: '客户 A', operation_type: 'outbound',
+        inventory_code: 'TEST-ITEM', scanned_at: new Date(Date.now()).toISOString(),
+        warehouse_id: warehouse.id, warehouse_name: warehouse.name,
+      }, undefined, warehouse);
+      expect((await checkTrace(trace)).material?.id).toBe(id);
+      const rows = await database.getMaterialsByOrder(order, warehouse.id);
+      expect(rows.map(row => row.id).sort()).toEqual(
+        Array.from({ length: cycle }, (_, i) => `EVENT-${i + 1}`));
+    }
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it('a late failure from the previous handle retries the read without closing the healthy replacement', async () => {
+  await database.initDatabase();
+  const oldReadStarted = deferred();
+  const finishOldRead = deferred();
+  handles[0].adapter.getFirstAsync.mockImplementationOnce(async () => {
+    oldReadStarted.resolve();
+    await finishOldRead.promise;
+    throw new Error('database is closed');
+  });
+  const scan = checkTrace('LATE-READ');
+  const settled = scan.then(() => undefined, () => undefined);
+  try {
+    await oldReadStarted.promise;
+    handles[0].adapter.getFirstAsync.mockRejectedValueOnce(new Error('database is not open'));
+    await database.ensureDatabaseConnectionReady('wake with an older query still pending');
+    expect(mockOpenDatabase).toHaveBeenCalledTimes(2);
+  } finally {
+    finishOldRead.resolve();
+    await settled;
+  }
+  await expect(scan).resolves.toMatchObject({ material: null });
+  expect(mockOpenDatabase).toHaveBeenCalledTimes(2);
+  expect(handles[1].adapter.closeAsync).not.toHaveBeenCalled();
+});
+
+it('clears a failed resume check so a later foreground check and scan can recover without restarting', async () => {
+  await database.initDatabase();
+  handles[0].adapter.getFirstAsync.mockRejectedValueOnce(new Error('database is closed'));
+  mockOpenDatabase.mockRejectedValueOnce(new Error('cannot open backup volume'));
+  await expect(database.ensureDatabaseConnectionReady('first wake')).rejects.toThrow('cannot open backup volume');
+  await expect(database.ensureDatabaseConnectionReady('next wake')).resolves.toBeUndefined();
+  await expect(checkTrace('AFTER-RECOVERY')).resolves.toMatchObject({ material: null });
+  const healthyHandle = handles.at(-1)!;
+  const initialQueries = healthyHandle.adapter.getFirstAsync.mock.calls.length;
+  await database.waitForDatabaseConnectionReady();
+  expect(healthyHandle.adapter.getFirstAsync).toHaveBeenCalledTimes(initialQueries);
 });
 
 it('closes and reports a permanent schema error without retrying it', async () => {

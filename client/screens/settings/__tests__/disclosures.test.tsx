@@ -14,6 +14,8 @@ import { listIsolatedWorkDrafts } from '@/utils/workDraftIsolation';
 import { reloadAsync } from 'expo-updates';
 import { getDocumentAsync } from 'expo-document-picker';
 import { readAsStringAsync } from 'expo-file-system/legacy';
+import { isAvailableAsync, shareAsync } from 'expo-sharing';
+import { createRealtimeDatabaseBackupFile, uploadDatabaseBackupToNas } from '@/utils/nasBackup';
 import { readBackupDiagnostic } from '@/utils/backupDiagnostic';
 import { setSoundEnabled } from '@/utils/feedback';
 
@@ -44,11 +46,12 @@ jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({
 jest.mock('@react-native-async-storage/async-storage', () => jest.requireActual('@react-native-async-storage/async-storage/jest/async-storage-mock'));
 jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
 const mockShowAlert = jest.fn((_title: string, _message: string, _buttons: AlertButtonType[]) => undefined);
+const mockShowConfirm = jest.fn((_title: string, _message: string, _onConfirm: () => Promise<void>) => undefined);
 const mockCloseAlert = jest.fn();
 const mockShowError = jest.fn();
 const mockShowSuccess = jest.fn();
 jest.mock('@/components/CustomAlert', () => ({ useCustomAlert: () => ({
-  showAlert: mockShowAlert, showError: mockShowError, showSuccess: mockShowSuccess, close: mockCloseAlert, AlertComponent: null,
+  showAlert: mockShowAlert, showConfirm: mockShowConfirm, showError: mockShowError, showSuccess: mockShowSuccess, close: mockCloseAlert, AlertComponent: null,
 }) }));
 jest.mock('@/utils/toast', () => ({ useToast: () => ({ ToastContainer: () => null }) }));
 jest.mock('@/utils/feedback', () => ({ initSoundSetting: jest.fn(), setSoundEnabled: jest.fn(), isSoundEnabled: () => true, subscribeSoundSetting: () => () => undefined }));
@@ -62,7 +65,7 @@ jest.mock('@/utils/workDraftIsolation', () => ({
     id: 'draft-1', createdAt: '2026-11-27T10:00:00.000Z', databaseFileName: 'snapshot.db', entries: [], lateEntries: [],
   }]),
 }));
-jest.mock('@/utils/nasBackup', () => ({}));
+jest.mock('@/utils/nasBackup', () => ({ createRealtimeDatabaseBackupFile: jest.fn(), uploadDatabaseBackupToNas: jest.fn() }));
 jest.mock('@/utils/backupDiagnostic', () => ({
   readBackupDiagnostic: jest.fn(async () => ({ foreground: null, background: null, success: null })),
   describeBackupDiagnostic: () => ({ label: '暂无成功记录' }),
@@ -79,7 +82,7 @@ jest.mock('@/utils/syncConnection', () => {
 });
 jest.mock('expo-updates', () => ({ reloadAsync: jest.fn() }));
 jest.mock('expo-file-system/legacy', () => ({ readAsStringAsync: jest.fn(), EncodingType: { UTF8: 'utf8' } }));
-jest.mock('expo-sharing', () => ({}));
+jest.mock('expo-sharing', () => ({ isAvailableAsync: jest.fn(), shareAsync: jest.fn() }));
 jest.mock('expo-intent-launcher', () => ({}));
 
 let root: TestRenderer.ReactTestRenderer | undefined;
@@ -98,6 +101,55 @@ afterEach(async () => {
 const item = (title: string) => root!.root.findAllByType(UiListItem).find(node => node.props.title === title)!;
 const press = (title: string) => item(title).findByType(TouchableOpacity).props.onPress();
 const textVisible = (text: string) => root!.root.findAllByType(Text).some(node => node.props.children === text);
+
+const confirmManualBackup = async () => {
+  await act(async () => { root = TestRenderer.create(<SettingsScreen />); });
+  await act(async () => { press('备份与恢复'); });
+  await act(async () => { await press('备份数据库'); });
+  expect(createRealtimeDatabaseBackupFile).not.toHaveBeenCalled();
+  await act(async () => { await mockShowConfirm.mock.lastCall![2](); });
+};
+
+it.each([
+  [true, 'opened', 'success', '分享窗口已打开。如已另存，请到所选位置核对文件。'],
+  [false, 'opened', 'warning', '分享窗口已打开。如已另存，请到所选位置核对文件。'],
+  [true, 'failed', 'warning', '文件分享失败：分享被中断'],
+  [false, 'failed', 'error', '文件分享失败：分享被中断'],
+  [true, 'unavailable', 'warning', '本机不支持文件分享。'],
+  [false, 'unavailable', 'error', '本机不支持文件分享。'],
+  [true, 'probe-failed', 'warning', '文件分享失败：分享服务异常'],
+] as const)('reports manual NAS receipt %s independently of sharing %s', async (uploaded, sharing, icon, shareMessage) => {
+  const localFilePath = 'file:///app/backups/local.db';
+  jest.mocked(createRealtimeDatabaseBackupFile).mockResolvedValueOnce({ localFilePath });
+  if (uploaded) {
+    jest.mocked(uploadDatabaseBackupToNas).mockResolvedValueOnce({ fileName: 'NAS-01.db', remoteUrl: 'https://nas.test/backup/NAS-01.db' });
+  } else {
+    jest.mocked(uploadDatabaseBackupToNas).mockRejectedValueOnce(new Error('网络断开'));
+  }
+  if (sharing === 'probe-failed') {
+    jest.mocked(isAvailableAsync).mockRejectedValueOnce(new Error('分享服务异常'));
+  } else {
+    jest.mocked(isAvailableAsync).mockResolvedValueOnce(sharing !== 'unavailable');
+  }
+  if (sharing === 'failed') jest.mocked(shareAsync).mockRejectedValueOnce(new Error('分享被中断'));
+  if (sharing === 'opened') jest.mocked(shareAsync).mockResolvedValueOnce(undefined);
+
+  await confirmManualBackup();
+
+  expect(uploadDatabaseBackupToNas).toHaveBeenCalledWith(localFilePath, { source: 'manual-export' });
+  expect(shareAsync).toHaveBeenCalledTimes(sharing === 'failed' || sharing === 'opened' ? 1 : 0);
+  const nasMessage = uploaded ? '已备份到 NAS：NAS-01.db' : 'NAS 备份失败：网络断开';
+  expect(mockShowAlert).toHaveBeenLastCalledWith('数据库备份结果',
+    `${nasMessage}\n\n应用内副本已生成。${shareMessage}`, [{ text: '确定' }], icon);
+});
+
+it('keeps an unsuccessful snapshot out of the NAS and share flows', async () => {
+  jest.mocked(createRealtimeDatabaseBackupFile).mockRejectedValueOnce(new Error('快照失败'));
+  await confirmManualBackup();
+  expect(mockShowError).toHaveBeenCalledWith('快照失败');
+  expect(uploadDatabaseBackupToNas).not.toHaveBeenCalled();
+  expect(isAvailableAsync).not.toHaveBeenCalled();
+});
 
 it('tells the operator when a sound change could not be saved', async () => {
   jest.mocked(setSoundEnabled).mockImplementationOnce(async (_enabled, onSaveError) => { onSaveError?.(); });

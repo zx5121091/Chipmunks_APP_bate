@@ -1985,6 +1985,9 @@ export default function InboundScreen() {
       return (
         <TouchableOpacity
           style={styles.checkbox}
+          accessibilityRole="checkbox"
+          accessibilityLabel={`确认入库 ${key.replace('|', ' ').trim()}`}
+          accessibilityState={{ checked: isConfirmed }}
           activeOpacity={0.86}
           onPress={() => toggleConfirm(key)}
         >

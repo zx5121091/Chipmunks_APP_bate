@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
-import { BackHandler, FlatList, Modal, TextInput, TouchableOpacity, View } from 'react-native';
+import { BackHandler, FlatList, Modal, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import {
   BaseNavigationContainer,
   createNavigationContainerRef,
@@ -183,7 +183,7 @@ it('retains the editor after a failed save and permits cancellation after unlock
   await act(async () => { await actions().props.onPrimaryPress(); });
   expect(routes()).toEqual(['home', 'rule-diagnostics', 'rules']);
   expect(actions().props.primaryDisabled).toBe(false);
-  expect(mockShowError).toHaveBeenCalledWith('磁盘写入失败');
+  expect(root.root.findAllByType(Text).find(node => node.props.accessibilityRole === 'alert')?.props.children).toBe('磁盘写入失败');
   await act(async () => { actions().props.onSecondaryPress(); });
   expectOriginalDiagnosis(diagnosisKey);
 });

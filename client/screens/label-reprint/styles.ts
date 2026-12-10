@@ -1,5 +1,6 @@
 import { StyleSheet } from 'react-native';
 import { BorderRadius, BorderWidth, Spacing, Typography, type Theme } from '@/constants/theme';
+import { MIN_TOUCH_TARGET } from '@/utils/responsive';
 
 export const createStyles = (theme: Theme) => StyleSheet.create({
   container: { flex: 1 },
@@ -16,6 +17,17 @@ export const createStyles = (theme: Theme) => StyleSheet.create({
   boundedAction: { width: '100%', minWidth: 0 },
   headerButton: { flexDirection: 'row', gap: 3, paddingHorizontal: 3, minHeight: 38 },
   accountsRow: { flexDirection: 'row', width: '100%', gap: Spacing.xs },
+  labelSummary: { gap: Spacing.xs },
+  labelChoice: {
+    flex: 1, minWidth: 0, minHeight: MIN_TOUCH_TARGET, flexDirection: 'row', gap: Spacing.xs,
+    alignItems: 'center', justifyContent: 'center', paddingHorizontal: Spacing.xs, paddingVertical: Spacing.xs,
+    borderWidth: BorderWidth.normal, borderRadius: BorderRadius.sm, borderColor: theme.primary,
+    backgroundColor: theme.backgroundDefault,
+  },
+  labelChoiceSelected: { backgroundColor: theme.primary },
+  labelChoiceText: { ...Typography.smallMedium, color: theme.primary, textAlign: 'center', flexShrink: 1 },
+  labelChoiceSelectedText: { color: theme.buttonPrimaryText },
+  labelChoiceDisabled: { opacity: 0.5 },
   scanArea: { paddingTop: Spacing.xs },
   hint: { ...Typography.tiny, color: theme.textMuted, marginHorizontal: Spacing.md },
   modeHint: { color: theme.primary, fontWeight: '600' },
@@ -60,7 +72,8 @@ export const createStyles = (theme: Theme) => StyleSheet.create({
   packageRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm },
   packageQuantity: { flex: 1, minWidth: 0 },
   packageRemoveContainer: { flexGrow: 0, flexShrink: 0, alignSelf: 'center' },
-  packageRemove: { width: 'auto', minWidth: 0, minHeight: 32, height: 32, paddingHorizontal: Spacing.xs },
+  packageRemove: { width: 'auto', minWidth: MIN_TOUCH_TARGET, minHeight: MIN_TOUCH_TARGET,
+    height: MIN_TOUCH_TARGET, paddingHorizontal: Spacing.sm },
 });
 
 export const RELABEL_MAX_WIDTH = 520;
@@ -97,6 +110,8 @@ export function createRelabelStyles(theme: Theme, width: number, fontScale: numb
     input: { ...input, flex: 1, minWidth: 0 },
     changed: { borderColor: theme.primary },
     note: { fontSize: size(11), lineHeight: size(15), color: theme.textSecondary },
+    restoreField: { minHeight: MIN_TOUCH_TARGET, minWidth: MIN_TOUCH_TARGET, justifyContent: 'center' },
+    restoreText: { ...Typography.smallMedium, color: theme.primary },
     error: { fontSize: size(13), lineHeight: size(18), color: theme.error },
     footer: {
       flexShrink: 0, zIndex: 1, gap: 2, paddingVertical: gap, paddingHorizontal: size(6),

@@ -1,7 +1,7 @@
 import TestRenderer, { act } from 'react-test-renderer';
 import { AppPressable } from '@/components/AppPressable';
 import * as motion from '@/components/AppMotion';
-import { AppState, FlatList, Text, TouchableOpacity } from 'react-native';
+import { AppState, FlatList, StyleSheet, Text, TouchableOpacity } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import InboundScreen from '../index';
 import PurchaseReceiveScreen from '../../purchase-receive';
@@ -54,13 +54,11 @@ jest.mock('@/hooks/useTheme', () => {
   const theme = jest.requireActual('@/constants/theme').Colors.light;
   return { useTheme: () => ({ theme, isDark: false }) };
 });
-jest.mock('../styles', () => ({ createStyles: () => ({}) }));
 jest.mock('../../purchase-receive/styles', () => ({ createStyles: () => ({}) }));
 jest.mock('../../inventory/styles', () => ({ createStyles: () => ({}) }));
 jest.mock('../../stock-query/styles', () => ({ createStyles: () => ({}) }));
 jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
 jest.mock('@/components/AppEmptyState', () => ({ AppEmptyState: 'Empty' }));
-jest.mock('@/components/AggregatedRecordItem', () => ({ AggregatedRecordItem: 'Record' }));
 jest.mock('@/components/UiRedesign', () => ({
   UiPageHeader: 'Header', UiWorkflowSummary: 'Summary', UiSafeBottomBar: 'Bar', UiToolbarButton: 'Button',
 }));
@@ -1061,6 +1059,34 @@ it('revokes ERP verification on failure instead of allowing local-only completio
   await refresh();
   expect(erpConnectionStatus()).toBe('verified');
   expect(complete().props.disabled).toBe(false);
+});
+
+it('keeps the pending receipt checkbox and model expansion independent after a failed ERP refresh', async () => {
+  await mount();
+  await scan();
+  jest.mocked(erp.fetchPurchaseReceiveVoucher).mockRejectedValueOnce(new Error('ERP unavailable'));
+  await refresh();
+
+  const list = root!.root.findByType(FlatList);
+  const checkbox = () => list.findAllByType(AppPressable).find(node => node.props.accessibilityRole === 'checkbox')!;
+  const modelButton = () => list.findAllByType(AppPressable).find(node =>
+    typeof node.props.onPress === 'function' && node.findAllByType(motion.MotionChevron).length > 0
+  )!;
+  const expanded = () => list.findByType(motion.MotionCollapse).props.open;
+  expect(StyleSheet.flatten(checkbox().props.style)).toMatchObject({ width: 48, minHeight: 48 });
+  expect(checkbox().props.accessibilityLabel).toBe('确认入库 Model A');
+  expect(checkbox().props.accessibilityState.checked).toBe(false);
+  expect(expanded()).toBe(false);
+
+  await act(async () => { checkbox().props.onPress(); });
+  expect(checkbox().props.accessibilityState.checked).toBe(true);
+  expect(expanded()).toBe(false);
+  await act(async () => { modelButton().props.onPress(); });
+  expect(expanded()).toBe(true);
+  expect(checkbox().props.accessibilityState.checked).toBe(true);
+  await act(async () => { checkbox().props.onPress(); });
+  expect(checkbox().props.accessibilityState.checked).toBe(false);
+  expect(expanded()).toBe(true);
 });
 
 it('waits for durable storage and rejects completion/clear during queued scanning', async () => {

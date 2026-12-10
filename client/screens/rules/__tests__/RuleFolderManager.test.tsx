@@ -165,8 +165,36 @@ it('disables a stale batch selection once the rule belongs to a folder', async (
     root.update(<RuleFolderManager {...props} rules={rules.map(rule => ({ ...rule, folderId: 'east' }))} />);
   });
   expect(actions().props.primaryDisabled).toBe(true);
+  expect(card().props.footer.props.children[0].props.children).toContain('所选规则已不在未分组列表');
   await act(async () => { await actions().props.onPrimaryPress(); });
   expect(database.moveRulesToFolder).not.toHaveBeenCalled();
+});
+
+it.each([false, true])('keeps a failed batch move beside its confirmation and supports retry (change target %s)', async changeTarget => {
+  jest.mocked(database.moveRulesToFolder).mockRejectedValueOnce(new Error('暂时无法移动规则'));
+  await render();
+  await tool('批量移动规则');
+  await press('选择规则规则2');
+  await primary();
+  await press('移入极海');
+  await primary();
+  const alert = () => root.root.findAllByType(Text).filter(node => node.props.accessibilityRole === 'alert');
+  expect(card().props.title).toBe('选择目标文件夹');
+  expect(byLabel('移入极海').props.accessibilityState.checked).toBe(true);
+  expect(alert()).toHaveLength(1);
+  expect(card().props.footer.props.children[0].props.children).toBe('暂时无法移动规则');
+  expect(list().findAllByType(Text).some(node => node.props.children === '暂时无法移动规则')).toBe(false);
+  expect(onChanged).not.toHaveBeenCalled();
+  if (changeTarget) {
+    await press('移入东微');
+    expect(alert()).toHaveLength(0);
+  }
+  await primary();
+  expect(database.moveRulesToFolder).toHaveBeenCalledTimes(2);
+  expect(database.moveRulesToFolder).toHaveBeenLastCalledWith(['rule-2'], changeTarget ? 'east' : 'sea');
+  expect(onChanged).toHaveBeenCalledTimes(1);
+  expect(card().props.title).toBe('管理解析规则');
+  expect(alert()).toHaveLength(0);
 });
 
 it('requires explicit confirmation before dissolving and never deletes rules through the UI', async () => {

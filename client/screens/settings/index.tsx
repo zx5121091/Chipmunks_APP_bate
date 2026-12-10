@@ -71,7 +71,7 @@ import {
   uploadDatabaseBackupToNas,
 } from '@/utils/nasBackup';
 import { describeBackupDiagnostic, readBackupDiagnostic, type BackupDiagnostic } from '@/utils/backupDiagnostic';
-import { backendJsonRequest, buildErpProxyPath } from '@/utils/backendApi';
+import { BackendApiError, backendJsonRequest, buildErpProxyPath } from '@/utils/backendApi';
 import {
   ERP_ACCOUNTS,
   isErpAccountAvailable,
@@ -122,8 +122,26 @@ type ErpHealthResponse = {
 const ERP_HEALTH_PATH = buildErpProxyPath('/api/erp/health');
 const ERP_AUTO_CHECK_TTL_MS = 5 * 60 * 1000;
 const ERP_HEALTH_CHECK_TIMEOUT_MS = 8_000;
+const ERP_HEALTH_CHECK_DELAYS_MS = [0, 3_000, 12_000, 30_000];
+const ERP_HEALTH_RETRYABLE_STATUS_CODES = new Set([429, 502, 503, 504]);
 let cachedErpConnectionStates: ErpConnectionStates | null = null;
 let lastErpConnectionCheckAt = 0;
+
+function waitForErpRetry(delayMs: number, signal: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, delayMs);
+    signal.addEventListener('abort', finish, { once: true });
+  });
+}
 
 const getUpdateRequestErrorMessage = (error: unknown): string => {
   return formatUserFacingErrorMessage(error, '检查更新失败，请稍后重试');
@@ -294,31 +312,37 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
 
   const checkErpConnections = useCallback(
     async (options: { force?: boolean } = {}): Promise<void> => {
-      if (erpCheckController.current) return;
+      if (erpCheckController.current) {
+        if (!options.force) return;
+        erpCheckController.current.abort();
+      }
+      const cacheAgeMs = Date.now() - lastErpConnectionCheckAt;
       if (
         !options.force &&
         cachedErpConnectionStates &&
         !Object.values(cachedErpConnectionStates).some(state => state.status === 'error') &&
-        Date.now() - lastErpConnectionCheckAt < ERP_AUTO_CHECK_TTL_MS
+        cacheAgeMs >= 0 &&
+        cacheAgeMs < ERP_AUTO_CHECK_TTL_MS
       ) {
         setErpConnectionStates(cachedErpConnectionStates);
         return;
       }
 
-      setErpConnectionStates(
-        Object.fromEntries(
-          ERP_ACCOUNTS.map((account) => [
-            account.key,
-            isErpAccountAvailable(account)
-              ? { message: '正在检测后端', status: 'checking' as const }
-              : { message: '账套尚未开放', status: 'unavailable' as const },
-          ])
-        ) as ErpConnectionStates
-      );
+      let states = Object.fromEntries(
+        ERP_ACCOUNTS.map((account) => [
+          account.key,
+          isErpAccountAvailable(account)
+            ? { message: '正在检测后端', status: 'checking' as const }
+            : { message: '账套尚未开放', status: 'unavailable' as const },
+        ])
+      ) as ErpConnectionStates;
+      setErpConnectionStates(states);
 
       const controller = new AbortController();
       erpCheckController.current = controller;
       try {
+        const retryKeys = new Set<ErpAccountKey>();
+        let retryAfterDelayMs = 0;
         const checkAccount = async (account: ErpAccountConfig): Promise<[ErpAccountKey, ErpConnectionState]> => {
           if (!isErpAccountAvailable(account)) {
             return [account.key, { message: '账套尚未开放', status: 'unavailable' }];
@@ -341,17 +365,17 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
               throw new Error('后端健康检查未通过');
             }
 
-            const businessIssues: string[] = [];
+            const configurationIssues: string[] = [];
             if (!health.appKeyConfigured || !health.appSecretConfigured) {
-              businessIssues.push('应用凭据');
+              configurationIssues.push('应用凭据');
             }
             if (!health.openTokenConfigured) {
-              businessIssues.push('Token');
+              configurationIssues.push('Token');
             } else if (health.openTokenExpired) {
-              businessIssues.push('Token已过期');
+              configurationIssues.push('Token已过期');
             }
             if (health.tokenOrgMatches === false) {
-              businessIssues.push('Token账套不匹配');
+              configurationIssues.push('Token账套不匹配');
             }
 
             const maintenanceIssues: string[] = [];
@@ -397,11 +421,11 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
                 ? `Token${health.openTokenExpired ? '已到期' : '到期'}：${tokenExpiry}`
                 : undefined;
 
-            if (businessIssues.length > 0) {
+            if (configurationIssues.length > 0) {
               return [
                 account.key,
                 {
-                  message: `业务待完善：${businessIssues.join('、')}`,
+                  message: `配置与凭证待完善：${configurationIssues.join('、')}`,
                   status: 'warning',
                   tokenExpiryText,
                 },
@@ -412,7 +436,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
               return [
                 account.key,
                 {
-                  message: `业务可用 · ${[...maintenanceIssues, messageIssue]
+                  message: `配置与凭证可用 · ${[...maintenanceIssues, messageIssue]
                     .filter(Boolean)
                     .join('、')}`,
                   status: 'warning',
@@ -421,7 +445,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
               ];
             }
 
-            const readyParts = ['业务正常'];
+            const readyParts = ['配置与凭证正常'];
             if (
               health.tokenAutoRefreshEnabled === true &&
               health.tokenRefreshReady !== false
@@ -441,6 +465,16 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
               },
             ];
           } catch (error) {
+            // Retry transport failures and temporary server throttling/outages only.
+            if (
+              (error instanceof Error && error.name === 'BackendNetworkError') ||
+              (error instanceof BackendApiError && ERP_HEALTH_RETRYABLE_STATUS_CODES.has(error.status))
+            ) {
+              retryKeys.add(account.key);
+              if (error instanceof BackendApiError && error.retryAfterMs !== undefined) {
+                retryAfterDelayMs = Math.max(retryAfterDelayMs, error.retryAfterMs);
+              }
+            }
             if (!controller.signal.aborted) logger.warn(`[ERP对接] ${account.name} 健康检查失败:`, error);
             return [
               account.key,
@@ -451,19 +485,25 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
             ];
           }
         };
-        const entries = await Promise.all(ERP_ACCOUNTS.map(async (account) => {
-          const entry = await checkAccount(account);
-          if (erpCheckController.current === controller && !controller.signal.aborted) {
-            const [key, state] = entry;
-            setErpConnectionStates((previous) => ({ ...previous, [key]: state }));
-          }
-          return entry;
-        }));
-
-        if (erpCheckController.current !== controller || controller.signal.aborted) return;
-        const nextStates = Object.fromEntries(entries) as ErpConnectionStates;
-        cachedErpConnectionStates = nextStates;
-        lastErpConnectionCheckAt = Date.now();
+        let accounts = ERP_ACCOUNTS;
+        for (const delayMs of ERP_HEALTH_CHECK_DELAYS_MS) {
+          const retryDelayMs = Math.max(delayMs, retryAfterDelayMs);
+          if (retryDelayMs > 0) await waitForErpRetry(retryDelayMs, controller.signal);
+          if (controller.signal.aborted) return;
+          retryKeys.clear();
+          retryAfterDelayMs = 0;
+          await Promise.all(accounts.map(async account => {
+            const [key, state] = await checkAccount(account);
+            if (controller.signal.aborted) return;
+            states = { ...states, [key]: state };
+            setErpConnectionStates(states);
+          }));
+          if (controller.signal.aborted) return;
+          cachedErpConnectionStates = states;
+          lastErpConnectionCheckAt = Date.now();
+          if (!retryKeys.size || (AppState.currentState != null && AppState.currentState !== 'active')) break;
+          accounts = accounts.filter(account => retryKeys.has(account.key));
+        }
       } finally {
         if (erpCheckController.current === controller) erpCheckController.current = null;
       }
@@ -480,6 +520,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
       return Boolean(controller);
     };
     let lastAppState = AppState.currentState ?? 'active';
+    let interrupted = false;
     if (lastAppState === 'active') void checkErpConnections();
     else {
       setErpConnectionStates((previous) => Object.fromEntries(
@@ -493,7 +534,11 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
     const subscription = AppState.addEventListener('change', nextState => {
       const resumed = nextState === 'active' && lastAppState !== 'active';
       lastAppState = nextState;
-      if (resumed) void checkErpConnections({ force: cancelCheck() });
+      if (nextState !== 'active') interrupted = cancelCheck() || interrupted;
+      else if (resumed) {
+        void checkErpConnections({ force: interrupted || Boolean(erpCheckController.current) });
+        interrupted = false;
+      }
     });
     return () => {
       subscription.remove();
@@ -724,42 +769,42 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
             timeoutMs: 15000,
           });
 
-          let nasBackupFileName: string | null = null;
-          let nasBackupError: string | null = null;
+          let nasUploaded = false;
+          let nasMessage: string;
 
           try {
             const nasBackupResult = await uploadDatabaseBackupToNas(localFilePath, {
               source: 'manual-export',
             });
-            nasBackupFileName = nasBackupResult.fileName;
+            nasUploaded = true;
+            nasMessage = `已备份到 NAS：${nasBackupResult.fileName}`;
             void loadAutoBackupStatus();
           } catch (error) {
-            nasBackupError = error instanceof Error ? error.message : 'NAS 云端备份失败';
+            nasMessage = `NAS 备份失败：${error instanceof Error ? error.message : '请检查连接后重试'}`;
             logger.error('NAS 数据库备份失败:', error);
           }
 
-          const sharingAvailable = await Sharing.isAvailableAsync();
-          if (sharingAvailable) {
-            await Sharing.shareAsync(localFilePath, {
-              mimeType: 'application/x-sqlite3',
-              dialogTitle: '保存数据库备份',
-            });
-          }
-          if (nasBackupError) {
-            if (sharingAvailable) {
-              alert.showWarning(`数据库文件已本地导出，但 NAS 云端备份失败：${nasBackupError}`);
-            } else {
-              alert.showError(`设备不支持文件分享，且 NAS 云端备份失败：${nasBackupError}`);
+          let shareOpened = false;
+          let shareMessage = '本机不支持文件分享。';
+          try {
+            if (await Sharing.isAvailableAsync()) {
+              await Sharing.shareAsync(localFilePath, {
+                mimeType: 'application/x-sqlite3',
+                dialogTitle: '保存数据库备份',
+              });
+              shareOpened = true;
+              shareMessage = '分享窗口已打开。如已另存，请到所选位置核对文件。';
             }
-          } else {
-            alert.showSuccess(
-              nasBackupFileName
-                ? `数据库已备份到 NAS：${nasBackupFileName}${sharingAvailable ? '\n本地分享窗口也已打开' : ''}`
-                : sharingAvailable
-                  ? '数据库文件已打开分享窗口'
-                  : '数据库备份文件已生成，但设备不支持分享'
-            );
+          } catch (error) {
+            shareMessage = `文件分享失败：${error instanceof Error ? error.message : '请重试'}`;
+            logger.error('数据库备份文件分享失败:', error);
           }
+          alert.showAlert(
+            '数据库备份结果',
+            `${nasMessage}\n\n应用内副本已生成。${shareMessage}`,
+            [{ text: '确定' }],
+            nasUploaded && shareOpened ? 'success' : !nasUploaded && !shareOpened ? 'error' : 'warning'
+          );
         } catch (error) {
           logger.error('数据库备份失败:', error);
           const message = error instanceof Error ? error.message : '备份失败，请重试';
@@ -951,15 +996,15 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
       (account) => erpConnectionStates[account.key].status === 'connected'
     ).length;
     if (erpChecking) {
-      return '正在检测ERP后端';
+      return '正在检测服务器配置与凭证状态';
     }
     if (availableAccounts.length === 0) {
       return '尚未开放ERP账套';
     }
     if (availableAccounts.every((account) => erpConnectionStates[account.key].status === 'idle')) {
-      return '尚未检测ERP后端';
+      return '尚未检测服务器配置与凭证状态';
     }
-    return `${connectedCount}/${availableAccounts.length} 套已就绪`;
+    return `服务器配置与凭证状态：${connectedCount}/${availableAccounts.length} 套正常`;
   }, [erpConnectionStates, erpChecking]);
 
   const erpConnectionGroupColor = useMemo(() => {
@@ -1144,6 +1189,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
                     key={account.key}
                     title={account.name}
                     subtitle={connection.message}
+                    showFullSubtitle={connection.status === 'warning' || connection.status === 'error'}
                     metaText={connection.tokenExpiryText}
                     icon={visual.icon}
                     color={visual.color}
@@ -1154,7 +1200,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
               })}
               <UiListItem
                 title="重新检测ERP"
-                subtitle="仅检查后端配置，不消耗ERP业务接口次数"
+                subtitle="仅检查服务器配置与凭证状态，不验证实时畅捷通业务查询"
                 icon="refresh-cw"
                 color={theme.primary}
                 onPress={() => { void checkErpConnections({ force: true }); }}
@@ -1209,7 +1255,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
 
           <UiListItem
             title="备份与恢复"
-            subtitle="配置备份、数据库备份与恢复"
+            subtitle="数据库备份、恢复与 NAS 诊断"
             icon="archive"
             color={theme.cyan}
             onPress={() => toggleSettingsGroup('backup')}

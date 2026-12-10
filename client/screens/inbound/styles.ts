@@ -3,7 +3,7 @@ import { Spacing, BorderRadius, BorderWidth, Theme, Typography } from '@/constan
 import { APP_MODAL_MAX_WIDTH } from '@/constants/modal';
 import { getUiRedesignShadow, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { withAlpha } from '@/utils/colors';
-import { rf } from '@/utils/responsive';
+import { MIN_TOUCH_TARGET, rf } from '@/utils/responsive';
 
 export const createStyles = (theme: Theme) => StyleSheet.create({
   container: {
@@ -244,7 +244,11 @@ export const createStyles = (theme: Theme) => StyleSheet.create({
 
   // 勾选框
   checkbox: {
-    marginRight: rf(6),
+    width: MIN_TOUCH_TARGET,
+    minHeight: MIN_TOUCH_TARGET,
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 
   // 型号内容区域

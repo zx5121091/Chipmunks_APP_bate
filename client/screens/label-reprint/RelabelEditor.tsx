@@ -98,7 +98,9 @@ export function RelabelEditor({ draft, busy, error, onClose, onDraftChange, onPr
         {f.field === 'quantity' ? <IntegerInput {...input} /> :
           <TextInput {...input} autoCapitalize="none" autoCorrect={false} underlineColorAndroid="transparent" />}</View>
       {changed && <Pressable disabled={busy} accessibilityRole="button" accessibilityLabel={`恢复${f.caption}原值`}
-        onPress={() => change(i, f.initial)}><Text style={s.note}>原值 {f.initial || '空'} · 恢复</Text></Pressable>}
+        style={s.restoreField} onPress={() => change(i, f.initial)}>
+        <Text style={s.note}>原值 {f.initial || '空'} · <Text style={s.restoreText}>恢复</Text></Text>
+      </Pressable>}
     </View>;
   };
   return <AppModalViewport style={[s.overlay, padding]}>

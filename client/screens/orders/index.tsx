@@ -2,7 +2,7 @@ import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { MotionPresence } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { memo, useState, useCallback, useMemo, useRef, useEffect, useLayoutEffect } from 'react';
-import { View, Text, TextInput, ActivityIndicator, FlatList } from 'react-native';
+import { View, Text, TextInput, ActivityIndicator, FlatList, Platform } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect } from 'expo-router';
 import { Feather, FontAwesome6 } from '@expo/vector-icons';
@@ -68,40 +68,40 @@ const OrderCard = memo(function OrderCard({ order, expanded, hasDetails, loading
   const customerName = order.customer_name?.trim();
   const toggleOrder = () => onToggle(order);
   return (
-    <AnimatedCard disablePressAnimation onPress={toggleOrder}>
-      <View style={[styles.orderItem, hasDetails && styles.orderItemExpanded]}>
-        <View style={styles.orderHeader}>
-          <View style={styles.orderHeaderLeft}>
-            {loading ? <ActivityIndicator size="small" color={primary} /> : (
-              <Feather name={expanded ? 'chevron-down' : 'chevron-right'} size={18} color={textSecondary} />
-            )}
-            <TouchableOpacity style={styles.orderNoTarget} feedback="none"
-              accessibilityRole="button" accessibilityLabel={`订单号，${order.order_no}`}
-              accessibilityHint="点击展开或收起，长按复制"
-              onPress={toggleOrder} onLongPress={() => onCopy('订单号', order.order_no)}>
-              <Text style={styles.orderNo} numberOfLines={expanded ? undefined : 1} ellipsizeMode="tail">{order.order_no}</Text>
-            </TouchableOpacity>
-          </View>
-          <Text style={styles.orderDate}>{formatDate(order.created_at)}</Text>
-        </View>
-        <View style={styles.orderContent}>
-          {customerName ? (
-            <TouchableOpacity style={styles.orderInfo} feedback="none"
-              accessibilityRole="button" accessibilityLabel={`客户名称，${customerName}`}
-              accessibilityHint="点击展开或收起，长按复制"
-              onPress={toggleOrder} onLongPress={() => onCopy('客户名称', customerName)}>
-              <Text style={styles.customerName} numberOfLines={expanded ? undefined : 1}>
-                {order.operation_type === 'sales_return' ? `销售退货 · ${customerName}` : customerName}
-              </Text>
-            </TouchableOpacity>
-          ) : (
-            <View style={styles.orderInfo}>
-              <Text style={styles.noCustomer} numberOfLines={1}>暂无客户名称</Text>
-            </View>
+    <TouchableOpacity feedback="none" testID={`history-order-${order.id}`} onPress={toggleOrder}
+      accessibilityState={{ expanded }}
+      style={[styles.orderItem, Platform.OS === 'android' && styles.androidHistoryCard, hasDetails && styles.orderItemExpanded]}>
+      <View style={styles.orderHeader}>
+        <View style={styles.orderHeaderLeft}>
+          {loading ? <ActivityIndicator size="small" color={primary} /> : (
+            <Feather name={expanded ? 'chevron-down' : 'chevron-right'} size={18} color={textSecondary} />
           )}
+          <TouchableOpacity style={styles.orderNoTarget} feedback="none"
+            accessibilityRole="button" accessibilityLabel={`订单号，${order.order_no}`}
+            accessibilityHint="点击展开或收起，长按复制"
+            onPress={toggleOrder} onLongPress={() => onCopy('订单号', order.order_no)}>
+            <Text style={styles.orderNo} numberOfLines={expanded ? undefined : 1} ellipsizeMode="tail">{order.order_no}</Text>
+          </TouchableOpacity>
         </View>
+        <Text style={styles.orderDate}>{formatDate(order.created_at)}</Text>
       </View>
-    </AnimatedCard>
+      <View style={styles.orderContent}>
+        {customerName ? (
+          <TouchableOpacity style={styles.orderInfo} feedback="none"
+            accessibilityRole="button" accessibilityLabel={`客户名称，${customerName}`}
+            accessibilityHint="点击展开或收起，长按复制"
+            onPress={toggleOrder} onLongPress={() => onCopy('客户名称', customerName)}>
+            <Text style={styles.customerName} numberOfLines={expanded ? undefined : 1}>
+              {order.operation_type === 'sales_return' ? `销售退货 · ${customerName}` : customerName}
+            </Text>
+          </TouchableOpacity>
+        ) : (
+          <View style={styles.orderInfo}>
+            <Text style={styles.noCustomer} numberOfLines={1}>暂无客户名称</Text>
+          </View>
+        )}
+      </View>
+    </TouchableOpacity>
   );
 });
 

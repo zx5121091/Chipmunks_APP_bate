@@ -54,7 +54,6 @@ const STANDARD_PURCHASE_RECEIVE_CODE_PATTERN = /^II-\d{4}-\d{2}-\d{2}-\d{2,3}$/i
 
 type PendingListLoadOptions = {
   forceRefresh?: boolean;
-  background?: boolean;
 };
 
 export default function PurchaseReceiveScreen() {
@@ -74,12 +73,13 @@ export default function PurchaseReceiveScreen() {
   const loadingDetailCodeRef = useRef('');
   const pendingListLoadRef = useRef<{ accountKey: ErpAccountConfig['key']; requestId: number } | null>(null);
   const [initialPendingSnapshot] = useState(() => getPendingPurchaseReceivesSnapshot(ERP_ACCOUNTS[0].key));
-  const hasPendingListRef = useRef(Boolean(initialPendingSnapshot));
+  const lastListTimeRef = useRef(initialPendingSnapshot?.cachedAt || '');
   const [selectedAccount, setSelectedAccount] = useState<ErpAccountConfig>(ERP_ACCOUNTS[0]);
   const [items, setItems] = useState<PurchaseReceiveListItem[]>(initialPendingSnapshot?.data.items || []);
   const [updatedAt, setUpdatedAt] = useState(initialPendingSnapshot?.cachedAt || '');
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [listError, setListError] = useState<{ message: string; cachedAt: string } | null>(null);
   const [errorMessage, setErrorMessage] = useState('');
   const [expandedCode, setExpandedCode] = useState('');
   const [loadingDetailCode, setLoadingDetailCode] = useState('');
@@ -95,20 +95,20 @@ export default function PurchaseReceiveScreen() {
     account: ErpAccountConfig,
     options: PendingListLoadOptions = {}
   ) => {
-    const { forceRefresh = false, background = false } = options;
+    const { forceRefresh = false } = options;
     if (pendingListLoadRef.current?.accountKey === account.key) return;
     const requestId = requestIdRef.current + 1;
     requestIdRef.current = requestId;
 
     if (!isErpAccountAvailable(account)) {
+      lastListTimeRef.current = '';
       setItems([]);
       setUpdatedAt('');
-      setErrorMessage(`${account.name}账套暂未开放`);
+      setListError(null);
       return;
     }
 
     pendingListLoadRef.current = { accountKey: account.key, requestId };
-    if (!background) setErrorMessage('');
     if (forceRefresh) {
       setRefreshing(true);
     }
@@ -116,10 +116,11 @@ export default function PurchaseReceiveScreen() {
     try {
       const snapshot = getPendingPurchaseReceivesSnapshot(account.key);
       if (snapshot) {
-        hasPendingListRef.current = true;
+        lastListTimeRef.current = snapshot.cachedAt;
         setItems(snapshot.data.items);
         setUpdatedAt(snapshot.cachedAt);
-      } else if (!hasPendingListRef.current) {
+        setLoading(false);
+      } else if (!lastListTimeRef.current) {
         setLoading(true);
         const cached = await loadCachedPendingPurchaseReceives(account.key);
         if (
@@ -128,7 +129,7 @@ export default function PurchaseReceiveScreen() {
           !isForegroundState(appStateRef.current)
         ) return;
         if (cached) {
-          hasPendingListRef.current = true;
+          lastListTimeRef.current = cached.cachedAt;
           setItems(cached.data.items);
           setUpdatedAt(cached.cachedAt);
           setLoading(false);
@@ -141,16 +142,21 @@ export default function PurchaseReceiveScreen() {
         focusedRef.current &&
         isForegroundState(appStateRef.current)
       ) {
-        hasPendingListRef.current = true;
+        lastListTimeRef.current = cache.cachedAt;
         setItems(cache.data.items);
         setUpdatedAt(cache.cachedAt);
+        // 回到前台可能只读到同一份缓存，保留最近一次 ERP 刷新失败的提示。
+        setListError(previous =>
+          !forceRefresh && previous?.cachedAt === cache.cachedAt ? previous : null
+        );
       }
     } catch (error) {
       logger.error('[采购入库] 加载未审单据失败:', error);
-      if (requestId === requestIdRef.current && !background) {
-        setErrorMessage(
-          formatUserFacingErrorMessage(error, '采购入库单查询失败，请稍后重试')
-        );
+      if (requestId === requestIdRef.current && focusedRef.current && isForegroundState(appStateRef.current)) {
+        setListError({
+          message: formatUserFacingErrorMessage(error, '采购入库单查询失败，请稍后重试'),
+          cachedAt: lastListTimeRef.current,
+        });
       }
     } finally {
       if (requestId === requestIdRef.current) {
@@ -242,10 +248,9 @@ export default function PurchaseReceiveScreen() {
       let entryListRefreshRequired = true;
       const refreshWhenIdle = (options: {
         includeList?: boolean;
-        background?: boolean;
         useStatusCache?: boolean;
       } = {}) => {
-        const { includeList = false, background = true, useStatusCache = false } = options;
+        const { includeList = false, useStatusCache = false } = options;
         if (
           !focusedRef.current ||
           !isForegroundState(appStateRef.current) ||
@@ -257,14 +262,11 @@ export default function PurchaseReceiveScreen() {
           // 每次进入页面查一次最新单据；之后回到前台仍采用每日预加载策略。
           const forceRefresh = entryListRefreshRequired;
           entryListRefreshRequired = false;
-          void loadPendingList(selectedAccount, {
-            background: background && !forceRefresh,
-            forceRefresh,
-          });
+          void loadPendingList(selectedAccount, { forceRefresh });
         }
         void loadPurchaseReceiveStatuses(selectedAccount, useStatusCache);
       };
-      refreshWhenIdle({ includeList: true, background: false, useStatusCache: true });
+      refreshWhenIdle({ includeList: true, useStatusCache: true });
       void loadCompletedVoucherCodes(selectedAccount);
 
       const statusTimer = setInterval(() => {
@@ -327,6 +329,9 @@ export default function PurchaseReceiveScreen() {
     };
   }, [auditedVoucherCodes, completedVoucherCodes, items]);
 
+  const pendingCountLabel = updatedAt
+    ? (completedItems.length ? `${pendingItems.length} 待 / ${completedItems.length} 已入` : `${pendingItems.length} 张`)
+    : (listError ? '未获取' : '待查询');
   const workflowSummaryItems = useMemo(
     () => [
       {
@@ -338,12 +343,8 @@ export default function PurchaseReceiveScreen() {
       },
       {
         key: 'pending',
-        label: '待入库',
-        value: selectedAccountAvailable
-          ? completedItems.length > 0
-            ? `${pendingItems.length} 待 / ${completedItems.length} 已入`
-            : `${pendingItems.length} 张`
-          : '未开放',
+        label: updatedAt && listError ? '上次待入库' : '待入库',
+        value: selectedAccountAvailable ? pendingCountLabel : '未开放',
         icon: 'file-text' as const,
         color: pendingItems.length > 0 ? theme.success : theme.textMuted,
       },
@@ -356,7 +357,8 @@ export default function PurchaseReceiveScreen() {
       },
     ],
     [
-      completedItems.length,
+      listError,
+      pendingCountLabel,
       pendingItems.length,
       selectedAccount,
       selectedAccountAvailable,
@@ -379,14 +381,15 @@ export default function PurchaseReceiveScreen() {
     manualVoucherCodeRef.current = '';
     setSelectedAccount(account);
     const snapshot = getPendingPurchaseReceivesSnapshot(account.key);
-    hasPendingListRef.current = Boolean(snapshot);
+    lastListTimeRef.current = snapshot?.cachedAt || '';
     setItems(snapshot?.data.items || []);
     setCompletedVoucherCodes(new Set());
-      setPartialVoucherCodes(new Set());
+    setPartialVoucherCodes(new Set());
     setAuditedVoucherCodes(new Set());
     setUpdatedAt(snapshot?.cachedAt || '');
     setLoading(false);
     setRefreshing(false);
+    setListError(null);
     setErrorMessage('');
     setExpandedCode('');
     setLoadingDetailCode('');
@@ -718,6 +721,18 @@ export default function PurchaseReceiveScreen() {
     ]
   );
 
+  let emptyTitle = '暂无未审采购入库单';
+  let emptyDescription = '下拉刷新读取ERP待入库单';
+  if (!selectedAccountAvailable) {
+    emptyTitle = '账套暂未开放';
+    emptyDescription = `${selectedAccount.name}暂不能查询采购入库单`;
+  } else if (!updatedAt) {
+    emptyTitle = listError ? '未能读取待入库单' : '等待读取待入库单';
+    if (listError) emptyDescription = `${listError.message}\n下拉刷新重试`;
+  } else if (listError) {
+    emptyTitle = '上次查询无待入库单';
+  }
+
   return (
     <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
       <View style={styles.container}>
@@ -796,10 +811,11 @@ export default function PurchaseReceiveScreen() {
         <View style={styles.listSection}>
           <View style={styles.listHeader}>
             <Text style={styles.listTitle}>采购入库单</Text>
-            <Text style={styles.listCount}>
+            {updatedAt ? <Text style={styles.listCount}>
+              {listError ? '上次 ' : ''}
               {pendingItems.length} 待入
               {completedItems.length > 0 ? ` · ${completedItems.length} 已入` : ''}
-            </Text>
+            </Text> : null}
           </View>
           {<MotionContent contentKey={loading} direction="fade" style={{ flex: 1 }}>{loading ? (
             <View style={styles.loadingState}>
@@ -827,15 +843,17 @@ export default function PurchaseReceiveScreen() {
               alwaysBounceVertical
               keyboardShouldPersistTaps="handled"
               removeClippedSubviews={Platform.OS === 'android'}
+              ListHeaderComponent={listError && updatedAt ? (
+                <View style={styles.errorCard} accessibilityRole="alert">
+                  <Feather name="alert-circle" size={18} color={theme.error} />
+                  <Text style={styles.errorText}>刷新失败，显示上次查询结果。{listError.message}</Text>
+                </View>
+              ) : null}
               ListEmptyComponent={
                 <AppEmptyState
-                  icon="inbox"
-                  title={selectedAccountAvailable ? '暂无未审采购入库单' : '账套暂未开放'}
-                  description={
-                    selectedAccountAvailable
-                      ? '下拉刷新读取ERP待入库单'
-                      : `${selectedAccount.name}暂不能查询采购入库单`
-                  }
+                  icon={listError && !updatedAt ? 'alert-circle' : 'inbox'}
+                  title={emptyTitle}
+                  description={emptyDescription}
                   compact
                   style={styles.empty}
                 />

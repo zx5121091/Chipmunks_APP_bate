@@ -39,6 +39,7 @@ import { useCustomAlert } from '@/components/CustomAlert';
 import { createStyles } from './styles';
 import {
   initDatabase,
+  waitForDatabaseConnectionReady,
   upsertOrder,
   addMaterialWithOrder,
   getOrder,
@@ -185,6 +186,7 @@ interface PendingOutboundUnpack {
 
 interface OutboundScanOptions {
   fromQueue?: boolean;
+  orderLookupOnly?: boolean;
   materialId?: string;
   expectedOrderNo?: string;
   expectedWarehouseId?: string;
@@ -808,7 +810,7 @@ export default function PDAScanScreen() {
   const inputEventSequenceRef = useRef(0);
   const requestBackRef = useRef<() => void>(() => undefined);
   const pendingScanCodesRef = useRef<PendingOutboundScan[]>([]);
-  const processScanRef = useRef<(code: string, options?: OutboundScanOptions) => Promise<void>>(async () => undefined);
+  const processScanRef = useRef<(code: string, options?: OutboundScanOptions) => Promise<'order-ready' | void>>(async () => undefined);
   const scannerFocusBlockedRef = useRef(false);
   const orderNoRef = useRef(''); // 批量写入后据此判断当前订单是否已变化。
   const customerNameRef = useRef('');
@@ -846,6 +848,7 @@ export default function PDAScanScreen() {
   // 当前订单
   const [orderNo, setOrderNo] = useState('');
   const [customerName, setCustomerName] = useState('');
+  const erpRecoveryOrderNoRef = useRef('');
 
   const setActiveOrderNo = useCallback((nextOrderNo: string) => {
     if (nextOrderNo !== orderNoRef.current) {
@@ -1740,11 +1743,25 @@ export default function PDAScanScreen() {
 
   const handleRefreshErpVoucher = useCallback(async () => {
     const sessionId = pageSessionRef.current;
+    const recoveryOrderNo = erpRecoveryOrderNoRef.current;
     const activeVoucher = erpVoucherRef.current;
     const activeOrderNo = orderNoRef.current;
     const account = activeOrderNo ? getErpAccountByOutboundOrderNo(activeOrderNo) : null;
-    if (!activeOrderNo || processingRef.current || pendingOutboundUnpackRef.current ||
-        isErpOrderLoading || (!activeVoucher && !account)) {
+    if (processingRef.current || pendingOutboundUnpackRef.current || isErpOrderLoading) {
+      focusScannerInput(0);
+      return;
+    }
+
+    if (recoveryOrderNo) {
+      if (!getErpAccountByOutboundOrderNo(recoveryOrderNo)) {
+        showToast('失败单号无法匹配当前 ERP 账套，请核对单号规则', 'error');
+        return;
+      }
+      await processScanRef.current(recoveryOrderNo, { orderLookupOnly: true });
+      return;
+    }
+
+    if (!activeOrderNo || (!activeVoucher && !account)) {
       focusScannerInput(0);
       return;
     }
@@ -1795,10 +1812,10 @@ export default function PDAScanScreen() {
     isCurrentSession,
     isErpOrderLoading,
     markErpVoucherUnverified,
+    showToast,
     resumePendingScanCodes,
     saveOutboundWorkDraft,
     setActiveCustomerName,
-    showToast,
     warehouses,
   ]);
 
@@ -1969,7 +1986,7 @@ export default function PDAScanScreen() {
 
   // 处理扫描（带参数版本）
   const processScan = useCallback(
-    async (rawCode: string, options: OutboundScanOptions = {}) => {
+    async (rawCode: string, options: OutboundScanOptions = {}): Promise<'order-ready' | void> => {
       let code = rawCode;
       const sessionId = pageSessionRef.current;
       const eventId = options.materialId || `outbound-${Date.now()}-${++inputEventSequenceRef.current}-${generateId()}`;
@@ -1994,6 +2011,28 @@ export default function PDAScanScreen() {
         setPendingScanCount(pendingScanCodesRef.current.length);
       };
       try {
+        try {
+          await waitForDatabaseConnectionReady();
+        } catch (error) {
+          if (!isCurrentSession(sessionId)) return;
+          if (options.orderLookupOnly || options.recoveryItem) throw error;
+          // No scan validation or write has started. Keep the original event at the head of the queue.
+          const isOrder = isOutboundOrderScan(rawCode, outboundWarehouseOrderRules, outboundOrderRule, warehouses);
+          const expectedOrderNo = options.expectedOrderNo ?? (isOrder ? undefined : activeOrderNo || undefined);
+          const belongsToActiveOrder = !isOrder && !!activeOrderNo && expectedOrderNo === activeOrderNo;
+          pendingScanCodesRef.current.unshift({
+            ...options, code: rawCode, isOrder, materialId: eventId,
+            expectedWarehouseId: options.expectedWarehouseId ?? (belongsToActiveOrder ? activeWarehouse?.id : undefined),
+            expectedOrderNo,
+          });
+          setPendingScanCount(pendingScanCodesRef.current.length);
+          pausePendingScans();
+          logger.warn('[扫码出库] 等待数据库就绪失败，扫码尚未写入:', error);
+          showToast('数据库暂未就绪，本次扫码尚未写入，已保留在待处理队列', 'warning');
+          void feedbackWarning('数据库暂未就绪，扫码已暂停');
+          return;
+        }
+        ensureCurrent();
         const confirmedPrefix = options.confirmedNativePrefix;
         if (confirmedPrefix && isInternalLabelInput(confirmedPrefix) &&
             code.length > confirmedPrefix.length && code.startsWith(confirmedPrefix)) {
@@ -2009,6 +2048,7 @@ export default function PDAScanScreen() {
           : null;
         const hasWarehouseSampleRules = Object.keys(outboundWarehouseOrderRules).length > 0;
         const isOrderNoScan = isOutboundOrderScan(code, outboundWarehouseOrderRules, outboundOrderRule, warehouses);
+        if (options.orderLookupOnly && !isOrderNoScan) throw new Error('历史扫码中的原订单号无法识别，请核对单号');
         // 订单号仍可用一维码录入；无分隔符的物料码静默忽略。
         if (!internalInput && !isOrderNoScan && !isQRCode(code)) {
           activeRulesRef.current ??= await getActiveRules();
@@ -2027,7 +2067,8 @@ export default function PDAScanScreen() {
             throw new Error(`这笔待处理扫码属于 ${options.expectedOrderNo}，请先加载该订单再继续`);
           }
         }
-        if (erpVoucherRecoveryRequired && activeOrderNo && !isOrderNoScan) {
+        if (erpVoucherRecoveryRequired && activeOrderNo && !isOrderNoScan &&
+            (!activeErpVoucher || !isErpVoucherVerified(activeErpVoucher))) {
           retainQueuedMaterial();
           showToast(erpVerificationErrorRef.current || 'ERP单据未验证，请重新扫描订单或点击刷新', 'error');
           void feedbackError('订单未核验，请重新扫描订单');
@@ -2113,10 +2154,11 @@ export default function PDAScanScreen() {
               }
               const isReturn = getSaleDispatchDirection(activeErpVoucher.lines) === 'sales_return';
               const complete = isSaleDispatchOrderComplete(activeErpVoucher.lines, scanRecordsRef.current);
+              erpRecoveryOrderNoRef.current = '';
               showToast(isReturn ? (complete ? '本单退货已收齐' : '当前退货单，请继续扫码')
                 : (complete ? '本单已扫完' : '当前订单，请继续扫码'), 'success');
               void announceErpOrderReady(complete ? 'complete' : 'current', workWarehouse, isReturn);
-              return;
+              return 'order-ready';
             }
 
             setIsErpOrderLoading(true);
@@ -2192,6 +2234,7 @@ export default function PDAScanScreen() {
               markErpVoucherVerified(voucher, receivedAt);
             }
             setErpVoucherRecoveryRequired(false);
+            erpRecoveryOrderNoRef.current = '';
 
             const [warehousePersistence] = await Promise.all([
               shouldPersistWarehouse
@@ -2269,7 +2312,7 @@ export default function PDAScanScreen() {
             const status = currentOrderComplete ? 'complete'
               : isSameOrder ? 'current' : isSwitchingOrder ? 'switched' : 'loaded';
             void announceErpOrderReady(status, readyWarehouse, isReturn);
-            return;
+            return 'order-ready';
           }
 
           // 格式匹配不代表已确定 ERP 账套。拒绝未知单号时保留当前已核验作业，
@@ -2763,7 +2806,9 @@ export default function PDAScanScreen() {
           void feedbackWarning('供应商归属异常，请查看提示');
           return;
         }
-        if (getErpAccountByOutboundOrderNo(normalizeOrderNoCandidate(code))) {
+        const failedOrderNo = normalizeOrderNoCandidate(code);
+        if (getErpAccountByOutboundOrderNo(failedOrderNo)) {
+          erpRecoveryOrderNoRef.current = failedOrderNo;
           markErpVoucherUnverified();
           setErpVoucherRecoveryRequired(true);
         }
@@ -3494,7 +3539,7 @@ export default function PDAScanScreen() {
         [{ text: '取消', style: 'cancel' }, { text: '查看原订单', onPress: () => {
           setShowLegacyReview(false);
           scannerFocusBlockedRef.current = false;
-          void processScanRef.current(item.parsed.orderNo);
+          void processScanRef.current(item.parsed.orderNo, { orderLookupOnly: true });
         } }, { text: '已核对，移除待核对', onPress: () => {
           void (async () => {
             await scanQueue.discardReviewed(item.id);
@@ -3507,9 +3552,13 @@ export default function PDAScanScreen() {
     pausePendingScans();
     setShowLegacyReview(false);
     scannerFocusBlockedRef.current = false;
-    await processScanRef.current(item.parsed.orderNo);
-    if (!isCurrentSession(sessionId) || orderNoRef.current !== item.parsed.orderNo ||
-        !erpVoucherRef.current || !isErpVoucherVerified(erpVoucherRef.current)) return;
+    const orderResult = await processScanRef.current(item.parsed.orderNo, { orderLookupOnly: true });
+    if (!isCurrentSession(sessionId)) return;
+    if (orderResult !== 'order-ready' || orderNoRef.current !== item.parsed.orderNo ||
+        !erpVoucherRef.current || !isErpVoucherVerified(erpVoucherRef.current)) {
+      setShowLegacyReview(true);
+      return;
+    }
     // 手动恢复在同一处理链内继续；旁边的实时扫码仍保持暂停，不会跨订单混写。
     if (postProcessTimerRef.current) clearTimeout(postProcessTimerRef.current);
     postProcessTimerRef.current = null;

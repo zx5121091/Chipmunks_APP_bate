@@ -7,7 +7,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, RefreshControl, Text, View } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import { Feather, FontAwesome6 } from '@expo/vector-icons';
-import { AnimatedCard } from '@/components/AnimatedCard';
 import { AppEmptyState } from '@/components/AppEmptyState';
 import { AppPillToast, AppPillToastType } from '@/components/AppPillToast';
 import { Screen } from '@/components/Screen';
@@ -192,7 +191,7 @@ export default function InventoryRecordsScreen() {
   }, []);
 
   const onDetailReadFailure = useCallback(() => showNotice('明细加载失败，请点击单据重试', 'error'), [showNotice]);
-  const { detailsByKey, expandedKeys, expandedKeysRef, loadingKeys, toggle, refreshDetails, discardPending, removeCachedRow } =
+  const { detailsByKey, expandedKeys, expandedKeysRef, toggle, refreshDetails, discardPending, removeCachedRow } =
     useDocumentDetails(getDocumentKey, readDocumentRows, getDetailGroups, onDetailReadFailure);
 
   const loadDocuments = useCallback(async (accountKey: ErpAccountKey | null, asRefresh = false, silent = false) => {
@@ -557,19 +556,23 @@ export default function InventoryRecordsScreen() {
     </View>
   ), [styles, theme.textSecondary, toggleDetailGroup]);
 
-  const renderDocument = useCallback(({ item }: { item: InventoryCheckDocumentSummary }) => {
+  const renderDocument = useCallback((item: InventoryCheckDocumentSummary, index: number) => {
     const key = getDocumentKey(item);
-    const isExpanded = expandedKeys.has(key);
-    const detailLoading = loadingKeys.has(key);
+    const wantsDetails = expandedKeys.has(key);
+    const isExpanded = wantsDetails && Boolean(detailsByKey[key]);
+    const detailLoading = wantsDetails && !isExpanded;
     const hasContinuation = continuedDocumentKeys.has(key);
     const syncing = syncingKeys.has(key);
     return (
-      <AnimatedCard disablePressAnimation onPress={() => toggleDocument(item)} onLongPress={() => handleDeleteDocument(item)}>
+      <TouchableOpacity feedback="none" testID="history-document-header"
+        accessibilityRole="button" accessibilityState={{ expanded: isExpanded, busy: detailLoading }}
+        style={[styles.documentCard, index > 0 && styles.documentGap, hasContinuation && styles.documentCardContinued]}
+        onPress={() => toggleDocument(item)} onLongPress={() => handleDeleteDocument(item)}>
         <HistoryDocumentContent item={item} number={item.check_no} date={item.check_date}
           accountLabel={getDocumentAccountLabel(item)} icon="check-square" quantityLabel="实盘"
-          isExpanded={isExpanded} detailLoading={detailLoading} hasContinuation={hasContinuation}
+          isExpanded={isExpanded} detailLoading={detailLoading}
           syncing={syncing} resyncDocument={handleResyncDocument} theme={theme} styles={styles}>
-          {isExpanded && !detailLoading ? (
+          {isExpanded ? (
             <View testID="document-expanded-details" style={styles.detailWrap}>
               <View style={styles.detailHintRow}>
                 <Text style={styles.detailHint}>点型号展开明细，长按明细可删除</Text>
@@ -577,22 +580,22 @@ export default function InventoryRecordsScreen() {
             </View>
           ) : null}
         </HistoryDocumentContent>
-      </AnimatedCard>
+      </TouchableOpacity>
     );
   }, [
     continuedDocumentKeys,
     expandedKeys,
     handleDeleteDocument,
     handleResyncDocument,
-    loadingKeys,
+    detailsByKey,
     styles,
     theme,
     toggleDocument,
     syncingKeys,
   ]);
 
-  const renderHistoryRow = useCallback(({ item }: { item: HistoryRow }) => {
-    if (!('kind' in item)) return renderDocument({ item });
+  const renderHistoryRow = useCallback(({ item, index }: { item: HistoryRow; index: number }) => {
+    if (!('kind' in item)) return renderDocument(item, index);
     if (item.kind === 'group') return renderDetailGroup(item);
     return (
       <View style={[styles.documentContinuation, item.lastInDocument && styles.documentContinuationEnd]}>
@@ -612,20 +615,11 @@ export default function InventoryRecordsScreen() {
     []
   );
 
-  const renderDocumentSeparator = useCallback(({ leadingItem }: { leadingItem?: HistoryRow }) => {
-    if (!leadingItem) return null;
-    const needsGap = 'kind' in leadingItem
-      ? leadingItem.lastInDocument
-      : !continuedDocumentKeys.has(getDocumentKey(leadingItem));
-    return needsGap ? <View style={styles.documentSeparator} /> : null;
-  }, [continuedDocumentKeys, styles.documentSeparator]);
-
   const historyList = useMemo(() => (
     <FlatList
       data={historyRows}
       keyExtractor={keyExtractor}
       renderItem={renderHistoryRow}
-      ItemSeparatorComponent={renderDocumentSeparator}
       contentContainerStyle={[
         styles.listContent,
         documents.length === 0 && styles.emptyListContent,
@@ -656,7 +650,7 @@ export default function InventoryRecordsScreen() {
       windowSize={7}
       removeClippedSubviews={false}
     />
-  ), [historyRows, keyExtractor, renderHistoryRow, renderDocumentSeparator, styles.listContent,
+  ), [historyRows, keyExtractor, renderHistoryRow, styles.listContent,
     styles.emptyListContent, documents.length, refreshing, handleRefresh, theme.primary, loading]);
 
   return (

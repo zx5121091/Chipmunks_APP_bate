@@ -174,10 +174,6 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
       <Feather name={icon} size={18} color={theme.textSecondary} />
     </AppPressable>
   );
-  const messages = <>
-    {!!error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
-    {!!notice && <Text accessibilityRole="text" style={styles.notice}>{notice}</Text>}
-  </>;
   const titles: Record<Page, string> = {
     home: '管理解析规则', create: '新建文件夹', 'folder-menu': editingFolder?.name ?? '文件夹操作',
     rename: '重命名文件夹', remove: '解散文件夹', 'sort-folders': '排序文件夹',
@@ -222,7 +218,12 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
       <Text style={styles.count}>{countFor(folder.id)} 条</Text>
     </>
   );
-  const sortError = orderIsValid ? error : '文件夹列表已变化，请返回后重新排序';
+  let listError = error;
+  if (page === 'sort-folders' && !orderIsValid) listError = '文件夹列表已变化，请返回后重新排序';
+  if (page === 'destination' && !busy) {
+    if (!selectedCount) listError = '所选规则已不在未分组列表，请返回上一步重新选择。';
+    else if (targetId !== undefined && !validTarget) listError = '目标文件夹已不存在，请重新选择。';
+  }
   const nameError = renameError || error;
   const folderMenuAvailable = editingFolder !== null && foldersById.has(editingFolder.id);
 
@@ -233,7 +234,7 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
     initialNumToRender={Math.min(folders.length, Math.ceil(homeStartOffset / MIN_TOUCH_TARGET) + 10)}
     scrollEventThrottle={16} onScroll={({ nativeEvent }) => { homeScrollOffset.current = Math.max(0, nativeEvent.contentOffset.y); }}
     ListHeaderComponent={<View>
-      {messages}
+      {!!notice && <Text accessibilityRole="text" style={styles.notice}>{notice}</Text>}
       <UiListItem title="新建文件夹" icon="folder-plus" color={theme.primary} compact disabled={busy} onPress={() => go('create')} />
       <UiListItem title="批量移动规则" icon="folder" color={theme.primary} compact disabled={busy || !canBatchMove}
         subtitle={ungroupedIds.length === 0 ? '暂无未分组规则' : folders.length === 0 ? '请先新建文件夹' : `未分组 · ${ungroupedIds.length} 条规则`}
@@ -268,7 +269,7 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
   const rulesList = <FlatList key="rules" testID="rule-folder-select-rules" data={ungroupedRules}
     keyExtractor={item => item.id} style={styles.list} scrollEnabled nestedScrollEnabled showsVerticalScrollIndicator
     keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag"
-    ListHeaderComponent={<View>{messages}<AppPressable accessibilityRole="checkbox" accessibilityLabel="全选规则"
+    ListHeaderComponent={<View><AppPressable accessibilityRole="checkbox" accessibilityLabel="全选规则"
       accessibilityState={{ checked: allSelected, disabled: busy || ungroupedIds.length === 0 }}
       disabled={busy || ungroupedIds.length === 0} onPress={() => setSelectedIds(allSelected ? [] : ungroupedIds)}
       style={styles.selectRow}>
@@ -287,10 +288,10 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
   const destinationList = <FlatList key="destinations" testID="rule-folder-destinations" data={folders}
     keyExtractor={item => item.id} style={styles.list} scrollEnabled nestedScrollEnabled showsVerticalScrollIndicator
     keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag"
-    ListHeaderComponent={<View>{messages}<Text style={styles.caption}>将选中的 {selectedCount} 条规则移到</Text></View>}
+    ListHeaderComponent={<Text style={styles.caption}>将选中的 {selectedCount} 条规则移到</Text>}
     renderItem={({ item }) => <AppPressable accessibilityRole="radio" accessibilityLabel={`移入${item.name}`}
       accessibilityState={{ checked: targetId === item.id, disabled: busy }} disabled={busy}
-      onPress={() => setTargetId(item.id)} style={styles.selectRow}>
+      onPress={() => { setTargetId(item.id); setError(''); }} style={styles.selectRow}>
       <View style={styles.rowIconSlot}>
         <Feather name={targetId === item.id ? 'check-circle' : 'circle'} size={20} color={theme.primary} />
       </View>
@@ -301,8 +302,8 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
     <AppModalViewport style={[styles.overlay, { paddingTop: insets.top + Spacing.md, paddingBottom: insets.bottom + Spacing.md }]}>
       {listPage ? <AppModalCard title={titles[page]} onClose={closeFlow} size="list" stableListHeight
         scrollMode="body" bodyStyle={styles.listBody}
-        footer={page === 'sort-folders' && sortError ? <View>
-          <Text accessibilityRole="alert" style={styles.error}>{sortError}</Text>
+        footer={listError ? <View>
+          <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.error}>{listError}</Text>
           {footer}
         </View> : footer}>
         {page === 'home' ? folderList : page === 'sort-folders' ? folderSortList : page === 'rules' ? rulesList : destinationList}
@@ -313,7 +314,7 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
             onPress={() => go('remove', editingFolder)} />
           {!folderMenuAvailable ? <Text style={styles.error}>文件夹已不存在，请返回列表</Text> : null}
         </View> : page === 'remove' ? <>
-          {messages}
+          {!!error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
           <Text style={styles.bodyText}>解散“{editingFolder?.name}”后，其中的 {countFor(editingFolder?.id ?? null)} 条规则会移到未分组，规则内容和启用状态保持不变。</Text>
         </> : <View style={styles.formFields}>
           <Text style={styles.rowTitle}>文件夹名称</Text>

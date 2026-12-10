@@ -1,11 +1,12 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { STORAGE_KEYS } from '@/constants/config';
+import { Spacing } from '@/constants/theme';
 import { syncExcelToComputer } from '@/utils/excel';
 import { buildInboundSheets, buildInboundExportFileNameFromNo } from '@/utils/inboundExport';
 import { buildInventorySheets, buildInventoryExportFileNameFromNo } from '@/utils/inventoryExport';
 import { Fragment } from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
-import { ActivityIndicator, FlatList, Text } from 'react-native';
+import { ActivityIndicator, FlatList, Platform, StyleSheet, Text } from 'react-native';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { MotionCollapse } from '@/components/AppMotion';
 import InboundRecordsScreen from '../index';
@@ -40,13 +41,10 @@ jest.mock('@/hooks/useSafeRouter', () => ({
   useSafeSearchParams: () => mockRouteParams,
 }));
 jest.mock('@/hooks/useTheme', () => {
-  const theme = {};
+  const theme = require('@/constants/theme').Colors.light;
   return { useTheme: () => ({ theme, isDark: false }) };
 });
-jest.mock('../styles', () => ({ createStyles: () => ({}) }));
-jest.mock('@/screens/inventory-records/styles', () => ({ createStyles: () => ({}) }));
 jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
-jest.mock('@/components/AnimatedCard', () => ({ AnimatedCard: 'Card' }));
 jest.mock('@/components/AppEmptyState', () => ({ AppEmptyState: 'Empty' }));
 jest.mock('@/components/AppPillToast', () => ({ AppPillToast: 'Notice' }));
 jest.mock('@/components/CustomAlert', () => ({ useCustomAlert: () => mockAlert }));
@@ -94,6 +92,8 @@ const variants = [
 ];
 const list = (root: TestRenderer.ReactTestRenderer) => root.root.findAllByType(FlatList)
   .find(node => node.props.refreshControl)!;
+const documentHeaders = (row: TestRenderer.ReactTestRenderer) =>
+  row.root.findAllByType(TouchableOpacity).filter(node => node.props.testID === 'history-document-header');
 const renderDocumentRows = (root: TestRenderer.ReactTestRenderer, target: Row) => {
   const { data, keyExtractor, renderItem } = list(root).props;
   return data.filter((item: Row | { document: Row }) => {
@@ -103,15 +103,16 @@ const renderDocumentRows = (root: TestRenderer.ReactTestRenderer, target: Row) =
     <Fragment key={keyExtractor(item)}>{renderItem({ item })}</Fragment>
   ));
 };
-const pressText = async (root: TestRenderer.ReactTestRenderer, text: string) => {
-  const button = root.root.findAllByType(TouchableOpacity).find(node =>
+const pressText = async (scope: TestRenderer.ReactTestInstance, text: string) => {
+  const button = scope.findAllByType(TouchableOpacity).find(node =>
     node.findAllByType(Text).some(label => label.props.children === text));
   if (!button) throw new Error(`Missing button: ${text}`);
   await act(async () => { button.props.onPress(); });
 };
 const changeScope = async (root: TestRenderer.ReactTestRenderer, current: string, target: string) => {
-  await pressText(root, current);
-  await pressText(root, target);
+  await pressText(root.root, current);
+  const picker = root.root.findAllByType(FlatList).find(node => !node.props.refreshControl)!;
+  await pressText(picker, target);
 };
 const refresh = async (root: TestRenderer.ReactTestRenderer) => {
   await act(async () => { void list(root).props.refreshControl.props.onRefresh(); });
@@ -141,26 +142,121 @@ describe.each(variants)('$name document request ownership', variant => {
   };
   afterEach(async () => { if (root) await act(async () => { root.unmount(); }); });
 
-  it('shows loading in the header and expands the document only after details arrive', async () => {
-    await mount();
+  it('keeps both Android document summaries on an unclipped rounded surface after repeated collapses', async () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(Platform, 'OS')!;
+    Object.defineProperty(Platform, 'OS', { configurable: true, value: 'android' });
+    try {
+      const documents = [
+        { ...document('A'), check_date: '2026-10-15', model_count: 2, record_count: 6, total_quantity: 8804 },
+        { ...document('B'), check_date: '2026-10-15', model_count: 1, record_count: 9, total_quantity: 62064 },
+      ].map(item => ({ ...item, sync_status: 'success' as const }));
+      jest.mocked(variant.query).mockResolvedValue(documents);
+      jest.mocked(variant.read).mockImplementation(async no => [{
+        id: no, inventory_code: 'INV', scan_model: no, quantity: 1,
+      } as InboundRecord & InventoryCheckRecord]);
+      await act(async () => { root = TestRenderer.create(<variant.Screen />); });
+
+      const expanded = new Set<number>();
+      const checkBothCards = () => {
+        const headers = documentHeaders(root);
+        expect(headers).toHaveLength(2);
+        documents.forEach((item, index) => {
+          const header = headers[index];
+          const open = expanded.has(index);
+          const labels = header.findAllByType(Text).map(label => [label.props.children].flat().join(''));
+          expect(labels).toEqual(expect.arrayContaining([
+            variant.name === 'inbound' ? item.inbound_no : item.check_no, item.erp_account_name,
+            '已同步 ·', '2026-10-15 ·', String(item.model_count), '型号', String(item.record_count), '明细',
+            index === 0 ? '8,804' : '62,064', variant.name === 'inventory' ? '实盘' : 'PCS', '重新同步',
+          ]));
+          expect(header.findAllByType(TouchableOpacity).some(button =>
+            button.props.accessibilityLabel === '已同步，重新同步' && !button.props.disabled)).toBe(true);
+          expect(header.props.accessibilityState.expanded).toBe(open);
+          const surface = StyleSheet.flatten(header.props.style);
+          expect(surface.marginTop ?? 0).toBe(index === 0 ? 0 : Spacing.sm);
+          expect(surface.overflow ?? 'visible').toBe('visible');
+          expect(surface.elevation ?? 0).toBe(0);
+          expect(surface.borderRadius).toBeGreaterThan(0);
+          expect(surface.borderBottomLeftRadius ?? surface.borderRadius).toBe(open ? 0 : surface.borderRadius);
+          expect(surface.borderBottomRightRadius ?? surface.borderRadius).toBe(open ? 0 : surface.borderRadius);
+        });
+        const { data, renderItem, ItemSeparatorComponent } = list(root).props;
+        expect(ItemSeparatorComponent).toBeUndefined();
+        const tails = data.filter((row: { lastInDocument?: boolean }) => row.lastInDocument);
+        expect(tails).toHaveLength(expanded.size);
+        for (const row of tails) {
+          const radius = StyleSheet.flatten(headers[0].props.style).borderRadius;
+          expect(StyleSheet.flatten(renderItem({ item: row }).props.style)).toMatchObject({
+            borderBottomLeftRadius: radius, borderBottomRightRadius: radius,
+          });
+        }
+      };
+      checkBothCards();
+      for (const index of [0, 0, 1, 1, 0, 1, 0, 1]) {
+        await act(async () => { await documentHeaders(root)[index].props.onPress(); });
+        if (expanded.has(index)) expanded.delete(index);
+        else expanded.add(index);
+        checkBothCards();
+      }
+    } finally {
+      Object.defineProperty(Platform, 'OS', originalPlatform);
+    }
+  });
+
+  it('keeps a long number on one line during a slow read and stops its spinner immediately when collapsed', async () => {
+    const item = document('2026-12-08-1234567890123456789012345678901234567890');
+    const number = variant.name === 'inbound' ? item.inbound_no : item.check_no;
+    const pending = deferred<(InboundRecord & InventoryCheckRecord)[]>();
+    jest.mocked(variant.query).mockResolvedValue([item]);
+    jest.mocked(variant.read).mockImplementationOnce(() => pending.promise);
+    await act(async () => { root = TestRenderer.create(<variant.Screen />); });
+    const header = () => documentHeaders(root)[0];
+    const title = () => header().find(node => node.type === Text && node.props.children === number);
+    const summaries = list(root).props.data;
+    const toggle = () => act(async () => { header().props.onPress(); });
+    const checkClosed = (spinnerVisible: boolean) => {
+      expect(header().props.accessibilityState.expanded).toBe(false);
+      expect(title().props.numberOfLines).toBe(1);
+      expect(header().findAllByType(ActivityIndicator)).toHaveLength(spinnerVisible ? 1 : 0);
+      expect(header().findAllByProps({ testID: 'document-expanded-details' })).toHaveLength(0);
+      expect(list(root).props.data).toBe(summaries);
+    };
+    await toggle();
+    checkClosed(false);
+    await act(async () => { jest.advanceTimersByTime(199); });
+    checkClosed(false);
+    await act(async () => { jest.advanceTimersByTime(1); });
+    checkClosed(true);
+    await toggle();
+    checkClosed(false);
+    await act(async () => { pending.resolve([{
+      id: 'ROW-A', inventory_code: 'INV', scan_model: 'MODEL-A', quantity: 1,
+    } as InboundRecord & InventoryCheckRecord]); });
+    checkClosed(false);
+    await toggle();
+    expect(header().props.accessibilityState.expanded).toBe(true);
+    expect(title().props.numberOfLines).toBeUndefined();
+    expect(list(root).props.data[1]).toMatchObject({ kind: 'group', group: { model: 'MODEL-A' } });
+    expect(header().findAllByType(ActivityIndicator)).toHaveLength(0);
+    expect(variant.read).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([50, 250])('opens after a %i ms read and clears the loading indicator when ready', async delay => {
     const pending = deferred<never[]>();
     jest.mocked(variant.read).mockImplementationOnce(() => pending.promise);
-    let row!: TestRenderer.ReactTestRenderer;
-    try {
-      await act(async () => { row = TestRenderer.create(list(root).props.renderItem({ item: document('A') })); });
-      await act(async () => { void row.root.findByType('Card').props.onPress(); });
-      await act(async () => { row.update(list(root).props.renderItem({ item: document('A') })); });
-      expect(row.root.findByType('Card').props.disablePressAnimation).toBe(true);
-      expect(row.root.findAllByType(MotionCollapse)).toHaveLength(0);
-      expect(row.root.findAllByProps({ testID: 'document-expanded-details' })).toHaveLength(0);
-      expect(row.root.findAllByType(ActivityIndicator)).toHaveLength(1);
-      await act(async () => { pending.resolve([]); });
-      await act(async () => { row.update(list(root).props.renderItem({ item: document('A') })); });
-      expect(row.root.findAllByProps({ testID: 'document-expanded-details' }).length).toBeGreaterThan(0);
-      expect(row.root.findAllByType(ActivityIndicator)).toHaveLength(0);
-    } finally {
-      if (row) await act(async () => { row.unmount(); });
-    }
+    await mount();
+    const header = () => documentHeaders(root)[0];
+    await act(async () => { header().props.onPress(); });
+    expect(header().props.accessibilityState).toMatchObject({ expanded: false, busy: true });
+    expect(header().findAllByType(ActivityIndicator)).toHaveLength(0);
+    await act(async () => { jest.advanceTimersByTime(delay); });
+    expect(header().findAllByType(ActivityIndicator)).toHaveLength(delay >= 200 ? 1 : 0);
+    await act(async () => { pending.resolve([]); });
+    expect(header().props.accessibilityState).toMatchObject({ expanded: true, busy: false });
+    expect(header().findAllByProps({ testID: 'document-expanded-details' }).length).toBeGreaterThan(0);
+    expect(header().findAllByType(ActivityIndicator)).toHaveLength(0);
+    await act(async () => { jest.advanceTimersByTime(300); });
+    expect(header().findAllByType(ActivityIndicator)).toHaveLength(0);
   });
 
   it('shows the account only in the summary after expanding the document', async () => {
@@ -168,7 +264,7 @@ describe.each(variants)('$name document request ownership', variant => {
     let row!: TestRenderer.ReactTestRenderer;
     try {
       await act(async () => { row = TestRenderer.create(list(root).props.renderItem({ item: document('A') })); });
-      await act(async () => { row.root.findByType('Card').props.onPress(); });
+      await act(async () => { documentHeaders(row)[0].props.onPress(); });
       await act(async () => { row.update(list(root).props.renderItem({ item: document('A') })); });
       const labels = row.root.findAllByType(Text).map(node => node.props.children).flat().join('');
       expect(labels.match(/账套 A/g)).toHaveLength(1);
@@ -201,7 +297,7 @@ describe.each(variants)('$name document request ownership', variant => {
     const render = () => renderDocumentRows(root, document('A'));
     try {
       await act(async () => { row = TestRenderer.create(<>{render()}</>); });
-      await act(async () => { row.root.findByType('Card').props.onPress(); });
+      await act(async () => { documentHeaders(row)[0].props.onPress(); });
       await act(async () => { row.update(<>{render()}</>); });
       expect(groups()).toHaveLength(5);
       const sameVersion = groups().find(node => {
@@ -213,7 +309,7 @@ describe.each(variants)('$name document request ownership', variant => {
       expect(groups().some(node => labels(node).includes('版本号：-'))).toBe(true);
       await act(async () => { sameVersion.props.onPress(); });
       await act(async () => { row.update(<>{render()}</>); });
-      const details = row.root.findAllByType(TouchableOpacity).filter(node => Boolean(node.props.onLongPress));
+      const details = row.root.findAllByType(TouchableOpacity).filter(node => node.props.testID !== 'history-document-header' && node.props.onLongPress);
       expect(details).toHaveLength(2);
       expect(labels(details[0])).toEqual([
         '批次：BATCH-A', '生产日期：2528', '追溯码：TRACE-A',
@@ -242,14 +338,14 @@ describe.each(variants)('$name document request ownership', variant => {
     let row!: TestRenderer.ReactTestRenderer;
     try {
       await act(async () => { row = TestRenderer.create(list(root).props.renderItem({ item: document('A') })); });
-      const press = row.root.findByType('Card').props.onPress;
+      const press = documentHeaders(row)[0].props.onPress;
       await act(async () => { void press(); void press(); void press(); });
       expect(variant.read).toHaveBeenCalledTimes(1);
       await act(async () => { pending.resolve([]); });
       await act(async () => { row.update(list(root).props.renderItem({ item: document('A') })); });
       expect(row.root.findAllByProps({ testID: 'document-expanded-details' }).length).toBeGreaterThan(0);
       expect(row.root.findAllByType(MotionCollapse)).toHaveLength(0);
-      await act(async () => { await row.root.findByType('Card').props.onPress(); });
+      await act(async () => { await documentHeaders(row)[0].props.onPress(); });
       await act(async () => { row.update(list(root).props.renderItem({ item: document('A') })); });
       expect(row.root.findAllByProps({ testID: 'document-expanded-details' })).toHaveLength(0);
     } finally {
@@ -263,10 +359,10 @@ describe.each(variants)('$name document request ownership', variant => {
     let row!: TestRenderer.ReactTestRenderer;
     try {
       await act(async () => { row = TestRenderer.create(list(root).props.renderItem({ item: document('A') })); });
-      await act(async () => { await row.root.findByType('Card').props.onPress(); });
+      await act(async () => { await documentHeaders(row)[0].props.onPress(); });
       await act(async () => { row.update(list(root).props.renderItem({ item: document('A') })); });
       expect(row.root.findAllByProps({ testID: 'document-expanded-details' })).toHaveLength(0);
-      await act(async () => { await row.root.findByType('Card').props.onPress(); });
+      await act(async () => { await documentHeaders(row)[0].props.onPress(); });
       await act(async () => { row.update(list(root).props.renderItem({ item: document('A') })); });
       expect(variant.read).toHaveBeenCalledTimes(2);
       expect(row.root.findAllByProps({ testID: 'document-expanded-details' }).length).toBeGreaterThan(0);
@@ -300,6 +396,10 @@ describe.each(variants)('$name document request ownership', variant => {
       const expanded = list(root).props.data;
       expect(expanded).toHaveLength(documents.length + 1 + records.length);
       expect(expanded.slice(2, 2 + records.length).map((item: { record: InboundRecord }) => item.record)).toEqual(records);
+      for (const index of [1, 2, 1 + records.length]) {
+        const row = list(root).props.renderItem({ item: expanded[index], index });
+        expect(StyleSheet.flatten(row.props.style).marginTop ?? 0).toBe(0);
+      }
       expect(new Set(expanded.map(list(root).props.keyExtractor)).size).toBe(expanded.length);
       expect(expanded[2 + records.length]).toBe(documents[1]);
       expect(variant.read).toHaveBeenCalledTimes(1);

@@ -186,8 +186,11 @@ let pendingCriticalWriteCheckpointLabel: string | null = null;
 let committedWritesSinceCheckpoint = 0;
 let serializedDatabaseOperationQueue: Promise<void> = Promise.resolve();
 let databaseConnectionRefreshPromise: Promise<void> | null = null;
+let databaseConnectionCheckPromise: Promise<void> | null = null;
+let databaseConnectionActivityAt: number | null = null;
 
 const WRITE_CHECKPOINT_BATCH_SIZE = 20;
+const DATABASE_CONNECTION_IDLE_CHECK_MS = 15 * 60 * 1000;
 
 // 检测是否为 Web 平台
 const isWebPlatform = Platform.OS === 'web';
@@ -1220,11 +1223,16 @@ const shouldRefreshDatabaseConnectionAfterError = (error: unknown): boolean => {
 
 const refreshDatabaseConnectionAfterTransientError = async (
   context: string,
-  error: unknown
+  error: unknown,
+  failedConnection: SQLite.SQLiteDatabase | null,
 ): Promise<void> => {
   if (!shouldRefreshDatabaseConnectionAfterError(error)) {
     return;
   }
+
+  // Another operation may already have recovered while this native call was pending.
+  // Its late error must never close the replacement connection.
+  if (failedConnection !== db && db !== null) return;
 
   // Initialization owns cleanup/retry for its connection. A migration's nested
   // transaction retry must not reopen and then wait for its own init promise.
@@ -1242,8 +1250,6 @@ const refreshDatabaseConnectionAfterTransientError = async (
   databaseConnectionRefreshPromise = (async () => {
     const currentDatabase = db;
     db = null;
-    isInitializing = false;
-    initPromise = null;
 
     if (currentDatabase) {
       try {
@@ -1254,7 +1260,7 @@ const refreshDatabaseConnectionAfterTransientError = async (
     }
 
     await waitForDatabaseRetry(80);
-    await initDatabase();
+    await initializeDatabase();
   })();
 
   try {
@@ -1266,8 +1272,7 @@ const refreshDatabaseConnectionAfterTransientError = async (
 
 type DatabaseRetryHandler = (
   error: unknown,
-  attempt: number,
-  delayMs: number
+  failedConnection: SQLite.SQLiteDatabase | null,
 ) => Promise<void>;
 
 const runWithTransientDatabaseRetry = async <T>(
@@ -1279,6 +1284,7 @@ const runWithTransientDatabaseRetry = async <T>(
   let lastError: unknown;
 
   for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+    const attemptedConnection = db;
     try {
       return await task();
     } catch (error) {
@@ -1291,7 +1297,7 @@ const runWithTransientDatabaseRetry = async <T>(
         `[${context}] 数据库操作被占用，${retryDelays[attempt]}ms 后重试第 ${attempt + 2} 次:`,
         error
       );
-      await onRetry?.(error, attempt + 1, retryDelays[attempt]);
+      await onRetry?.(error, attemptedConnection);
       await waitForDatabaseRetry(retryDelays[attempt]);
     }
   }
@@ -1307,7 +1313,7 @@ const runDatabaseReadWithRetry = async <T>(
     context,
     task,
     [80, 180, 400],
-    (error) => refreshDatabaseConnectionAfterTransientError(context, error)
+    (error, connection) => refreshDatabaseConnectionAfterTransientError(context, error, connection)
   );
 
 const retryPendingCriticalWriteCheckpoint = async (
@@ -1400,7 +1406,7 @@ const runExclusiveWriteTransaction = async <T>(
         return result;
       }),
     [120, 300, 700, 1200],
-    (error) => refreshDatabaseConnectionAfterTransientError(context, error)
+    (error, connection) => refreshDatabaseConnectionAfterTransientError(context, error, connection)
   );
 };
 
@@ -2950,7 +2956,9 @@ const ensureInventoryCheckErpSnapshotColumns = async (
 };
 
 // 初始化数据库
-export const initDatabase = async (): Promise<void> => {
+export const initDatabase = (): Promise<void> => databaseConnectionRefreshPromise ?? initializeDatabase();
+
+const initializeDatabase = async (): Promise<void> => {
   logger.log('[initDatabase] 开始初始化...');
   logger.log('[initDatabase] 当前db状态', db ? '已初始化' : 'null');
   logger.log('[initDatabase] 当前isInitializing', isInitializing);
@@ -2997,6 +3005,7 @@ export const initDatabase = async (): Promise<void> => {
         throw error;
       }
     }, [120, 300]);
+    databaseConnectionActivityAt = Date.now();
   })();
   initPromise = initializingPromise;
 
@@ -5625,7 +5634,10 @@ export const finishInternalLabelCorrection = async (taskId: string, activate: bo
   });
 };
 
-export const assertPackageIsNotSplit = (key: string): Promise<void> => assertPackageIsNotSplitWithDatabase(getDb(), key);
+export const assertPackageIsNotSplit = (key: string): Promise<void> =>
+  runDatabaseReadWithRetry('assertPackageIsNotSplit', () =>
+    assertPackageIsNotSplitWithDatabase(getDb(), key)
+  );
 
 const findUsedOutboundPackage = async (
   database: SQLite.SQLiteDatabase,
@@ -5673,7 +5685,10 @@ const findInboundPackage = async (database: SQLite.SQLiteDatabase, key: string):
   !!(await database.getFirstAsync(`SELECT id FROM inbound_records WHERE (${packageIdentitySql('package_key')}) = ? LIMIT 1`, [getPackageMatchKey(key)]) ||
     await findLegacyPackage(database, 'inbound_records', key));
 
-export const checkInboundPackageExists = (key: string): Promise<boolean> => findInboundPackage(getDb(), key);
+export const checkInboundPackageExists = (key: string): Promise<boolean> =>
+  runDatabaseReadWithRetry('checkInboundPackageExists', () =>
+    findInboundPackage(getDb(), key)
+  );
 
 // 检查物料是否已存在
 export const checkMaterialExists = async (
@@ -5686,7 +5701,7 @@ export const checkMaterialExists = async (
   warehouseId?: string,
   packageKey?: string,
 ): Promise<{ material: MaterialRecord | null; isUnpacked: boolean; canRescan: boolean; warning?: string }> => {
-  try {
+  const read = async () => {
     const database = getDb();
 
     // 参数验证
@@ -5820,6 +5835,11 @@ export const checkMaterialExists = async (
     }
 
     return { material: null, isUnpacked: false, canRescan: false };
+  };
+
+  try {
+    await waitForDatabaseConnectionReady();
+    return await runDatabaseReadWithRetry('checkMaterialExists', read);
   } catch (error) {
     logger.error('[checkMaterialExists] 检查物料重复失败:', error);
     if (packageKey && error instanceof SplitPackageError) throw error;
@@ -5830,14 +5850,15 @@ export const checkMaterialExists = async (
 // 检查是否存在任意物料记录（用于轻量级业务数据判断）
 export const hasAnyMaterials = async (): Promise<boolean> => {
   try {
-    const database = getDb();
-    const result = await database.getFirstAsync<{ exists: number }>(
-      'SELECT 1 as exists FROM materials LIMIT 1'
+    const result = await runDatabaseReadWithRetry('hasAnyMaterials', () =>
+      getDb().getFirstAsync<{ has_materials: number }>(
+        'SELECT 1 AS has_materials FROM materials LIMIT 1'
+      )
     );
-    return result?.exists === 1;
+    return result?.has_materials === 1;
   } catch (error) {
     logger.error('[hasAnyMaterials] 检查物料数据是否存在失败:', error);
-    return false;
+    throw error;
   }
 };
 
@@ -8752,10 +8773,12 @@ export const checkInboundTraceNoExists = async (
 ): Promise<boolean> => {
   if (!traceNo.trim()) return false;
   try {
-    return await inboundTraceNoExists(getDb(), traceNo, excludedRecordIds);
+    return await runDatabaseReadWithRetry('checkInboundTraceNoExists', () =>
+      inboundTraceNoExists(getDb(), traceNo, excludedRecordIds)
+    );
   } catch (error) {
     logger.error('[checkInboundTraceNoExists] 查询追踪码失败:', error);
-    throw new Error('历史入库追溯码核对失败，请重试');
+    throw new Error('历史入库追溯码核对失败，请重试', { cause: error });
   }
 };
 
@@ -11428,7 +11451,7 @@ export const checkpointDatabaseToDisk = async (): Promise<void> => {
         await checkpointDatabaseForFileBackup(getDb());
       }),
     [120, 300, 700, 1200],
-    (error) => refreshDatabaseConnectionAfterTransientError('checkpointDatabaseToDisk', error)
+    (error, connection) => refreshDatabaseConnectionAfterTransientError('checkpointDatabaseToDisk', error, connection)
   );
 };
 
@@ -11439,18 +11462,32 @@ export const ensureDatabaseConnectionReady = async (
     return;
   }
 
-  await runWithTransientDatabaseRetry(
-    context,
-    async () => {
-      if (!db) {
-        await initDatabase();
-      }
-
+  if (!databaseConnectionCheckPromise) {
+    databaseConnectionCheckPromise = runDatabaseReadWithRetry(context, async () => {
+      const pendingOpen = databaseConnectionRefreshPromise ?? initPromise;
+      if (pendingOpen) await pendingOpen;
+      else if (!db) await initDatabase();
       await getDb().getFirstAsync<{ ok: number }>('SELECT 1 AS ok');
-    },
-    [80, 180, 400],
-    (error) => refreshDatabaseConnectionAfterTransientError(context, error)
-  );
+    }).then(
+      () => { databaseConnectionActivityAt = Date.now(); },
+      error => { databaseConnectionActivityAt = null; throw error; },
+    ).finally(() => { databaseConnectionCheckPromise = null; });
+  }
+  await databaseConnectionCheckPromise;
+};
+
+/** A healthy foreground scan does not issue an extra SELECT per barcode. */
+export const waitForDatabaseConnectionReady = async (): Promise<void> => {
+  if (isWebPlatform) return;
+  const pendingOpen = databaseConnectionRefreshPromise ?? initPromise;
+  if (pendingOpen) await pendingOpen;
+  if (databaseConnectionCheckPromise) return databaseConnectionCheckPromise;
+  const now = Date.now();
+  const idleMs = databaseConnectionActivityAt === null ? Infinity : now - databaseConnectionActivityAt;
+  if (!db || idleMs < 0 || idleMs >= DATABASE_CONNECTION_IDLE_CHECK_MS) {
+    return ensureDatabaseConnectionReady();
+  }
+  databaseConnectionActivityAt = now;
 };
 
 type SystemConfigEntry = [key: string, value: string | null];
@@ -11694,7 +11731,7 @@ export const exportDatabaseFile = async (): Promise<{
           };
         }),
       [120, 300, 700, 1200],
-      (error) => refreshDatabaseConnectionAfterTransientError('exportDatabaseFile', error)
+      (error, connection) => refreshDatabaseConnectionAfterTransientError('exportDatabaseFile', error, connection)
     );
 
     return result;

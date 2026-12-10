@@ -59,13 +59,15 @@ const DEFAULT_BACKEND_TIMEOUT_MS = 25_000;
 
 export class BackendApiError extends Error {
   readonly payload: unknown;
+  readonly retryAfterMs: number | undefined;
   readonly status: number;
 
-  constructor(message: string, status: number, payload: unknown) {
+  constructor(message: string, status: number, payload: unknown, retryAfterMs?: number) {
     super(formatUserFacingErrorMessage(message, `后端接口请求失败（状态码 ${status}）`));
     this.name = 'BackendApiError';
     this.status = status;
     this.payload = payload;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -160,6 +162,19 @@ const readBackendErrorMessage = (payload: unknown): string => {
   return '';
 };
 
+const readRetryAfterMs = (response: Response): number | undefined => {
+  const value = response.headers.get('Retry-After')?.trim();
+  if (!value) return undefined;
+
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.round(seconds * 1_000);
+  }
+
+  const retryAt = Date.parse(value);
+  return Number.isFinite(retryAt) ? Math.max(0, retryAt - Date.now()) : undefined;
+};
+
 export const backendJsonRequest = async <T>(
   path: string,
   options: BackendJsonRequestOptions = {}
@@ -212,7 +227,8 @@ export const backendJsonRequest = async <T>(
             )
           : `后端接口返回 ${response.status}：${method} ${url}`,
         response.status,
-        payload
+        payload,
+        readRetryAfterMs(response)
       );
     }
 

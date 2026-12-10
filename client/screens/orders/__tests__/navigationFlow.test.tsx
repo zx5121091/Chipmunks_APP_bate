@@ -1,5 +1,5 @@
 import TestRenderer, { act } from 'react-test-renderer';
-import { BackHandler, FlatList, Text, TextInput } from 'react-native';
+import { BackHandler, FlatList, Platform, StyleSheet, Text, TextInput } from 'react-native';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Clipboard from 'expo-clipboard';
@@ -10,6 +10,7 @@ import InventoryRecordsScreen from '@/screens/inventory-records';
 import { getInboundDocumentSummaries, getInventoryCheckDocumentSummaries, getQueryFilteredOrders, getQueryMaterialsByOrder, getQueryOrder, type Order, type MaterialRecord } from '@/utils/database';
 import { MotionCollapse } from '@/components/AppMotion';
 import { STORAGE_KEYS } from '@/constants/config';
+import { formatDate } from '@/utils/time';
 
 type FocusEntry = { callback: () => void | (() => void); cleanup?: () => void };
 const mockFocusEntries = new Set<FocusEntry>();
@@ -33,10 +34,9 @@ jest.mock('@/hooks/useSafeRouter', () => ({
   useSafeRouter: () => ({ back: mockBack, push: mockPush }), useSafeSearchParams: () => mockParams,
 }));
 jest.mock('@/hooks/useTheme', () => {
-  const theme = {};
+  const theme = jest.requireActual('@/constants/theme').Colors.light;
   return { useTheme: () => ({ theme, isDark: false }) };
 });
-jest.mock('../styles', () => ({ createStyles: () => ({}) }));
 jest.mock('@/screens/inbound-records/styles', () => ({ createStyles: () => ({}) }));
 jest.mock('@/screens/inventory-records/styles', () => ({ createStyles: () => ({}) }));
 jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
@@ -105,6 +105,8 @@ const pressHardwareBack = async () => {
 };
 
 let root: TestRenderer.ReactTestRenderer | undefined;
+const historyCard = (id = order.id) => root!.root.find(node =>
+  node.type === TouchableOpacity && node.props.testID === `history-order-${id}`);
 beforeEach(async () => {
   jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
   jest.clearAllMocks();
@@ -259,7 +261,7 @@ it.each(['全部', '当天'])('keeps %s, search type, search text and expansion 
   await pressText(root!, '批次');
   await act(async () => { root!.root.findByType(TextInput).props.onChangeText('LOT-A'); });
   await act(async () => { await jest.advanceTimersByTimeAsync(300); });
-  await act(async () => { await root!.root.findByType('Card').props.onPress(); });
+  await act(async () => { await historyCard().props.onPress(); });
   expect(root!.root.findAllByType(MotionCollapse)).toHaveLength(0);
   expect(root!.root.findAllByProps({ testID: 'order-expanded-details' }).length).toBeGreaterThan(0);
   expect(textContent(root!)).toContain('仅显示批次 LOT-A');
@@ -321,7 +323,7 @@ it('searches by trace and opens a matched split label even if the current scan t
     searchType: 'trace', searchText: 'trace-original', warehouseId: 'W1', timeFilter: 'all',
   });
 
-  await act(async () => { await root!.root.findByType('Card').props.onPress(); });
+  await act(async () => { await historyCard().props.onPress(); });
   expect(textContent(root!)).toContain('匹配的追溯码');
   expect(textContent(root!)).toContain('MODEL-A · 批次 LOT-A');
   await pressText(root!, '追溯码：TRACE-ORIGINAL');
@@ -334,7 +336,7 @@ it.each([undefined, '  ', '-', ' TRACE-NEW '])('keeps the five material lines an
   }]);
   await act(async () => { root = TestRenderer.create(<OrdersScreen />); });
   await pressText(root!, '全部');
-  await act(async () => { await root!.root.findByType('Card').props.onPress(); });
+  await act(async () => { await historyCard().props.onPress(); });
   const labels = root!.root.findAllByType(Text).map(node => [node.props.children].flat().join(''));
   const modelLine = labels.indexOf('型号：');
   expect(labels.slice(modelLine, modelLine + 11)).toEqual([
@@ -354,14 +356,53 @@ it('retries an order read on the next click after failure, without a timer or an
   await act(async () => { root = TestRenderer.create(<OrdersScreen />); });
   await pressText(root!, '全部');
   jest.mocked(getQueryMaterialsByOrder).mockClear().mockRejectedValueOnce(new Error('read failed')).mockResolvedValueOnce([material]);
-  await act(async () => { await root!.root.findByType('Card').props.onPress(); });
+  await act(async () => { await historyCard().props.onPress(); });
   expect(mockAlert.showError).toHaveBeenCalledWith('订单明细加载失败，请点击单据重试');
   expect(root!.root.findAllByProps({ testID: 'order-expanded-details' })).toHaveLength(0);
-  await act(async () => { await root!.root.findByType('Card').props.onPress(); });
+  await act(async () => { await historyCard().props.onPress(); });
   expect(getQueryMaterialsByOrder).toHaveBeenCalledTimes(2);
   expect(textContent(root!)).toContain('MODEL-A');
   expect(root!.root.findAllByType(MotionCollapse)).toHaveLength(0);
-  expect(root!.root.findByType('Card').props.disablePressAnimation).toBe(true);
+  expect(historyCard().props.feedback).toBe('none');
+});
+
+it('preserves both Android order summaries after repeated expand and collapse', async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(Platform, 'OS')!;
+  Object.defineProperty(Platform, 'OS', { configurable: true, value: 'android' });
+  const orders = [order, { ...order, id: 'order-B', order_no: 'ORDER-B', customer_name: '客户 B' }];
+  try {
+    jest.mocked(getQueryFilteredOrders).mockResolvedValue(orders);
+    await act(async () => { root = TestRenderer.create(<OrdersScreen />); });
+    await pressText(root!, '全部');
+    const collapsed = StyleSheet.flatten(historyCard().props.style);
+    expect(collapsed.borderRadius).toBeGreaterThan(0);
+    expect(collapsed).toMatchObject({ overflow: 'visible', elevation: 0 });
+    for (const current of [...orders, ...orders]) {
+      await act(async () => { await historyCard(current.id).props.onPress(); });
+      expect(StyleSheet.flatten(historyCard(current.id).props.style)).toMatchObject({
+        borderBottomLeftRadius: 0, borderBottomRightRadius: 0, overflow: 'visible',
+      });
+      expect(textContent(root!)).toContain('MODEL-A');
+      const list = root!.root.findByType(FlatList);
+      const tail = list.props.data.find((item: { last?: boolean }) => item.last);
+      expect(tail).toBeDefined();
+      const tailStyle = StyleSheet.flatten(list.props.renderItem({ item: tail }).props.style);
+      expect(tailStyle.borderBottomLeftRadius).toBe(collapsed.borderRadius);
+      expect(tailStyle.borderBottomRightRadius).toBe(collapsed.borderRadius);
+      expect(tailStyle.overflow).not.toBe('hidden');
+      await act(async () => { await historyCard(current.id).props.onPress(); });
+      expect(textContent(root!)).not.toContain('MODEL-A');
+      for (const item of orders) {
+        const header = historyCard(item.id);
+        expect(StyleSheet.flatten(header.props.style)).toEqual(collapsed);
+        const labels = header.findAllByType(Text).map(node => node.props.children);
+        expect(labels).toEqual(expect.arrayContaining([item.order_no, item.customer_name, formatDate(item.created_at)]));
+        expect(header.findAllByType(TouchableOpacity).filter(node => node.props.onLongPress)).toHaveLength(2);
+      }
+    }
+  } finally {
+    Object.defineProperty(Platform, 'OS', descriptor);
+  }
 });
 
 it('queries only the chosen history scope and mounts only nearby scan rows in a large batch', async () => {
@@ -379,7 +420,7 @@ it('queries only the chosen history scope and mounts only nearby scan rows in a 
   const list = root!.root.findByType(FlatList);
   expect(list.props.data).toEqual([expect.objectContaining({ kind: 'order', order })]);
 
-  await act(async () => { await root!.root.findByType('Card').props.onPress(); });
+  await act(async () => { await historyCard().props.onPress(); });
   await pressText(root!, 'LOT-A');
   expect(list.props.data).toHaveLength(203);
   expect(new Set(list.props.data.map(list.props.keyExtractor)).size).toBe(203);
@@ -410,7 +451,7 @@ it('refreshes an expanded order hidden by search without fetching unfiltered his
   jest.mocked(getQueryFilteredOrders).mockImplementation(async ({ searchText }) => searchText ? [] : [order]);
   await act(async () => { root = TestRenderer.create(<OrdersScreen />); });
   await pressText(root!, '全部');
-  await act(async () => { await root!.root.findByType('Card').props.onPress(); });
+  await act(async () => { await historyCard().props.onPress(); });
   await pressText(root!, 'LOT-A');
   expect(textContent(root!)).toContain('TRACE-A');
 
@@ -457,7 +498,7 @@ it('applies a different target order while mounted but does not reset the view f
   let finishExpanded!: (materials: MaterialRecord[]) => void;
   jest.mocked(getQueryMaterialsByOrder).mockImplementationOnce(() =>
     new Promise(resolve => { finishExpanded = resolve; }));
-  await act(async () => { void root!.root.findByType('Card').props.onPress(); });
+  await act(async () => { void historyCard().props.onPress(); });
   mockParams.orderNo = 'ORDER-B';
   await act(async () => { root!.update(<OrdersScreen />); });
   expect(root!.root.findAllByType(TextInput)).toHaveLength(0);

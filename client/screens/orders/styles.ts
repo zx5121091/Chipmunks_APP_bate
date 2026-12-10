@@ -257,6 +257,10 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       borderBottomRightRadius: 0,
       marginBottom: 0,
     },
+    androidHistoryCard: {
+      overflow: 'visible',
+      elevation: 0,
+    },
     orderHeaderLeft: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -275,8 +279,8 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       paddingTop: isCompactScreen ? 6 : Spacing.xs,
     },
     materialsListEnd: {
-      borderBottomLeftRadius: BorderRadius.sm,
-      borderBottomRightRadius: BorderRadius.sm,
+      borderBottomLeftRadius: BorderRadius.xl,
+      borderBottomRightRadius: BorderRadius.xl,
       borderBottomWidth: BorderWidth.normal,
       marginBottom: Spacing.xs,
       paddingBottom: isCompactScreen ? 6 : Spacing.xs,

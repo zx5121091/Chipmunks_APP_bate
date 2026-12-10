@@ -7,7 +7,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, RefreshControl, Text, View } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import { Feather, FontAwesome6 } from '@expo/vector-icons';
-import { AnimatedCard } from '@/components/AnimatedCard';
 import { AppEmptyState } from '@/components/AppEmptyState';
 import { AppPillToast, AppPillToastType } from '@/components/AppPillToast';
 import { Screen } from '@/components/Screen';
@@ -186,7 +185,7 @@ export default function InboundRecordsScreen() {
   }, []);
 
   const onDetailReadFailure = useCallback(() => showNotice('明细加载失败，请点击单据重试', 'error'), [showNotice]);
-  const { detailsByKey, expandedKeys, expandedKeysRef, loadingKeys, toggle, refreshDetails, discardPending, removeCachedRow } =
+  const { detailsByKey, expandedKeys, expandedKeysRef, toggle, refreshDetails, discardPending, removeCachedRow } =
     useDocumentDetails(getDocumentKey, readDocumentRows, getDetailGroups, onDetailReadFailure);
 
   const loadDocuments = useCallback(async (warehouseId: string | null, asRefresh = false, silent = false) => {
@@ -552,23 +551,27 @@ export default function InboundRecordsScreen() {
     </View>
   ), [styles, theme.textSecondary, toggleDetailGroup]);
 
-  const renderDocument = useCallback(({ item }: { item: InboundDocumentSummary }) => {
+  const renderDocument = useCallback((item: InboundDocumentSummary, index: number) => {
     const key = getDocumentKey(item);
-    const isExpanded = expandedKeys.has(key);
-    const detailLoading = loadingKeys.has(key);
+    const wantsDetails = expandedKeys.has(key);
+    const isExpanded = wantsDetails && Boolean(detailsByKey[key]);
+    const detailLoading = wantsDetails && !isExpanded;
     const hasContinuation = continuedDocumentKeys.has(key);
     const accountLabel = item.erp_account_keys?.split(',').map(key =>
       ERP_ACCOUNTS.find(account => account.key === key)?.name || '未知账套'
     ).join('、') || '未记录账套';
     const syncing = syncingKeys.has(key);
     return (
-      <AnimatedCard disablePressAnimation onPress={() => toggleDocument(item)} onLongPress={() => handleDeleteDocument(item)}>
+      <TouchableOpacity feedback="none" testID="history-document-header"
+        accessibilityRole="button" accessibilityState={{ expanded: isExpanded, busy: detailLoading }}
+        style={[styles.documentCard, index > 0 && styles.documentGap, hasContinuation && styles.documentCardContinued]}
+        onPress={() => toggleDocument(item)} onLongPress={() => handleDeleteDocument(item)}>
         <HistoryDocumentContent item={item} number={item.inbound_no} date={item.in_date}
           accountLabel={accountLabel} icon="log-in" quantityLabel="PCS"
           completion={item.completion_status === 'partial' ? '部分入库' : '已入库完成'}
-          isExpanded={isExpanded} detailLoading={detailLoading} hasContinuation={hasContinuation}
+          isExpanded={isExpanded} detailLoading={detailLoading}
           syncing={syncing} resyncDocument={handleResyncDocument} theme={theme} styles={styles}>
-          {isExpanded && !detailLoading ? (
+          {isExpanded ? (
             <View testID="document-expanded-details" style={styles.detailWrap}>
               {item.completion_status === 'partial' && <Text style={styles.detailHint}>可继续扫码</Text>}
               <View style={styles.detailHintRow}>
@@ -577,22 +580,22 @@ export default function InboundRecordsScreen() {
             </View>
           ) : null}
         </HistoryDocumentContent>
-      </AnimatedCard>
+      </TouchableOpacity>
     );
   }, [
     continuedDocumentKeys,
     expandedKeys,
     handleDeleteDocument,
     handleResyncDocument,
-    loadingKeys,
+    detailsByKey,
     styles,
     theme,
     toggleDocument,
     syncingKeys,
   ]);
 
-  const renderHistoryRow = useCallback(({ item }: { item: HistoryRow }) => {
-    if (!('kind' in item)) return renderDocument({ item });
+  const renderHistoryRow = useCallback(({ item, index }: { item: HistoryRow; index: number }) => {
+    if (!('kind' in item)) return renderDocument(item, index);
     if (item.kind === 'group') return renderDetailGroup(item);
     return (
       <View style={[styles.documentContinuation, item.lastInDocument && styles.documentContinuationEnd]}>
@@ -612,20 +615,11 @@ export default function InboundRecordsScreen() {
     []
   );
 
-  const renderDocumentSeparator = useCallback(({ leadingItem }: { leadingItem?: HistoryRow }) => {
-    if (!leadingItem) return null;
-    const needsGap = 'kind' in leadingItem
-      ? leadingItem.lastInDocument
-      : !continuedDocumentKeys.has(getDocumentKey(leadingItem));
-    return needsGap ? <View style={styles.documentSeparator} /> : null;
-  }, [continuedDocumentKeys, styles.documentSeparator]);
-
   const historyList = useMemo(() => (
     <FlatList
       data={historyRows}
       keyExtractor={keyExtractor}
       renderItem={renderHistoryRow}
-      ItemSeparatorComponent={renderDocumentSeparator}
       contentContainerStyle={[
         styles.listContent,
         documents.length === 0 && styles.emptyListContent,
@@ -656,7 +650,7 @@ export default function InboundRecordsScreen() {
       windowSize={7}
       removeClippedSubviews={false}
     />
-  ), [historyRows, keyExtractor, renderHistoryRow, renderDocumentSeparator, styles.listContent,
+  ), [historyRows, keyExtractor, renderHistoryRow, styles.listContent,
     styles.emptyListContent, documents.length, refreshing, handleRefresh, theme.primary, loading]);
 
   return (

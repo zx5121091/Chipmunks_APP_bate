@@ -119,6 +119,12 @@ it('keeps every shortcut valid and articles searchable by operational aliases', 
   expect(searchHelp('恢复副本').some((result) => result.article.id === 'backup-restore')).toBe(
     true
   );
+  const transfer = searchHelp('换机').find(result => result.article.id === 'backup-choose')?.article;
+  expect(transfer?.steps).toEqual(expect.arrayContaining([
+    expect.stringContaining('设置 → 备份与恢复 → 备份数据库'),
+    expect.stringContaining('NAS 的 backup 目录找到同名文件'),
+    expect.stringContaining('设置 → 备份与恢复 → 恢复数据库'),
+  ]));
   expect(searchHelp('密钥').some((result) => result.article.id === 'sync-key')).toBe(true);
   expect(searchHelp('热更新').some((result) => result.article.id === 'updates-apply')).toBe(true);
 });

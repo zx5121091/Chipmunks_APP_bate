@@ -747,13 +747,24 @@ it('keeps the original actual quantity and editor open if saving a quantity adju
   await act(async () => { await jest.advanceTimersByTimeAsync(1); });
   await openActualQuantityEditor();
   const card = modalCard('修改实盘数量')!;
-  await act(async () => { card.findByType(TextInput).props.onChangeText('7'); });
+  const input = card.findByType(TextInput);
+  const error = () => card.findAllByType(Text).find(node => node.props.accessibilityRole === 'alert');
+  await act(async () => { input.props.onChangeText(''); });
+  await act(async () => { await card.findByType(AppModalActions).props.onPrimaryPress(); });
+  expect(error()?.props.children).toBe('请输入大于或等于 0 的整数');
+  expect(records()[0].records[0].actualQuantity).toBe(10);
+  await act(async () => { input.props.onChangeText('0'); });
+  expect(error()).toBeUndefined();
   jest.spyOn(AsyncStorage, 'setItem').mockRejectedValueOnce(new Error('disk full'));
   await act(async () => { await card.findByType(AppModalActions).props.onPrimaryPress(); });
   expect(records()[0].records[0].actualQuantity).toBe(10);
   expect(modalCard('修改实盘数量')).toBe(card);
   expect(feedbackConfirm).not.toHaveBeenCalled();
-  expect(mockToast).toHaveBeenCalledWith(expect.stringContaining('原数量未修改'), 'error');
+  expect(error()?.props.children).toContain('原数量未修改');
+  expect(input.props.value).toBe('0');
+  await act(async () => { await card.findByType(AppModalActions).props.onPrimaryPress(); });
+  expect(records()[0].records[0].actualQuantity).toBe(0);
+  expect(JSON.parse((await AsyncStorage.getItem(DRAFT_KEY))!)[SCOPE][0].actualQuantity).toBe(0);
 });
 
 it('submits a complete label after the 500ms quiet window without Enter', async () => {

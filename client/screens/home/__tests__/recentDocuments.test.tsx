@@ -2,7 +2,7 @@ import TestRenderer, { act } from 'react-test-renderer';
 import * as ReactNative from 'react-native';
 import { AppPressable } from '@/components/AppPressable';
 import HomeScreen from '@/screens/home';
-import { getRecentDocumentSummaries, type RecentDocumentSummary } from '@/utils/database';
+import { getRecentDocumentSummaries, hasAnyMaterials, type RecentDocumentSummary } from '@/utils/database';
 
 const mockRouter = { push: jest.fn() };
 jest.mock('@/hooks/useSafeRouter', () => ({ useSafeRouter: () => mockRouter }));
@@ -66,5 +66,13 @@ describe('home recent document navigation', () => {
     await act(async () => { target!.props.onPress(); });
     expect(mockRouter.push).toHaveBeenCalledTimes(1);
     expect(mockRouter.push).toHaveBeenCalledWith(route, params);
+  });
+
+  it('continues loading the home workspace when the material-state probe fails', async () => {
+    jest.mocked(hasAnyMaterials).mockRejectedValueOnce(new Error('database is locked'));
+
+    await act(async () => { root = TestRenderer.create(<HomeScreen />); });
+
+    expect(getRecentDocumentSummaries).toHaveBeenCalledWith(3);
   });
 });

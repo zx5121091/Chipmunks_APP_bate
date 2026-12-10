@@ -15,7 +15,6 @@ export function useDocumentDetails<Document, Row, Group>(
   const [expandedKeys, setExpanded] = useState(new Set<string>());
   const expandedKeysRef = useRef(expandedKeys);
   const requests = useRef(new Map<string, symbol>());
-  const [loadingKeys, setLoading] = useState(new Set<string>());
 
   const setExpandedKeys = useCallback((keys: Set<string>) => {
     expandedKeysRef.current = keys;
@@ -33,7 +32,6 @@ export function useDocumentDetails<Document, Row, Group>(
     const request = Symbol();
     const initialLoad = !detailsRef.current[key];
     requests.current.set(key, request);
-    if (initialLoad) setLoading(previous => new Set(previous).add(key));
     const isCurrent = () => ownsPage() && requests.current.get(key) === request;
     try {
       const rows = await readRows(item);
@@ -54,16 +52,7 @@ export function useDocumentDetails<Document, Row, Group>(
         onReadFailure();
       }
     } finally {
-      if (isCurrent()) {
-        requests.current.delete(key);
-        if (initialLoad) {
-          setLoading(previous => {
-            const next = new Set(previous);
-            next.delete(key);
-            return next;
-          });
-        }
-      }
+      if (isCurrent()) requests.current.delete(key);
     }
   }, [getKey, groupRows, onReadFailure, readRows, setExpandedKeys, updateDetails]);
 
@@ -85,7 +74,6 @@ export function useDocumentDetails<Document, Row, Group>(
     const visibleKeys = new Set(visible.map(getKey));
     requests.current.clear();
     staleDetails.current.clear();
-    setLoading(previous => previous.size ? new Set() : previous);
     const details = detailsRef.current;
     const retained = Object.entries(details).filter(([key]) => visibleKeys.has(key));
     if (retained.length !== Object.keys(details).length) updateDetails(Object.fromEntries(retained));
@@ -110,9 +98,8 @@ export function useDocumentDetails<Document, Row, Group>(
       if (!detailsRef.current[key]) next.delete(key);
     }
     requests.current.clear();
-    setLoading(previous => previous.size ? new Set() : previous);
     if (next.size !== expandedKeysRef.current.size) setExpandedKeys(next);
   }, [setExpandedKeys]);
 
-  return { detailsByKey, expandedKeys, expandedKeysRef, loadingKeys, toggle, refreshDetails, discardPending, removeCachedRow };
+  return { detailsByKey, expandedKeys, expandedKeysRef, toggle, refreshDetails, discardPending, removeCachedRow };
 }

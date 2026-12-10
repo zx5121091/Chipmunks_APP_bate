@@ -1,4 +1,4 @@
-import { memo, type ReactNode } from 'react';
+import { memo, useEffect, useState, type ReactNode } from 'react';
 import { ActivityIndicator, Text, View } from 'react-native';
 import { Feather } from '@expo/vector-icons';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
@@ -8,6 +8,7 @@ import type { DocumentSyncStatus } from '@/utils/database';
 import type { createStyles } from './styles';
 
 const quantityFormatter = new Intl.NumberFormat('zh-CN');
+const DETAIL_SPINNER_DELAY_MS = 200;
 export const formatHistoryQuantity = (value?: number | string | null) =>
   quantityFormatter.format(Number(value || 0));
 
@@ -28,7 +29,6 @@ type Props<T extends Summary> = {
   quantityLabel: 'PCS' | '实盘';
   isExpanded: boolean;
   detailLoading: boolean;
-  hasContinuation: boolean;
   syncing: boolean;
   resyncDocument: (document: T) => void;
   theme: Theme;
@@ -36,9 +36,20 @@ type Props<T extends Summary> = {
   children: ReactNode;
 };
 
+function PendingDisclosureIcon({ theme }: { theme: Theme }) {
+  const [showSpinner, setShowSpinner] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setShowSpinner(true), DETAIL_SPINNER_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, []);
+  return showSpinner ? <ActivityIndicator size="small" color={theme.primary} /> : (
+    <Feather name="chevron-down" size={20} color={theme.textSecondary} />
+  );
+}
+
 function HistoryDocumentContentView<T extends Summary>({
   item, number, date, accountLabel, completion, icon, quantityLabel,
-  isExpanded, detailLoading, hasContinuation, syncing, resyncDocument, theme, styles, children,
+  isExpanded, detailLoading, syncing, resyncDocument, theme, styles, children,
 }: Props<T>) {
   const status = item.sync_status;
   const syncMeta = status === 'success' ? { label: '已同步', icon: 'check-circle' as const, color: theme.success }
@@ -47,7 +58,7 @@ function HistoryDocumentContentView<T extends Summary>({
   const syncActionLabel = syncing ? '同步中' : status === 'success' || status === 'failed' ? '重新同步' : '同步到电脑';
 
   return (
-    <View style={[styles.documentCard, hasContinuation && styles.documentCardContinued]}>
+    <>
       <View style={styles.documentHeader}>
         <View style={styles.documentIcon}>
           <Feather name={icon} size={18} color={theme.primary} />
@@ -83,7 +94,11 @@ function HistoryDocumentContentView<T extends Summary>({
             </Text>
           </TouchableOpacity>
         </View>
-        {detailLoading ? <ActivityIndicator size="small" color={theme.primary} /> : <Feather name={isExpanded ? "chevron-up" : "chevron-down"} size={20} color={theme.textSecondary} />}
+        <View style={styles.disclosureIcon}>
+          {detailLoading ? <PendingDisclosureIcon theme={theme} /> : (
+            <Feather name={isExpanded ? 'chevron-up' : 'chevron-down'} size={20} color={theme.textSecondary} />
+          )}
+        </View>
       </View>
 
       <DocumentMetadata completion={completion} syncLabel={syncMeta.label}
@@ -106,7 +121,7 @@ function HistoryDocumentContentView<T extends Summary>({
       </View>
 
       {children}
-    </View>
+    </>
   );
 }
 

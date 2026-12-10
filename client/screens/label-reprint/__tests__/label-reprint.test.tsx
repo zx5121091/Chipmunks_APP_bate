@@ -2,6 +2,7 @@ import TestRenderer, { act } from 'react-test-renderer';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Animated, Keyboard, KeyboardAvoidingView, Modal, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { AppModalCard } from '@/components/AppModalCard';
+import { AppPressable } from '@/components/AppPressable';
 import { Spacing } from '@/constants/theme';
 import {
   activateInternalLabelCorrection, createInternalLabelTasks, findExistingInternalLabelPackage,
@@ -122,6 +123,8 @@ describe('label reprint page visit', () => {
   const stockScanner = () => scanners().find(({ props }) => props.accessibilityLabel === '存货编码')!;
   const buttons = (label: string) => root.root.findAllByType('Button' as unknown as React.ElementType)
     .filter((node) => node.props.label === label || node.props.accessibilityLabel === label);
+  const choice = (label: string) => root.root.findAllByType(AppPressable)
+    .find(node => node.props.accessibilityRole === 'radio' && node.props.accessibilityLabel === label)!;
   const text = () => root.root.findAllByType(Text).map((node) => node.props.children).flat().join('');
   const scan = async (raw: string) => {
     await act(async () => { scanner().props.onChangeText(raw); });
@@ -224,6 +227,7 @@ describe('label reprint page visit', () => {
       expect(numberInput('DATE').props.value).toBe('2201');
       expect(submitLabelReprint).not.toHaveBeenCalled();
       const restoreDate = editor.findByProps({ accessibilityLabel: '恢复DATE原值' });
+      expect(StyleSheet.flatten(restoreDate.props.style)).toMatchObject({ minHeight: 48, minWidth: 48 });
       await act(async () => { restoreDate.props.onPress(); });
       expect(numberInput('DATE').props.value).toBe('2527');
       expect(text()).not.toContain('第 3 份超宽');
@@ -432,7 +436,11 @@ describe('label reprint page visit', () => {
     expect(text()).toContain('实际仓库：无锡总仓');
     expect(text()).toContain('ERP 现存量：477');
     expect(buttons('确认打印')[0].props.disabled).toBe(false);
-    await act(async () => { buttons('按包分配')[0].props.onPress(); });
+    const summary = root.root.findByProps({ testID: 'internal-label-stock-summary' });
+    expect(summary.findAllByType(AppPressable)).toEqual([choice('整包建标'), choice('按包分配')]);
+    expect(choice('整包建标').props.accessibilityState.checked).toBe(true);
+    await act(async () => { choice('按包分配').props.onPress(); });
+    expect(choice('按包分配').props.accessibilityState.checked).toBe(true);
     expect(stockScanner().props.autoFocus).toBe(false);
     await act(async () => { stockScanner().props.onPressIn(); });
     expect(stockScanner().props.showSoftInputOnFocus).toBe(true);
@@ -447,7 +455,7 @@ describe('label reprint page visit', () => {
     expect(buttons('确认打印')[0].props.disabled).toBe(true);
     await act(async () => { buttons('添加一包')[0].props.onPress(); });
     expect(buttons('移除')[0].props.icon).toBeUndefined();
-    expect(StyleSheet.flatten(buttons('移除')[0].props.style)).toMatchObject({ width: 'auto', minWidth: 0, height: 32 });
+    expect(StyleSheet.flatten(buttons('移除')[0].props.style)).toMatchObject({ minWidth: 48, minHeight: 48 });
     await act(async () => { numberInput('第 2 包数量').props.onChangeText('200'); });
     await act(async () => { buttons('添加一包')[0].props.onPress(); });
     await act(async () => { numberInput('第 3 包数量').props.onChangeText('77'); });
@@ -503,7 +511,7 @@ describe('label reprint page visit', () => {
     await act(async () => { buttons('新建内部标签')[0].props.onPress(); });
     await act(async () => { root.root.findByType(Modal).props.onShow(); });
     await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: stock.inventoryCode } }); });
-    await act(async () => { buttons('按包分配')[0].props.onPress(); });
+    await act(async () => { choice('按包分配').props.onPress(); });
     const input = (index: number) => numberInput(`第 ${index} 包数量`);
     for (let index = 1; index <= 12; index += 1) {
       if (index > 1) await act(async () => { buttons('添加一包')[0].props.onPress(); });
@@ -521,13 +529,22 @@ describe('label reprint page visit', () => {
     const body = card.findAllByType(ScrollView)[0];
     expect(body.props.testID).toBe('internal-label-form');
     expect(StyleSheet.flatten(body.props.style)).toMatchObject({ flex: 1, minHeight: 0 });
-    expect(body.props).toMatchObject({ scrollEnabled: true, keyboardDismissMode: 'on-drag', showsVerticalScrollIndicator: true });
+    expect(body.props).toMatchObject({ scrollEnabled: true, keyboardDismissMode: 'none', showsVerticalScrollIndicator: true });
     expect(body.findAllByType('Button' as unknown as React.ElementType).some(node => node.props.label === '确认打印')).toBe(false);
     expect(text()).toContain('本次建标 12 包，共打印 12 张');
     expect(buttons('确认打印')[0].props.disabled).toBe(false);
     const viewport = root.root.findByProps({ testID: 'internal-label-viewport' });
     await act(async () => { viewport.props.onLayout({ nativeEvent: { layout: { height: 240 } } }); });
     expect(root.root.findByType(AppModalCard).props.style.maxHeight).toBe(240);
+    const insets = root.root.findByType(RelabelKeyboardInsets);
+    await act(async () => {
+      viewport.props.onLayout({ nativeEvent: { layout: { height: 600 } } });
+      insets.props.onChange(300);
+    });
+    expect(card.props.style.maxHeight).toBe(300);
+    expect(buttons('完成输入')).toHaveLength(1);
+    expect(input(12)).toBe(originalLastInput);
+    await act(async () => { insets.props.onChange(0); });
     expect(input(12)).toBe(originalLastInput);
     expect(input(12).props.value).toBe('10');
     expect(stockScanner()).toBe(originalScanner);
@@ -546,8 +563,9 @@ describe('label reprint page visit', () => {
     await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: stock.inventoryCode } }); });
     await act(async () => { buttons('确认打印')[0].props.onPress(); });
     expect(createInternalLabelTasks).not.toHaveBeenCalled();
-    const footer = root.root.findByType(AppModalCard).props.footer;
-    expect(StyleSheet.flatten(footer.props.style).flexDirection).toBe('column');
+    const footer = root.root.findByProps({ testID: 'app-modal-card-footer' });
+    expect(footer.findByProps({ accessibilityRole: 'alert' }).props.children).toContain('原包装请补打');
+    expect(StyleSheet.flatten(buttons('确认另建并打印')[0].parent!.props.style).flexDirection).toBe('column');
     expect(StyleSheet.flatten(buttons('确认另建并打印')[0].props.containerStyle))
       .toMatchObject({ flex: 0, flexBasis: 'auto', alignSelf: 'stretch', minWidth: 0 });
     await act(async () => { buttons('确认另建并打印')[0].props.onPress(); });
@@ -564,7 +582,7 @@ describe('label reprint page visit', () => {
     await act(async () => { buttons('新建内部标签')[0].props.onPress(); });
     await act(async () => { root.root.findByType(Modal).props.onShow(); });
     await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: stock.inventoryCode } }); });
-    await act(async () => { buttons('按包分配')[0].props.onPress(); });
+    await act(async () => { choice('按包分配').props.onPress(); });
     await act(async () => { buttons('添加一包')[0].props.onPress(); });
     await act(async () => {
       numberInput('第 1 包数量').props.onChangeText('60');
@@ -587,8 +605,7 @@ describe('label reprint page visit', () => {
     windowDimensionsSpy.mockReturnValue({ width: 320, height: 640, scale: 1, fontScale: 1.3 });
     await act(async () => { root.update(<LabelReprintScreen />); });
     await act(async () => { buttons('新建内部标签')[0].props.onPress(); });
-    const card = root.root.findByType(AppModalCard);
-    expect(StyleSheet.flatten(card.props.footer.props.style).flexDirection).toBe('column');
+    expect(StyleSheet.flatten(buttons('确认打印')[0].parent!.props.style).flexDirection).toBe('column');
     expect(StyleSheet.flatten(buttons('确认打印')[0].props.containerStyle).flex).toBe(0);
     // Do not give the footer its own scroll view or a viewport-sized button width.
     expect(StyleSheet.flatten(buttons('确认打印')[0].props.style)).toMatchObject({ width: '100%', minWidth: 0 });
@@ -647,6 +664,15 @@ describe('label reprint page visit', () => {
     expect(scanner().props.autoFocus).toBe(false);
     await act(async () => { quantityInput().props.onChangeText('1000'); });
     await act(async () => { quantityInput().props.onChangeText('10A01'); });
+    const dismiss = jest.spyOn(Keyboard, 'dismiss');
+    try {
+      await act(async () => { quantityInput().props.onSubmitEditing({ nativeEvent: { text: '1000' } }); });
+      expect(dismiss).toHaveBeenCalledTimes(1);
+      expect(applyLabelQuantityCorrection).not.toHaveBeenCalled();
+      expect(submitLabelReprint).not.toHaveBeenCalled();
+    } finally {
+      dismiss.mockRestore();
+    }
     expect(quantityInput().props.value).toBe('1000');
     expect(text()).toContain('新追溯码：提交时分配');
     await act(async () => { buttons('确认打印')[0].props.onPress(); });
@@ -825,15 +851,12 @@ describe('label reprint page visit', () => {
     const newLabelCard = root.root.findByType(AppModalCard);
     expect(newLabelCard.props.title).toBe('新建内部标签');
     expect(newLabelCard.props.compactHeader).toBe(true);
-    const main = buttons('新建标签')[0].props;
-    const shanghai = buttons('上海花栗鼠')[0];
-    const wuxi = buttons('无锡笃能')[0];
+    const shanghai = choice('上海花栗鼠');
+    const wuxi = choice('无锡笃能');
     expect(wuxi.parent).toBe(shanghai.parent);
     expect(StyleSheet.flatten(shanghai.parent!.props.style)).toMatchObject({ flexDirection: 'row', width: '100%' });
     for (const account of [shanghai, wuxi]) {
-      expect(account.props.compact).toBe(true);
-      expect(StyleSheet.flatten(account.props.style)).toEqual(StyleSheet.flatten(main.style));
-      expect(StyleSheet.flatten(account.props.containerStyle)).toEqual(StyleSheet.flatten(main.containerStyle));
+      expect(StyleSheet.flatten(account.props.style)).toMatchObject({ minHeight: 48, flex: 1 });
     }
     expect(newLabelCard.props.style.maxHeight).toBeCloseTo(393.6);
   });

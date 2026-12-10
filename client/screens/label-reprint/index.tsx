@@ -829,7 +829,7 @@ export default function LabelReprintScreen() {
                   <IntegerInput ref={quantityInputRef} value={quantityInput}
                     onChangeText={(value) => { setQuantityInput(value); setQuantityError(''); }}
                     accessibilityLabel="正确数量" placeholder="请输入大于 0 的整数"
-                    editable={!processing} returnKeyType="done" onSubmitEditing={() => { void confirmQuantityCorrection(); }} />
+                    editable={!processing} returnKeyType="done" onSubmitEditing={() => Keyboard.dismiss()} />
                   {quantityError || quantityPreview?.error ? <Text accessibilityLiveRegion="polite"
                     style={styles.correctionError}>{quantityError || quantityPreview?.error}</Text> : null}
                   {quantityPreview?.quantity !== null && quantityPreview?.quantity !== undefined && !quantityPreview.error ? <>

@@ -110,17 +110,19 @@ export default function HomeScreen() {
       const run = async () => {
         try {
           await initDatabase();
-          const [warehouses, hasBusinessData] = await Promise.all([
-            getAllWarehouses(),
-            hasAnyMaterials(),
-          ]);
-          if (!cancelled) {
-            setShowWarehouseGuide(
-              shouldShowWarehouseGuide({
-                hasBusinessData,
-                hasWarehouseConfig: warehouses.length > 0,
-              })
-            );
+          const warehouses = await getAllWarehouses();
+          try {
+            const hasBusinessData = await hasAnyMaterials();
+            if (!cancelled) {
+              setShowWarehouseGuide(
+                shouldShowWarehouseGuide({
+                  hasBusinessData,
+                  hasWarehouseConfig: warehouses.length > 0,
+                })
+              );
+            }
+          } catch (error) {
+            logger.error('[首页] 检查本地物料数据失败:', error);
           }
           await loadHomeData(() => !cancelled);
         } catch (error) {

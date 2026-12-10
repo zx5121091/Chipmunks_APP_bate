@@ -1,5 +1,5 @@
 import TestRenderer, { act } from 'react-test-renderer';
-import { AppState, Text, TextInput, TouchableOpacity, Linking, StyleSheet, View, ScrollView } from 'react-native';
+import { AppState, Keyboard, Text, TextInput, TouchableOpacity, Linking, StyleSheet, View, ScrollView } from 'react-native';
 import SettingsToolsScreen from '../index';
 import { describeBackupDiagnostic, readBackupDiagnostic } from '@/utils/backupDiagnostic';
 import { saveSyncConnectionConfig } from '@/utils/syncConnection';
@@ -124,11 +124,45 @@ it('loads saved pairing key and passes it through connection detection', async (
   await press('检测连接');
   expect(saveSyncConnectionConfig).toHaveBeenCalledWith({ ip: '192.168.1.9', port: '8080', pairingKey: 'test-key' });
 });
+it('shows validation beside the manual fields and a connection failure beside the detection button', async () => {
+  mockParams.section = 'sync';
+  const dismiss = jest.spyOn(Keyboard, 'dismiss');
+  await act(async () => { root = TestRenderer.create(<SettingsToolsScreen />); });
+  await press('手动配置');
+  const editIp = async (value: string) => {
+    await act(async () => {
+      root.root.findAllByType(TextInput).find(input => input.props.accessibilityLabel === '电脑 IP')!.props.onChangeText(value);
+    });
+  };
+  const textOrder = () => root.root.findAllByType(Text).map(node => node.props.children);
+  const alerts = () => root.root.findAllByType(Text).filter(node => node.props.accessibilityRole === 'alert');
+  await editIp('test/ip');
+  await press('检测连接');
+  const [invalidAddress] = alerts();
+  expect(invalidAddress.props.children).toContain('电脑地址');
+  expect(textOrder().indexOf(invalidAddress.props.children)).toBeGreaterThan(textOrder().indexOf('端口'));
+  expect(textOrder().indexOf(invalidAddress.props.children)).toBeLessThan(textOrder().indexOf('配对密钥（选填）'));
+  expect(dismiss).toHaveBeenCalled();
+  expect(verifySyncPairingConnection).not.toHaveBeenCalled();
+  await editIp('192.168.1.9');
+  expect(alerts()).toHaveLength(0);
+  jest.mocked(verifySyncPairingConnection).mockRejectedValueOnce(Error('无法连接电脑'));
+  await press('检测连接');
+  expect(alerts().map(node => node.props.children)).toEqual(['无法连接电脑']);
+  expect(textOrder().indexOf('无法连接电脑')).toBe(textOrder().indexOf('检测连接') + 1);
+  expect(saveSyncConnectionConfig).not.toHaveBeenCalled();
+  await press('检测连接');
+  expect(alerts().map(node => node.props.children)).toEqual(['已连接电脑，配置已保存']);
+  expect(saveSyncConnectionConfig).toHaveBeenCalledTimes(1);
+});
 it('shows complete failures before expanding diagnostics and permits refresh after a read failure', async () => {
   mockParams.section = 'nas';
   jest.mocked(readBackupDiagnostic).mockRejectedValueOnce(Error('read failed'));
   await act(async () => { root = TestRenderer.create(<SettingsToolsScreen />); });
+  expect(root.root.findAllByType(Text).find(node => node.props.accessibilityRole === 'alert')?.props.children)
+    .toBe('读取备份状态失败，请点击刷新重试');
   await press('刷新状态');
+  expect(root.root.findAllByType(Text).some(node => node.props.accessibilityRole === 'alert')).toBe(false);
   const error = root.root.findAllByType(Text).find(node => String(node.props.children).startsWith('网络错误：'));
   expect(error?.props.numberOfLines).toBeUndefined();
   expect(root.root.findAllByType(Text).some(node => node.props.children === '完整后台信息')).toBe(false);
@@ -143,6 +177,25 @@ it('shows complete failures before expanding diagnostics and permits refresh aft
     && view.findAllByType(Text).some(text => text.props.children === mockLongDiagnosticValue))).toBe(true);
   await press('收起详细诊断');
   expect(root.root.findAllByType(Text).some(node => node.props.children === mockLongDiagnosticValue)).toBe(false);
+});
+it('marks the previous NAS result and shows a failed refresh beside the button below the open details', async () => {
+  mockParams.section = 'nas';
+  await act(async () => { root = TestRenderer.create(<SettingsToolsScreen />); });
+  await press('查看详细诊断');
+  jest.mocked(readBackupDiagnostic).mockRejectedValueOnce(Error('read failed'));
+  await press('刷新状态');
+  const textOrder = () => root.root.findAllByType(Text).map(node => node.props.children);
+  const alerts = () => root.root.findAllByType(Text).filter(node => node.props.accessibilityRole === 'alert');
+  expect(textOrder()).toContain('上次诊断结果：备份异常');
+  expect(alerts()).toHaveLength(1);
+  const message = alerts()[0].props.children;
+  expect(message).toContain('本次刷新失败');
+  expect(textOrder().indexOf(message)).toBeGreaterThan(textOrder().indexOf(mockLongDiagnosticValue));
+  expect(textOrder().indexOf(message)).toBe(textOrder().indexOf('刷新状态') - 1);
+  await press('刷新状态');
+  expect(alerts()).toHaveLength(0);
+  expect(textOrder()).toEqual(expect.arrayContaining(['备份异常', mockLongDiagnosticValue]));
+  expect(textOrder()).not.toContain('上次诊断结果：备份异常');
 });
 it('keeps the successful manual diagnostic when the initial read fails late', async () => {
   mockParams.section = 'nas';

@@ -5,7 +5,7 @@ import PurchaseReceiveScreen from '../index';
 import * as erp from '@/utils/erpPurchaseReceive';
 import { ERP_ACCOUNTS } from '@/utils/erpAccounts';
 import { WarehouseScanInput } from '@/components/WarehouseScanInput';
-import { UiPageHeader } from '@/components/UiRedesign';
+import { UiPageHeader, UiWorkflowSummary } from '@/components/UiRedesign';
 
 let mockFocusCallback: (() => void | (() => void)) | undefined;
 let mockFocusCleanup: (() => void) | undefined;
@@ -71,6 +71,13 @@ let root: TestRenderer.ReactTestRenderer | undefined;
 let stateListener: ((state: typeof AppState.currentState) => void) | undefined;
 let previousState: typeof AppState.currentState;
 const codes = () => root!.root.findByType(FlatList).props.data.map((item: erp.PurchaseReceiveListItem) => item.code);
+const list = () => root!.root.findByType(FlatList).props;
+const pendingSummary = () => root!.root.findByType(UiWorkflowSummary).props.items.find(
+  (item: { key: string }) => item.key === 'pending'
+);
+const textValues = () => root!.root.findAllByType(Text).map(
+  node => [node.props.children].flat().join('')
+);
 const mount = async () => {
   await act(async () => { root = TestRenderer.create(<PurchaseReceiveScreen />); });
 };
@@ -162,7 +169,66 @@ it('shows disk data before the ERP response and keeps it on an automatic refresh
   await changeAppState('background');
   await changeAppState('active');
   expect(codes()).toEqual(['II-LATEST']);
-  expect(root!.root.findAllByType(Text).some(node => String(node.props.children).includes('ERP-OFFLINE'))).toBe(false);
+  expect(pendingSummary().label).toBe('上次待入库');
+  expect(textValues().join(' ')).toContain('刷新失败，显示上次查询结果');
+});
+
+it('shows an unknown count until a list is retrieved and preserves an independent lookup error on recovery', async () => {
+  const first = deferred<Snapshot>();
+  const empty = snapshot('EMPTY');
+  empty.data.items = [];
+  jest.mocked(erp.revalidatePendingPurchaseReceives).mockReturnValueOnce(first.promise).mockResolvedValueOnce(empty);
+  await mount();
+  expect(pendingSummary().value).toBe('待查询');
+  expect(textValues()).not.toContain('0 待入');
+  await act(async () => { first.reject(new Error('读取服务超时')); });
+  expect(pendingSummary().value).toBe('未获取');
+  expect(textValues()).not.toContain('0 待入');
+  expect(list().ListEmptyComponent.props).toMatchObject({ title: '未能读取待入库单', description: expect.stringContaining('读取服务超时') });
+
+  jest.mocked(erp.fetchPurchaseReceiveVoucher).mockRejectedValueOnce(new Error('没有这张单据'));
+  const input = () => root!.root.findByType(WarehouseScanInput).props;
+  await act(async () => { input().onChangeText('UNKNOWN'); });
+  await act(async () => { input().onActionPress(); });
+  expect(textValues()).toContain('没有这张单据');
+  await changeAppState('background');
+  await changeAppState('active');
+  expect(list().ListEmptyComponent.props.title).toBe('暂无未审采购入库单');
+  expect(pendingSummary().value).toBe('0 张');
+  expect(textValues()).toContain('0 待入');
+  expect(textValues()).toContain('没有这张单据');
+});
+
+it('keeps a failed refresh visible for a cached empty list until ERP confirms a new result', async () => {
+  const empty = snapshot('DISK');
+  empty.data.items = [];
+  jest.mocked(erp.loadCachedPendingPurchaseReceives).mockResolvedValueOnce(empty);
+  jest.mocked(erp.revalidatePendingPurchaseReceives)
+    .mockRejectedValueOnce(new Error('ERP未连接'))
+    .mockResolvedValueOnce(empty);
+  await mount();
+  expect(list().ListEmptyComponent.props.title).toBe('上次查询无待入库单');
+  expect(pendingSummary().label).toBe('上次待入库');
+  await changeAppState('background');
+  await changeAppState('active');
+  expect(list().ListHeaderComponent).toBeTruthy();
+  expect(list().ListEmptyComponent.props.title).toBe('上次查询无待入库单');
+  await act(async () => { root!.root.findByType(UiPageHeader).props.onRightPress(); });
+  expect(list().ListHeaderComponent).toBeNull();
+  expect(codes()).toEqual(['II-A']);
+});
+
+it('ignores a failed request from the previous account after switching', async () => {
+  const first = deferred<Snapshot>();
+  jest.mocked(erp.revalidatePendingPurchaseReceives)
+    .mockReturnValueOnce(first.promise)
+    .mockResolvedValueOnce(snapshot('CURRENT', accountB));
+  await mount();
+  await switchAccount();
+  await act(async () => { first.reject(new Error('旧账套读取失败')); });
+  expect(codes()).toEqual(['II-CURRENT']);
+  expect(list().ListHeaderComponent).toBeNull();
+  expect(pendingSummary().label).toBe('待入库');
 });
 
 it('polls only local audit messages while idle and checks the daily list entry only on foreground', async () => {

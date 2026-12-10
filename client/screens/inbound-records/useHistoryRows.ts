@@ -18,16 +18,17 @@ export function useHistoryRows<Document, Record extends { id: string }, Group ex
 }) {
   return useMemo(() => {
     const continuedDocumentKeys = new Set<string>();
-    if (!expandedKeys.size) return { rows: documents, continuedDocumentKeys };
+    for (const key of expandedKeys) {
+      if (detailsByKey[key]?.groups.length) continuedDocumentKeys.add(key);
+    }
+    if (!continuedDocumentKeys.size) return { rows: documents, continuedDocumentKeys };
 
     const rows: (Document | HistoryDetailRow<Document, Group, Record>)[] = [];
     for (const document of documents) {
       rows.push(document);
       const documentKey = getDocumentKey(document);
-      const groups = detailsByKey[documentKey]?.groups;
-      if (!expandedKeys.has(documentKey) || !groups?.length) continue;
-
-      continuedDocumentKeys.add(documentKey);
+      if (!continuedDocumentKeys.has(documentKey)) continue;
+      const groups = detailsByKey[documentKey].groups;
       groups.forEach((group, groupIndex) => {
         const groupKey = `${documentKey}::${group.key}`;
         const expanded = expandedGroupKeys.has(groupKey) && group.records.length > 0;

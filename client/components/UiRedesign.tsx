@@ -34,6 +34,7 @@ interface UiSafeBottomBarProps {
 interface UiListItemProps {
   title: string;
   subtitle?: string;
+  showFullSubtitle?: boolean;
   icon: IconName;
   color: string;
   onPress?: () => void;
@@ -187,6 +188,7 @@ export function UiPageHeader({
 export function UiListItem({
   title,
   subtitle,
+  showFullSubtitle,
   icon,
   color,
   onPress,
@@ -234,7 +236,7 @@ export function UiListItem({
           {loading ? '处理中...' : title}
         </Text>
         {subtitle ? (
-          <Text style={styles.subtitle} numberOfLines={compact ? 1 : 2}>
+          <Text style={styles.subtitle} numberOfLines={showFullSubtitle ? undefined : (compact ? 1 : 2)}>
             {subtitle}
           </Text>
         ) : null}

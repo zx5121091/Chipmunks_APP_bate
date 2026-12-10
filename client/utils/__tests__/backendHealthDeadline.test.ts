@@ -40,3 +40,30 @@ it('releases the interrupted foreground check immediately on caller cancellation
   lockForOtaApply()();
   expect(jest.getTimerCount()).toBe(0);
 });
+
+it('preserves Retry-After seconds from temporary backend responses', async () => {
+  global.fetch = jest.fn(async () => ({
+    ok: false,
+    status: 503,
+    headers: { get: (name: string) => name.toLowerCase() === 'retry-after' ? '4' : null },
+    text: async () => JSON.stringify({ message: '稍后重试' }),
+  } as unknown as Response));
+
+  await expect(backendJsonRequest('/api/erp/health', {
+    baseUrl: 'https://erp.invalid', timeoutMs: 8_000,
+  })).rejects.toMatchObject({ status: 503, retryAfterMs: 4_000 });
+});
+
+it('converts an HTTP-date Retry-After header into a bounded wait duration', async () => {
+  jest.useFakeTimers().setSystemTime(new Date('2026-12-09T00:00:00.000Z'));
+  global.fetch = jest.fn(async () => ({
+    ok: false,
+    status: 503,
+    headers: { get: (name: string) => name.toLowerCase() === 'retry-after' ? 'Wed, 09 Dec 2026 00:00:05 GMT' : null },
+    text: async () => JSON.stringify({ message: '稍后重试' }),
+  } as unknown as Response));
+
+  await expect(backendJsonRequest('/api/erp/health', {
+    baseUrl: 'https://erp.invalid', timeoutMs: 8_000,
+  })).rejects.toMatchObject({ status: 503, retryAfterMs: 5_000 });
+});

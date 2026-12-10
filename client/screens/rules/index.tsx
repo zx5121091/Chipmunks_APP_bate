@@ -184,6 +184,10 @@ export default function RulesScreen() {
   const [saving, setSaving] = useState(false);
   const [editingRule, setEditingRule] = useState<QRCodeRule | null>(null);
   const [editorSection, setEditorSection] = useState<keyof typeof EDITOR_SECTIONS>('main');
+  const editorScrollRef = useRef<ScrollView>(null);
+  const [editorIssue, setEditorIssue] = useState<{
+    message: string; position: 'section' | 'sample' | 'terminator'; attempt: number;
+  } | null>(null);
   const [draftPrefixes, setDraftPrefixes] = useState<Record<string, string>>({});
   const revertSection = useRef<(() => void) | null>(null);
   const finishEditor = () => {
@@ -201,6 +205,7 @@ export default function RulesScreen() {
   };
   const finishSection = () => {
     Keyboard.dismiss();
+    setEditorIssue(null);
     revertSection.current = null;
     setEditorSection('main');
   };
@@ -272,7 +277,15 @@ export default function RulesScreen() {
       setNewConditionIndex(newConditionIndex); setNewConditionKeyword(newConditionKeyword); setNewConditionOperator(newConditionOperator);
     };
     Keyboard.dismiss();
+    setEditorIssue(null);
     setEditorSection(section);
+  };
+  const showEditorIssue = (message: string, section: keyof typeof EDITOR_SECTIONS = 'main',
+    position: 'section' | 'sample' | 'terminator' = 'section') => {
+    if (section !== editorSection) openSection(section);
+    else Keyboard.dismiss();
+    // Re-measure on every failed attempt, including a retry after scrolling away.
+    setEditorIssue(previous => ({ message, position, attempt: (previous?.attempt ?? 0) + 1 }));
   };
   const finalEditorSeparator =
     ruleSeparator === 'custom'
@@ -329,6 +342,10 @@ export default function RulesScreen() {
     draftPrefixes,
   ]);
 
+  useEffect(() => {
+    setEditorIssue(null);
+  }, [draft, sample, customLeftBracket, customRightBracket, newConditionKeyword]);
+
   // 加载数据
   const loadData = useCallback(async (propagateFailure = false) => {
     const request = ++loadRequestRef.current;
@@ -363,6 +380,7 @@ export default function RulesScreen() {
 
   // 打开新增弹窗
   const handleAddRule = () => {
+    setEditorIssue(null);
     setEditorSection('main');
     setDraftPrefixes({});
     setSample('');
@@ -395,6 +413,7 @@ export default function RulesScreen() {
 
   // 打开编辑弹窗
   const handleEditRule = useCallback((rule: QRCodeRule) => {
+    setEditorIssue(null);
     setDraftFolderId(rule.folderId || '');
     setFolderPickerVisible(false);
     setEditorSection('main');
@@ -536,29 +555,32 @@ export default function RulesScreen() {
       return;
     }
     if (!ruleName.trim()) {
+      setEditorIssue(null);
       setRuleNameError('解析规则名称为必填项');
+      editorScrollRef.current?.scrollTo({ y: 0, animated: false });
       ruleNameInputRef.current?.focus();
       return;
     }
     if (selectedFields.length < 2) {
-      alert.showWarning('请至少选择2个字段');
+      if (sample) showEditorIssue('请至少选择2个字段', 'main', 'sample');
+      else showEditorIssue('请至少选择2个字段', 'fields');
       return;
     }
 
     if (ruleSeparator === 'special') {
       if (!customLeftBracket.trim() || !customRightBracket.trim()) {
-        alert.showWarning('请输入左右分隔符');
+        showEditorIssue('请输入左右分隔符', 'format');
         return;
       }
       if (customLeftBracket.trim() === customRightBracket.trim()) {
-        alert.showWarning('左右分隔符不能相同');
+        showEditorIssue('左右分隔符不能相同', 'format');
         return;
       }
     }
 
     const finalSeparator = finalEditorSeparator;
     if (!finalSeparator) {
-      alert.showWarning('请输入分隔符');
+      showEditorIssue('请输入分隔符', 'format');
       return;
     }
 
@@ -566,11 +588,11 @@ export default function RulesScreen() {
     try {
       terminator = terminatorMode === 'custom' ? decodeRuleTerminator(ruleTerminator) : '';
       if (terminatorMode === 'custom' && !terminator) {
-        alert.showWarning('请输入自定义结束符，或选择自动处理');
+        showEditorIssue('请输入自定义结束符，或选择自动处理', 'format', 'terminator');
         return;
       }
     } catch (error) {
-      alert.showWarning(error instanceof Error ? error.message : '结束符格式无效');
+      showEditorIssue(error instanceof Error ? error.message : '结束符格式无效', 'format', 'terminator');
       return;
     }
 
@@ -654,24 +676,25 @@ export default function RulesScreen() {
         }
       } catch (error) {
         logger.error('保存规则失败:', error);
-        alert.showError(error instanceof Error ? error.message : '保存失败');
+        showEditorIssue(error instanceof Error ? error.message : '保存失败');
       } finally {
         setSaving(false);
       }
     };
     if (newConditionKeyword.trim()) {
-      openSection('conditions');
-      alert.showWarning('有尚未添加的识别条件，请先添加或清空关键字');
+      showEditorIssue('有尚未添加的识别条件，请先添加或清空关键字', 'conditions');
       return;
     }
     if (sample) {
       const inspection = inspectQRCodeRule(sample, { ...draft.rule, ...ruleData });
       if (!inspection.matched) {
-        alert.showError(`样本校验未通过：\n${inspection.errors.join('\n')}`);
+        showEditorIssue(`样本校验未通过：\n${inspection.errors.join('\n')}`, 'main', 'sample');
         return;
       }
     }
     setSaving(true);
+    setEditorIssue(null);
+    Keyboard.dismiss();
     try {
       const currentRules = await getAllRules();
       const duplicateName = currentRules.find(
@@ -681,6 +704,7 @@ export default function RulesScreen() {
       );
       if (duplicateName) {
         setRuleNameError('解析规则名称已存在，请更换名称');
+        editorScrollRef.current?.scrollTo({ y: 0, animated: false });
         ruleNameInputRef.current?.focus();
         return;
       }
@@ -730,7 +754,7 @@ export default function RulesScreen() {
       }
       await persist();
     } catch (error) {
-      alert.showError(error instanceof Error ? error.message : '规则冲突检查失败');
+      showEditorIssue(error instanceof Error ? error.message : '规则冲突检查失败');
     } finally {
       setSaving(false);
     }
@@ -1288,6 +1312,15 @@ export default function RulesScreen() {
     description={currentFolderId ? '可以在这里新增规则，或通过管理移入已有规则。' : '添加后可按不同二维码格式进行识别。'} style={styles.emptyContainer} />,
   [loading, currentFolderId, styles, theme.primary]);
 
+  const issueMessage = editorIssue && (
+    <Text key={editorIssue.attempt} accessibilityRole="alert" accessibilityLiveRegion="polite"
+      style={[styles.validationText, styles.validationMessage]}
+      onLayout={({ nativeEvent }) => {
+        editorScrollRef.current?.scrollTo({ y: nativeEvent.layout.y, animated: false });
+      }}>
+      {editorIssue.message}
+    </Text>
+  );
   const editorContent = modalVisible ? (
     <Screen
       backgroundColor={theme.backgroundRoot}
@@ -1313,10 +1346,12 @@ export default function RulesScreen() {
 
         <MotionContent contentKey={editorSection} direction={editorSection === 'main' ? 'back' : 'forward'} style={{ flex: 1 }}><ScrollView keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag"
           key={editorSection}
+          ref={editorScrollRef}
           style={styles.ruleEditorBody}
           contentContainerStyle={[{ flexGrow: 1 }, styles.ruleEditorBodyContent]}
           showsVerticalScrollIndicator={true}
         >
+          {editorIssue?.position === 'section' && issueMessage}
           {editorSection === 'main' && (
             <>
               <Text style={[styles.inputLabel, ruleNameError && styles.validationText]}>
@@ -1374,6 +1409,7 @@ export default function RulesScreen() {
                   : '多条规则可以关联同一供应商；未指定时沿用原有识别流程。'}
               </Text>
 
+              {editorIssue?.position === 'sample' && issueMessage}
               <RuleSamplePanel
                 sample={sample}
                 onSampleChange={setSample}
@@ -1622,6 +1658,7 @@ export default function RulesScreen() {
                 </View>
               )}
 
+              {editorIssue?.position === 'terminator' && issueMessage}
               <View style={styles.terminatorSection}>
                 <Text style={styles.terminatorTitle}>末尾处理</Text>
                 <AppSegmentedOptions
@@ -2135,6 +2172,7 @@ export default function RulesScreen() {
         onRequestClose={requestEditorBack}
       >{modalVisible ? <>
         {editorContent}
+        {alert.AlertComponent}
       </> : null}</Modal>}
 
       {supplierPickerContent}
@@ -2162,7 +2200,7 @@ export default function RulesScreen() {
           ]} />
 
       {/* 自定义弹窗 */}
-      {alert.AlertComponent}
+      {!modalVisible && alert.AlertComponent}
       <ToastContainer />
     </Screen>
   );
