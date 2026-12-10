@@ -4,9 +4,10 @@ import { MotionChevron } from '@/components/AppMotion';
 import { MotionCollapse } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { memo, useState, useCallback, useEffect, useRef, useMemo } from 'react';
-import { View, Text, FlatList, Platform, BackHandler } from 'react-native';
+import { View, Text, FlatList, Platform } from 'react-native';
 import { useFocusEffect } from 'expo-router';
-import { usePreventRemove } from 'expo-router/react-navigation';
+import { useConfirmedRouteExit } from '@/hooks/useConfirmedRouteExit';
+import { useHardwareBack } from '@/hooks/useHardwareBack';
 import { useTheme } from '@/hooks/useTheme';
 import type { Theme } from '@/constants/theme';
 import { Screen } from '@/components/Screen';
@@ -323,6 +324,9 @@ export default function InboundScreen() {
   const activeRulesRef = useRef<Awaited<ReturnType<typeof getActiveRules>> | null>(null);
   const inventoryBindingsRef = useRef(new Map<string, string>());
   const inboundDraftWriteQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const draftWritesRef = useRef(0);
+  const verifyingReceiptRef = useRef(false);
+  const receiptWriteRef = useRef<Promise<boolean> | null>(null);
   const postProcessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const screenActiveRef = useRef(true);
   const isSessionActive = useCallback((id: number) =>
@@ -398,9 +402,11 @@ export default function InboundScreen() {
 
   const enqueueInboundDraftWrite = useCallback(
     (operation: () => Promise<void>): Promise<void> => {
+      draftWritesRef.current += 1;
       const nextWrite = inboundDraftWriteQueueRef.current
         .catch(() => undefined)
-        .then(operation);
+        .then(operation)
+        .finally(() => { draftWritesRef.current -= 1; });
       inboundDraftWriteQueueRef.current = nextWrite.then(
         () => undefined,
         () => undefined
@@ -642,23 +648,21 @@ export default function InboundScreen() {
           }
 
           if (shouldMigrateLegacyDraft) {
-            await AsyncStorage.multiSet([
-              [draftKeys.recordsKey, normalizedSavedRecords],
-              [
-                draftKeys.pendingKey,
-                pendingData ||
-                  JSON.stringify({
-                    supplier: fallbackSupplier || null,
-                     inboundNo: restoredInboundNo || normalizedExpectedVoucherCode,
-                     warehouseId: currentWarehouseId,
-                     warehouseName: warehouse?.name,
-                     accountKey: selectedAccountKey,
-                   }),
-               ],
-             ]);
-            await AsyncStorage.multiRemove(legacyDraftKeysToRemove);
+            await enqueueInboundDraftWrite(async () => {
+              await AsyncStorage.multiSet([
+                [draftKeys.recordsKey, normalizedSavedRecords],
+                [draftKeys.pendingKey, pendingData || JSON.stringify({
+                  supplier: fallbackSupplier || null,
+                  inboundNo: restoredInboundNo || normalizedExpectedVoucherCode,
+                  warehouseId: currentWarehouseId,
+                  warehouseName: warehouse?.name,
+                  accountKey: selectedAccountKey,
+                })],
+              ]);
+              await AsyncStorage.multiRemove(legacyDraftKeysToRemove);
+            });
           } else if (normalizedSavedRecords !== savedRecords) {
-            await AsyncStorage.setItem(draftKeys.recordsKey, normalizedSavedRecords);
+            await enqueueInboundDraftWrite(() => AsyncStorage.setItem(draftKeys.recordsKey, normalizedSavedRecords));
           }
 
           return restoredInboundNo;
@@ -674,7 +678,7 @@ export default function InboundScreen() {
 
       return null;
     },
-    [getInboundDraftKeys, getLegacyInboundDraftKeys, inboundDraftScope, isSessionActive, selectedAccountKey, showToast]
+    [enqueueInboundDraftWrite, getInboundDraftKeys, getLegacyInboundDraftKeys, inboundDraftScope, isSessionActive, selectedAccountKey, showToast]
   );
 
   // 保存扫描记录
@@ -726,49 +730,74 @@ export default function InboundScreen() {
   // 自动清理震动和提示音
   useFeedbackCleanup();
 
-  const blockBackDuringWork = useCallback(() => {
-    if (!saveInProgressRef.current && !processingRef.current && scanQueueRef.current.length === 0 && !liveInputValueRef.current.trim()) return false;
-    if (pausedScanScopeRef.current?.reason === 'draft-write') {
-      showToast('扫码暂存尚未确认，请先点扫码框右侧重试', 'warning');
-      return true;
-    }
-    if (pausedScanScopeRef.current && !processingRef.current && !saveInProgressRef.current) {
-      const sessionId = sessionIdRef.current;
-      const count = scanQueueRef.current.length;
-      alertRef.current.showConfirm(
-        '放弃待处理扫码？',
-        `有 ${count} 条待处理扫码尚未计入。放弃后可返回，已确认的扫码记录会保留。`,
-        () => {
-          if (!isSessionActive(sessionId) || !pausedScanScopeRef.current) return;
-          clearPendingScans();
-          resetScannerInput({ clearNative: true });
-        },
-        true,
-        '放弃待处理'
-      );
-      return true;
-    }
-    showToast('正在处理入库数据，请完成后返回', 'warning');
-    return true;
-  }, [clearPendingScans, isSessionActive, liveInputValueRef, resetScannerInput, showToast]);
+  const requestExit = useCallback((proceed: () => void) => {
+    const sessionId = sessionIdRef.current;
+    const writing = () => {
+      if (receiptWriteRef.current) {
+        showToast('入库单正在保存，请等本机写入完成后返回', 'warning');
+        return true;
+      }
+      if (draftWritesRef.current > 0) {
+        showToast('正在写入入库草稿，请等写入完成后返回', 'warning');
+        return true;
+      }
+      return false;
+    };
+    if (writing()) return;
 
-  usePreventRemove(saving || scanBusy || pausedScanCount > 0 || Boolean(inputValue.trim()), blockBackDuringWork);
-  useFocusEffect(useCallback(() => {
-    const subscription = Platform.OS === 'web' ? null : BackHandler.addEventListener('hardwareBackPress', blockBackDuringWork);
-    return () => subscription?.remove();
-  }, [blockBackDuringWork]));
+    const count = scanQueueRef.current.length;
+    const verifying = verifyingReceiptRef.current;
+    if (!processingRef.current && !count && !liveInputValueRef.current.trim() && !verifying) {
+      proceed();
+      return;
+    }
+    const uncertain = pausedScanScopeRef.current?.reason === 'draft-write';
+    const message = uncertain ? '上一笔暂存结果未确认，请重新进入后先核对草稿再重扫。'
+      : verifying ? '本次入库仍在核验 ERP，已保存的扫码草稿保留。'
+      : count ? `有 ${count} 条扫码排队。已经写入的草稿保留，其余扫码离开后需要重扫。`
+      : '已经写入的草稿保留，其余扫码离开后需要重扫。';
+    alertRef.current.showConfirm('确认离开入库？', message, () => {
+      if (!isSessionActive(sessionId) || writing()) return;
+      if (processingRef.current || verifyingReceiptRef.current) {
+        // 解析和核验都在写入前校验会话。即使上级导航保留本页，也可马上重新扫码。
+        sessionIdRef.current += 1;
+        processingRef.current = false;
+        if (verifyingReceiptRef.current) {
+          verifyingReceiptRef.current = false;
+          saveInProgressRef.current = false;
+          setSaving(false);
+          setCheckingVoucherOnSave(false);
+        }
+      }
+      if (pausedScanScopeRef.current?.reason === 'draft-write') {
+        // 存储报错也可能已经落盘。若导航被上级拦下，先重新读取再允许扫码。
+        draftReadyRef.current = false;
+        setDraftReady(false);
+        setErpVoucherError('暂存结果待核对，请刷新本单草稿');
+      }
+      if (postProcessTimerRef.current) clearTimeout(postProcessTimerRef.current);
+      postProcessTimerRef.current = null;
+      clearPendingScans();
+      resetScannerInput({ clearNative: true });
+      proceed();
+    }, true, '离开入库');
+  }, [clearPendingScans, isSessionActive, liveInputValueRef, resetScannerInput, showToast]);
+  const requestBack = useConfirmedRouteExit(
+    !draftReady || saving || scanBusy || pausedScanCount > 0 || Boolean(inputValue.trim()), requestExit
+  );
+  useHardwareBack(() => { requestBack(); return true; });
 
   useEffect(() => {
     if (leaveAfterSave && !saving && !scanBusy && !alert.visible) {
       setLeaveAfterSave(false);
       try {
-        router.back();
+        requestBack();
       } catch (error) {
         logger.error('[入库] 保存后返回失败:', error);
         showToast('入库已保存，但界面返回失败，请手动返回', 'warning');
       }
     }
-  }, [alert.visible, leaveAfterSave, saving, scanBusy, router, showToast]);
+  }, [alert.visible, leaveAfterSave, saving, scanBusy, requestBack, showToast]);
 
   const assertPurchaseReceiveUnaudited = useCallback(
     async (account: ErpAccountConfig, voucherCode: string, forceRefresh = false) => {
@@ -948,6 +977,7 @@ export default function InboundScreen() {
       draftReadyRef.current = false;
       setDraftReady(false);
       setActiveErpVoucher(null);
+      verifyingReceiptRef.current = false;
       setCheckingVoucherOnSave(false);
       activeRulesRef.current = null;
       inventoryBindingsRef.current.clear();
@@ -956,6 +986,11 @@ export default function InboundScreen() {
       let isActive = true;
       const init = async () => {
         try {
+          // 其它页面可通过 push 让本页短暂失焦；恢复前等待原单写入和草稿清理。
+          if (receiptWriteRef.current) {
+            await receiptWriteRef.current.catch(() => undefined);
+            if (!isSessionActive(sessionId)) return;
+          }
           // 数据库已经初始化，这里读取可用仓库。
           const list = await getAllWarehouses();
           if (!isSessionActive(sessionId)) return;
@@ -1517,6 +1552,7 @@ export default function InboundScreen() {
         }
 
         let verifiedErpVoucher = activeErpVoucher;
+        verifyingReceiptRef.current = true;
         setCheckingVoucherOnSave(true);
         try {
           [verifiedErpVoucher] = await Promise.all([
@@ -1610,22 +1646,32 @@ export default function InboundScreen() {
         warehouseId: currentWarehouse.id,
       });
 
-      await addInboundRecordsBatch(recordsToSave, {
-        completionStatus: fullyComplete ? 'complete' : 'partial',
-        expectedSavedIds: savedInboundRecordsRef.current.map(record => record.id),
-      });
-      if (isSessionActive(sessionId)) {
-        draftReadyRef.current = false;
-        setDraftReady(false);
-        scanRecordsRef.current = [];
-        setScanRecords([]);
-      }
-      let draftCleared = true;
+      verifyingReceiptRef.current = false;
+      const write = (async () => {
+        await addInboundRecordsBatch(recordsToSave, {
+          completionStatus: fullyComplete ? 'complete' : 'partial',
+          expectedSavedIds: savedInboundRecordsRef.current.map(record => record.id),
+        });
+        if (isSessionActive(sessionId)) {
+          draftReadyRef.current = false;
+          setDraftReady(false);
+          scanRecordsRef.current = [];
+          setScanRecords([]);
+        }
+        try {
+          await clearScanRecords();
+          return true;
+        } catch (draftError) {
+          logger.warn('[handleSaveInbound] 入库已保存，但草稿清理失败:', draftError);
+          return false;
+        }
+      })();
+      receiptWriteRef.current = write;
+      let draftCleared: boolean;
       try {
-        await clearScanRecords();
-      } catch (draftError) {
-        draftCleared = false;
-        logger.warn('[handleSaveInbound] 入库已保存，但草稿清理失败:', draftError);
+        draftCleared = await write;
+      } finally {
+        if (receiptWriteRef.current === write) receiptWriteRef.current = null;
       }
 
       let syncResult: Awaited<ReturnType<typeof syncInboundSnapshot>> = {
@@ -1702,6 +1748,7 @@ export default function InboundScreen() {
       feedbackError();
     } finally {
       if (isSessionActive(sessionId)) {
+        verifyingReceiptRef.current = false;
         scannerFocusBlockedRef.current = false;
         saveInProgressRef.current = false;
         setSaving(false);
@@ -2110,10 +2157,7 @@ export default function InboundScreen() {
         <View style={styles.topPanel}>
           <UiPageHeader
             title="入库扫描"
-            onBack={() => {
-              if (blockBackDuringWork()) return;
-              router.back();
-            }}
+            onBack={requestBack}
             backLabel="返回采购入库单列表"
             rightIcon="refresh-cw"
             rightLabel="刷新ERP采购入库单与草稿"

@@ -1164,6 +1164,11 @@ const isPermanentSqlErrorMessage = (normalizedMessage: string): boolean =>
   normalizedMessage.includes('no such column') ||
   normalizedMessage.includes('datatype mismatch');
 
+const isSqliteLockMessage = (message: string): boolean =>
+  message.includes('database is locked') || message.includes('database locked') ||
+  message.includes('database table is locked') || message.includes('database is busy') ||
+  message.includes('sqlite_busy') || message.includes('sqlite_locked');
+
 const isTransientDatabaseOperationError = (error: unknown): boolean => {
   const message = error instanceof Error ? error.message : String(error || '');
   const normalizedMessage = message.toLowerCase();
@@ -1179,10 +1184,7 @@ const isTransientDatabaseOperationError = (error: unknown): boolean => {
     normalizedMessage.includes('nativedatabase.getfirstasync') ||
     normalizedMessage.includes('nativedatabase.getallasync') ||
     normalizedMessage.includes('finalizeasync') ||
-    normalizedMessage.includes('database is locked') ||
-    normalizedMessage.includes('database locked') ||
-    normalizedMessage.includes('database is busy') ||
-    normalizedMessage.includes('sqlite_busy') ||
+    isSqliteLockMessage(normalizedMessage) ||
     normalizedMessage.includes('sqlite_ioerr') ||
     normalizedMessage.includes('disk i/o error') ||
     normalizedMessage.includes('disk io error') ||
@@ -1193,20 +1195,12 @@ const isTransientDatabaseOperationError = (error: unknown): boolean => {
   );
 };
 
-const isPermanentSqlError = (error: unknown): boolean => {
-  const message = error instanceof Error ? error.message : String(error || '');
-  const normalizedMessage = message.toLowerCase();
-
-  return isPermanentSqlErrorMessage(normalizedMessage);
-};
-
 const shouldRefreshDatabaseConnectionAfterError = (error: unknown): boolean => {
-  if (isWebPlatform || isPermanentSqlError(error)) {
-    return false;
-  }
-
   const message = error instanceof Error ? error.message : String(error || '');
   const normalizedMessage = message.toLowerCase();
+  // Expo also wraps ordinary SQLITE_BUSY/LOCKED responses in NativeStatement
+  // errors. Contention can be retried on the existing connection.
+  if (isPermanentSqlErrorMessage(normalizedMessage) || isSqliteLockMessage(normalizedMessage)) return false;
 
   return (
     normalizedMessage.includes('nativedatabase.') ||
@@ -1226,9 +1220,7 @@ const refreshDatabaseConnectionAfterTransientError = async (
   error: unknown,
   failedConnection: SQLite.SQLiteDatabase | null,
 ): Promise<void> => {
-  if (!shouldRefreshDatabaseConnectionAfterError(error)) {
-    return;
-  }
+  if (isWebPlatform) return;
 
   // Another operation may already have recovered while this native call was pending.
   // Its late error must never close the replacement connection.
@@ -1239,6 +1231,8 @@ const refreshDatabaseConnectionAfterTransientError = async (
   if (initPromise) {
     throw error;
   }
+
+  if (!shouldRefreshDatabaseConnectionAfterError(error)) return;
 
   if (databaseConnectionRefreshPromise) {
     await databaseConnectionRefreshPromise;
@@ -11566,11 +11560,22 @@ const ensureSystemConfigDatabase = async (): Promise<void> => {
   if (initPromise || !db) await initDatabase();
 };
 
+const readSystemConfig = async <T,>(context: string, read: (database: SQLite.SQLiteDatabase) => Promise<T>) => {
+  // Opening has its own retry limit. Retry reads only after the first open succeeds.
+  await ensureSystemConfigDatabase();
+  return runDatabaseReadWithRetry(context, async () => {
+    // Another caller can replace the handle between attempts. Wait outside the
+    // queue because initialization itself uses this queue for schema transactions.
+    const opening = databaseConnectionRefreshPromise ?? initPromise;
+    if (opening) await opening;
+    return runSerializedDatabaseOperation(context, () => read(getDb()));
+  });
+};
+
 export const getSystemConfigEntries = async (keys: string[]): Promise<SystemConfigEntry[]> => {
   if (!keys.length) return [];
-  await ensureSystemConfigDatabase();
-  return runSerializedDatabaseOperation('getSystemConfigEntries', async () => {
-    const values = await getDb().getAllAsync<{ key: string; value: string }>(
+  return readSystemConfig('getSystemConfigEntries', async database => {
+    const values = await database.getAllAsync<{ key: string; value: string }>(
       `SELECT key, value FROM system_config WHERE key IN (${keys.map(() => '?').join(', ')})`, keys
     );
     const byKey = new Map(values.map(({ key, value }) => [key, value]));
@@ -11579,9 +11584,8 @@ export const getSystemConfigEntries = async (keys: string[]): Promise<SystemConf
 };
 
 export const listSystemConfigEntries = async (prefix: string): Promise<[string, string][]> => {
-  await ensureSystemConfigDatabase();
-  return runSerializedDatabaseOperation('listSystemConfigEntries', async () => {
-    const values = await getDb().getAllAsync<{ key: string; value: string }>(
+  return readSystemConfig('listSystemConfigEntries', async database => {
+    const values = await database.getAllAsync<{ key: string; value: string }>(
       'SELECT key, value FROM system_config WHERE substr(key, 1, length(?)) = ?', [prefix, prefix]
     );
     return values.map(({ key, value }) => [key, value]);

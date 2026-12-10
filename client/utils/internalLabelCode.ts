@@ -75,8 +75,11 @@ export function assertInternalLabelStockMatches(
   const code = label.inventoryCode.toUpperCase();
   const specification = normalizeInternalLabelSpecification(label.specification);
   const matching = rows.filter(row => row.inventoryCode.trim().toUpperCase() === code);
-  if (!specification || !matching.length ||
-      matching.some(row => normalizeInternalLabelSpecification(row.specification) !== specification)) {
-    throw new Error(`当前账套无法核对存货编码 ${label.inventoryCode} 的规格，请确认账套和物料后重试`);
+  const specifications = matching.map(row => normalizeInternalLabelSpecification(row.specification));
+  if (!matching.length || (specification && specifications.some(value => value && value !== specification))) {
+    throw new Error('此内部标签不在当前账套，请切换账套后重扫');
+  }
+  if (!specification || specifications.includes('')) {
+    throw new Error('物料规格缺失，无法跨账套核对，请切换到建标账套');
   }
 }

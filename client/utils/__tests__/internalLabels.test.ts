@@ -1,5 +1,6 @@
 import { fetchCurrentStockByInventoryCode } from '../erpCurrentStock';
 import { queryInternalLabelStock } from '../internalLabels';
+import { assertInternalLabelStockMatches, type InternalLabelPackage } from '../internalLabelCode';
 import { ERP_ACCOUNTS } from '../erpAccounts';
 import { recoverConfirmedScannerContent, shouldWaitForQRCodeContinuation } from '../qrcodeParser';
 
@@ -16,6 +17,30 @@ beforeEach(() => jest.mocked(fetchCurrentStockByInventoryCode).mockReset());
 const stockRow = (warehouseName: string, warehouseCode = '001', quantity = '477') => ({
   inventoryCode: code, inventoryName: '贴片电阻', specification: '12KΩ,±1%,0402', warehouseCode,
   warehouseName, quantity: Number(quantity), availableQuantity: 999, raw: { ExistingQuantity: quantity },
+});
+
+describe('using a registered internal label in another account', () => {
+  const label: InternalLabelPackage = {
+    ...stockRow('无锡总仓'), accountKey: 'shanghai-chipmunk', packageId: 'P6Z9H8J4K3R2', revision: 1,
+  };
+  const row = { inventoryCode: code.toLowerCase(), specification: '12kΩ, ±1%,0402' };
+
+  it('accepts matching codes and specifications, including multiple warehouses', () => {
+    expect(() => assertInternalLabelStockMatches(label, [row, { ...row, specification: label.specification }])).not.toThrow();
+  });
+
+  it.each([
+    { reason: 'no stock records', rows: [] },
+    { reason: 'different code', rows: [{ ...row, inventoryCode: 'OTHER' }] },
+    { reason: 'conflicting specifications', rows: [row, { ...row, specification: '47K' }] },
+  ])('asks for the correct account on $reason', ({ rows }) => {
+    expect(() => assertInternalLabelStockMatches(label, rows)).toThrow('此内部标签不在当前账套，请切换账套后重扫');
+  });
+
+  it('identifies missing specifications separately on either side', () => {
+    expect(() => assertInternalLabelStockMatches({ ...label, specification: '' }, [row])).toThrow('物料规格缺失');
+    expect(() => assertInternalLabelStockMatches(label, [row, { ...row, specification: ' ' }])).toThrow('物料规格缺失');
+  });
 });
 
 it.each(ERP_ACCOUNTS)('uses only the current account main warehouse for internal labels: $key', async account => {

@@ -15,6 +15,7 @@ import { UiToolbarButton } from '@/components/UiRedesign';
 import { WarehouseScanInput, type WarehouseScanInputHandle } from '@/components/WarehouseScanInput';
 import { useTheme } from '@/hooks/useTheme';
 import { Spacing } from '@/constants/theme';
+import { ERP_ACCOUNTS, isErpAccountAvailable } from '@/utils/erpAccounts';
 import {
   activateInternalLabelCorrection, cancelInternalLabelCorrection, createInternalLabelTasks, loadInternalLabelTasks,
   type InternalLabelStock,
@@ -116,6 +117,9 @@ export default function LabelReprintScreen() {
     taskHistoryRef.current = { tasks, historyStatus, unreadableTaskIds };
   }, [tasks, historyStatus, unreadableTaskIds]);
   const [showInternalForm, setShowInternalForm] = useState(false);
+  const [internalLabelAccount, setInternalLabelAccount] = useState(
+    () => (ERP_ACCOUNTS.find(isErpAccountAvailable) ?? ERP_ACCOUNTS[0]).key,
+  );
   const [notice, setNotice] = useState<Notice | null>(null);
   const [feedback, setFeedback] = useState('');
   const [feedbackIsError, setFeedbackIsError] = useState(false);
@@ -556,8 +560,6 @@ export default function LabelReprintScreen() {
       if (!isCurrent()) return;
       for (const task of prepared) updateTask(task);
       Keyboard.dismiss();
-      setShowInternalForm(false);
-      setShowTasks(true);
       setFeedback('正在提交内部标签打印任务');
       setFeedbackIsError(false);
 
@@ -577,9 +579,16 @@ export default function LabelReprintScreen() {
         if (result.status === 'submitted') { submittedCount += 1; submittedCopies += getLabelPrintCopies(result); }
       }
       const pendingCount = prepared.length - submittedCount;
-      setFeedback(pendingCount ? `已提交 ${submittedCount} 包，${pendingCount} 包待处理`
-        : `已提交 ${submittedCount} 包、${submittedCopies} 张标签，请核对是否实际出纸`);
+      const receipt = pendingCount ? `已提交 ${submittedCount} 包，${pendingCount} 包待处理`
+        : `已提交 ${submittedCount} 包、${submittedCopies} 张标签，请核对是否实际出纸`;
+      setFeedback(receipt);
       setFeedbackIsError(pendingCount > 0);
+      if (pendingCount > 0) {
+        setShowInternalForm(false);
+        setShowTasks(true);
+        return;
+      }
+      return receipt;
     } finally {
       if (isCurrent()) {
         abortRef.current = null;
@@ -806,6 +815,7 @@ export default function LabelReprintScreen() {
           onPrint={(values, serial, count) => { void printEdited({ values, serial, count }); }} /> : null}
       </Modal>
       {showInternalForm ? <InternalLabelForm styles={styles} overlayPadding={taskOverlayPadding} modalHeight={modalHeightLimit}
+        accountKey={internalLabelAccount} onAccountChange={setInternalLabelAccount}
         onClose={closeInternalForm} onPrint={printInternalLabels} /> : null}
       {<Modal transparent visible={Boolean(correctionTask)} animationType="fade"
         initialFocusRef={quantityInputRef} onRequestClose={closeQuantityCorrection}>{correctionTask ? <>

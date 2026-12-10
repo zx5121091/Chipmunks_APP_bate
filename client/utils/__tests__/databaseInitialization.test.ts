@@ -196,6 +196,70 @@ it('shares recovery and native initialization across concurrent calls', async ()
   expect(mockOpenDatabase).toHaveBeenCalledTimes(1);
 });
 
+it('shares one bounded cold open when simultaneous draft reads encounter a persistent lock', async () => {
+  mockOpenDatabase.mockRejectedValue(locked);
+  const reads = await Promise.allSettled([
+    database.getSystemConfigEntries(['@outbound_work_draft']),
+    database.listSystemConfigEntries('inbound_scan_records:'),
+  ]);
+  expect(reads).toEqual([
+    { status: 'rejected', reason: locked },
+    { status: 'rejected', reason: locked },
+  ]);
+  expect(mockOpenDatabase).toHaveBeenCalledTimes(3);
+}, 10000);
+
+it('initializes the database from a first draft save without waiting on that save in recovery', async () => {
+  const { recoverInterruptedWorkDraftIsolation } = jest.requireActual('../workDraftIsolation') as
+    typeof import('../workDraftIsolation');
+  const { workDraftStorage } = require('../workDraftIsolation') as typeof import('../workDraftIsolation');
+  mockRecoverWorkDraftIsolation.mockImplementation(recoverInterruptedWorkDraftIsolation);
+
+  const key = 'inventory_check_records_by_erp_account_v1';
+  const value = JSON.stringify({ 'account:warehouse': [{ id: 'scan-1' }] });
+  const write = workDraftStorage.setItem(key, value);
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await expect(Promise.race([
+      write.then(() => 'saved'),
+      new Promise<'timed out'>(resolve => {
+        timeoutId = setTimeout(() => resolve('timed out'), 2500);
+      }),
+    ])).resolves.toBe('saved');
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+  }
+
+  await expect(database.getSystemConfigValue(key)).resolves.toBe(value);
+  expect(mockOpenDatabase).toHaveBeenCalledTimes(1);
+}, 10000);
+
+it('finishes a legacy restore journal before the first SQLite-backed scan draft is written', async () => {
+  const storage = require('@react-native-async-storage/async-storage') as
+    typeof import('@react-native-async-storage/async-storage').default;
+  const drafts = jest.requireActual<typeof import('../workDraftIsolation')>('../workDraftIsolation');
+  mockRecoverWorkDraftIsolation.mockImplementation(drafts.recoverInterruptedWorkDraftIsolation);
+  const key = '@outbound_work_draft';
+  const pendingKey = '@database_restore_work_copy_pending_v1';
+  const id = 'legacy-recovery-with-new-scan';
+  await storage.multiSet([
+    [pendingKey, id],
+    [`@database_restore_work_copy_v1:${id}`, JSON.stringify({
+      id, databaseFileName: 'old.db', state: 'isolated', createdAt: '2026-10-15',
+      entries: [], lateEntries: [],
+    })],
+    [key, 'previous order'],
+  ]);
+
+  await drafts.workDraftStorage.setItem(key, 'current order');
+
+  expect(await storage.getItem(pendingKey)).toBeNull();
+  expect(await storage.getItem(key)).toBeNull();
+  expect((await drafts.listIsolatedWorkDrafts()).find(archive => archive.id === id)?.lateEntries)
+    .toContainEqual([key, 'previous order']);
+  expect(await database.getSystemConfigValue(key)).toBe('current order');
+}, 8000);
+
 it('sets busy_timeout as the first SQL statement before attempting schema or cleanup writes', async () => {
   await database.initDatabase();
 
@@ -229,6 +293,32 @@ it('does not report an empty database when the home material probe keeps failing
   handles.at(-1)!.adapter.getFirstAsync.mockRejectedValue(new Error('database is locked'));
 
   await expect(database.hasAnyMaterials()).rejects.toThrow('database is locked');
+});
+
+it('retries a native-wrapped SQLite lock on the same handle during regular scan work', async () => {
+  await database.initDatabase();
+  const handle = handles[0].adapter;
+  handle.getFirstAsync.mockRejectedValueOnce(locked);
+  await expect(database.hasAnyMaterials()).resolves.toBe(false);
+  expect(handle.closeAsync).not.toHaveBeenCalled();
+  expect(mockOpenDatabase).toHaveBeenCalledTimes(1);
+});
+
+it('recovers both scoped and direct draft reads when a native handle closes, preserving the saved scan', async () => {
+  const key = 'inbound_scan_records:account:warehouse:order';
+  await database.setSystemConfigValue(key, 'saved package');
+  mockOpenDatabase.mockImplementation(async () =>
+    createHandle({ existingFixture: fixtures[0] }).adapter as unknown as SQLiteDatabase);
+  for (const read of [
+    () => database.getSystemConfigEntries([key]),
+    () => database.listSystemConfigEntries('inbound_scan_records:'),
+  ]) {
+    const failed = handles.at(-1)!.adapter;
+    failed.getAllAsync.mockRejectedValueOnce(new Error('database is closed'));
+    await expect(read()).resolves.toEqual([[key, 'saved package']]);
+    expect(failed.closeAsync).toHaveBeenCalledTimes(1);
+  }
+  expect(mockOpenDatabase).toHaveBeenCalledTimes(3);
 });
 
 const warehouse = { id: 'W1', name: '测试仓' };

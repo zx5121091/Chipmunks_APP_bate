@@ -1,4 +1,5 @@
 import TestRenderer, { act } from 'react-test-renderer';
+import { Button } from 'react-native';
 import { useConfirmedRouteExit } from '../useConfirmedRouteExit';
 
 let mockBlocked = false;
@@ -13,8 +14,8 @@ jest.mock('expo-router/react-navigation', () => ({
   },
 }));
 function Harness({ request }: { request: (proceed: () => void) => void }) {
-  useConfirmedRouteExit(true, request);
-  return null;
+  const back = useConfirmedRouteExit(true, request);
+  return <Button title="返回" onPress={back} />;
 }
 let root: TestRenderer.ReactTestRenderer;
 beforeEach(() => {
@@ -43,4 +44,21 @@ it('replays the exact native action after confirmation and after disabling prote
   expect(mockDispatch).toHaveBeenCalledWith(action);
   // If a parent refuses the action, the remaining screen is protected again.
   expect(mockBlocked).toBe(true);
+});
+
+it('dispatches only the most recent approval once, and accepts a new back request if still mounted', async () => {
+  const request = jest.fn<void, [() => void]>();
+  await act(async () => { root = TestRenderer.create(<Harness request={request} />); });
+  const back = () => root.root.findByType(Button).props.onPress();
+  await act(async () => { back(); });
+  const obsolete = request.mock.calls[0][0];
+  const action = { type: 'POP', payload: { count: 2 }, target: 'parent-stack' };
+  await act(async () => { mockRemove({ data: { action } }); });
+  const confirm = request.mock.calls[1][0];
+  await act(async () => { obsolete(); confirm(); confirm(); back(); });
+  expect(mockDispatch.mock.calls).toEqual([[action]]);
+  expect(mockBlocked).toBe(true);
+  await act(async () => { back(); });
+  await act(async () => { request.mock.calls[2][0](); });
+  expect(mockDispatch.mock.calls).toEqual([[action], [{ type: 'GO_BACK' }]]);
 });

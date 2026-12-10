@@ -30,7 +30,7 @@ const mockRouter = { back: jest.fn(), push: jest.fn() };
 jest.mock('@react-native-async-storage/async-storage', () =>
   jest.requireActual('@react-native-async-storage/async-storage/jest/async-storage-mock'));
 const mockNativeDispatch = jest.fn();
-const mockNativeNavigation = { dispatch: mockNativeDispatch };
+const mockNativeNavigation = { dispatch: mockNativeDispatch, isFocused: () => mockScreenFocused };
 jest.mock('expo-router/react-navigation', () => ({ usePreventRemove: jest.fn() }));
 jest.mock('expo-router', () => ({
   useNavigation: () => mockNativeNavigation,
@@ -1774,6 +1774,64 @@ it.each(['immediate reduction', 'immediate removal', 'expired reduction'])('reva
   expect(feedbackUnpackComplete).not.toHaveBeenCalled();
 });
 
+it('can cancel unpack verification before the split starts and ignores its late ERP response', async () => {
+  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValueOnce(voucher(1500));
+  await scan(no);
+  jest.mocked(database.parseWithRule).mockReturnValue({ standardFields: { model: 'Model A', quantity: '2500' }, customFields: {} });
+  await scan('Model A/2500');
+  let verified!: (value: ReturnType<typeof voucher>) => void;
+  jest.mocked(fetchSaleDispatchVoucher).mockReturnValueOnce(new Promise(resolve => { verified = resolve; }));
+  let confirmation!: Promise<void>;
+  await act(async () => { confirmation = root.root.findByType(AppModalCard).props.footer.props.onPrimaryPress(); });
+  await act(async () => { root.root.findByType(AppModalCard).props.footer.props.onSecondaryPress(); });
+  await act(async () => { verified(voucher(1500)); await confirmation; });
+  expect(database.saveUnpackOperation).not.toHaveBeenCalled();
+  expect(submitUnpackPrintTask).not.toHaveBeenCalled();
+});
+
+it('keeps a new scan locked when the previous unpack cancel timer fires', async () => {
+  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValueOnce(voucher(1500));
+  await scan(no);
+  jest.mocked(database.parseWithRule).mockReturnValue({ standardFields: { model: 'Model A', quantity: '2500' }, customFields: {} });
+  await scan('Model A/2500');
+  jest.mocked(database.parseWithRule).mockReturnValue({ standardFields: { model: 'Model A', quantity: '100' }, customFields: {} });
+  let ready!: () => void;
+  jest.mocked(database.waitForDatabaseConnectionReady).mockClear().mockReturnValueOnce(new Promise(resolve => { ready = resolve; }));
+  await act(async () => { root.root.findByType(AppModalCard).props.footer.props.onSecondaryPress(); });
+  await scan('Model A/100');
+  await scan('Model B/100');
+  expect(database.waitForDatabaseConnectionReady).toHaveBeenCalledTimes(1);
+  expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
+  await act(async () => { ready(); });
+  await tick();
+  expect(jest.mocked(database.addMaterialWithOrder).mock.calls.map(([material]) => material.raw_content))
+    .toEqual(['Model A/100', 'Model B/100']);
+});
+
+it('can close a committed split during the list refresh and submits its original print job once', async () => {
+  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValue(voucher(1500));
+  await scan(no);
+  jest.mocked(database.parseWithRule).mockReturnValue({ standardFields: { model: 'Model A', quantity: '2500' }, customFields: {} });
+  await scan('Model A/2500');
+  jest.mocked(database.saveUnpackOperation).mockResolvedValueOnce({
+    pairId: 'slow-list', shippedRecord: { new_quantity: '1500' }, remainingRecord: { new_quantity: '1000' },
+  } as Awaited<ReturnType<typeof database.saveUnpackOperation>>);
+  let refresh!: (records: database.MaterialRecord[]) => void;
+  jest.mocked(database.getMaterialsByOrder).mockReturnValueOnce(new Promise(resolve => { refresh = resolve; }));
+  let confirmation!: Promise<void>;
+  await act(async () => { confirmation = root.root.findByType(AppModalCard).props.footer.props.onPrimaryPress(); });
+  expect(root.root.findByType(AppModalCard).props.footer.props.secondaryLabel).toBe('关闭');
+  await act(async () => { root.root.findByType(AppModalCard).props.footer.props.onSecondaryPress(); });
+  jest.mocked(database.parseWithRule).mockReturnValue({ standardFields: { model: 'Model A', quantity: '100' }, customFields: {} });
+  await scan('Model A/100');
+  expectMaterialSummary('1 条明细 / 已扫 1 包');
+  await act(async () => { refresh([]); await confirmation; });
+  expectMaterialSummary('1 条明细 / 已扫 1 包');
+  expect(database.saveUnpackOperation).toHaveBeenCalledTimes(1);
+  expect(submitUnpackPrintTask).toHaveBeenCalledTimes(1);
+  expect(submitUnpackPrintTask).toHaveBeenCalledWith('slow-list', undefined, { retryConfirmed: false });
+});
+
 it('commits a merged-line unpack only once when confirmation is tapped twice', async () => {
   const merged = voucher(1000);
   merged.lines.push({ ...merged.lines[0], quantity: 500 });
@@ -1792,6 +1850,9 @@ it('commits a merged-line unpack only once when confirmation is tapped twice', a
     await confirm();
   });
   expect(feedbackUnpackComplete).not.toHaveBeenCalled();
+  await act(async () => { root.root.findByType(AppModalCard).props.onClose(); });
+  expect(useToast().showToast).toHaveBeenCalledWith('正在保存扫码，请处理完成后返回', 'warning');
+  expect(root.root.findByType(AppModalCard).props.footer.props.primaryDisabled).toBe(true);
   await act(async () => {
     completeWrite({
       pairId: 'pair', shippedRecord: { new_quantity: '1500' }, remainingRecord: { new_quantity: '1000' },
@@ -3233,10 +3294,10 @@ describe('outbound back navigation', () => {
     expect(root.root.findAllByType(Text).some(text => text.props.children === '选择仓库')).toBe(false);
     expect(summaryValue('order')).toBe(no);
     expect(await AsyncStorage.getItem(STORAGE_KEYS.OUTBOUND_WORK_DRAFT)).toBe(previousDraft);
-    expect(mockRouter.back).not.toHaveBeenCalled();
+    expect(mockNativeDispatch).not.toHaveBeenCalled();
     expect(useCustomAlert().showAlert).not.toHaveBeenCalledWith('确认离开出库', expect.anything(), expect.anything(), expect.anything());
     await act(async () => { expect(getBackListener()()).toBe(true); });
-    expect(mockRouter.back).toHaveBeenCalledTimes(1);
+    expect(mockNativeDispatch).toHaveBeenCalledTimes(1);
   });
 
   it('still asks before leaving a loading ERP order and keeps it alive when staying', async () => {
@@ -3244,12 +3305,12 @@ describe('outbound back navigation', () => {
     jest.mocked(fetchSaleDispatchVoucher).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
     await scan(no);
     await act(async () => { expect(getBackListener()()).toBe(true); });
-    expect(mockRouter.back).not.toHaveBeenCalled();
+    expect(mockNativeDispatch).not.toHaveBeenCalled();
     await pressAlertButton('确认离开出库', '留在此页');
     await act(async () => { finish(voucher()); });
     await tick();
     expect(summaryValue('order')).toBe(no);
-    expect(mockRouter.back).not.toHaveBeenCalled();
+    expect(mockNativeDispatch).not.toHaveBeenCalled();
   });
 
   it('still blocks hardware back while a material is saving, then permits normal exit', async () => {
@@ -3258,12 +3319,12 @@ describe('outbound back navigation', () => {
     jest.mocked(database.addMaterialWithOrder).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
     await scan('Model A/100');
     await act(async () => { expect(getBackListener()()).toBe(true); });
-    expect(mockRouter.back).not.toHaveBeenCalled();
+    expect(mockNativeDispatch).not.toHaveBeenCalled();
     expect(useToast().showToast).toHaveBeenCalledWith('正在保存扫码，请处理完成后返回', 'warning');
     await act(async () => { finish('saved-back-test'); });
     await tick();
     await act(async () => { expect(getBackListener()()).toBe(true); });
-    expect(mockRouter.back).toHaveBeenCalledTimes(1);
+    expect(mockNativeDispatch).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -3309,13 +3370,79 @@ it('header confirmation releases the native guard before leaving a loading order
   await scan(no);
   await act(async () => { root.root.findByType(UiPageHeader).props.onBack(); });
   const guard = jest.requireMock('expo-router/react-navigation').usePreventRemove;
-  mockRouter.back.mockImplementationOnce(() => { expect(guard.mock.calls.at(-1)[0]).toBe(false); });
+  mockNativeDispatch.mockImplementationOnce(() => { expect(guard.mock.calls.at(-1)[0]).toBe(false); });
   await pressAlertButton('确认离开出库', '离开出库');
-  expect(mockRouter.back).toHaveBeenCalledTimes(1);
+  expect(mockNativeDispatch).toHaveBeenCalledTimes(1);
   expect(jest.mocked(useCustomAlert().showAlert).mock.calls.filter(([title]) => title === '确认离开出库')).toHaveLength(1);
   await act(async () => { finish(voucher()); });
   await tick();
-  expect(mockRouter.back).toHaveBeenCalledTimes(1);
+  expect(mockNativeDispatch).toHaveBeenCalledTimes(1);
+});
+
+it('can leave while waiting for SQLite readiness and discards the active scan and its queue', async () => {
+  await scan(no);
+  let ready!: () => void;
+  jest.mocked(database.waitForDatabaseConnectionReady).mockReturnValueOnce(new Promise(resolve => { ready = resolve; }));
+  await scan('Model A/100');
+  await scan('Model B/100');
+  await act(async () => { root.root.findByType(UiPageHeader).props.onBack(); });
+  await pressAlertButton('确认离开出库', '离开出库');
+  expect(mockNativeDispatch).toHaveBeenCalledWith({ type: 'GO_BACK' });
+  await act(async () => { ready(); });
+  await tick();
+  expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
+  expect(mockRouter.back).not.toHaveBeenCalled();
+});
+
+it('recovers initialization if the parent keeps the page after declining the back action', async () => {
+  await act(async () => { root.unmount(); });
+  let firstInit!: () => void;
+  jest.mocked(database.initDatabase).mockClear().mockReturnValueOnce(new Promise(resolve => { firstInit = resolve; }));
+  await act(async () => { root = TestRenderer.create(<PDAScanScreen />); });
+  await act(async () => { root.root.findByType(UiPageHeader).props.onBack(); });
+  await pressAlertButton('确认离开出库', '离开出库');
+  expect(mockNativeDispatch).toHaveBeenCalledTimes(1);
+  expect(database.initDatabase).toHaveBeenCalledTimes(2);
+  await scan(no);
+  await scan('Model A/100');
+  expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(1);
+  await act(async () => { firstInit(); });
+  await tick();
+  expect(summaryValue('order')).toBe(no);
+});
+
+it('checks the write boundary again when a leave dialog was opened during verification', async () => {
+  await scan(no);
+  let checked!: (result: Awaited<ReturnType<typeof database.checkMaterialExists>>) => void;
+  let saved!: (id: string) => void;
+  jest.mocked(database.checkMaterialExists).mockReturnValueOnce(new Promise(resolve => { checked = resolve; }));
+  jest.mocked(database.addMaterialWithOrder).mockReturnValueOnce(new Promise(resolve => { saved = resolve; }));
+  await scan('Model A/100');
+  await act(async () => { root.root.findByType(UiPageHeader).props.onBack(); });
+  await act(async () => { checked({ material: null, isUnpacked: false, canRescan: false }); });
+  expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(1);
+  await pressAlertButton('确认离开出库', '离开出库');
+  expect(mockNativeDispatch).not.toHaveBeenCalled();
+  expect(useToast().showToast).toHaveBeenCalledWith('正在保存扫码，请处理完成后返回', 'warning');
+  await act(async () => { saved('saved-after-dialog'); });
+  await tick();
+  await act(async () => { root.root.findByType(UiPageHeader).props.onBack(); });
+  expect(mockNativeDispatch).toHaveBeenCalledTimes(1);
+});
+
+it('protects the actual material write even when this scan refreshed an expired ERP order', async () => {
+  await scan(no);
+  await act(async () => { jest.setSystemTime(Date.now() + 60 * 60 * 1000); });
+  let saved!: (id: string) => void;
+  jest.mocked(database.addMaterialWithOrder).mockReturnValueOnce(new Promise(resolve => { saved = resolve; }));
+  await scan('Model A/100');
+  expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(1);
+  const guard = jest.requireMock('expo-router/react-navigation').usePreventRemove;
+  await act(async () => { guard.mock.calls.at(-1)[1]({ data: { action: { type: 'POP' } } }); });
+  expect(useToast().showToast).toHaveBeenCalledWith('正在保存扫码，请处理完成后返回', 'warning');
+  expect(useCustomAlert().showAlert).not.toHaveBeenCalledWith('确认离开出库', expect.anything(), expect.anything(), expect.anything());
+  await act(async () => { saved('after-refresh'); });
+  await tick();
 });
 
 it('keeps the work list from rendering for unsubmitted scanner text edits', async () => {

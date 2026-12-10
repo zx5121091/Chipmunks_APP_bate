@@ -13,12 +13,14 @@ import {
 } from 'expo-router/react-navigation';
 import { WarehouseBottomNavigation } from '@/components/WarehouseBottomNavigation';
 import { useSafeRouter, useSafeSearchParams } from '../useSafeRouter';
+import { useConfirmedRouteExit } from '../useConfirmedRouteExit';
 
 // The JS navigation container and routers are real. Only Expo's file-route adapter is
 // replaced so these local fixture screens do not need Metro, native screens or ERP.
 jest.mock('expo-router', () => {
   const navigation = jest.requireActual('expo-router/react-navigation') as typeof import('expo-router/react-navigation');
   return {
+    useNavigation: navigation.useNavigation,
     useFocusEffect: navigation.useFocusEffect,
     useRouter: () => {
       const current = navigation.useNavigation();
@@ -60,6 +62,11 @@ const ref = createNavigationContainerRef();
 let root: TestRenderer.ReactTestRenderer;
 
 function EmptyScreen() { return <View />; }
+const requestExit = jest.fn<void, [() => void]>();
+function GuardedScanScreen() {
+  const requestBack = useConfirmedRouteExit(true, requestExit);
+  return <TouchableOpacity accessibilityLabel="离开扫码页" onPress={requestBack} />;
+}
 function DocumentsScreen() {
   const router = useSafeRouter();
   return <TouchableOpacity accessibilityLabel="打开单据详情" onPress={() => router.push('/detail', { id: 17, name: '型号 % / +' })} />;
@@ -93,17 +100,33 @@ const pressNow = (label: string) => {
 const press = async (label: string) => { await act(async () => { pressNow(label); }); };
 
 beforeEach(async () => {
+  requestExit.mockClear();
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   await act(async () => {
     root = TestRenderer.create(<BaseNavigationContainer ref={ref} theme={DefaultTheme}>
       <Stack.Navigator initialRouteName="main">
         <Stack.Screen name="main" component={MainTabs} />
         <Stack.Screen name="detail" component={DetailScreen} />
+        <Stack.Screen name="scan" component={GuardedScanScreen} />
       </Stack.Navigator>
     </BaseNavigationContainer>);
   });
 });
 afterEach(async () => { await act(async () => { root.unmount(); }); });
+
+it.each(['page', 'stack'])('pops just the guarded scan route after a single confirmation from the %s', async source => {
+  await press('单据');
+  await press('打开单据详情');
+  await act(async () => { ref.dispatch(StackActions.push('scan')); });
+  if (source === 'page') await press('离开扫码页');
+  else await act(async () => { ref.goBack(); });
+  expect(topStack()).toBe('scan');
+  expect(requestExit).toHaveBeenCalledTimes(1);
+  const confirm = requestExit.mock.calls[0][0];
+  await act(async () => { confirm(); confirm(); });
+  expect(ref.getRootState().routes.map(route => route.name)).toEqual(['main', 'detail']);
+  expect(requestExit).toHaveBeenCalledTimes(1);
+});
 
 it('returns from a child stack to Documents, then follows the real tab visit history', async () => {
   expect(ref.isReady()).toBe(true);

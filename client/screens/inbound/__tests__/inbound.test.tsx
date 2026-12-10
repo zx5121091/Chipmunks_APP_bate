@@ -28,11 +28,13 @@ import { GEEHY_SCAN_SAMPLES } from '@/utils/testFixtures/geehyScans';
 
 let mockInboundScreenFocused = true;
 let mockInboundVoucherCode: string | undefined;
+const mockNavigation = { dispatch: jest.fn() };
 
 jest.mock('@react-native-async-storage/async-storage', () =>
   jest.requireActual('@react-native-async-storage/async-storage/jest/async-storage-mock'));
 jest.mock('@/utils/portableSettings', () => require('@/utils/testing/portableSettingsFixture').portableSettingsFixture);
 jest.mock('expo-router', () => ({
+  useNavigation: () => mockNavigation,
   useFocusEffect: (callback: () => void) => require('react').useEffect(
     () => mockInboundScreenFocused ? callback() : undefined,
     [callback, mockInboundScreenFocused]
@@ -514,12 +516,125 @@ it('preserves pending scans when conflict diagnostics fail and only discards the
   expect(useSafeRouter().back).not.toHaveBeenCalled();
   expect(scanner().props.actionLabel).toBe('继续处理待扫码队列');
   const [title, message, discard] = jest.mocked(useCustomAlert().showConfirm).mock.lastCall!;
-  expect(title).toBe('放弃待处理扫码？');
-  expect(message).toContain('有 1 条待处理扫码尚未计入');
+  expect(title).toBe('确认离开入库？');
+  expect(message).toContain('有 1 条扫码排队');
   await act(async () => { discard(); });
+  expect(mockNavigation.dispatch).toHaveBeenCalledTimes(1);
+  expect(mockNavigation.dispatch).toHaveBeenCalledWith({ type: 'GO_BACK' });
   expect(scanner().props.actionLabel).toBe('提交入库扫码内容');
   expect(await AsyncStorage.getItem(draftKey)).toBe(savedDraft);
   expect(feedbackSuccess).toHaveBeenCalledTimes(1);
+});
+
+it('leaves a stalled rule lookup with its queue and ignores its late result', async () => {
+  await mount();
+  await scan('Model A/SAVED/100');
+  const savedDraft = await AsyncStorage.getItem(draftKey);
+  let finish!: (rule: database.QRCodeRule | null) => void;
+  jest.mocked(database.detectRule).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await scan('Model A/WAIT/100');
+  await scan('Model A/QUEUED/100');
+  const action = { type: 'POP', target: 'inbound-stack', payload: { count: 1 } };
+  const guard = jest.requireMock('expo-router/react-navigation').usePreventRemove;
+  await act(async () => { guard.mock.lastCall[1]({ data: { action } }); });
+  const confirm = jest.mocked(useCustomAlert().showConfirm).mock.lastCall![2];
+  await act(async () => { confirm(); confirm(); });
+  expect(mockNavigation.dispatch).toHaveBeenCalledTimes(1);
+  expect(mockNavigation.dispatch).toHaveBeenCalledWith(action);
+  await act(async () => { finish({ id: 'rule', name: 'Rule' } as database.QRCodeRule); });
+  await tick();
+  expect(await AsyncStorage.getItem(draftKey)).toBe(savedDraft);
+  expect(feedbackSuccess).toHaveBeenCalledTimes(1);
+  // A parent can keep the route mounted. The abandoned scan must not own its lock.
+  await scan('Model A/NEW/100');
+  expect(feedbackSuccess).toHaveBeenCalledTimes(2);
+});
+
+it('rechecks draft persistence when the user confirms an earlier exit prompt', async () => {
+  await mount();
+  let finishRule!: (rule: database.QRCodeRule | null) => void;
+  let finishWrite!: () => void;
+  jest.mocked(database.detectRule).mockReturnValueOnce(new Promise(resolve => { finishRule = resolve; }));
+  jest.mocked(AsyncStorage.multiSet).mockImplementationOnce(() => new Promise(resolve => { finishWrite = resolve; }));
+  await scan();
+  await act(async () => { root!.root.findByType(UiPageHeader).props.onBack(); });
+  const leave = jest.mocked(useCustomAlert().showConfirm).mock.lastCall![2];
+  await act(async () => { finishRule({ id: 'rule', name: 'Rule' } as database.QRCodeRule); });
+  await act(async () => { leave(); });
+  expect(mockNavigation.dispatch).not.toHaveBeenCalled();
+  expect(useToast().showToast).toHaveBeenCalledWith('正在写入入库草稿，请等写入完成后返回', 'warning');
+  await act(async () => { finishWrite(); });
+  await tick();
+  await act(async () => { root!.root.findByType(UiPageHeader).props.onBack(); });
+  expect(mockNavigation.dispatch).toHaveBeenCalledTimes(1);
+  expect(feedbackSuccess).toHaveBeenCalledTimes(1);
+});
+
+it('can leave pre-commit ERP verification without submitting an inbound receipt', async () => {
+  jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(100));
+  await mount();
+  await scan();
+  const savedDraft = await AsyncStorage.getItem(draftKey);
+  let finish!: (result: erp.PurchaseReceiveVoucher) => void;
+  jest.mocked(erp.fetchPurchaseReceiveVoucher).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await act(async () => { void complete().props.onPress(); });
+  await act(async () => { root!.root.findByType(UiPageHeader).props.onBack(); });
+  const [, message, leave] = jest.mocked(useCustomAlert().showConfirm).mock.lastCall!;
+  expect(message).toContain('核验 ERP');
+  await act(async () => { leave(); });
+  await act(async () => { finish(voucher(100)); });
+  expect(database.addInboundRecordsBatch).not.toHaveBeenCalled();
+  expect(mockNavigation.dispatch).toHaveBeenCalledTimes(1);
+  expect(await AsyncStorage.getItem(draftKey)).toBe(savedDraft);
+  expect(complete().props.disabled).toBe(false);
+});
+
+it('protects an inbound commit and permits departure while the saved receipt is syncing', async () => {
+  jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(100));
+  await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1' }));
+  let finishSync!: (result: Awaited<ReturnType<typeof syncExcelToComputer>>) => void;
+  jest.mocked(syncExcelToComputer).mockReturnValueOnce(new Promise(resolve => { finishSync = resolve; }));
+  await mount();
+  await scan();
+  let finishWrite!: (ids: string[]) => void;
+  jest.mocked(database.addInboundRecordsBatch).mockReturnValueOnce(new Promise(resolve => { finishWrite = resolve; }));
+  await act(async () => { void complete().props.onPress(); });
+  await act(async () => { root!.root.findByType(UiPageHeader).props.onBack(); });
+  expect(useToast().showToast).toHaveBeenCalledWith('入库单正在保存，请等本机写入完成后返回', 'warning');
+  expect(mockNavigation.dispatch).not.toHaveBeenCalled();
+  await act(async () => { finishWrite([]); });
+  expect(syncExcelToComputer).toHaveBeenCalledTimes(1);
+  expect(await AsyncStorage.getItem(draftKey)).toBeNull();
+  expect(mockNavigation.dispatch).not.toHaveBeenCalled();
+  await act(async () => { root!.root.findByType(UiPageHeader).props.onBack(); });
+  expect(mockNavigation.dispatch).toHaveBeenCalledTimes(1);
+  await act(async () => { root!.unmount(); root = undefined; });
+  await act(async () => { finishSync({ success: false, message: 'offline' }); });
+  expect(database.addInboundRecordsBatch).toHaveBeenCalledTimes(1);
+  expect(database.updateInboundDocumentSyncStatus).toHaveBeenCalledTimes(1);
+  expect(mockNavigation.dispatch).toHaveBeenCalledTimes(1);
+});
+
+it('reopens the actual stored rows after leaving a scan whose write acknowledgement failed', async () => {
+  await mount();
+  await scan('Model A/SAVED/100');
+  jest.mocked(AsyncStorage.multiSet).mockImplementationOnce(async entries => {
+    for (const [key, value] of entries) await AsyncStorage.setItem(key, value);
+    throw new Error('acknowledgement lost');
+  });
+  await scan('Model A/UNCONFIRMED/100');
+  await scan('Model A/QUEUED/100');
+  await act(async () => { root!.root.findByType(UiPageHeader).props.onBack(); });
+  const [, message, leave] = jest.mocked(useCustomAlert().showConfirm).mock.lastCall!;
+  expect(message).toContain('先核对草稿再重扫');
+  await act(async () => { leave(); });
+  expect(mockNavigation.dispatch).toHaveBeenCalledTimes(1);
+  expect(scanner().props.editable).toBe(false);
+  await refresh();
+  expect(scanner().props.editable).toBe(true);
+  const rows = JSON.parse((await AsyncStorage.getItem(draftKey))!) as { rawContent: string }[];
+  expect(rows.map(row => row.rawContent)).toEqual(['Model A/UNCONFIRMED/100', 'Model A/SAVED/100']);
+  expect(database.detectRule).toHaveBeenCalledTimes(2);
 });
 
 it('silently ignores even short one-dimensional stock scans without clearing the previous result', async () => {
@@ -1299,11 +1414,11 @@ it('locks scanning while saving and commits once when confirmation is tapped twi
   expect(feedbackSuccess).toHaveBeenCalledTimes(1);
   const removalGuard = jest.requireMock('expo-router/react-navigation').usePreventRemove;
   expect(removalGuard.mock.calls.at(-1)[0]).toBe(true);
-  jest.mocked(useSafeRouter().back).mockImplementationOnce(() => {
+  mockNavigation.dispatch.mockImplementationOnce(() => {
     expect(removalGuard.mock.calls.at(-1)[0]).toBe(false);
   });
   await act(async () => { resolveVoucher(voucher(100)); await save; });
-  expect(useSafeRouter().back).toHaveBeenCalledTimes(1);
+  expect(mockNavigation.dispatch).toHaveBeenCalledTimes(1);
   expect(database.addInboundRecordsBatch).toHaveBeenCalledTimes(1);
   expect(database.addInboundRecordsBatch).toHaveBeenCalledWith([expect.objectContaining({
     warehouse_id: 'W1', inbound_no: no, quantity: 100, inventory_code: 'A',
@@ -1414,7 +1529,7 @@ it('saves a partial receipt only after confirmation and speaks the partial outco
   await act(async () => { await buttons[1].onPress!(); });
   expect(database.addInboundRecordsBatch).toHaveBeenCalledWith(expect.any(Array), { completionStatus: 'partial', expectedSavedIds: [] });
   expect(feedbackInboundComplete).toHaveBeenCalledWith(false);
-  expect(useSafeRouter().back).toHaveBeenCalledTimes(1);
+  expect(mockNavigation.dispatch).toHaveBeenCalledTimes(1);
 });
 
 it('resumes saved quantity, exports the full cumulative receipt and only saves new rows', async () => {

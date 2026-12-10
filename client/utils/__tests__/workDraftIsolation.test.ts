@@ -169,6 +169,62 @@ it('recovers a persisted journal before reopening the restored database', async 
   expect((await listIsolatedWorkDrafts())[0].lateEntries).toEqual([['@outbound_work_draft', 'late A']]);
 });
 
+it('does not hold database initialization behind an ordinary draft write', async () => {
+  const gate = deferred<void>();
+  jest.mocked(changePortableEntries).mockImplementationOnce(async entries => {
+    await gate.promise;
+    for (const [key, value] of entries) {
+      if (value === null) mockActiveEntries.delete(key);
+      else mockActiveEntries.set(key, value);
+    }
+  });
+
+  const write = workDraftStorage.setItem('inventory_check_records_by_erp_account_v1', 'pending scan');
+  let recoveryFinished = false;
+  const recovery = recoverInterruptedWorkDraftIsolation().then(() => { recoveryFinished = true; });
+
+  try {
+    for (let index = 0; index < 20; index += 1) await Promise.resolve();
+    expect(recoveryFinished).toBe(true);
+  } finally {
+    gate.resolve();
+    await Promise.all([write, recovery]);
+  }
+});
+
+it('clears a SQLite restore marker without draining unrelated active writes', async () => {
+  const id = 'sqlite-active-write';
+  await AsyncStorage.multiSet([
+    ['@database_restore_work_copy_pending_v1', id],
+    [`@database_restore_work_copy_v1:${id}`, JSON.stringify({ id, createdAt: '2026-12-10',
+      databaseFileName: 'snapshot.db', state: 'isolated', storage: 'sqlite',
+      entries: [['@outbound_order_no', 'old order']], lateEntries: [] })],
+  ]);
+  const gate = deferred<void>();
+  jest.mocked(changePortableEntries).mockImplementationOnce(async entries => {
+    await gate.promise;
+    for (const [key, value] of entries) {
+      if (value === null) mockActiveEntries.delete(key);
+      else mockActiveEntries.set(key, value);
+    }
+  });
+
+  const write = workDraftStorage.setItem('@outbound_order_no', 'current order');
+  let recoveryFinished = false;
+  const recovery = recoverInterruptedWorkDraftIsolation().then(() => { recoveryFinished = true; });
+
+  try {
+    for (let index = 0; index < 20; index += 1) await Promise.resolve();
+    expect(recoveryFinished).toBe(true);
+    expect(await AsyncStorage.getItem('@database_restore_work_copy_pending_v1')).toBeNull();
+    expect(mockActiveEntries.get('@outbound_order_no')).toBeUndefined();
+  } finally {
+    gate.resolve();
+    await Promise.all([write, recovery]);
+  }
+  expect(mockActiveEntries.get('@outbound_order_no')).toBe('current order');
+});
+
 it('stops recovery on a corrupt archive without clearing active work', async () => {
   await AsyncStorage.multiSet([['@database_restore_work_copy_pending_v1', 'bad'],
     ['@database_restore_work_copy_v1:bad', '{broken'], ['@outbound_order_no', 'A']]);

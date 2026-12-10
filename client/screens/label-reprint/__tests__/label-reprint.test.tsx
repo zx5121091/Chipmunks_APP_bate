@@ -463,8 +463,8 @@ describe('label reprint page visit', () => {
     await act(async () => { buttons('确认打印')[0].props.onPress(); });
     expect(createInternalLabelTasks).toHaveBeenCalledWith(stock, [200, 200, 77], { allowExistingStock: false });
     expect(jest.mocked(submitLabelReprint).mock.calls.map(([job]) => job.id)).toEqual(created.map((job) => job.id));
-    expect(root.root.findByType(AppModalCard).props.title).toBe('补打标签任务');
     if (middleFails) {
+      expect(root.root.findByType(AppModalCard).props.title).toBe('补打标签任务');
       expect(text()).toContain('已提交 2 包，1 包待处理');
       expect(buttons('核对后重试')).toHaveLength(1);
       await act(async () => { buttons('核对后重试')[0].props.onPress(); });
@@ -475,8 +475,62 @@ describe('label reprint page visit', () => {
       expect(jest.mocked(submitLabelReprint).mock.calls.map(([job]) => job.id))
         .toEqual([created[0].id, created[1].id, created[2].id, created[1].id]);
     } else {
-      expect(text()).toContain('已提交 3 包、3 张标签');
+      const nextForm = root.root.findByType(AppModalCard);
+      expect(nextForm.props.title).toBe('新建内部标签');
+      expect(nextForm.findAllByType(Text).map(node => node.props.children).flat().join('')).toContain('已提交 3 包、3 张标签');
+      expect(numberInput('第 1 包数量')).toBeUndefined();
+      expect(stockScanner().props).toMatchObject({ value: '', autoFocus: true, showSoftInputOnFocus: false });
+      expect(buttons('确认打印')[0].props.disabled).toBe(true);
     }
+  });
+
+  it('prints two successive labels in the selected account and keeps that account after cancelling and reopening', async () => {
+    const first: InternalLabelStock = { accountKey: 'wuxi-duneng', warehouseCode: '001', warehouseName: '无锡仓库',
+      inventoryCode: 'IC.001', inventoryName: '芯片 A', specification: 'SOP8', quantity: 20 };
+    const second = { ...first, inventoryCode: 'IC.002', inventoryName: '芯片 B', quantity: 30 };
+    const query = jest.mocked(queryInternalLabelStock);
+    query.mockResolvedValueOnce([first]).mockResolvedValueOnce([first])
+      .mockResolvedValueOnce([second]).mockResolvedValueOnce([second]);
+    jest.mocked(findExistingInternalLabelPackage).mockResolvedValueOnce(true);
+    const create = jest.mocked(createInternalLabelTasks);
+    create.mockResolvedValueOnce([task('FIRST', { internalAction: 'create' })])
+      .mockResolvedValueOnce([task('SECOND', { internalAction: 'create' })]);
+
+    await act(async () => { buttons('新建内部标签')[0].props.onPress(); });
+    await act(async () => { root.root.findByType(Modal).props.onShow(); });
+    await act(async () => { choice('无锡笃能').props.onPress(); });
+    await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: first.inventoryCode } }); });
+    await act(async () => { buttons('确认打印')[0].props.onPress(); });
+    await act(async () => {
+      const confirm = buttons('确认另建并打印')[0].props.onPress;
+      confirm();
+      confirm();
+    });
+
+    expect(choice('无锡笃能').props.accessibilityState.checked).toBe(true);
+    expect(stockScanner().props).toMatchObject({ value: '', editable: true, autoFocus: true });
+    expect(scanner().props.editable).toBe(false);
+    expect(buttons('确认另建并打印')).toHaveLength(0);
+    expect(buttons('确认打印')[0].props.disabled).toBe(true);
+    expect(submitLabelReprint).toHaveBeenCalledTimes(1);
+
+    await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: second.inventoryCode } }); });
+    await act(async () => { buttons('确认打印')[0].props.onPress(); });
+    expect(query.mock.calls).toEqual([
+      [first.accountKey, first.inventoryCode], [first.accountKey, first.inventoryCode],
+      [second.accountKey, second.inventoryCode], [second.accountKey, second.inventoryCode],
+    ]);
+    expect(create.mock.calls).toEqual([
+      [first, [20], { allowExistingStock: true }], [second, [30], { allowExistingStock: false }],
+    ]);
+    expect(stockScanner().props.value).toBe('');
+    await act(async () => { buttons('取消')[0].props.onPress(); });
+    expect(stockScanner()).toBeUndefined();
+    expect(scanner().props).toMatchObject({ editable: true, autoFocus: true });
+    await act(async () => { buttons('新建内部标签')[0].props.onPress(); });
+    expect(choice('无锡笃能').props.accessibilityState.checked).toBe(true);
+    expect(stockScanner().props.value).toBe('');
+    expect(jest.mocked(submitLabelReprint).mock.calls.map(([job]) => job.id)).toEqual(['FIRST', 'SECOND']);
   });
 
   it('restores locally registered packages without starting an abandoned batch after leaving and returning', async () => {
@@ -853,8 +907,11 @@ describe('label reprint page visit', () => {
     expect(newLabelCard.props.compactHeader).toBe(true);
     const shanghai = choice('上海花栗鼠');
     const wuxi = choice('无锡笃能');
-    expect(wuxi.parent).toBe(shanghai.parent);
-    expect(StyleSheet.flatten(shanghai.parent!.props.style)).toMatchObject({ flexDirection: 'row', width: '100%' });
+    const accountsRow = newLabelCard.findAllByType(View).find(node =>
+      StyleSheet.flatten(node.props.style)?.flexDirection === 'row' &&
+      node.findAllByType(AppPressable).includes(shanghai) && node.findAllByType(AppPressable).includes(wuxi)
+    );
+    expect(StyleSheet.flatten(accountsRow?.props.style)).toMatchObject({ flexDirection: 'row', width: '100%' });
     for (const account of [shanghai, wuxi]) {
       expect(StyleSheet.flatten(account.props.style)).toMatchObject({ minHeight: 48, flex: 1 });
     }

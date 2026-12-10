@@ -5,7 +5,7 @@ import { AppModal as Modal } from '@/components/AppModal';
 import React, { useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import { View, Text, Platform, FlatList, type TextInput } from 'react-native';
 import { useFocusEffect } from 'expo-router';
-import { usePreventRemove } from 'expo-router/react-navigation';
+import { useConfirmedRouteExit } from '@/hooks/useConfirmedRouteExit';
 import { Feather } from '@expo/vector-icons';
 import { useTheme } from '@/hooks/useTheme';
 import { Spacing, Typography, type Theme } from '@/constants/theme';
@@ -199,6 +199,7 @@ export default function InventoryScreen() {
   const inputRef = useRef<WarehouseScanInputHandle>(null);
   const activeRulesRef = useRef<Awaited<ReturnType<typeof getActiveRules>> | null>(null);
   const processingRef = useRef(false);
+  const scanGenerationRef = useRef(0);
   const postProcessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const screenActiveRef = useRef(true);
   const inventorySessionRef = useRef(0);
@@ -219,7 +220,7 @@ export default function InventoryScreen() {
     getInventoryWarehouseForAccount(ERP_ACCOUNTS[0])
   );
   const [switchingAccount, setSwitchingAccount] = useState(false);
-  const accountSwitchInProgressRef = useRef(false);
+  const accountSwitchInProgressRef = useRef<'reading' | 'writing' | null>(null);
 
   // 扫描记录
   const [scanRecords, setScanRecords] = useState<ScanRecord[]>([]);
@@ -233,6 +234,8 @@ export default function InventoryScreen() {
 
   const draftMutationQueueRef = useRef<Promise<void>>(Promise.resolve());
   const draftStoreSnapshotRef = useRef<{ raw: string; store: InventoryDraftStore } | null>(null);
+  const cleaningDraftRef = useRef(false);
+  const [cleaningDraft, setCleaningDraft] = useState(false);
 
   const enqueueDraftMutation = useCallback(<T,>(task: () => Promise<T>): Promise<T> => {
     const queuedTask = draftMutationQueueRef.current.then(task, task);
@@ -271,7 +274,8 @@ export default function InventoryScreen() {
   const getDraftRecords = useCallback(
     async (
       warehouse: Warehouse | null | undefined,
-      accountKey: ErpAccountKey
+      accountKey: ErpAccountKey,
+      isCurrent: () => boolean
     ): Promise<ScanRecord[]> => {
       if (!warehouse) {
         return [];
@@ -291,13 +295,19 @@ export default function InventoryScreen() {
         const committed = await getExistingInventoryCheckRecordIds(savedRecords.map(record => record.id));
         if (!committed.size) return savedRecords;
         const pending = savedRecords.filter(record => !committed.has(record.id.trim()));
+        if (!isCurrent()) return pending;
         const nextStore = { ...store };
         if (pending.length) nextStore[scope] = pending;
         else delete nextStore[scope];
+        cleaningDraftRef.current = true;
+        setCleaningDraft(true);
         try {
           await writeCheckDraftStore(nextStore);
         } catch (error) {
           logger.warn('[盘点] 清理已保存草稿失败，仍只恢复未落库记录:', error);
+        } finally {
+          cleaningDraftRef.current = false;
+          if (screenActiveRef.current) setCleaningDraft(false);
         }
         return pending;
       });
@@ -328,7 +338,8 @@ export default function InventoryScreen() {
           return;
         }
 
-        const draftRecords = await getDraftRecords(warehouse, account.key);
+        const draftRecords = await getDraftRecords(warehouse, account.key,
+          () => screenActiveRef.current && inventorySessionRef.current === session);
         if (!screenActiveRef.current || session !== inventorySessionRef.current) return;
         const pendingRecordId = pendingScanDraftRef.current?.record.id;
         // A rejected storage call may already have written its data. Publish the
@@ -354,7 +365,8 @@ export default function InventoryScreen() {
     async (
       records: ScanRecord[],
       warehouse: Warehouse | null | undefined,
-      accountKey: ErpAccountKey
+      accountKey: ErpAccountKey,
+      beginWrite?: () => boolean
     ): Promise<boolean> => {
       return enqueueDraftMutation(async () => {
         try {
@@ -371,6 +383,7 @@ export default function InventoryScreen() {
             delete store[scopeKey];
           }
 
+          if (beginWrite && !beginWrite()) return false;
           await writeCheckDraftStore(store);
           return true;
         } catch (error) {
@@ -384,12 +397,19 @@ export default function InventoryScreen() {
 
   const saveScannedDraft = useCallback(async (draft: InventoryScanDraft, isCurrent: () => boolean) => {
     const nextRecords = [draft.record, ...scanRecordsRef.current];
-    const write = saveCheckRecords(nextRecords, currentWarehouse, selectedAccount.key).then(saved => {
+    // Reading the draft (including a database reopen) can still be abandoned.
+    // Register the operation immediately before handing the new snapshot to storage.
+    const write: Promise<void> = saveCheckRecords(nextRecords, currentWarehouse, selectedAccount.key, () => {
+      if (!isCurrent()) return false;
+      scanDraftWriteRef.current = write;
+      return true;
+    }).then(saved => {
+      if (!isCurrent() && scanDraftWriteRef.current !== write) return;
       pendingScanDraftRef.current = saved ? null : draft;
       if (!isCurrent()) return;
       setPausedScanCount(saved ? 0 : scanQueueRef.current.length + 1);
       if (!saved) {
-        showToast('盘点暂存失败，本次扫码未计入，请重试保存', 'error');
+        showToast('盘点暂存结果未确认，请重试保存，或返回后核对草稿', 'error');
         feedbackError();
         return;
       }
@@ -397,7 +417,6 @@ export default function InventoryScreen() {
       showToast(draft.successMessage, 'success');
       feedbackSuccess();
     });
-    scanDraftWriteRef.current = write;
     try {
       await write;
     } finally {
@@ -443,11 +462,11 @@ export default function InventoryScreen() {
   const saveConfirmRef = useRef(false);
   const [reconciliationProgress, setReconciliationProgress] = useState('');
   const saveInProgressRef = useRef(false);
-  const saveOperationRef = useRef<{ settled: Promise<void>; finish: () => void } | null>(null);
-  const beginSaveOperation = useCallback(() => {
+  const saveOperationRef = useRef<{ settled: Promise<void>; finish: () => void; verifying: boolean } | null>(null);
+  const beginSaveOperation = useCallback((verifying = false) => {
     let finish!: () => void;
     const settled = new Promise<void>(resolve => { finish = resolve; });
-    const operation = { settled, finish };
+    const operation = { settled, finish, verifying };
     saveOperationRef.current = operation;
     return operation;
   }, []);
@@ -498,17 +517,67 @@ export default function InventoryScreen() {
     return false;
   }, [showToast]);
 
-  const blockBackDuringWork = useCallback(() => {
-    if (blockWhileScanPaused()) return true;
-    if (!saveInProgressRef.current && !processingRef.current && scanQueueRef.current.length === 0 && !liveInputValueRef.current.trim()) return false;
-    showToast(saveInProgressRef.current ? '正在完成盘点，请稍候' : '正在处理扫码，请稍候再返回', 'warning');
+  const hasAbandonableWork = () => Boolean(saveOperationRef.current?.verifying || accountSwitchInProgressRef.current || processingRef.current || conflictScanRef.current ||
+    pendingScanDraftRef.current || scanQueueRef.current.length || liveInputValueRef.current.trim());
+  const protectedWork = () => {
+    if (saveInProgressRef.current && !saveOperationRef.current?.verifying) return '正在完成盘点，请稍候';
+    if (scanDraftWriteRef.current) return '正在保存本次扫码，保存完成后可返回';
+    if (cleaningDraftRef.current) return '正在整理已提交的盘点草稿，请稍候再返回';
+    if (accountSwitchInProgressRef.current === 'writing') return '正在保存当前账套盘点草稿，保存完成后可返回';
+    return '';
+  };
+  const requestBack = useConfirmedRouteExit(
+    saving || switchingAccount || cleaningDraft || scanBusy || pausedScanCount > 0 || Boolean(inputValue.trim()),
+    proceed => {
+      const message = protectedWork();
+      if (message) {
+        showToast(message, 'warning');
+        return;
+      }
+      if (!hasAbandonableWork()) {
+        proceed();
+        return;
+      }
+      const session = inventorySessionRef.current;
+      const generation = scanGenerationRef.current;
+      const exitMessage = saveOperationRef.current?.verifying ? '正在核对 ERP 库存。离开将停止本次盘点提交，扫码草稿会保留。'
+        : accountSwitchInProgressRef.current ? '正在切换账套。离开将停止读取，已暂存的记录会保留。'
+        : pendingScanDraftRef.current
+        ? '上次扫码的暂存结果未确认。离开后请先核对草稿，再重扫缺少的包装。其余待处理扫码将放弃。'
+        : '已暂存的记录会保留。重新进入后请核对草稿，重扫尚未暂存的包装。';
+      showConfirm('离开盘点？', exitMessage, () => {
+        if (!screenActiveRef.current || session !== inventorySessionRef.current ||
+            generation !== scanGenerationRef.current) return;
+        const currentWork = protectedWork();
+        if (currentWork) {
+          showToast(currentWork, 'warning');
+          return;
+        }
+        const operation = saveOperationRef.current;
+        if (operation?.verifying) finishSaveOperation(operation, session);
+        scanGenerationRef.current += 1;
+        accountSwitchInProgressRef.current = null;
+        setSwitchingAccount(false);
+        processingRef.current = false;
+        scanQueueRef.current = [];
+        conflictScanRef.current = null;
+        setRuleConflictPaused(false);
+        // A failed acknowledgment may have reached storage. Keep its retry entry
+        // available if a parent guard leaves this screen mounted and focused.
+        setPausedScanCount(pendingScanDraftRef.current ? 1 : 0);
+        setScanBusy(false);
+        if (postProcessTimerRef.current) clearTimeout(postProcessTimerRef.current);
+        postProcessTimerRef.current = null;
+        resetScannerInput({ clearNative: true });
+        proceed();
+      }, false, '离开盘点');
+    }
+  );
+  useHardwareBack(() => {
+    if (!protectedWork() && !hasAbandonableWork()) return false;
+    requestBack();
     return true;
-  }, [blockWhileScanPaused, liveInputValueRef, showToast]);
-
-  // Hardware back can arrive before the saving state commits; the ref closes that gap.
-  useHardwareBack(blockBackDuringWork);
-  // Cover scan parsing, queued scans, persistence and final reconciliation on every exit path.
-  usePreventRemove(saving || scanBusy || pausedScanCount > 0 || Boolean(inputValue.trim()), blockBackDuringWork);
+  });
 
   const focusScannerInput = useCallback((delay = 0) => {
     if (screenActiveRef.current && !scannerFocusBlockedRef.current) inputRef.current?.focus(delay);
@@ -607,12 +676,15 @@ export default function InventoryScreen() {
   useFocusEffect(
     useCallback(() => {
       screenActiveRef.current = true;
+      setCleaningDraft(cleaningDraftRef.current);
+      setSwitchingAccount(Boolean(accountSwitchInProgressRef.current));
       activeRulesRef.current = null;
       const session = ++inventorySessionRef.current;
       draftReadyRef.current = false;
       setDraftReady(false);
       processingRef.current = false;
-      setScanBusy(!conflictScanRef.current && !pendingScanDraftRef.current && scanQueueRef.current.length > 0);
+      setScanBusy(Boolean(scanDraftWriteRef.current) ||
+        (!conflictScanRef.current && !pendingScanDraftRef.current && scanQueueRef.current.length > 0));
       let isActive = true;
       const init = async () => {
         try {
@@ -652,6 +724,8 @@ export default function InventoryScreen() {
         inventorySessionRef.current += 1;
         draftReadyRef.current = false;
         screenActiveRef.current = false;
+        const verification = saveOperationRef.current;
+        if (verification?.verifying) finishSaveOperation(verification, session);
         if (!conflictScanRef.current && !pendingScanDraftRef.current && !scanDraftWriteRef.current) scanQueueRef.current = [];
         resetScannerInput();
         saveConfirmRef.current = false;
@@ -661,7 +735,7 @@ export default function InventoryScreen() {
           postProcessTimerRef.current = null;
         }
       };
-    }, [focusScannerInput, loadCheckRecords, resetScannerInput, resumeQueuedScans, showToast])
+    }, [finishSaveOperation, focusScannerInput, loadCheckRecords, resetScannerInput, resumeQueuedScans, showToast])
   );
 
   const handleAccountChange = useCallback(
@@ -681,7 +755,11 @@ export default function InventoryScreen() {
         return;
       }
 
-      accountSwitchInProgressRef.current = true;
+      const session = inventorySessionRef.current;
+      const generation = scanGenerationRef.current;
+      const isCurrent = () => screenActiveRef.current && session === inventorySessionRef.current &&
+        generation === scanGenerationRef.current;
+      accountSwitchInProgressRef.current = 'reading';
       setSwitchingAccount(true);
       try {
         const currentRecords = [...scanRecordsRef.current];
@@ -689,8 +767,15 @@ export default function InventoryScreen() {
           const saved = await saveCheckRecords(
             currentRecords,
             currentWarehouse,
-            selectedAccount.key
+            selectedAccount.key,
+            () => {
+              if (!isCurrent()) return false;
+              accountSwitchInProgressRef.current = 'writing';
+              return true;
+            }
           );
+          if (!isCurrent()) return;
+          accountSwitchInProgressRef.current = 'reading';
           if (!saved) {
             showToast('当前盘点暂存失败，已取消切换账套', 'error');
             feedbackError();
@@ -699,7 +784,8 @@ export default function InventoryScreen() {
         }
 
         const nextWarehouse = getInventoryWarehouseForAccount(nextAccount);
-        const nextRecords = await getDraftRecords(nextWarehouse, nextAccount.key);
+        const nextRecords = await getDraftRecords(nextWarehouse, nextAccount.key, isCurrent);
+        if (!isCurrent()) return;
 
         selectedAccountRef.current = nextAccount;
         setSelectedAccount(nextAccount);
@@ -720,16 +806,21 @@ export default function InventoryScreen() {
           showToast(`已切换到 ${nextAccount.name}`, 'success');
         }
       } catch (error) {
+        if (!isCurrent()) return;
         logger.error('[盘点] 切换账套失败:', error);
         showToast('切换账套失败，当前盘点暂存未改变', 'error');
         feedbackError();
       } finally {
         // Keep native focus while switching, then discard any text and Enter events received under the lock.
-        resetScannerInput({ clearNative: true });
-        accountSwitchInProgressRef.current = false;
-        setSwitchingAccount(false);
-        if (selectedAccountRef.current.key === nextAccount.key && isErpAccountAvailable(nextAccount)) {
-          focusScannerInput(120);
+        if (generation === scanGenerationRef.current) {
+          accountSwitchInProgressRef.current = null;
+          if (screenActiveRef.current) setSwitchingAccount(false);
+        }
+        if (isCurrent()) {
+          resetScannerInput({ clearNative: true });
+          if (selectedAccountRef.current.key === nextAccount.key && isErpAccountAvailable(nextAccount)) {
+            focusScannerInput(120);
+          }
         }
       }
     },
@@ -756,7 +847,9 @@ export default function InventoryScreen() {
       processingRef.current = true;
       setScanBusy(true);
       const session = inventorySessionRef.current;
-      const isCurrent = () => screenActiveRef.current && session === inventorySessionRef.current;
+      const generation = scanGenerationRef.current;
+      const isCurrent = () => screenActiveRef.current && session === inventorySessionRef.current &&
+        generation === scanGenerationRef.current;
 
       let code = 'code' in scan ? scan.code : scan.record.traceCode;
       try {
@@ -1057,7 +1150,9 @@ export default function InventoryScreen() {
     saveInProgressRef.current = true;
     setSaving(true);
     const session = inventorySessionRef.current;
-    const operation = beginSaveOperation();
+    const operation = beginSaveOperation(true);
+    const isCurrent = () => screenActiveRef.current && session === inventorySessionRef.current &&
+      saveOperationRef.current === operation;
     try {
       const allDraftRecords = [...scanRecordsRef.current];
       if (allDraftRecords.length === 0) {
@@ -1069,9 +1164,12 @@ export default function InventoryScreen() {
       showToast(`正在核对 ${selectedAccount.name} ERP库存…`, 'success');
       const reconciliation = await reconcileInventoryRecords(selectedAccount, allDraftRecords, {
         onProgress: (completed, total) => {
-          setReconciliationProgress(`核对库存 ${completed}/${total}`);
+          if (isCurrent()) setReconciliationProgress(`核对库存 ${completed}/${total}`);
         },
       });
+      if (!isCurrent()) return;
+      // The number reservation inserts the document row, before the detail batch.
+      operation.verifying = false;
       setReconciliationProgress('正在保存盘点…');
       logger.log('[库存盘点] ERP库存核对完成', {
         account: selectedAccount.key,
@@ -1143,9 +1241,24 @@ export default function InventoryScreen() {
         logger.warn('[库存盘点] 检测到已保存草稿，沿用原盘点单继续清理和同步:', checkNo);
       }
       const draftsCleared = await clearCheckRecords(currentWarehouse, selectedAccount.key);
+      const cleanupWarning = draftsCleared ? '' : '本地草稿未清理，请重新进入页面确认';
       if (!draftsCleared) {
         logger.error('[库存盘点] 盘点已保存，但本地草稿清理失败');
       }
+      const emptyDraft: ScanRecord[] = [];
+      if (isCurrent()) {
+        replaceScanRecords(emptyDraft);
+        expandedGroupsRef.current = new Set();
+        setExpandedGroups(new Set());
+        if (cleanupWarning) {
+          draftReadyRef.current = false;
+          setDraftReady(false);
+          showToast(`盘点已保存，但${cleanupWarning}`, 'warning');
+        }
+      }
+      // The rows and draft now have a definite result. The receipt belongs to this
+      // document and can finish independently of the next scan or visit.
+      finishSaveOperation(operation, session);
       let syncResult: Awaited<ReturnType<typeof syncInventorySnapshot>> = {
         success: false,
         skipped: false,
@@ -1187,33 +1300,26 @@ export default function InventoryScreen() {
       }
 
       logger.log('[库存盘点] 保存成功');
-      replaceScanRecords([]);
-      expandedGroupsRef.current = new Set();
-      setExpandedGroups(new Set());
+      if (!screenActiveRef.current || session !== inventorySessionRef.current ||
+          selectedAccountRef.current.key !== selectedAccount.key || scanRecordsRef.current !== emptyDraft ||
+          saveOperationRef.current || processingRef.current) return;
       const statusWarning = receipt && receipt !== 'saved' ? receiptWarning(receipt) : '';
+      const syncFailed = !syncResult.success && !syncResult.skipped;
+      let resultMessage = `盘点已保存，共 ${savedCount} 条`;
       if (statusWarning) {
-        showToast([statusWarning, draftsCleared ? '' : '本地草稿未清理，请重新进入页面确认。'].filter(Boolean).join('\n'), 'warning');
+        resultMessage = statusWarning;
       } else if (syncResult.success) {
-        showToast(
-          syncResult.fileName
-            ? `盘点已保存并同步\n${syncResult.fileName}`
-            : `盘点已保存并同步，共 ${savedCount} 条`,
-          'success'
-        );
-      } else if (!syncResult.skipped) {
-        showToast(
-          `盘点已保存，稍后可在盘点记录重新同步\n${formatSyncErrorMessage(syncResult.message)}`,
-          'warning'
-        );
-      } else {
-        showToast(`盘点已保存，共 ${savedCount} 条`, 'success');
+        resultMessage = syncResult.fileName
+          ? `盘点已保存并同步\n${syncResult.fileName}`
+          : `盘点已保存并同步，共 ${savedCount} 条`;
+      } else if (syncFailed) {
+        resultMessage = `盘点已保存，稍后可在盘点记录重新同步\n${formatSyncErrorMessage(syncResult.message)}`;
       }
+      showToast(cleanupWarning ? `${resultMessage}\n${cleanupWarning}` : resultMessage,
+        cleanupWarning || statusWarning || syncFailed ? 'warning' : 'success');
       feedbackInventoryComplete();
-
-      if (!draftsCleared && !statusWarning) {
-        showToast('盘点已保存，但本地草稿未清理，请重新进入页面确认', 'warning');
-      }
     } catch (error) {
+      if (!isCurrent()) return;
       logger.error('[库存盘点] 保存失败:', error);
       const errorMessage = error instanceof Error ? error.message : String(error);
       showToast(`盘点未完成：${errorMessage}\n扫描暂存已保留`, 'error');
@@ -1550,10 +1656,7 @@ export default function InventoryScreen() {
         <View style={styles.topPanel}>
           <UiPageHeader
             title="库存盘点"
-            onBack={() => {
-              if (blockBackDuringWork()) return;
-              router.back();
-            }}
+            onBack={requestBack}
             rightIcon="crosshair"
             rightLabel="聚焦扫码输入框"
             onRightPress={() => focusScannerInput(0)}

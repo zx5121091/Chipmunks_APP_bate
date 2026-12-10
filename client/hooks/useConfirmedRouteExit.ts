@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigation } from 'expo-router';
 import { usePreventRemove, type NavigationAction } from 'expo-router/react-navigation';
 
@@ -9,15 +9,32 @@ export function useConfirmedRouteExit(
 ) {
   const navigation = useNavigation();
   const [approvedAction, setApprovedAction] = useState<NavigationAction | null>(null);
-  usePreventRemove(enabled && !approvedAction, ({ data }) => {
-    requestExit(() => setApprovedAction(data.action));
-  });
+  const pendingAction = useRef<NavigationAction | null>(null);
+  const latestRequest = useRef(0);
+  const request = useCallback((action: NavigationAction) => {
+    if (pendingAction.current) return;
+    const requestId = ++latestRequest.current;
+    let used = false;
+    requestExit(() => {
+      if (used || requestId !== latestRequest.current || pendingAction.current) return;
+      used = true;
+      pendingAction.current = action;
+      setApprovedAction(action);
+    });
+  }, [requestExit]);
+  usePreventRemove(enabled && !approvedAction, ({ data }) => request(data.action));
   useEffect(() => {
-    if (!approvedAction) return;
-    let active = true;
-    navigation.dispatch(approvedAction);
-    // Restore protection after dispatch settles if a parent refused the action.
-    queueMicrotask(() => { if (active) setApprovedAction(null); });
-    return () => { active = false; };
+    if (!approvedAction || pendingAction.current !== approvedAction) return;
+    try {
+      navigation.dispatch(approvedAction);
+    } finally {
+      // dispatch synchronously visits all parent guards. A refused action leaves
+      // this route mounted and the next render must protect it again.
+      pendingAction.current = null;
+      setApprovedAction(null);
+    }
   }, [approvedAction, navigation]);
+  // Page buttons and hardware back use the same direct navigation dispatch as
+  // an intercepted gesture. Expo router.back() queues a second, unapproved action.
+  return useCallback(() => request({ type: 'GO_BACK' }), [request]);
 }

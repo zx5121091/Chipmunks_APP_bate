@@ -6,7 +6,7 @@ import { AppPressable } from '@/components/AppPressable';
 import { Feather } from '@expo/vector-icons';
 import { IntegerInput } from '@/components/IntegerInput';
 import { UiToolbarButton } from '@/components/UiRedesign';
-import { WarehouseScanInput } from '@/components/WarehouseScanInput';
+import { WarehouseScanInput, type WarehouseScanInputHandle } from '@/components/WarehouseScanInput';
 import { ERP_ACCOUNTS, isErpAccountAvailable, type ErpAccountKey } from '@/utils/erpAccounts';
 import { findExistingInternalLabelPackage, queryInternalLabelStock, type InternalLabelStock } from '@/utils/internalLabels';
 import { parseLabelCorrectionQuantity } from '@/utils/labelReprint';
@@ -17,8 +17,10 @@ type Props = {
   styles: ReturnType<typeof createStyles>;
   overlayPadding: ViewStyle;
   modalHeight: number;
+  accountKey: ErpAccountKey;
+  onAccountChange: (accountKey: ErpAccountKey) => void;
   onClose: () => void;
-  onPrint: (stock: InternalLabelStock, quantities: number[], allowExistingStock: boolean) => Promise<void>;
+  onPrint: (stock: InternalLabelStock, quantities: number[], allowExistingStock: boolean) => Promise<string | undefined>;
 };
 
 const getQuantity = (value: string) => {
@@ -26,12 +28,21 @@ const getQuantity = (value: string) => {
   catch { return 0; }
 };
 
-export function InternalLabelForm({ styles, overlayPadding, modalHeight, onClose, onPrint }: Props) {
+function LabelChoice({ label, selected, disabled, onPress, styles }: {
+  label: string; selected: boolean; disabled: boolean; onPress: () => void; styles: Props['styles'];
+}) {
+  return <AppPressable accessibilityRole="radio" accessibilityLabel={label}
+    aria-checked={selected} accessibilityState={{ checked: selected, disabled }} disabled={disabled} onPress={onPress}
+    style={[styles.labelChoice, selected && styles.labelChoiceSelected, disabled && styles.labelChoiceDisabled]}>
+    {selected && <Feather name="check" size={16} style={styles.labelChoiceSelectedText} />}
+    <Text style={[styles.labelChoiceText, selected && styles.labelChoiceSelectedText]}>{label}</Text>
+  </AppPressable>;
+}
+
+export function InternalLabelForm({ styles, overlayPadding, modalHeight, accountKey, onAccountChange, onClose, onPrint }: Props) {
   const { fontScale } = useWindowDimensions();
-  const [accountKey, setAccountKey] = useState<ErpAccountKey>(
-    (ERP_ACCOUNTS.find(isErpAccountAvailable) ?? ERP_ACCOUNTS[0]).key,
-  );
   const [inventoryCode, setInventoryCode] = useState('');
+  const [lastReceipt, setLastReceipt] = useState('');
   const [scannerReady, setScannerReady] = useState(false);
   const [manualEntry, setManualEntry] = useState(false);
   const [stock, setStock] = useState<InternalLabelStock | null>(null);
@@ -44,6 +55,7 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, onClose
   const [viewportHeight, setViewportHeight] = useState<number>();
   const [keyboardOverlap, setKeyboardOverlap] = useState(0);
   const formScroll = useRef<ScrollView>(null);
+  const scannerRef = useRef<WarehouseScanInputHandle>(null);
   const revealAddedPackage = useRef(false);
   const mountedRef = useRef(true);
   const queryingRef = useRef(false);
@@ -76,6 +88,7 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, onClose
 
   function clearQuery() {
     selectStock(null);
+    setLastReceipt('');
   }
 
   async function readStock(code: string) {
@@ -130,7 +143,15 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, onClose
         setError('ERP 库存或物料信息已变化，请核对当前信息和分配数量后再打印');
         return;
       }
-      await onPrint(current, quantities, existing);
+      const receipt = await onPrint(current, quantities, existing);
+      if (mountedRef.current && receipt) {
+        scannerRef.current?.clear({ discardPendingSubmits: true });
+        setInventoryCode('');
+        setManualEntry(false);
+        selectStock(null);
+        setLastReceipt(receipt);
+        formScroll.current?.scrollTo({ y: 0, animated: false });
+      }
     } catch (cause) {
       if (mountedRef.current) setError(cause instanceof Error ? cause.message : '内部标签建标失败');
     } finally {
@@ -145,15 +166,6 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, onClose
       onClose();
     }
   };
-
-  function renderChoice(label: string, selected: boolean, disabled: boolean, onPress: () => void) {
-    return <AppPressable key={label} accessibilityRole="radio" accessibilityLabel={label}
-      aria-checked={selected} accessibilityState={{ checked: selected, disabled }} disabled={disabled} onPress={onPress}
-      style={[styles.labelChoice, selected && styles.labelChoiceSelected, disabled && styles.labelChoiceDisabled]}>
-      {selected && <Feather name="check" size={16} style={styles.labelChoiceSelectedText} />}
-      <Text style={[styles.labelChoiceText, selected && styles.labelChoiceSelectedText]}>{label}</Text>
-    </AppPressable>;
-  }
 
   const footer = keyboardOverlap > 0 ? (
     <UiToolbarButton label="完成输入" onPress={Keyboard.dismiss} style={styles.boundedAction} />
@@ -180,7 +192,7 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, onClose
           setViewportHeight(nativeEvent.layout.height);
         }}>
           <View style={[styles.modalViewport, { marginBottom: keyboardOverlap }]}>
-            <AppModalCard title="新建内部标签" compactHeader size="list" stableListHeight stretchBody scrollMode="body" bodyStyle={styles.modalBody}
+            <AppModalCard title="新建内部标签" subtitle={lastReceipt || undefined} compactHeader size="list" stableListHeight stretchBody scrollMode="body" bodyStyle={styles.modalBody}
               style={{ maxHeight: cardMaxHeight }}
               onClose={printing ? undefined : close}
               footer={footer}>
@@ -197,8 +209,10 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, onClose
                   <Text style={styles.model}>ERP 现存量：{Number.isFinite(stock.quantity) ? stock.quantity : '—'}</Text>
                   {stockValid && <>
                     <View style={styles.accountsRow}>
-                      {renderChoice('整包建标', !byPackage, busy, () => { setByPackage(false); setExisting(false); setError(''); })}
-                      {renderChoice('按包分配', byPackage, busy, () => { setByPackage(true); setExisting(false); setError(''); })}
+                      <LabelChoice styles={styles} label="整包建标" selected={!byPackage} disabled={busy}
+                        onPress={() => { setByPackage(false); setExisting(false); setError(''); }} />
+                      <LabelChoice styles={styles} label="按包分配" selected={byPackage} disabled={busy}
+                        onPress={() => { setByPackage(true); setExisting(false); setError(''); }} />
                     </View>
                     <Text style={styles.detail}>{canPrint
                       ? `本次建标 ${quantities.length} 包，共打印 ${quantities.length} 张`
@@ -207,16 +221,16 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, onClose
                 </View>}
                 <Text style={styles.formLabel}>ERP 账套</Text>
                 <View style={styles.accountsRow}>
-                  {ERP_ACCOUNTS.map((account) => renderChoice(account.name, accountKey === account.key,
-                    busy || !isErpAccountAvailable(account), () => {
+                  {ERP_ACCOUNTS.map((account) => <LabelChoice key={account.key} styles={styles} label={account.name}
+                    selected={accountKey === account.key} disabled={busy || !isErpAccountAvailable(account)} onPress={() => {
                       if (account.key === accountKey || queryingRef.current || printingRef.current) return;
-                      setAccountKey(account.key);
+                      onAccountChange(account.key);
                       clearQuery();
-                    }))}
+                    }} />)}
                 </View>
                 <Text style={styles.formLabel}>存货编码</Text>
                 {/* Remount on touch to open the keyboard even if the hardware scanner already owns focus. */}
-                <WarehouseScanInput key={manualEntry ? 'manual' : 'scan'} value={inventoryCode}
+                <WarehouseScanInput key={manualEntry ? 'manual' : 'scan'} inputRef={scannerRef} value={inventoryCode}
                   accessibilityLabel="存货编码" placeholder="扫描或输入存货编码" active focusInModal
                   autoFocus={scannerReady && (!byPackage || manualEntry)} editable={scannerReady && !busy}
                   showSoftInputOnFocus={manualEntry} selectTextOnFocus autoCapitalize="none" returnKeyType="search"

@@ -191,12 +191,20 @@ const finishPendingIsolation = async (id: string): Promise<IsolatedWorkDraft> =>
 /** Complete an interrupted isolation before the app exposes the restored database. */
 export const recoverInterruptedWorkDraftIsolation = async (): Promise<void> => {
   if (isolationActive) return;
+  const pendingId = await AsyncStorage.getItem(PENDING_KEY);
+  if (!pendingId) return;
+  if (isolationActive) return;
+
   isolationActive = true;
   try {
     await serializeStorageOperation(async () => {
-      await waitForActiveDraftWrites();
       const id = await AsyncStorage.getItem(PENDING_KEY);
-      if (id) await finishPendingIsolation(id);
+      if (!id) return;
+
+      // Native startup recovers legacy AsyncStorage keys before migrating them.
+      // Current draft writes target SQLite and may be waiting for this very init.
+      // Only an explicit restore that snapshots the live store needs to drain them.
+      await finishPendingIsolation(id);
     });
   } finally { isolationActive = false; }
 };
