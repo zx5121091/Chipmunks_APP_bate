@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Text;
 
@@ -124,13 +125,25 @@ namespace Chipmunks.ApkBuilder
                     Throws(delegate { BuildStorage.Delete(repo, new BuildStorageItem { Path = repo, CanDelete = true }); });
                     Assert(File.Exists(At("private-signing.p12")), "Private material deleted.");
                 });
-                Test("OTA same-minute suffixes are inventoried and latest package is preserved", delegate {
+                Test("only OTA archives with a matching successful update ID are clearable", delegate {
+                    string id = Guid.NewGuid().ToString();
+                    string pending = "dist/ota/2026-11-11_01-01_" + Guid.NewGuid().ToString();
+                    Write(pending + "/update.zip", "pending upload");
                     Write("dist/ota/2026-11-11_01-01_02/update.zip", "second archive");
-                    Directory.SetLastWriteTimeUtc(At("dist/ota/2026-11-11_01-01"), DateTime.UtcNow.AddHours(-2));
-                    Directory.SetLastWriteTimeUtc(At("dist/ota/2026-11-11_01-01_02"), DateTime.UtcNow.AddHours(-1));
+                    string saved = At("dist/ota/2026-11-11_01-01/update.zip");
+                    using (var stream = File.Create(saved))
+                    using (var zip = new ZipArchive(stream, ZipArchiveMode.Create))
+                    using (var writer = new StreamWriter(zip.CreateEntry("manifest.json").Open()))
+                        writer.Write("{\"id\":\"" + id + "\"}");
+                    BuildHistory.Append(repo, new BuildHistoryEntry { Mode = "发布热更新", State = "成功", UpdateId = Guid.NewGuid().ToString(), ArtifactPath = saved });
+                    var before = BuildStorage.Scan(repo);
+                    Assert(!Find(before, "dist/ota/2026-11-11_01-01").CanDelete, "Reused path authorized a different package.");
+                    BuildHistory.Append(repo, new BuildHistoryEntry { Mode = "重新上传热更新", State = "成功", UpdateId = id });
                     var items = BuildStorage.Scan(repo);
                     Assert(Find(items, "dist/ota/2026-11-11_01-01").CanDelete, "Historical OTA not clearable.");
                     Assert(!Find(items, "dist/ota/2026-11-11_01-01_02").CanDelete, "Latest OTA suffix folder unprotected.");
+                    Assert(!Find(items, pending).CanDelete, "Unknown upload was clearable.");
+                    Throws(delegate { BuildStorage.Delete(repo, new BuildStorageItem { Path = At(pending), CanDelete = true }); });
                     BuildStorage.Delete(repo, Find(items, "dist/ota/2026-11-11_01-01"));
                     Assert(File.Exists(At("dist/ota/2026-11-11_01-01_02/update.zip")), "Wrong OTA package deleted.");
                 });

@@ -518,7 +518,7 @@ try {
                 throw 'Output APK or verification file already exists; refusing to overwrite it.'
             }
         }
-        Publish-BuildArtifactSet -OutputDirectory $output -Kind 'apk' -Files @(
+        Publish-BuildArtifactSet -OutputDirectory $output -Kind 'apk' -ApkBuildId $buildId -Files @(
             @{ Source = $stagedSha; Name = "$apkName.sha256" },
             @{ Source = $stagedReport; Name = $reportName },
             @{ Source = $stagedVerification; Name = $verificationName },

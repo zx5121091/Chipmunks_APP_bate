@@ -33,7 +33,7 @@ namespace Chipmunks.ApkBuilder
         private List<BuildStorageItem> visibleItems = new List<BuildStorageItem>();
         private CancellationTokenSource storageCancellation;
         private int storageGeneration;
-        private Button rescanButton, stopSizeButton, deleteButton;
+        private Button rescanButton, stopSizeButton, deleteButton, retryButton, artifactButton;
         private Control storageToolbar;
         internal string RetryPackage { get; private set; }
 
@@ -96,9 +96,9 @@ namespace Chipmunks.ApkBuilder
             if (mode == "history") {
                 Column("时间", "Date", 140); Column("目标 / 任务", "Task", 150); Column("结果", "State", 90);
                 Column("更新编号", "UpdateId", 170); Column("大小", "Size", 80);
-                Button("打开产物文件夹", delegate { OpenSelected(false); });
+                artifactButton = Button("打开产物文件夹", delegate { OpenSelected(false); });
                 Button("查看日志", delegate { OpenSelected(true); });
-                Button("重新上传此热更新", delegate { SelectRetry(); });
+                retryButton = Button("重新上传此热更新", delegate { SelectRetry(); });
                 grid.SelectionChanged += delegate { ShowHistoryDetails(); };
             } else if (mode == "storage") {
                 grid.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "选择", Width = 52, MinimumWidth = 52, FillWeight = 52, Name = "selected" });
@@ -321,6 +321,9 @@ namespace Chipmunks.ApkBuilder
         private void ShowHistoryDetails()
         {
             var entry = Selected<BuildHistoryEntry>();
+            artifactButton.Enabled = entry != null && File.Exists(entry.ArtifactPath);
+            retryButton.Enabled = artifactButton.Enabled && entry.IsOtaTask() && !entry.IsSuccess()
+                && String.Equals(Path.GetFileName(entry.ArtifactPath), "update.zip", StringComparison.OrdinalIgnoreCase);
             details.Text = entry == null ? "暂无任务记录。" : BuildRunner.ProtectOutput((entry.Summary ?? "") +
                 "\r\n产物：" + (entry.ArtifactPath ?? "—") + "\r\n日志：" + (entry.LogPath ?? "—") +
                 "\r\n更新编号：" + (entry.UpdateId ?? "—") + "\r\n兼容版本：" + (entry.Runtime ?? "—"));

@@ -14,12 +14,14 @@ internal static class RunnerTests
     private static string root;
     private static int passed;
     private static int failed;
+    private static string selectedTest;
     private static readonly List<string> results = new List<string>();
 
     private static int Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
         root = Path.GetFullPath(args.Length > 0 ? args[0] : "output/apk-builder-gui-20261019/runner-tests");
+        selectedTest = args.Length > 1 ? args[1] : null;
         Directory.CreateDirectory(root);
         Run("large-dual-output-ui-not-polled-redaction-unicode-path", LargeOutput);
         Run("nonzero-exit-rejects-fake-success", NonzeroExit);
@@ -64,11 +66,12 @@ internal static class RunnerTests
         string summary = "{\"passed\":" + passed + ",\"failed\":" + failed + ",\"fixturesOnly\":true,\"tests\":[" + String.Join(",", results.ToArray()) + "]}";
         File.WriteAllText(Path.Combine(root, "results.json"), summary, new UTF8Encoding(true));
         Console.WriteLine("Runner tests: " + passed + " passed, " + failed + " failed.");
-        return failed == 0 ? 0 : 1;
+        return passed > 0 && failed == 0 ? 0 : 1;
     }
 
     private static void Run(string name, Action test)
     {
+        if (selectedTest != null && name != selectedTest) return;
         Stopwatch watch = Stopwatch.StartNew();
         try { test(); passed++; results.Add("{\"name\":\"" + name + "\",\"passed\":true,\"milliseconds\":" + watch.ElapsedMilliseconds + "}"); Console.WriteLine("PASS " + name); }
         catch (Exception error)
@@ -114,10 +117,14 @@ internal static class RunnerTests
             string body = "param([string]$PackagePath,[string]$NotesFile)\r\nif($PackagePath -ne " + Quote(package) + " -or $NotesFile){exit 71}\r\n" +
                 "[Console]::WriteLine('OTA-ARTIFACT: '+$PackagePath); [Console]::WriteLine('OTA-ID: 12345678-1234-1234-1234-123456789012'); " +
                 "[Console]::WriteLine('OTA-SIZE: 3'); [Console]::WriteLine('OTA-RUNTIME: fixture-runtime'); ";
-            File.WriteAllText(script, body + "[Console]::WriteLine('PUBLISHED: 12345678-1234-1234-1234-123456789012'); exit 0", new UTF8Encoding(true));
+            File.WriteAllText(script, body + "[Console]::WriteLine('PUBLISHED: 12345678-1234-1234-1234-123456789012'); [IO.File]::Delete($PackagePath); exit 0", new UTF8Encoding(true));
             BuildResult result = Finish(f.Runner.StartPublishPackageAsync(package));
-            Assert(result.State == BuildState.Succeeded && result.ArtifactPath == package && result.ArtifactBytes == 3, "Retry artifact metadata missing: " + result.ErrorMessage);
+            Assert(result.State == BuildState.Succeeded && result.ArtifactPath == null && result.ArtifactBytes == 3, "Confirmed archive file still required: " + result.ErrorMessage);
             Assert(result.UpdateId == "12345678-1234-1234-1234-123456789012" && result.Runtime == "fixture-runtime", "Retry ID/runtime changed.");
+            File.WriteAllBytes(package, new byte[] { 1, 2, 3 });
+            File.WriteAllText(script, body + "[Console]::WriteLine('PUBLISHED: 99999999-1234-1234-1234-123456789012'); exit 0", new UTF8Encoding(true));
+            result = Finish(f.Runner.StartPublishPackageAsync(package));
+            Assert(result.State == BuildState.Failed && result.ArtifactPath == package, "Foreign receipt accepted.");
             File.WriteAllText(script, body + "[Console]::WriteLine('Publication failed: connection timed out'); exit 2", new UTF8Encoding(true));
             result = Finish(f.Runner.StartPublishPackageAsync(package));
             Assert(result.State == BuildState.Failed && result.ArtifactPath == package && result.ArtifactBytes == 3, "Failed upload lost reusable archive.");

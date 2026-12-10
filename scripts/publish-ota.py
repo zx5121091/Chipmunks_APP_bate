@@ -9,6 +9,7 @@ import mimetypes
 import os
 import re
 from pathlib import Path
+import shutil
 import subprocess
 import urllib.error
 import urllib.request
@@ -200,18 +201,90 @@ def print_package_result(path, data, manifest):
     print('OTA-RUNTIME: ' + manifest['runtimeVersion'], flush=True)
 
 
-def create_export_folder(parent, now=None):
-    """Reserve a readable local build directory without overwriting earlier jobs."""
+def ota_output_directory():
+    parent = ROOT / 'dist/ota'
+    if parent.resolve() != parent:
+        raise PublicationError('热更新输出目录包含链接，请核对目录。')
     parent.mkdir(parents=True, exist_ok=True)
-    stamp = (now or datetime.datetime.now()).strftime('%Y-%m-%d_%H-%M')
-    sequence = 1
-    while True:
-        folder = parent / (stamp if sequence == 1 else f'{stamp}_{sequence:02d}')
-        try:
-            folder.mkdir()
-            return folder
-        except FileExistsError:
-            sequence += 1
+    return parent
+
+
+@contextmanager
+def export_workspace():
+    # The project-wide publication lock also covers recovery after a hard stop.
+    work = ota_output_directory() / '.chipmunks-expo-export'
+    if work.resolve() != work:
+        raise PublicationError('热更新临时目录包含链接，请核对目录。')
+    export = work / 'export'
+    marker = work / 'owner'
+    owner = b'chipmunks-ota-export-v1'
+    work.mkdir(exist_ok=True)
+    if not any(work.iterdir()):
+        marker.write_bytes(owner)
+    if (marker.resolve() != marker or not marker.is_file() or marker.read_bytes() != owner
+            or export.resolve() != export):
+        raise PublicationError('无法核对上次热更新临时目录，请检查 ' + str(work))
+    if export.exists():
+        shutil.rmtree(export)
+    export.mkdir()
+    try:
+        yield export
+    finally:
+        if export.resolve() == export and export.exists():
+            shutil.rmtree(export)
+        if set(work.iterdir()) == {marker}:
+            marker.unlink()
+            work.rmdir()
+
+
+def save_retry_package(data, update_id, workspace):
+    parent = ota_output_directory()
+    stamp = datetime.datetime.now().strftime('%Y-%m-%d_%H-%M')
+    folder = parent / f'{stamp}_{update_id}'
+    # Stage on the same volume. A hard stop during the write leaves only recoverable scratch.
+    partial = workspace / 'update.part'
+    with partial.open('xb') as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    folder.mkdir()
+    path = folder / 'update.zip'
+    try:
+        partial.rename(path)
+    except OSError:
+        folder.rmdir()
+        raise
+    return path
+
+
+def clear_confirmed_package(path):
+    """Old exports can include other files. Only remove the known export members."""
+    folder = path.parent
+    root = ROOT / 'dist/ota'
+    if path.resolve() != path or not path.is_relative_to(root) or path.name != 'update.zip':
+        raise OSError('更新包路径发生变化')
+    path.unlink()
+    if folder.parent != root:
+        return
+    if re.fullmatch(r'\d{4}-\d{2}-\d{2}_\d{2}-\d{2}(?:_\d+)?', folder.name):
+        metadata = folder / 'metadata.json'
+        if metadata.is_file() and metadata.resolve() == metadata:
+            meta = json.loads(metadata.read_text(encoding='utf-8-sig'))['fileMetadata']['android']
+            directories = set()
+            for name in [meta['bundle'], *(asset['path'] for asset in meta['assets'])]:
+                relative = Path(name)
+                member = folder / relative
+                if (relative.anchor or '..' in relative.parts or member.resolve() != member
+                        or not member.is_relative_to(folder) or member == folder):
+                    raise ValueError('旧导出文件路径无效')
+                member.unlink(missing_ok=True)
+                directories.update(p for p in member.parents if p != folder and p.is_relative_to(folder))
+            metadata.unlink()
+            for directory in sorted(directories, key=lambda p: len(p.parts), reverse=True):
+                if directory.is_dir() and not any(directory.iterdir()):
+                    directory.rmdir()
+    if not any(folder.iterdir()):
+        folder.rmdir()
 
 
 def package_export(folder, runtime, notes, expo_config=None):
@@ -280,8 +353,9 @@ def publish(args):
     print('正在检查发布连接和发布权限…', flush=True)
     check_publish_connection(token)
     if args.package_file:
-        package_path = Path(args.package_file).resolve()
-        if package_path.name != 'update.zip' or not package_path.is_relative_to((ROOT / 'dist/ota').resolve()):
+        package_path = Path(args.package_file).absolute()
+        if (package_path.name != 'update.zip' or package_path.resolve() != package_path
+                or not package_path.is_relative_to(ROOT / 'dist/ota')):
             raise PublicationError('仅支持重新上传当前项目 dist/ota 中保存的 update.zip。')
         if package_path.stat().st_size > MAX_PACKAGE_BYTES:
             raise PublicationError('热更新包超过 80 MB，请重新生成。')
@@ -291,13 +365,24 @@ def publish(args):
                 manifest.get('extra', {}).get('expoClient', {}).get('version') != version['version']):
             raise PublicationError('此更新包与当前 APK 原生配置或版本不兼容，请重新生成。')
         print_package_result(package_path, data, manifest)
-        print('[4/5] 正在核对并重新上传保存的更新包…', flush=True)
-        assert_apk_publication_complete()
-        upload_package(data, manifest, token, retry=True)
-        print('[5/5] Server publication confirmed.', flush=True)
-        print('PUBLISHED: ' + manifest['id'], flush=True)
-        return
-    notes = Path(args.notes_file).read_text(encoding='utf-8-sig').strip()
+    else:
+        with export_workspace() as folder:
+            data, manifest = export_update(args.notes_file, runtime, folder)
+            package_path = save_retry_package(data, manifest['id'], folder)
+            print_package_result(package_path, data, manifest)
+    print('[4/5] 正在核对并上传更新包…', flush=True)
+    assert_apk_publication_complete()
+    upload_package(data, manifest, token, retry=bool(args.package_file))
+    print('[5/5] Server publication confirmed.', flush=True)
+    print('PUBLISHED: ' + manifest['id'], flush=True)
+    try:
+        clear_confirmed_package(package_path)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        print(f'本次发布已确认，本地文件清理未完成（{type(error).__name__}）：{package_path.parent}', flush=True)
+
+
+def export_update(notes_file, runtime, folder):
+    notes = Path(notes_file).read_text(encoding='utf-8-sig').strip()
     if not notes or len(notes) > 2000:
         raise ValueError('Enter update notes (1-2000 characters).')
     env = dict(os.environ, NODE_ENV='production', EXPO_NO_DOTENV='1', CI='1',
@@ -310,27 +395,16 @@ def publish(args):
         if not url:
             raise ValueError('Cannot resolve private NAS configuration.')
         env['UPDATE_SERVER_URL'] = url
-    folder = create_export_folder(ROOT / 'dist/ota')
-    print('热更新产物目录：' + str(folder), flush=True)
     cli = subprocess.check_output(['node', '-p', "require.resolve('expo/bin/cli')"], cwd=ROOT / 'client', text=True).strip()
     print('[2/5] Exporting Android update...', flush=True)
     subprocess.run(['node', cli, 'export', '--platform', 'android', '--output-dir', str(folder)], cwd=ROOT / 'client', env=env, check=True)
-    # Refuse publishing when native inputs changed during export.
     if subprocess.check_output(['node', str(ROOT / 'scripts/ota-runtime.cjs')], cwd=ROOT, text=True).strip() != runtime:
         raise ValueError('Native source changed during export; retry after building APK.')
     print('[3/5] Verifying update assets...', flush=True)
     public_config = json.loads(subprocess.check_output(['node', cli, 'config', '--type', 'public', '--json'], cwd=ROOT / 'client', env=env, text=True, encoding='utf-8'))
     data, manifest = package_export(folder, runtime, notes, public_config)
     validate_saved_package(data)
-    package_path = folder / 'update.zip'
-    package_path.write_bytes(data)
-    print('热更新包：' + str(package_path), flush=True)
-    print_package_result(package_path, data, manifest)
-    print('[4/5] Uploading verified package: %.2f MB' % (len(data) / 1000000), flush=True)
-    assert_apk_publication_complete()
-    upload_package(data, manifest, token)
-    print('[5/5] Server publication confirmed.', flush=True)
-    print('PUBLISHED: ' + manifest['id'], flush=True)
+    return data, manifest
 
 
 if __name__ == '__main__':

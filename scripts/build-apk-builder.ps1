@@ -48,7 +48,7 @@ using System.Reflection;
         '/codepage:65001', '/langversion:5', ('/out:' + $temporary), ('/win32manifest:' + $manifest),
         ('/win32icon:' + $icon), ('/resource:' + $icon + ',Chipmunks.ApkBuilder.AppIcon.ico'), '/reference:System.dll', '/reference:System.Core.dll',
         '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', '/reference:System.Security.dll',
-        '/reference:System.Web.Extensions.dll')
+        '/reference:System.Web.Extensions.dll', '/reference:System.IO.Compression.dll')
     & $compiler @arguments @sources $assemblyInfo
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $temporary -PathType Leaf)) {
         throw '构建窗口编译失败，原来的 掌上仓库构建工具.exe 已保留。'

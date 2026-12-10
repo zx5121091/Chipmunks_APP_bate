@@ -536,7 +536,9 @@ namespace Chipmunks.ApkBuilder
                     stateTitle.Text = "任务已停止";
                     stateTitle.ForeColor = Muted;
                     stateDetail.Text = "已停止本次任务，可查看日志或重新开始。";
-                    resultText.Text = mode == BuildMode.PublishUpdate ? "本次发布任务已停止；如已开始上传，请核对服务器与 PDA 更新状态。" : "本次未交付新的" + TargetName + "。";
+                    resultText.Text = mode == BuildMode.PublishUpdate
+                        ? (currentApk != null ? "更新包已保留。可从“任务记录”重新上传，工具会先核对服务器状态。" : "本次发布任务已停止，详情可查看日志。")
+                        : "本次未交付新的" + TargetName + "。";
                     break;
                 default:
                     stateTitle.Text = "任务未完成";

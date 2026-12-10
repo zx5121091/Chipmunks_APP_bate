@@ -65,6 +65,62 @@ function Clear-BuildPublicationDirectory([string]$Directory) {
     [IO.Directory]::Delete($Directory)
 }
 
+function Get-VerifiedApkDelivery([string]$OutputDirectory, $Entries, [string]$BuildId) {
+    $apks = @($Entries | Where-Object { $_.name -match '\.apk$' })
+    if ($apks.Count -ne 1) { throw 'Expected a single APK in the published set.' }
+    $winner = $apks[0].name
+    if ($winner -notmatch '_arm64_(?<stamp>\d{8}_\d{6}(?:_\d{3})?)\.apk$') { throw 'Unexpected APK name.' }
+    $stamp = $Matches.stamp
+    $report = "$stamp-verification.txt"
+    $names = @($Entries | ForEach-Object { $_.name })
+    foreach ($required in @("$winner.sha256", "$winner.verification.json", $report, 'ota-baseline.json')) {
+        if ($required -notin $names) { throw "Incomplete APK delivery: $required" }
+    }
+    $receipt = [IO.File]::ReadAllText((Join-Path $OutputDirectory "$winner.verification.json")) | ConvertFrom-Json -ErrorAction Stop
+    $baseline = [IO.File]::ReadAllText((Join-Path $OutputDirectory 'ota-baseline.json')) | ConvertFrom-Json -ErrorAction Stop
+    $suffix = "_$($receipt.version)_arm64_$stamp.apk"
+    $hash = $apks[0].newHash.ToLowerInvariant()
+    if (!$receipt.version -or !$winner.EndsWith($suffix, [StringComparison]::Ordinal) -or $winner.Length -le $suffix.Length -or
+        $receipt.file -cne $winner -or $receipt.sha256 -cne $hash -or $receipt.buildId -notmatch '^[0-9a-f]{32}$' -or
+        ($BuildId -and $receipt.buildId -cne $BuildId) -or $receipt.length -le 0 -or
+        $receipt.length -ne ([IO.FileInfo](Join-Path $OutputDirectory $winner)).Length -or
+        [IO.File]::ReadAllText((Join-Path $OutputDirectory "$winner.sha256")).TrimEnd([char[]]"`r`n") -cne "$hash  $winner" -or
+        [IO.File]::ReadAllText((Join-Path $OutputDirectory $report)) -notmatch "(?m)^SHA256=$hash\r?$" -or
+        $baseline.version -cne $receipt.version -or $baseline.runtimeVersion -cnotmatch '^android-[a-f0-9]{32}$') {
+        throw 'APK delivery metadata does not match the verified package.'
+    }
+    return @{ Name = $winner; Stamp = $stamp; App = $winner.Substring(0, $winner.Length - $suffix.Length) }
+}
+
+# Called only after every final file matches the committed journal, under the APK build lock.
+function Remove-PreviousApkDeliveries([string]$OutputDirectory, $Delivery) {
+    try {
+        $pattern = '^(?<apk>' + [regex]::Escape($Delivery.App) + '_.+_arm64_(?<stamp>\d{8}_\d{6}(?:_\d{3})?)\.apk)(?:\.sha256|\.verification\.json)?$'
+        $seen = @{}
+        foreach ($file in (Get-ChildItem -LiteralPath $OutputDirectory -File -ErrorAction Stop)) {
+            if ($file.Name -notmatch $pattern) { continue }
+            $old = $Matches.apk
+            $oldStamp = $Matches.stamp
+            if ($old -eq $Delivery.Name -or $seen.ContainsKey($old)) { continue }
+            $seen[$old] = $true
+            $oldPath = Join-Path $OutputDirectory $old
+            if (![IO.File]::Exists("$oldPath.sha256") -and ![IO.File]::Exists("$oldPath.verification.json")) { continue }
+            try {
+                $paths = @($oldPath)
+                if ($oldStamp -ne $Delivery.Stamp) { $paths += (Join-Path $OutputDirectory "$oldStamp-verification.txt") }
+                $paths += @("$oldPath.sha256", "$oldPath.verification.json")
+                foreach ($path in $paths) {
+                    $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+                    if ($item -and ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+                        throw "Unexpected APK output entry: $path"
+                    }
+                }
+                foreach ($path in $paths) { [IO.File]::Delete($path) }
+            } catch { Write-Warning "Older APK cleanup deferred for ${old}: $_" }
+        }
+    } catch { Write-Warning "APK delivered. Older APK cleanup deferred: $_" }
+}
+
 function Repair-BuildArtifactPublication {
     param([Parameter(Mandatory)][string]$OutputDirectory, [Parameter(Mandatory)][ValidateSet('apk','sync')][string]$Kind)
 
@@ -107,12 +163,16 @@ function Repair-BuildArtifactPublication {
         Set-BuildPublicationFile $restore $destination $discarded
         if ((Get-BuildPublicationHash $destination) -ne $entry.oldHash) { throw "Build publication rollback verification failed: $destination" }
     }
+    if ($committed -and $Kind -eq 'apk') {
+        $delivery = Get-VerifiedApkDelivery $OutputDirectory $entries
+        Remove-PreviousApkDeliveries $OutputDirectory $delivery
+    }
     Clear-BuildPublicationDirectory $directory
 }
 
 function Publish-BuildArtifactSet {
     param([Parameter(Mandatory)][string]$OutputDirectory, [Parameter(Mandatory)][ValidateSet('apk','sync')][string]$Kind,
-        [Parameter(Mandatory)][ValidateCount(1,16)][object[]]$Files)
+        [Parameter(Mandatory)][ValidateCount(1,16)][object[]]$Files, [string]$ApkBuildId)
 
     [IO.Directory]::CreateDirectory($OutputDirectory) | Out-Null
     Assert-BuildPublicationDirectory $OutputDirectory
@@ -155,6 +215,7 @@ function Publish-BuildArtifactSet {
                 throw "Final build file failed verification: $($entry.name)"
             }
         }
+        if ($Kind -eq 'apk') { $delivery = Get-VerifiedApkDelivery $OutputDirectory $entries $ApkBuildId }
         Write-BuildPublicationMarker (Join-Path $directory 'committed') 'verified'
     } catch {
         $publicationError = $_
@@ -162,6 +223,7 @@ function Publish-BuildArtifactSet {
         catch { throw "Build publication failed: $publicationError Recovery files were retained at $directory. Recovery error: $_" }
         throw $publicationError
     }
+    if ($Kind -eq 'apk') { Remove-PreviousApkDeliveries $OutputDirectory $delivery }
     try { Clear-BuildPublicationDirectory $directory }
     catch { Write-Warning "Build delivered. Recovery files will be cleaned on the next build: $directory" }
 }

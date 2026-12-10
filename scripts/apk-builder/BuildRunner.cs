@@ -516,6 +516,11 @@ namespace Chipmunks.ApkBuilder
                     result.ArtifactPath = otaPath;
                     result.ArtifactBytes = new FileInfo(otaPath).Length;
                 } else result.ArtifactBytes = otaBytes;
+                if (sawPublish) {
+                    result.State = BuildState.Succeeded;
+                    if (!String.IsNullOrEmpty(logFailure)) AddWarning(result, "发布日志写入不完整：" + logFailure);
+                    return result;
+                }
             }
 
             bool requiresReceipt = mode == BuildMode.Build && (result.Target == BuildTarget.SyncHelper || requireApkReceipt ||
@@ -543,8 +548,8 @@ namespace Chipmunks.ApkBuilder
                 return result;
             }
             if (mode == BuildMode.PublishUpdate) {
-                result.State = sawPublish ? BuildState.Succeeded : BuildState.Failed;
-                result.ErrorMessage = sawPublish ? null : "未收到服务器确认发布成功，请查看日志。";
+                result.State = BuildState.Failed;
+                result.ErrorMessage = "未收到服务器确认发布成功，请查看日志。";
                 return result;
             }
             if (mode == BuildMode.Build)
@@ -685,7 +690,10 @@ namespace Chipmunks.ApkBuilder
                     if (number <= (snapshot.Target == BuildTarget.Apk ? 5 : 4)) { snapshot.Stage = number; snapshot.StageText = stage.Groups[3].Value; }
                 }
                 string trimmed = line.Trim();
-                if (Regex.IsMatch(trimmed, @"^PUBLISHED: [a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$")) { sawPublish = true; updateId = trimmed.Substring(11).Trim(); }
+                if (Regex.IsMatch(trimmed, @"^PUBLISHED: [a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$")) {
+                    string confirmedId = trimmed.Substring("PUBLISHED: ".Length);
+                    if (updateId == null || confirmedId == updateId) { sawPublish = true; updateId = confirmedId; }
+                }
                 if (trimmed.StartsWith("OTA-ARTIFACT:", StringComparison.Ordinal)) otaPath = trimmed.Substring(13).Trim();
                 if (trimmed.StartsWith("OTA-ID:", StringComparison.Ordinal)) updateId = trimmed.Substring(7).Trim();
                 if (trimmed.StartsWith("OTA-RUNTIME:", StringComparison.Ordinal)) updateRuntime = trimmed.Substring(12).Trim();

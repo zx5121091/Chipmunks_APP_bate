@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
@@ -72,6 +73,8 @@ namespace Chipmunks.ApkBuilder
         public long Size { get; set; }
         public string Runtime { get; set; }
         public string Summary { get; set; }
+        internal bool IsOtaTask() { return Mode == "发布热更新" || Mode == "重新上传热更新" || Mode == "PublishUpdate"; }
+        internal bool IsSuccess() { return State == "成功" || State == "Succeeded"; }
     }
 
     public static class BuildHistory
@@ -279,7 +282,29 @@ namespace Chipmunks.ApkBuilder
 
     public static class BuildStorage
     {
-        private static readonly Regex OtaDirectoryName = new Regex(@"\A\d{4}-\d{2}-\d{2}_\d{2}-\d{2}(?:_\d+)?\z");
+        private static readonly Regex OtaDirectoryName = new Regex(@"\A\d{4}-\d{2}-\d{2}_\d{2}-\d{2}(?:_(?:\d+|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}))?\z");
+
+        private static bool HasConfirmedOtaId(string path, HashSet<string> confirmedIds)
+        {
+            if (confirmedIds.Count == 0) return false;
+            try {
+                AssertNoLinks(path);
+                using (var file = File.OpenRead(path))
+                using (var archive = new ZipArchive(file, ZipArchiveMode.Read)) {
+                    var manifest = archive.GetEntry("manifest.json");
+                    if (manifest == null || manifest.Length > 2 * 1024 * 1024) return false;
+                    using (var reader = new StreamReader(manifest.Open())) {
+                        var fields = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(reader.ReadToEnd());
+                        object id;
+                        return fields != null && fields.TryGetValue("id", out id) && confirmedIds.Contains(id as string);
+                    }
+                }
+            } catch (IOException) { return false; }
+            catch (InvalidDataException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+            catch (ArgumentException) { return false; }
+            catch (InvalidOperationException) { return false; }
+        }
 
         private static string Full(string path) { return System.IO.Path.GetFullPath(path).TrimEnd(System.IO.Path.DirectorySeparatorChar); }
         private static bool IsBelow(string parent, string path)
@@ -366,7 +391,8 @@ namespace Chipmunks.ApkBuilder
             var verified = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             AssertNoLinks(root, verified);
             var protectedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var group in BuildHistory.Load(root).Where(entry => entry.State == "Succeeded" || entry.State == "成功").GroupBy(entry => (entry.Target ?? "") + "|" + (entry.Mode ?? ""))) {
+            var successes = BuildHistory.Load(root).Where(entry => entry.IsSuccess()).ToList();
+            foreach (var group in successes.GroupBy(entry => (entry.Target ?? "") + "|" + (entry.Mode ?? ""))) {
                 token.ThrowIfCancellationRequested();
                 var entry = group.First();
                 if (!String.IsNullOrWhiteSpace(entry.ArtifactPath)) protectedPaths.Add(Full(entry.ArtifactPath));
@@ -394,11 +420,14 @@ namespace Chipmunks.ApkBuilder
             }
             var otaRoot = SafeDirectory(System.IO.Path.Combine(root, "dist", "ota"), verified, token);
             if (otaRoot != null) {
-                var folders = otaRoot.EnumerateDirectories().Where(info => OtaDirectoryName.IsMatch(info.Name))
-                    .OrderByDescending(info => info.LastWriteTimeUtc).ToList();
-                foreach (var info in folders) {
-                    bool keep = info == folders[0] || protectedPaths.Any(value => IsBelow(info.FullName, value) || String.Equals(Full(info.FullName), value, StringComparison.OrdinalIgnoreCase));
-                    Add(list, info, "热更新", keep ? "保留最新或最近成功发布包" : "历史生成包，删除后不能从本机重传此包", keep, verified, token);
+                var confirmedIds = new HashSet<string>(successes.Where(e => e.IsOtaTask() && !String.IsNullOrEmpty(e.UpdateId)).Select(e => e.UpdateId), StringComparer.Ordinal);
+                foreach (var info in otaRoot.EnumerateDirectories().Where(info => OtaDirectoryName.IsMatch(info.Name))) {
+                    token.ThrowIfCancellationRequested();
+                    string zip = System.IO.Path.Combine(info.FullName, "update.zip");
+                    bool hasZip = File.Exists(zip);
+                    bool keep = hasZip && !HasConfirmedOtaId(zip, confirmedIds);
+                    Add(list, info, "热更新", keep ? "缺少该更新编号的成功回执，保留原包供重传" :
+                        hasZip ? "历史任务已确认发布，可清理本地副本" : "导出临时文件，可清理", keep, verified, token);
                 }
             }
             var syncRoot = SafeDirectory(System.IO.Path.Combine(root, "scripts", "dist"), verified, token);

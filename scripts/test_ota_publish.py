@@ -123,18 +123,19 @@ class OtaPublishingWorkflowTest(unittest.TestCase):
 
     def test_failed_preflight_stops_before_export_or_directory_creation(self):
         with mock.patch.object(publisher.subprocess, 'run') as exporter, \
-                mock.patch.object(publisher, 'create_export_folder') as create:
+                mock.patch.object(publisher, 'save_retry_package') as create:
             with self.assertRaises(publisher.PublicationError):
                 self.invoke_main(['--notes-file', str(self.notes)], check_publish_connection=mock.Mock(
                     side_effect=publisher.PublicationError('offline')))
         exporter.assert_not_called()
         create.assert_not_called()
 
-    def test_notes_file_flow_exports_after_preflight_and_records_saved_artifact(self):
+    def test_notes_file_flow_removes_export_and_confirmed_archive(self):
         nas = self.root / 'private-nas.json'
         nas.write_text(json.dumps({'defaultServer': 'https://private-nas.invalid'}))
         (self.root / 'android-build.local').write_text(json.dumps({'updateServerFile': str(nas)}))
         events = []
+        export_folders = []
 
         def command_output(command, **kwargs):
             if 'ota-runtime.cjs' in command[1]:
@@ -148,10 +149,11 @@ class OtaPublishingWorkflowTest(unittest.TestCase):
             events.append('export')
             self.assertEqual(kwargs['env']['WAREHOUSE_OTA_EXPORT_RUNTIME'], self.runtime)
             folder = Path(command[command.index('--output-dir') + 1])
+            export_folders.append(folder)
             for name in ['metadata.json', 'bundle.hbc', 'picture']:
                 shutil.copyfile(self.export / name, folder / name)
 
-        upload = mock.Mock(side_effect=lambda *args: events.append('upload'))
+        upload = mock.Mock(side_effect=lambda *args, **kwargs: events.append('upload'))
         with mock.patch.object(publisher.subprocess, 'check_output', side_effect=command_output), \
                 mock.patch.object(publisher.subprocess, 'run', side_effect=export_command), \
                 mock.patch.object(publisher, 'ROOT', self.root), \
@@ -168,21 +170,73 @@ class OtaPublishingWorkflowTest(unittest.TestCase):
         marker = next(line for line in output.getvalue().splitlines() if line.startswith('OTA-ARTIFACT: '))
         artifact = Path(marker.removeprefix('OTA-ARTIFACT: '))
         self.assertTrue(artifact.is_relative_to(self.root / 'dist/ota'))
-        self.assertEqual(artifact.read_bytes(), raw)
+        self.assertFalse(artifact.parent.exists())
+        self.assertFalse(export_folders[0].exists())
+        self.assertEqual(self.package.read_bytes(), self.data)
         self.assertIn('PUBLISHED: ' + manifest['id'], output.getvalue())
 
-    def test_saved_retry_preserves_archive_and_id_without_export(self):
+    def test_saved_retry_uses_original_bytes_and_removes_confirmed_legacy_export(self):
         upload = mock.Mock()
         with mock.patch.object(publisher.subprocess, 'run') as exporter:
             output = self.invoke_main(['--package-file', str(self.package)],
                                       check_publish_connection=mock.Mock(), upload_package=upload)
         exporter.assert_not_called()
         upload.assert_called_once_with(self.data, self.manifest, 'fake-test-token', retry=True)
-        self.assertEqual(self.package.read_bytes(), self.data)
+        self.assertFalse(self.export.exists())
         for marker in ['OTA-ARTIFACT: ' + str(self.package.resolve()), 'OTA-ID: ' + self.manifest['id'],
                        'OTA-SIZE: ' + str(len(self.data)), 'OTA-RUNTIME: ' + self.runtime,
                        'PUBLISHED: ' + self.manifest['id']]:
             self.assertIn(marker, output)
+
+    def test_unconfirmed_new_package_stays_retryable_until_exact_manifest_matches(self):
+        args = ['--notes-file', str(self.notes)]
+        with mock.patch.object(publisher, 'export_update', return_value=(self.data, self.manifest)), \
+                mock.patch.object(publisher, 'open_request', side_effect=TimeoutError('lost')) as post, \
+                mock.patch.object(publisher, 'read_active_manifest', return_value=None):
+            with self.assertRaisesRegex(publisher.PublicationError, '未能确认'):
+                self.invoke_main(args, check_publish_connection=mock.Mock())
+        post.assert_called_once()
+        pending, = [p for p in self.export.parent.glob('*/update.zip') if p != self.package]
+        self.assertEqual(list(pending.parent.iterdir()), [pending])
+        self.assertEqual(pending.read_bytes(), self.data)
+        with mock.patch.object(publisher, 'open_request') as post, \
+                mock.patch.object(publisher, 'read_active_manifest', return_value=self.manifest):
+            output = self.invoke_main(['--package-file', str(pending)], check_publish_connection=mock.Mock())
+        post.assert_not_called()
+        self.assertIn('PUBLISHED: ' + self.manifest['id'], output)
+        self.assertFalse(pending.parent.exists())
+
+    def test_failed_upload_keeps_package_and_a_retry_directory_with_extra_files_is_preserved(self):
+        args = ['--package-file', str(self.package)]
+        extra = self.export / 'operator-notes.txt'
+        extra.write_text('keep')
+        with self.assertRaises(publisher.PublicationError):
+            self.invoke_main(args, check_publish_connection=mock.Mock(), upload_package=mock.Mock(
+                side_effect=publisher.PublicationError('rejected')))
+        self.assertEqual(self.package.read_bytes(), self.data)
+        self.invoke_main(args, check_publish_connection=mock.Mock(), upload_package=mock.Mock())
+        self.assertEqual(list(self.export.iterdir()), [extra])
+
+    def test_cleanup_failure_keeps_publication_confirmed(self):
+        output = self.invoke_main(['--package-file', str(self.package)], check_publish_connection=mock.Mock(),
+                                  upload_package=mock.Mock(), clear_confirmed_package=mock.Mock(side_effect=OSError()))
+        self.assertIn('PUBLISHED: ' + self.manifest['id'], output)
+        self.assertIn('清理未完成', output)
+        self.assertEqual(self.package.read_bytes(), self.data)
+
+    def test_new_export_recovers_interrupted_scratch_and_releases_it_on_error(self):
+        work = self.export.parent / '.chipmunks-expo-export'
+        old = work / 'export' / 'nested'
+        old.mkdir(parents=True)
+        (old / 'bundle').write_bytes(b'incomplete')
+        (work / 'owner').write_bytes(b'chipmunks-ota-export-v1')
+        with self.assertRaisesRegex(ValueError, 'aborted'):
+            with publisher.export_workspace() as fresh:
+                self.assertEqual(list(fresh.iterdir()), [])
+                (fresh / 'partial').write_bytes(b'incomplete')
+                raise ValueError('aborted')
+        self.assertFalse(work.exists())
+        self.assertEqual(self.package.read_bytes(), self.data)
 
     def test_saved_retry_rejects_external_path_and_changed_native_runtime_or_version(self):
         external = self.root / 'update.zip'
