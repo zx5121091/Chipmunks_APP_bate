@@ -426,7 +426,7 @@ it('keeps the first scan waiting for one shared reconnect across successive days
   }
 });
 
-it('a late failure from the previous handle retries the read without closing the healthy replacement', async () => {
+it('queues wake and connection recovery behind an in-flight query before closing its handle', async () => {
   await database.initDatabase();
   const oldReadStarted = deferred();
   const finishOldRead = deferred();
@@ -437,14 +437,17 @@ it('a late failure from the previous handle retries the read without closing the
   });
   const scan = checkTrace('LATE-READ');
   const settled = scan.then(() => undefined, () => undefined);
+  let wake: Promise<void> | undefined;
   try {
     await oldReadStarted.promise;
     handles[0].adapter.getFirstAsync.mockRejectedValueOnce(new Error('database is not open'));
-    await database.ensureDatabaseConnectionReady('wake with an older query still pending');
-    expect(mockOpenDatabase).toHaveBeenCalledTimes(2);
+    wake = database.ensureDatabaseConnectionReady('wake with an older query still pending');
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(mockOpenDatabase).toHaveBeenCalledTimes(1);
+    expect(handles[0].adapter.closeAsync).not.toHaveBeenCalled();
   } finally {
     finishOldRead.resolve();
-    await settled;
+    await Promise.all([settled, wake]);
   }
   await expect(scan).resolves.toMatchObject({ material: null });
   expect(mockOpenDatabase).toHaveBeenCalledTimes(2);

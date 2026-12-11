@@ -23,11 +23,6 @@ const mockAdapter = {
     const result = sqlite.prepare(sql).run(...params);
     return { changes: Number(result.changes), lastInsertRowId: Number(result.lastInsertRowid) };
   },
-  withExclusiveTransactionAsync: async (task: (db: SQLiteDatabase) => Promise<void>) => {
-    sqlite.exec('BEGIN IMMEDIATE');
-    try { await task(mockAdapter as unknown as SQLiteDatabase); sqlite.exec('COMMIT'); }
-    catch (error) { sqlite.exec('ROLLBACK'); throw error; }
-  },
 };
 let database: typeof import('../database');
 let labels: typeof import('../internalLabels');
@@ -49,17 +44,19 @@ afterAll(() => {
   if (originalPlatform) Object.defineProperty(Platform, 'OS', originalPlatform);
 });
 
-// Hold the next local write before BEGIN so another page can read the last committed snapshot.
+// Pause the next local write at BEGIN while the other page starts loading.
 async function reopenDuringWrite<T>(write: () => Promise<T>) {
   let entered!: () => void;
   let release!: () => void;
   const starting = new Promise<void>(resolve => { entered = resolve; });
   const gate = new Promise<void>(resolve => { release = resolve; });
-  const original = mockAdapter.withExclusiveTransactionAsync;
-  const pause = jest.spyOn(mockAdapter, 'withExclusiveTransactionAsync').mockImplementationOnce(async task => {
-    entered();
-    await gate;
-    return original(task);
+  const original = mockAdapter.execAsync;
+  const pause = jest.spyOn(mockAdapter, 'execAsync').mockImplementation(async sql => {
+    if (sql === 'BEGIN IMMEDIATE TRANSACTION') {
+      entered();
+      await gate;
+    }
+    return original(sql);
   });
   try {
     const operation = write();

@@ -7,7 +7,7 @@ import { Stack } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { ActivityIndicator, AppState, Platform, StyleSheet, Text, View, type AppStateStatus } from 'react-native';
 import {
-  checkpointDatabaseToDisk,
+  checkpointDatabaseInBackground,
   ensureDatabaseConnectionReady,
   initDatabase,
 } from '@/utils/database';
@@ -256,7 +256,7 @@ export default function RootLayout() {
       checkpointInFlight = true;
       try {
         logger.log(`[App] lifecycle checkpoint before ${nextAppState}`);
-        await checkpointDatabaseToDisk();
+        await checkpointDatabaseInBackground();
         lastCheckpointAt = Date.now();
         logger.log('[App] lifecycle checkpoint completed');
       } catch (error) {

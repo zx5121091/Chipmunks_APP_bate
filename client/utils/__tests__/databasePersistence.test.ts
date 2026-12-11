@@ -16,11 +16,19 @@ const originalPlatform = Object.getOwnPropertyDescriptor(Platform, 'OS');
 let mockMigrationFailureId = '';
 let mockOrderWriteFailureId = '';
 let mockOutboxWriteFailure = false;
-let mockBeforeExclusiveTransaction: (() => void) | undefined;
+let mockBeforeWriteTransaction: (() => void) | undefined;
 let mockSupplierAssignmentFailure = false;
+let mockFailAfterWrite: ((sql: string, params: string[]) => boolean) | undefined;
 const mockAdapter = {
   closeAsync: async () => { /* Keep the in-memory fixture alive across simulated app restarts. */ },
-  execAsync: async (sql: string) => { sqlite.exec(sql); },
+  execAsync: async (sql: string) => {
+    if (sql === 'BEGIN IMMEDIATE TRANSACTION') {
+      const beforeTransaction = mockBeforeWriteTransaction;
+      mockBeforeWriteTransaction = undefined;
+      beforeTransaction?.();
+    }
+    sqlite.exec(sql);
+  },
   getAllAsync: async <T,>(sql: string, params: string[] = []) => sqlite.prepare(sql).all(...params) as T[],
   getFirstAsync: async <T,>(sql: string, params: string[] = []) => (sqlite.prepare(sql).get(...params) || null) as T | null,
   runAsync: async (sql: string, params: string[] = []) => {
@@ -37,15 +45,11 @@ const mockAdapter = {
       throw new Error('Simulated migration failure');
     }
     const result = sqlite.prepare(sql).run(...params);
+    if (mockFailAfterWrite?.(sql, params)) {
+      mockFailAfterWrite = undefined;
+      throw new Error('database is locked');
+    }
     return { changes: Number(result.changes), lastInsertRowId: Number(result.lastInsertRowid) };
-  },
-  withExclusiveTransactionAsync: async (task: (db: SQLiteDatabase) => Promise<void>) => {
-    const beforeTransaction = mockBeforeExclusiveTransaction;
-    mockBeforeExclusiveTransaction = undefined;
-    beforeTransaction?.();
-    sqlite.exec('BEGIN IMMEDIATE');
-    try { await task(mockAdapter as unknown as SQLiteDatabase); sqlite.exec('COMMIT'); }
-    catch (error) { sqlite.exec('ROLLBACK'); throw error; }
   },
 };
 let database: typeof import('../database');
@@ -557,7 +561,7 @@ it('reads the split supplier after acquiring the write snapshot and rolls back a
     package_key: buildPackageKey(rule, fields, database.FIELD_LABELS), rule_id: ruleId };
 
   // Simulate another committed binding edit between invocation and BEGIN IMMEDIATE.
-  mockBeforeExclusiveTransaction = () => {
+  mockBeforeWriteTransaction = () => {
     sqlite.prepare('UPDATE [物料绑定] SET supplier = ? WHERE id = ?').run('尚未支持的供应商', bindingId);
   };
   await expect(database.saveUnpackOperation({ material: scan,
@@ -1139,7 +1143,7 @@ it('allocates trace pairs from the locked snapshot and reuses the committed pair
   const historical = { ...material, id: 'ALLOC-HISTORY', order_no: 'IO-ALLOC-HISTORY', traceNo: 'OTHER-TRACE' };
   await database.addMaterialWithOrder(historical, undefined, warehouse);
   // A write committed just before confirmation acquires the write transaction must count.
-  mockBeforeExclusiveTransaction = () => {
+  mockBeforeWriteTransaction = () => {
     sqlite.prepare('UPDATE [出库明细] SET traceNo = ? WHERE id = ?').run(' alloc_%\\pack -9 ', historical.id);
   };
   const split = (scan: typeof first) => database.saveUnpackOperation({
@@ -1275,11 +1279,86 @@ it('marks historical pairs as unverified without automatically claiming them and
     shippedQuantity: 1500, remainingQuantity: 1000, newTraceNo: 'LEGACY-T-1',
   });
   sqlite.prepare('DELETE FROM [拆包打印任务] WHERE pair_id = ?').run(split.pairId);
-  const tasks = await database.getUnpackPrintTasks(outgoing.order_no, warehouse.id);
-  expect(tasks).toEqual([expect.objectContaining({ pair_id: split.pairId, status: 'failed', attempt_count: 0,
-    last_error: expect.stringContaining('先核对') })]);
+  const exec = jest.spyOn(mockAdapter, 'execAsync');
+  try {
+    const [tasks, sameTasks] = await Promise.all([
+      database.getUnpackPrintTasks(outgoing.order_no, warehouse.id),
+      database.getUnpackPrintTasks(outgoing.order_no, warehouse.id),
+    ]);
+    expect(tasks).toEqual([expect.objectContaining({ pair_id: split.pairId, status: 'failed', attempt_count: 0,
+      last_error: expect.stringContaining('先核对') })]);
+    expect(sameTasks).toEqual(tasks);
+    expect(exec.mock.calls.filter(([sql]) => sql === 'BEGIN IMMEDIATE TRANSACTION')).toHaveLength(1);
+    exec.mockClear();
+    await expect(database.getUnpackPrintTasks(outgoing.order_no, warehouse.id)).resolves.toEqual(tasks);
+    await expect(database.getUnpackPrintTasks('OUTBOX-ABSENT', warehouse.id)).resolves.toEqual([]);
+    expect(exec).not.toHaveBeenCalledWith('BEGIN IMMEDIATE TRANSACTION');
+  } finally {
+    exec.mockRestore();
+  }
   sqlite.prepare('UPDATE [拆包记录] SET warehouse_id = ? WHERE id = ?').run('OTHER-W', split.remainingRecord.id);
   await expect(database.getUnpackPrintTaskRecords(split.pairId)).rejects.toThrow('归属已变化');
+});
+
+it('uses fresh rule parameters after a lock rolls back a prepared update', async () => {
+  const id = await database.addRule({
+    name: 'Rule retry fixture', description: '', separator: '^',
+    fieldOrder: ['model', 'quantity'], isActive: true,
+  });
+  mockFailAfterWrite = sql => sql.startsWith('UPDATE [扫码解析规则] SET is_active = ?');
+  try {
+    await database.updateRule(id, { isActive: false });
+    expect(mockFailAfterWrite).toBeUndefined();
+    expect(await database.getRuleById(id)).toMatchObject({ isActive: false });
+  } finally {
+    mockFailAfterWrite = undefined;
+  }
+});
+
+it('returns only the committed material binding import counts and conflicts after retry', async () => {
+  await database.addInventoryBinding({ scan_model: 'RETRY-BIND-ORIGINAL', inventory_code: 'RETRY-BIND-EXISTS' });
+  mockFailAfterWrite = (sql, params) => sql.startsWith('INSERT INTO [物料绑定]') && params[3] === 'RETRY-BIND-B';
+  try {
+    const result = await database.importInventoryBindings([
+      { scan_model: 'RETRY-BIND-CONFLICT', inventory_code: 'RETRY-BIND-EXISTS' },
+      { scan_model: 'RETRY-BIND-A', inventory_code: 'RETRY-BIND-A' },
+      { scan_model: 'RETRY-BIND-B', inventory_code: 'RETRY-BIND-B' },
+    ]);
+    expect(mockFailAfterWrite).toBeUndefined();
+    expect(result).toMatchObject({ inserted: 2, updated: 0, unchanged: 0,
+      conflicts: [expect.stringContaining('RETRY-BIND-CONFLICT')] });
+    expect(await database.getInventoryBindingByCode('RETRY-BIND-B')).toMatchObject({ scan_model: 'RETRY-BIND-B' });
+  } finally {
+    mockFailAfterWrite = undefined;
+  }
+});
+
+it('returns only the committed inbound and count row IDs after retry', async () => {
+  const inboundNo = 'RETRY-INBOUND';
+  const checkNo = 'RETRY-COUNT';
+  const inbound = ['A', 'B'].map(suffix => ({
+    ...receipt, inbound_no: inboundNo, id: `${inboundNo}-${suffix}`, traceNo: '',
+  }));
+  const counts = ['A', 'B'].map(suffix => ({
+    ...common, check_no: checkNo, id: `${checkNo}-${suffix}`, scan_model: 'DEMO', check_type: 'whole' as const,
+    check_date: '2026-12-11',
+  }));
+  try {
+    mockFailAfterWrite = (sql, params) => sql.includes('INSERT INTO [入库记录]') && params[0] === inbound[1].id;
+    await expect(database.addInboundRecordsBatch(inbound)).resolves.toEqual(inbound.map(row => row.id));
+    expect(mockFailAfterWrite).toBeUndefined();
+    mockFailAfterWrite = (sql, params) => sql.includes('INSERT INTO [盘点记录]') && params[0] === counts[1].id;
+    await expect(database.addInventoryCheckRecordsBatch(counts)).resolves.toEqual({
+      ids: counts.map(row => row.id), checkNo, reusedExisting: false,
+    });
+    expect(mockFailAfterWrite).toBeUndefined();
+    expect((await database.getInboundRecordsByNo(inboundNo, warehouse.id)).map(row => row.id).sort())
+      .toEqual(inbound.map(row => row.id));
+    expect((await database.getInventoryCheckRecordsByNo(checkNo, warehouse.id)).map(row => row.id).sort())
+      .toEqual(counts.map(row => row.id));
+  } finally {
+    mockFailAfterWrite = undefined;
+  }
 });
 
 it('reports exact, generic and missing inventory bindings while keeping existing fallback compatible', async () => {
@@ -2148,7 +2227,7 @@ it('rejects stale/deleted assignment targets and rolls back write failures witho
   finally { mockSupplierAssignmentFailure = false; }
   expect((await database.getInventoryBindingByCode('SUPPLIER-STALE-CODE'))?.supplier).toBeUndefined();
   expect(sqlite.prepare('SELECT * FROM [物料绑定版本] WHERE binding_id = ? ORDER BY rowid').all(id)).toEqual(aliasesBefore);
-  mockBeforeExclusiveTransaction = () => {
+  mockBeforeWriteTransaction = () => {
     sqlite.prepare('UPDATE [物料绑定] SET supplier = ? WHERE id = ?').run('Assigned concurrently', id);
   };
   await expect(database.assignInventoryBindingSupplier(id, supplierId)).rejects.toThrow('已分配');

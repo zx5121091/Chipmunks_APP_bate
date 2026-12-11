@@ -12,6 +12,8 @@ const {
 const WORK_MANAGER_DEPENDENCY = 'implementation("androidx.work:work-runtime-ktx:2.9.1")';
 const UPDATE_SERVER_BUILD_CONFIG = `buildConfigField "String", "UPDATE_SERVER_URL", groovy.json.JsonOutput.toJson(System.getenv("UPDATE_SERVER_URL") ?: ${JSON.stringify(updateServerConfig.defaultServer)})`;
 const RECEIVER_NAME = '.AutoDatabaseBackupReceiver';
+const SNAPSHOT_PROVIDER = '.AutoDatabaseSnapshotProvider';
+const BACKUP_PROCESS_GUARD = 'if (isDatabaseBackupProcess(this)) return';
 const BOOT_ACTION = 'android.intent.action.BOOT_COMPLETED';
 const SHUTDOWN_ACTION = 'android.intent.action.ACTION_SHUTDOWN';
 const REBOOT_ACTION = 'android.intent.action.REBOOT';
@@ -57,6 +59,23 @@ function ensureReceiver(androidManifest) {
   application.receiver = receivers;
 }
 
+function ensureSnapshotProvider(androidManifest) {
+  const application = AndroidConfig.Manifest.getMainApplicationOrThrow(androidManifest);
+  const providers = application.provider || [];
+  let provider = providers.find((item) => item.$?.['android:name'] === SNAPSHOT_PROVIDER);
+  if (!provider) {
+    provider = { $: {} };
+    providers.push(provider);
+  }
+  Object.assign(provider.$, {
+    'android:name': SNAPSHOT_PROVIDER,
+    'android:authorities': '${applicationId}.warehouse-database-snapshot',
+    'android:exported': 'false',
+    'android:process': ':warehouse_db_backup',
+  });
+  application.provider = providers;
+}
+
 function ensureWorkManagerDependency(buildGradle) {
   let result = buildGradle;
   if (!result.includes(WORK_MANAGER_DEPENDENCY)) {
@@ -92,6 +111,21 @@ function ensureMainApplicationSchedulesBackup(mainApplicationPath) {
   if (updated === source) throw new Error('MainApplication lifecycle changed; backup scheduling was not added');
 
   fs.writeFileSync(mainApplicationPath, updated);
+}
+
+function isolateBackupProcess(mainApplicationPath) {
+  const source = fs.readFileSync(mainApplicationPath, 'utf8').replace(/\r\n/g, '\n');
+  let updated = source;
+  for (const entry of ['super.onCreate()', 'super.onConfigurationChanged(newConfig)']) {
+    if (entry === 'super.onConfigurationChanged(newConfig)' && !updated.includes('onConfigurationChanged')) continue;
+    const guardedEntry = entry + '\n    ' + BACKUP_PROCESS_GUARD;
+    if (updated.includes(guardedEntry)) continue;
+    updated = updated.replace(entry, guardedEntry);
+    if (!updated.includes(guardedEntry)) {
+      throw new Error('MainApplication lifecycle changed; database backup process was not isolated');
+    }
+  }
+  if (updated !== source) fs.writeFileSync(mainApplicationPath, updated);
 }
 
 function writeBackupWorker(projectRoot, packageName) {
@@ -134,6 +168,7 @@ module.exports = function withAutoDatabaseBackup(config) {
     ensurePermission(config.modResults, 'android.permission.ACCESS_NETWORK_STATE');
     ensurePermission(config.modResults, 'android.permission.RECEIVE_BOOT_COMPLETED');
     ensureReceiver(config.modResults);
+    ensureSnapshotProvider(config.modResults);
     return config;
   });
 
@@ -162,6 +197,7 @@ module.exports = function withAutoDatabaseBackup(config) {
         'MainApplication.kt'
       );
       ensureMainApplicationSchedulesBackup(mainApplicationPath);
+      isolateBackupProcess(mainApplicationPath);
 
       return config;
     },

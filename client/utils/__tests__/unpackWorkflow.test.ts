@@ -52,6 +52,16 @@ describe('unpack native submission response', () => {
     await expect(syncUnpackRecordsToComputer(records, config)).resolves.toBe('label.xlsx');
   });
 
+  it('keeps a legacy job for retry if the database supplier lookup fails before upload', async () => {
+    const message = '未能读取物料绑定供应商，请稍后重新提交打印';
+    jest.mocked(getSupplierForInventoryBinding).mockRejectedValueOnce(new Error(message));
+    const legacyRecords = records.map(record => ({ ...record, supplier: '旧供应商' }));
+    await expect(submitUnpackRecordsToComputer(legacyRecords, config)).rejects.toThrow(message);
+    expect(buildUnpackLabelSheet).not.toHaveBeenCalled();
+    expect(syncExcelToComputer).not.toHaveBeenCalled();
+    await expect(submitUnpackRecordsToComputer(legacyRecords, config)).resolves.toMatchObject({ status: 'submitted' });
+  });
+
   it('checks helper capability before sending six-field Dongwei split snapshots', async () => {
     const sixRecords = records.map(record => ({ ...record, qr_field_count: 6 as const,
       package_supplier: '苏州东微半导体股份有限公司' }));

@@ -43,6 +43,7 @@
         <data android:scheme="chipmunkswarehouse"/>
       </intent-filter>
     </activity>
+    <provider android:name=".AutoDatabaseSnapshotProvider" android:authorities="${applicationId}.warehouse-database-snapshot" android:exported="false" android:process=":warehouse_db_backup"/>
     <receiver android:name=".AutoDatabaseBackupReceiver" android:enabled="true" android:exported="true">
       <intent-filter>
         <action android:name="android.intent.action.BOOT_COMPLETED"/>

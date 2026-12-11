@@ -72,10 +72,19 @@ const captureLegacyEntries = async (): Promise<StoredEntry[]> => {
     .filter((entry): entry is StoredEntry => typeof entry[1] === 'string');
 };
 
-const captureActiveEntries = async (): Promise<StoredEntry[]> => {
+type DraftDatabaseAccess = {
+  getEntries: typeof getPortableEntries;
+  listEntries: typeof listPortableEntries;
+  changeEntries: typeof changePortableEntries;
+};
+const portableDraftDatabase: DraftDatabaseAccess = {
+  getEntries: getPortableEntries, listEntries: listPortableEntries, changeEntries: changePortableEntries,
+};
+
+const captureActiveEntries = async (access = portableDraftDatabase): Promise<StoredEntry[]> => {
   const [fixed, ...scoped] = await Promise.all([
-    getPortableEntries([...workDraftKeys, ...scopedWorkDraftPrefixes, STORAGE_KEYS.GLOBAL_WAREHOUSE]),
-    ...scopedWorkDraftPrefixes.map(prefix => listPortableEntries(`${prefix}:`)),
+    access.getEntries([...workDraftKeys, ...scopedWorkDraftPrefixes, STORAGE_KEYS.GLOBAL_WAREHOUSE]),
+    ...scopedWorkDraftPrefixes.map(prefix => access.listEntries(`${prefix}:`)),
   ]);
   return [...fixed.filter((entry): entry is StoredEntry => entry[1] !== null), ...scoped.flat()];
 };
@@ -245,13 +254,13 @@ export const completeWorkDraftIsolation = async (id: string): Promise<void> => {
 export const releaseWorkDraftIsolationAttempt = (): void => { isolationActive = false; };
 
 /** Only use after the original database has been restored successfully. */
-export const rollbackWorkDraftIsolation = async (id: string): Promise<void> => {
+export const rollbackWorkDraftIsolation = async (id: string, access = portableDraftDatabase): Promise<void> => {
   try {
     await serializeStorageOperation(async () => {
       const archive = await readArchive(id);
-      const current = await captureActiveEntries();
+      const current = await captureActiveEntries(access);
       const entries = new Map([...archive.entries, ...current, ...archive.lateEntries]);
-      await changePortableEntries([...entries]);
+      await access.changeEntries([...entries]);
       await saveArchive({ ...archive, state: 'rolled-back' });
       draftWriteArchiveId = null;
       await AsyncStorage.removeItem(PENDING_KEY);

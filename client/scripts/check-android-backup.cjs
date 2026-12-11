@@ -49,6 +49,9 @@ const createJsBackupDataProbe = new Function('hasAnyBusinessData', 'hasPortableS
   ts.transpile(`${jsBackupDataProbe}\nreturn hasDatabaseBackupData;`));
 const template = read('plugins/AutoDatabaseBackupWorker.kt');
 const native = read('android/app/src/main/java/com/chipmunks/traceability/AutoDatabaseBackupWorker.kt');
+const worker = template.slice(template.indexOf('class AutoDatabaseBackupWorker('),
+  template.indexOf('class AutoDatabaseSnapshotProvider'));
+const provider = template.slice(template.indexOf('class AutoDatabaseSnapshotProvider'));
 const list = template.match(/val businessTables = listOf\(([^)]+)\)/)?.[1];
 assert.ok(list, 'Native backup business table list is missing');
 const nativeTables = [...list.matchAll(/"([^"]+)"/g)].map(match => match[1]);
@@ -110,6 +113,34 @@ test('native template and checked-in Android worker have identical behavior', ()
   assert.ok(normalized === template, 'Regenerate the Android worker from its Expo plugin template');
 });
 
+test('only an unexported dedicated backup process opens the live database through system SQLite', () => {
+  const manifest = read('android/app/src/main/AndroidManifest.xml');
+  const plugin = read('plugins/withAutoDatabaseBackup.js');
+  const application = read('android/app/src/main/java/com/chipmunks/traceability/MainApplication.kt');
+  assert.match(manifest, /<provider android:name="\.AutoDatabaseSnapshotProvider"[^>]*android:exported="false"[^>]*android:process=":warehouse_db_backup"/);
+  assert.match(plugin, /ensureSnapshotProvider\(config\.modResults\)/);
+  assert.match(plugin, /android:process': ':warehouse_db_backup'/);
+  assert.match(application, /super\.onCreate\(\)\s*if \(isDatabaseBackupProcess\(this\)\) return[\s\S]*loadReactNative\(this\)/);
+  assert.match(provider, /check\(isDatabaseBackupProcess\(context\)\)/);
+  assert.doesNotMatch(worker, /SQLiteDatabase\.openDatabase|rawQuery\(|execSQL\(/);
+  assert.equal((template.match(/SQLiteDatabase\.openDatabase\(/g) || []).length, 1);
+  assert.match(provider, /flags or SQLiteDatabase\.NO_LOCALIZED_COLLATORS/);
+  assert.match(provider, /DatabaseErrorHandler \{ Log\.e\("AutoDbBackup", "SQLite reported corruption; database file retained"\) \}/);
+  assert.match(provider, /OPEN_READWRITE or SQLiteDatabase\.ENABLE_WRITE_AHEAD_LOGGING/);
+});
+
+test('startup and work-time backup use the same OS lease as database restore', () => {
+  const lock = read('modules/warehouse-database-maintenance/android/src/main/java/com/chipmunks/traceability/databasemaintenance/DatabaseMaintenanceLock.kt');
+  const bridge = read('modules/warehouse-database-maintenance/android/src/main/java/com/chipmunks/traceability/databasemaintenance/WarehouseDatabaseMaintenanceModule.kt');
+  assert.match(lock, /if \(held\) return null[\s\S]*RandomAccessFile[\s\S]*file\.channel\.tryLock\(\)/);
+  assert.match(lock, /lock\.release\(\)[\s\S]*file\.close\(\)[\s\S]*held = false/);
+  assert.match(bridge, /lease = DatabaseMaintenanceLock\.tryAcquire\(context\)/);
+  assert.match(bridge, /AsyncFunction\("acquireAsync"\)[\s\S]*AsyncFunction\("releaseAsync"\)[\s\S]*OnDestroy/);
+  assert.match(provider, /DatabaseMaintenanceLock\.tryAcquire\(context\)[\s\S]*lease\.use \{[\s\S]*if \(isRestorePending\(databaseFile\)\)[\s\S]*openDatabase\(databaseFile/);
+  assert.match(provider, /File\("\$\{databaseFile\.absolutePath\}\.backup"\)\.exists\(\)/);
+  assert.doesNotMatch(worker, /DatabaseMaintenanceLock|tryLock\(/, 'Never hold the file lease through NAS network I/O');
+});
+
 test('all native worker entry points share a guard before snapshot, upload and status writes', () => {
   const work = template.slice(template.indexOf('override suspend fun doWork()'), template.indexOf('private fun hasBackupData'));
   assert.ok(work.indexOf('backupInProgress.compareAndSet(false, true)') < work.indexOf('AutoDatabaseBackupScheduler.writeStatus'));
@@ -119,7 +150,7 @@ test('all native worker entry points share a guard before snapshot, upload and s
 });
 
 test('native retries are bounded per execution without disabling periodic, daily or startup recovery', () => {
-  const retry = template.slice(template.indexOf('private fun retryWithinLimit'), template.indexOf('private fun hasBackupData'));
+  const retry = worker.slice(worker.indexOf('private fun retryWithinLimit'), worker.indexOf('private data class UploadedBackup'));
   assert.match(template, /private const val MAX_RETRY_COUNT = 3/);
   assert.match(retry, /if \(runAttemptCount < MAX_RETRY_COUNT\) \{\s*return Result\.retry\(\)/);
   assert.match(retry, /return Result\.failure\(\)/);
@@ -156,8 +187,8 @@ test('closing backup can pass the six-hour gate but still skips an already cover
   assert.match(work, /val forceBackup = !closingOnly &&/);
   assert.match(work, /\(backedUpToday \|\| closingOnly\) &&\s*!AutoDatabaseBackupScheduler\.hasDatabaseChangedSinceLastSuccess/);
   assert.match(work, /closingSlot == null &&\s*backedUpToday &&\s*!AutoDatabaseBackupScheduler\.hasChangedBackupIntervalElapsed/);
-  assert.ok(work.indexOf('isRestorePending(databaseFile)') < work.indexOf('val backupSnapshot = uploadBackup('));
-  assert.match(work, /if \(!hasBackupData\(databaseFile\)\) \{[\s\S]*?markClosingSlotHandled\(applicationContext, closingSlot\)[\s\S]*?return Result\.success\(\)/);
+  assert.match(work, /callSnapshotProvider\(applicationContext, "state"\)[\s\S]*?state\.getBoolean\("restorePending"\)[\s\S]*?val backupSnapshot = uploadBackup\(/);
+  assert.match(work, /val source = callSnapshotProvider\(applicationContext, "source"\)[\s\S]*?if \(effectiveUrl == null\) \{[\s\S]*?markClosingSlotHandled\(applicationContext, closingSlot\)[\s\S]*?return Result\.success\(\)/);
 });
 
 test('a missed or changed closing snapshot leaves its slot pending until a valid result', () => {
@@ -168,20 +199,21 @@ test('a missed or changed closing snapshot leaves its slot pending until a valid
   const success = template.slice(template.indexOf('fun markSuccess('), template.indexOf('fun requestBackup('));
   assert.match(success, /closingSlot\?\.let \{ editor\.putLong\(LAST_HANDLED_CLOSING_SLOT_KEY, it\) \}/);
   const result = template.slice(template.indexOf('val backupSnapshot = uploadBackup('), template.indexOf('private fun retryWithinLimit'));
-  assert.match(result, /coveredClosingSlot = closingSlot\?\.takeIf \{\s*backupSnapshot\.sourceSignature == AutoDatabaseBackupScheduler\.getDatabaseSignature\(databaseFile\)/);
+  assert.match(result, /coveredClosingSlot = closingSlot\?\.takeIf \{[\s\S]*?callSnapshotProvider\(applicationContext, "state"\)\.getString\("signature"\)[\s\S]*?backupSnapshot\.sourceSignature != null &&\s*backupSnapshot\.sourceSignature == currentSignature/);
   assert.match(result, /markSuccess\([\s\S]*?coveredClosingSlot\s*\)/);
   assert.match(result, /closingSlot != null && coveredClosingSlot == null\) retryWithinLimit\(\)/);
 });
 
 test('native backup keeps remote sequence names separate from per-execution snapshot ownership and cleanup', () => {
-  const snapshot = template.slice(template.indexOf('private fun createDatabaseSnapshot'), template.indexOf('private fun remoteFileExists'));
-  assert.match(snapshot, /File\(backupDir, "snapshot-\$\{UUID\.randomUUID\(\)\}\.db"\)/);
-  assert.doesNotMatch(snapshot, /File\(backupDir, backupFileName\)/);
-  assert.match(snapshot, /return UploadedBackup\(current\.sourceSignature, fileName\)/);
-  assert.ok(snapshot.indexOf('val snapshot = createDatabaseSnapshot(databaseFile)') < snapshot.indexOf('for (server in servers)'));
+  const snapshot = provider.slice(provider.indexOf('private fun createDatabaseSnapshot'), provider.indexOf('private fun readEffectiveUpdateServer'));
+  const upload = worker.slice(worker.indexOf('private fun uploadBackup'), worker.indexOf('private class NasHttpFailure'));
+  assert.match(template, /"snapshot-\$id\.db"/);
+  assert.match(upload, /val snapshotId = UUID\.randomUUID\(\)\.toString\(\)[\s\S]*?snapshotFile\(applicationContext, snapshotId\)/);
+  assert.match(upload, /return UploadedBackup\(current\.getString\("signature"\), fileName\)/);
+  assert.match(upload, /if \(!remoteFileExists\(server, target\)\) \{\s*val current = snapshot\.value/);
   assert.match(template, /fileName = backupSnapshot\.remoteFileName/);
   assert.match(snapshot, /catch \(error: Exception\) \{\s*backupFile\.delete\(\)\s*throw error/);
-  assert.match(snapshot, /finally \{[\s\S]*?backupFile\.exists\(\) && !backupFile\.delete\(\)/);
+  assert.match(upload, /finally \{[\s\S]*?backupFile\.exists\(\) && !backupFile\.delete\(\)/);
   assert.match(template, /\$\{appName\}_\$\{date\}_\$\{sequence\.toString\(\)\.padStart\(2, '0'\)\}\.db/);
 });
 
@@ -196,15 +228,16 @@ test('native snapshot validation is read-only and completes before returning a f
   assert.equal(snapshotIntegrityQuery, 'PRAGMA integrity_check');
   const validation = template.slice(template.indexOf('private fun validateDatabaseSnapshot'),
     template.indexOf('private fun createDatabaseSnapshot'));
-  assert.match(validation, /openDatabase\(backupFile\.absolutePath, null, SQLiteDatabase\.OPEN_READONLY\)/);
+  assert.match(validation, /openDatabase\(backupFile, SQLiteDatabase\.OPEN_READONLY\)/);
   assert.match(validation, /!cursor\.moveToFirst\(\)[\s\S]*?!= "ok"[\s\S]*?cursor\.moveToNext\(\)/);
   assert.match(validation, /readDatabaseSchema\(snapshot\) != expectedSchema/);
   assert.match(template, /sql = if \(cursor\.isNull\(3\)\) null else cursor\.getString\(3\)/);
-  const snapshot = template.slice(template.indexOf('private fun createDatabaseSnapshot'),
-    template.indexOf('private fun uploadBackup'));
-  assert.ok(snapshot.indexOf('readDatabaseSchema(database)') < snapshot.indexOf('VACUUM INTO'));
-  assert.ok(snapshot.indexOf('VACUUM INTO') < snapshot.indexOf('validateDatabaseSnapshot(backupFile, expectedSchema)'));
-  assert.ok(snapshot.indexOf('validateDatabaseSnapshot(backupFile, expectedSchema)') < snapshot.indexOf('return DatabaseBackupSnapshot'));
+  const snapshot = provider.slice(provider.indexOf('private fun createDatabaseSnapshot'),
+    provider.indexOf('private fun readEffectiveUpdateServer'));
+  const vacuum = snapshot.indexOf('database.execSQL("VACUUM INTO');
+  assert.ok(vacuum > 0 && snapshot.indexOf('readDatabaseSchema(database)') < vacuum);
+  assert.ok(vacuum < snapshot.indexOf('validateDatabaseSnapshot(backupFile, expectedSchema)'));
+  assert.ok(snapshot.indexOf('validateDatabaseSnapshot(backupFile, expectedSchema)') < snapshot.indexOf('return openDatabase(backupFile'));
   assert.match(snapshot, /validateDatabaseSnapshot\(backupFile, expectedSchema\)[\s\S]*?catch \(error: Exception\) \{\s*backupFile\.delete\(\)\s*throw error/);
   assert.doesNotMatch(validation, /OPEN_READWRITE|execSQL|COUNT\(\*\)|rootpage/);
 });
@@ -357,14 +390,13 @@ test('native backup routes a migrated snapshot from its own NAS configuration', 
   const mirror = read('utils/nativeNasBackupConfig.ts');
   const location = mirror.match(/NATIVE_NAS_BACKUP_CONFIG_FILE = '([^']+)'/)?.[1];
   assert.equal(location, 'auto-db-backup/server-config.json');
-  assert.ok(template.includes(`File(applicationContext.filesDir, "${location}")`));
-  assert.match(template, /val effectiveUrl = readEffectiveUpdateServer\(databaseFile\)/);
+  assert.ok(provider.includes(`File(requireNotNull(context).filesDir, "${location}")`));
+  assert.match(template, /val effectiveUrl = source\.getString\("server"\)/);
   assert.match(template, /WebDavServer\.from\(effectiveUrl\)/);
-  assert.match(template, /readEffectiveUpdateServer\(current\.file\) != effectiveUrl/);
-  assert.match(template, /readEffectiveUpdateServer\(databaseFile\) != effectiveUrl/);
-  assert.match(template, /isRestorePending\(databaseFile\) \|\|[\s\S]*putFile\(server, target, current\.file\)/);
-  assert.match(template, /File\("\$\{databaseFile\.absolutePath\}\.backup"\)\.exists\(\)/);
-  const reader = template.slice(template.indexOf('private fun readEffectiveUpdateServer'), template.indexOf('private fun remoteFileExists'));
+  assert.match(worker, /result\.getString\("server"\) != effectiveUrl/);
+  assert.match(provider, /putString\("server", readEffectiveUpdateServer\(snapshot\)\)/);
+  assert.match(worker, /callSnapshotProvider\(applicationContext, "route"\)\.getString\("server"\) != effectiveUrl[\s\S]*putFile\(server, target, backupFile\)/);
+  const reader = provider.slice(provider.indexOf('private fun readEffectiveUpdateServer'), provider.indexOf('companion object'));
   assert.match(reader, /readConfigValue\(database, PORTABLE_SETTINGS_MARKER\) == "1"/);
   assert.match(reader, /return serverUrl\.ifEmpty \{ DEFAULT_UPDATE_SERVER \}[\s\S]*return readLegacyUpdateServerMirror\(\)/);
   assert.match(reader, /if \(!configFile\.exists\(\)\) return DEFAULT_UPDATE_SERVER/);

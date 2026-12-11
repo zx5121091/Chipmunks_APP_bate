@@ -36,7 +36,6 @@ function exporter() {
   const events: string[] = [];
   const source = {};
   let insideGate = false;
-  const checkpoint = jest.fn(async (db: unknown) => { expect(db).toBe(source); expect(insideGate).toBe(true); events.push('checkpoint'); });
   const snapshot = jest.fn(async (db: unknown, sourceUri: string, destinationUri: string) => {
     expect(db).toBe(source); expect(insideGate).toBe(true);
     expect(sourceUri).toBe('file:///private/SQLite/live.db');
@@ -45,7 +44,7 @@ function exporter() {
   });
   const finishOta = jest.fn();
   const gate = productionFunction<(label: string, task: () => Promise<unknown>) => Promise<unknown>>(
-    databaseSource, 'runSerializedDatabaseOperation', { beginOtaSensitiveOperation: () => finishOta },
+    databaseSource, 'runSerializedDatabaseOperation', { beginOtaSensitiveOperation: () => finishOta, logger: { warn: jest.fn() } },
     'let serializedDatabaseOperationQueue = Promise.resolve();');
   const fsAdapter = {
     documentDirectory: 'file:///private/',
@@ -56,13 +55,12 @@ function exporter() {
   const naming = jest.fn(async () => '掌上仓库_2026-11-15_01.db');
   const exportFile = productionFunction<ExportFunction>(databaseSource, 'exportDatabaseFile', {
     isWebPlatform: false,
+    initDatabase: async () => undefined,
     runWithTransientDatabaseRetry: async (_label: string, task: () => Promise<unknown>) => task(),
-    runSerializedDatabaseOperation: (label: string, task: () => Promise<unknown>) => gate(label, async () => {
+    useDatabaseOnQueue: (label: string, task: (database: unknown) => Promise<unknown>) => gate(label, async () => {
       insideGate = true;
-      try { return await task(); } finally { insideGate = false; }
+      try { return await task(source); } finally { insideGate = false; }
     }),
-    getDb: () => source,
-    checkpointDatabaseForFileBackup: checkpoint,
     getDatabaseFilePath: () => 'file:///private/SQLite/live.db',
     FS: fsAdapter,
     getDatabaseBackupDateString: () => '2026-11-15',
@@ -73,16 +71,16 @@ function exporter() {
     refreshDatabaseConnectionAfterTransientError: jest.fn(),
     logger: { error: jest.fn(), warn: jest.fn() },
   });
-  return { exportFile, checkpoint, snapshot, events, fsAdapter, naming, finishOta };
+  return { exportFile, snapshot, events, fsAdapter, naming, finishOta };
 }
 
-it('waits for the validated compact snapshot inside the existing checkpoint/serialized gate before reporting success', async () => {
+it('waits for the validated compact snapshot inside the serialized gate without first forcing a WAL checkpoint', async () => {
   const f = exporter(); const pending = deferred();
   f.snapshot.mockImplementationOnce(async () => { f.events.push('snapshot'); await pending.promise; });
   let complete = false;
   const result = f.exportFile().then(value => { complete = true; return value; });
   await waitForSnapshot(() => f.snapshot.mock.calls.length === 1);
-  expect(f.events).toEqual(['checkpoint', 'snapshot']);
+  expect(f.events).toEqual(['snapshot']);
   expect(complete).toBe(false);
   expect(f.fsAdapter.copyAsync).not.toHaveBeenCalled();
   pending.resolve();
@@ -90,9 +88,9 @@ it('waits for the validated compact snapshot inside the existing checkpoint/seri
   expect(f.finishOta).toHaveBeenCalledTimes(1);
 });
 
-it('keeps checkpoint failure fail-closed without creating, copying or deleting a snapshot', async () => {
-  const f = exporter(); f.checkpoint.mockRejectedValueOnce(new Error('WAL still busy'));
-  await expect(f.exportFile()).resolves.toEqual({ success: false, message: 'WAL still busy' });
+it('does not create, copy or delete a snapshot when the source file is unavailable', async () => {
+  const f = exporter(); f.fsAdapter.getInfoAsync.mockResolvedValueOnce({ exists: false, isDirectory: false, size: 0 });
+  await expect(f.exportFile()).resolves.toEqual({ success: false, message: '数据库文件不存在' });
   expect(f.snapshot).not.toHaveBeenCalled();
   expect(f.fsAdapter.copyAsync).not.toHaveBeenCalled();
   expect(f.fsAdapter.deleteAsync).not.toHaveBeenCalled();
@@ -112,7 +110,6 @@ it('serializes simultaneous foreground exports through the real production gate 
   f.snapshot.mockImplementationOnce(async () => { f.events.push('snapshot'); await firstSnapshot.promise; });
   const first = f.exportFile(); const second = f.exportFile();
   await waitForSnapshot(() => f.snapshot.mock.calls.length === 1);
-  expect(f.checkpoint).toHaveBeenCalledTimes(1);
   expect(f.snapshot).toHaveBeenCalledTimes(1);
   firstSnapshot.resolve();
   const results = await Promise.all([first, second]);
@@ -121,7 +118,7 @@ it('serializes simultaneous foreground exports through the real production gate 
     'file:///private/backups/掌上仓库_2026-11-15_01.db',
     'file:///private/backups/掌上仓库_2026-11-15_02.db',
   ]);
-  expect(f.events).toEqual(['checkpoint', 'snapshot', 'checkpoint', 'snapshot']);
+  expect(f.events).toEqual(['snapshot', 'snapshot']);
   expect(f.finishOta).toHaveBeenCalledTimes(2);
 });
 

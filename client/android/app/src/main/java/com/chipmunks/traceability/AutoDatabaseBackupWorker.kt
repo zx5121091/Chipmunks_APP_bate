@@ -1,15 +1,24 @@
 package com.chipmunks.traceability
 
 import android.app.AlarmManager
+import android.app.Application
 import android.app.PendingIntent
+import android.content.ContentProvider
+import android.content.ContentValues
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.database.Cursor
+import android.database.DatabaseErrorHandler
+import android.database.sqlite.SQLiteDatabaseCorruptException
 import android.database.sqlite.SQLiteDatabase
+import android.net.Uri
+import android.os.Bundle
 import android.util.Base64
 import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import com.chipmunks.traceability.databasemaintenance.DatabaseMaintenanceLock
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
@@ -39,6 +48,27 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import org.json.JSONObject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+private const val DATABASE_BACKUP_PROCESS = ":warehouse_db_backup"
+private const val SNAPSHOT_PROVIDER_SUFFIX = ".warehouse-database-snapshot"
+
+internal fun isDatabaseBackupProcess(context: Context): Boolean =
+  Application.getProcessName() == context.packageName + DATABASE_BACKUP_PROCESS
+
+private fun snapshotFile(context: Context, id: String): File =
+  File(File(context.cacheDir, "auto-db-backup"), "snapshot-$id.db")
+
+private fun callSnapshotProvider(context: Context, method: String, arg: String? = null): Bundle {
+  val result = context.contentResolver.call(context.packageName + SNAPSHOT_PROVIDER_SUFFIX, method, arg, null)
+    ?: throw IllegalStateException("数据库快照服务未返回结果")
+  result.getString("error")?.let { throw IllegalStateException(it) }
+  if (method != "state" && result.getBoolean("restorePending")) {
+    throw IllegalStateException("数据库还原正在进行，将重试备份")
+  }
+  return result
+}
 
 object AutoDatabaseBackupScheduler {
   private const val UNIQUE_WORK_NAME = "auto_database_backup"
@@ -382,7 +412,9 @@ class AutoDatabaseBackupWorker(
   appContext: Context,
   workerParams: WorkerParameters
 ) : CoroutineWorker(appContext, workerParams) {
-  override suspend fun doWork(): Result {
+  override suspend fun doWork(): Result = withContext(Dispatchers.IO) { runBackup() }
+
+  private fun runBackup(): Result {
     // Periodic, regular one-time and closing work share the same snapshot/upload gate.
     if (!backupInProgress.compareAndSet(false, true)) {
       Log.i(TAG, "Another database backup is running; retry this work later")
@@ -397,11 +429,12 @@ class AutoDatabaseBackupWorker(
       AutoDatabaseBackupScheduler.writeStatus(applicationContext, "running", "workmanager")
 
       val databaseFile = AutoDatabaseBackupScheduler.getDatabaseFile(applicationContext)
-      if (isRestorePending(databaseFile)) {
+      val state = callSnapshotProvider(applicationContext, "state")
+      if (state.getBoolean("restorePending")) {
         AutoDatabaseBackupScheduler.writeStatus(applicationContext, "skipped", "workmanager", "restore-pending")
         return retryWithinLimit()
       }
-      if (!databaseFile.exists() || databaseFile.length() <= 0L) {
+      if (state.getString("signature") == null) {
         Log.w(TAG, "SQLite database file does not exist, skip auto backup: ${databaseFile.absolutePath}")
         AutoDatabaseBackupScheduler.markNoData(applicationContext, today)
         AutoDatabaseBackupScheduler.writeStatus(
@@ -448,7 +481,9 @@ class AutoDatabaseBackupWorker(
         return Result.success()
       }
 
-      if (!hasBackupData(databaseFile)) {
+      val source = callSnapshotProvider(applicationContext, "source")
+      val effectiveUrl = source.getString("server")
+      if (effectiveUrl == null) {
         Log.i(TAG, "SQLite database has no business data or saved configuration, skip auto backup")
         AutoDatabaseBackupScheduler.markNoData(applicationContext, today)
         AutoDatabaseBackupScheduler.markClosingSlotHandled(applicationContext, closingSlot)
@@ -461,10 +496,14 @@ class AutoDatabaseBackupWorker(
         return Result.success()
       }
 
-      val backupSnapshot = uploadBackup(databaseFile, today)
+      val backupSnapshot = uploadBackup(effectiveUrl, today)
       // Saving while the snapshot is made or uploaded leaves the closing slot pending.
       val coveredClosingSlot = closingSlot?.takeIf {
-        backupSnapshot.sourceSignature == AutoDatabaseBackupScheduler.getDatabaseSignature(databaseFile)
+        val currentSignature = runCatching {
+          callSnapshotProvider(applicationContext, "state").getString("signature")
+        }.getOrNull()
+        backupSnapshot.sourceSignature != null &&
+          backupSnapshot.sourceSignature == currentSignature
       }
       AutoDatabaseBackupScheduler.markSuccess(
         applicationContext,
@@ -506,170 +545,21 @@ class AutoDatabaseBackupWorker(
     return Result.failure()
   }
 
-  private fun hasBackupData(databaseFile: File): Boolean {
-    // Native SQLite bypasses the logical-to-physical name mapping in database.ts.
-    val businessTables = listOf(
-      "出库单",
-      "出库明细",
-      "拆包记录",
-      "补打追溯码登记",
-      "内部标签包装",
-      "销售退货记录",
-      "物料绑定",
-      "物料绑定版本",
-      "入库记录",
-      "盘点记录"
-    )
-
-    SQLiteDatabase.openDatabase(databaseFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
-      .use { database ->
-        return businessTables.any { tableName ->
-          tableExists(database, tableName) && tableHasRows(database, tableName)
-        } || hasSavedConfiguration(database)
-      }
-  }
-
-  private fun hasSavedConfiguration(database: SQLiteDatabase): Boolean {
-    if (listOf("仓库", "解析规则文件夹").any { tableExists(database, it) && tableHasRows(database, it) }) return true
-    if (tableExists(database, "扫码解析规则")) {
-      // Read column indexes at runtime because old rule tables may lack timestamps.
-      database.rawQuery("SELECT * FROM [扫码解析规则]", null).use { cursor ->
-        val id = cursor.getColumnIndexOrThrow("id")
-        val created = cursor.getColumnIndex("created_at")
-        val updated = cursor.getColumnIndex("updated_at")
-        while (cursor.moveToNext()) {
-          if (cursor.getString(id) != "default_jihai" ||
-            (created >= 0 && updated >= 0 && cursor.getString(created) != cursor.getString(updated))
-          ) return true
-        }
-      }
-    }
-    if (!tableExists(database, CONFIG_TABLE)) return false
-    return database.rawQuery(
-      """
-      SELECT 1 FROM [系统配置]
-      WHERE (key IN (${PORTABLE_DATA_KEYS.joinToString(",") { "?" }})
-        OR key GLOB 'relabel_job_v1:*'
-        OR key GLOB 'inbound_scan_records:*'
-        OR key GLOB 'inbound_pending_data:*')
-        AND TRIM(value) NOT IN ('', '[]', '{}', 'null') AND (key <> ? OR TRIM(value) <> ?)
-      LIMIT 1
-      """.trimIndent(),
-      PORTABLE_DATA_KEYS + arrayOf(UPDATE_SERVER_KEY, DEFAULT_UPDATE_SERVER.trim())
-    ).use { it.moveToFirst() }
-  }
-
-  private fun tableExists(database: SQLiteDatabase, tableName: String): Boolean {
-    database.rawQuery(
-      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
-      arrayOf(tableName)
-    ).use { cursor ->
-      return cursor.moveToFirst()
-    }
-  }
-
-  private fun tableHasRows(database: SQLiteDatabase, tableName: String): Boolean {
-    database.rawQuery("SELECT 1 FROM [$tableName] LIMIT 1", null).use { cursor ->
-      return cursor.moveToFirst()
-    }
-  }
-
-  private data class DatabaseBackupSnapshot(
-    val file: File,
-    val sourceSignature: String?
-  )
-
   private data class UploadedBackup(
     val sourceSignature: String?,
     val remoteFileName: String
   )
 
-  private data class DatabaseSchemaEntry(
-    val type: String,
-    val name: String,
-    val tableName: String,
-    val sql: String?
-  )
-
-  private fun readDatabaseSchema(database: SQLiteDatabase): List<DatabaseSchemaEntry> {
-    val schema = mutableListOf<DatabaseSchemaEntry>()
-    database.rawQuery(
-      "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name, tbl_name",
-      null
-    ).use { cursor ->
-      while (cursor.moveToNext()) {
-        schema.add(DatabaseSchemaEntry(
-          type = cursor.getString(0),
-          name = cursor.getString(1),
-          tableName = cursor.getString(2),
-          sql = if (cursor.isNull(3)) null else cursor.getString(3)
-        ))
-      }
-    }
-    return schema
-  }
-
-  private fun validateDatabaseSnapshot(
-    backupFile: File,
-    expectedSchema: List<DatabaseSchemaEntry>
-  ) {
-    SQLiteDatabase.openDatabase(backupFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
-      .use { snapshot ->
-        snapshot.rawQuery("PRAGMA integrity_check", null).use { cursor ->
-          if (!cursor.moveToFirst() || cursor.getString(0).trim().lowercase(Locale.US) != "ok" ||
-            cursor.moveToNext()) {
-            throw IllegalStateException("SQLite snapshot integrity validation failed")
-          }
-        }
-        if (readDatabaseSchema(snapshot) != expectedSchema) {
-          // Concurrent schema changes are retried rather than publishing an ambiguous snapshot.
-          throw IllegalStateException("SQLite snapshot schema validation failed")
-        }
-      }
-  }
-
-  private fun createDatabaseSnapshot(databaseFile: File): DatabaseBackupSnapshot {
-    val backupDir = File(applicationContext.cacheDir, "auto-db-backup").apply {
-      mkdirs()
-    }
-    // A local snapshot belongs only to this execution. Never delete a file
-    // named after a remote sequence that another worker could be uploading.
-    val backupFile = File(backupDir, "snapshot-${UUID.randomUUID()}.db")
-
-    val signatureBefore = AutoDatabaseBackupScheduler.getDatabaseSignature(databaseFile)
-    val escapedPath = backupFile.absolutePath.replace("'", "''")
-    try {
-      SQLiteDatabase.openDatabase(databaseFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE)
-        .use { database ->
-          val expectedSchema = readDatabaseSchema(database)
-          database.execSQL("VACUUM INTO '$escapedPath'")
-
-          if (!backupFile.exists() || backupFile.length() <= 0L) {
-            throw IllegalStateException("SQLite did not create a valid database snapshot")
-          }
-          validateDatabaseSnapshot(backupFile, expectedSchema)
-        }
-    } catch (error: Exception) {
-      backupFile.delete()
-      throw error
-    }
-
-    val signatureAfter = AutoDatabaseBackupScheduler.getDatabaseSignature(databaseFile)
-    return DatabaseBackupSnapshot(
-      file = backupFile,
-      sourceSignature = signatureBefore.takeIf { it == signatureAfter }
-    )
-  }
-
-  private fun uploadBackup(databaseFile: File, date: String): UploadedBackup {
-    val effectiveUrl = readEffectiveUpdateServer(databaseFile)
+  private fun uploadBackup(effectiveUrl: String, date: String): UploadedBackup {
     val servers = WebDavServer.from(effectiveUrl).backupRoutes()
-    // Skip snapshot I/O until a route is reachable and a name is available.
+    // A unique path also lets the caller clean up if Binder returns an error.
+    val snapshotId = UUID.randomUUID().toString()
+    val backupFile = snapshotFile(applicationContext, snapshotId)
     val snapshot = lazy {
-      try {
-        createDatabaseSnapshot(databaseFile)
-      } catch (error: IOException) {
-        throw IllegalStateException("无法创建本地数据库快照", error)
+      callSnapshotProvider(applicationContext, "snapshot", snapshotId).also { result ->
+        if (result.getString("server") != effectiveUrl) {
+          throw IllegalStateException("备份地址已更改，将重试")
+        }
       }
     }
     val failures = mutableListOf<String>()
@@ -682,14 +572,14 @@ class AutoDatabaseBackupWorker(
             val target = "${server.cleanBaseUrl}/backup/${urlEncode(fileName)}${server.query}"
             if (!remoteFileExists(server, target)) {
               val current = snapshot.value
-              // A concurrent restore or connection change can select a different NAS.
-              if (isRestorePending(databaseFile) ||
-                readEffectiveUpdateServer(current.file) != effectiveUrl ||
-                readEffectiveUpdateServer(databaseFile) != effectiveUrl
-              ) throw IllegalStateException("备份地址已更改，将重试")
-              if (putFile(server, target, current.file)) {
+              // Both checks are outside the network transfer and re-read the current
+              // destination after any intervening restoration or configuration edit.
+              if (callSnapshotProvider(applicationContext, "route").getString("server") != effectiveUrl) {
+                throw IllegalStateException("备份地址已更改，将重试")
+              }
+              if (putFile(server, target, backupFile)) {
                 Log.i(TAG, "Database backup uploaded via ${server.label}: $fileName")
-                return UploadedBackup(current.sourceSignature, fileName)
+                return UploadedBackup(current.getString("signature"), fileName)
               }
             }
             sequence++
@@ -708,11 +598,8 @@ class AutoDatabaseBackupWorker(
       }
       throw IllegalStateException(failures.joinToString("；"))
     } finally {
-      if (snapshot.isInitialized()) {
-        val backupFile = snapshot.value.file
-        if (backupFile.exists() && !backupFile.delete()) {
-          Log.w(TAG, "Unable to remove this execution's temporary database snapshot")
-        }
+      if (backupFile.exists() && !backupFile.delete()) {
+        Log.w(TAG, "Unable to remove this execution's temporary database snapshot")
       }
     }
   }
@@ -724,42 +611,6 @@ class AutoDatabaseBackupWorker(
     507 -> "NAS 存储空间不足（HTTP 507）"
     else -> "服务器请求失败（HTTP $status）"
   })
-
-  private fun readEffectiveUpdateServer(databaseFile: File): String {
-    SQLiteDatabase.openDatabase(databaseFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { database ->
-      if (tableExists(database, CONFIG_TABLE) && readConfigValue(database, PORTABLE_SETTINGS_MARKER) == "1") {
-        val serverUrl = readConfigValue(database, UPDATE_SERVER_KEY)?.trim().orEmpty()
-        return serverUrl.ifEmpty { DEFAULT_UPDATE_SERVER }
-      }
-    }
-    return readLegacyUpdateServerMirror()
-  }
-
-  private fun isRestorePending(databaseFile: File): Boolean = File("${databaseFile.absolutePath}.backup").exists()
-
-  private fun readConfigValue(database: SQLiteDatabase, key: String): String? = database.rawQuery(
-    "SELECT value FROM [系统配置] WHERE key = ? LIMIT 1", arrayOf(key)
-  ).use { if (it.moveToFirst()) it.getString(0) else null }
-
-  private fun readLegacyUpdateServerMirror(): String {
-    // Expo's documentDirectory maps to filesDir. JS publishes with same-directory rename,
-    // so a reader sees either the old complete configuration or the new complete one.
-    val configFile = File(applicationContext.filesDir, "auto-db-backup/server-config.json")
-    if (!configFile.exists()) return DEFAULT_UPDATE_SERVER // Older installations have no mirror yet.
-    try {
-      if (configFile.length() > 64 * 1024) throw IllegalStateException()
-      val config = JSONObject(configFile.readText(StandardCharsets.UTF_8))
-      if (config.optInt("version") != 1) throw IllegalStateException()
-      val serverUrl = config.optString("serverUrl").trim()
-      val uri = URI(serverUrl)
-      if (uri.scheme?.lowercase(Locale.US) !in listOf("http", "https") || uri.host.isNullOrBlank()) throw IllegalStateException()
-      return serverUrl
-    } catch (_: Exception) {
-      // Never silently send a backup to the build-time destination when a newer setting is corrupt.
-      // Do not attach the original exception: URI/JSON errors may contain credentials.
-      throw IllegalStateException("NAS 后台配置无法读取，请打开 APP 同步服务器配置后重试")
-    }
-  }
 
   private fun remoteFileExists(server: WebDavServer, targetUrl: String): Boolean {
     val connection = openConnection(server, targetUrl, "HEAD")
@@ -885,6 +736,251 @@ class AutoDatabaseBackupWorker(
   companion object {
     private const val TAG = "AutoDbBackup"
     private const val MAX_RETRY_COUNT = 3
+    private val backupInProgress = AtomicBoolean(false)
+  }
+}
+
+/** Only this process opens the live file through the Android framework SQLite. */
+class AutoDatabaseSnapshotProvider : ContentProvider() {
+  override fun onCreate(): Boolean = true
+
+  override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
+    val context = requireNotNull(context)
+    check(isDatabaseBackupProcess(context)) { "数据库快照服务未在独立进程运行" }
+    return try {
+      val databaseFile = AutoDatabaseBackupScheduler.getDatabaseFile(context)
+      val lease = DatabaseMaintenanceLock.tryAcquire(context)
+      if (lease == null) {
+        return Bundle().apply { putBoolean("restorePending", true) }
+      }
+      lease.use {
+        // A previous process may have died after releasing its kernel lock.
+        if (isRestorePending(databaseFile)) {
+          return Bundle().apply { putBoolean("restorePending", true) }
+        }
+        val present = databaseFile.isFile && databaseFile.length() > 0L
+        when (method) {
+          "state" -> Bundle().apply {
+            if (present) putString("signature", AutoDatabaseBackupScheduler.getDatabaseSignature(databaseFile))
+          }
+          "source", "route" -> {
+            check(present) { "数据库文件暂不可用，请稍后重试" }
+            openDatabase(databaseFile, SQLiteDatabase.OPEN_READONLY).use { database ->
+              Bundle().apply {
+                if (method == "route" || hasBackupData(database)) {
+                  putString("server", readEffectiveUpdateServer(database))
+                }
+              }
+            }
+          }
+          "snapshot" -> {
+            check(present) { "数据库文件暂不可用，请稍后重试" }
+            val id = requireNotNull(arg).also { require(it == UUID.fromString(it).toString()) }
+            createDatabaseSnapshot(databaseFile, snapshotFile(context, id))
+          }
+          else -> throw IllegalArgumentException("Unknown database snapshot request")
+        }
+      }
+    } catch (_: SQLiteDatabaseCorruptException) {
+      Bundle().apply { putString("error", "SQLite 检测到数据库损坏，原文件已保留") }
+    } catch (error: Exception) {
+      Log.w("AutoDbBackup", "Database snapshot service failed: " + error.javaClass.simpleName)
+      Bundle().apply { putString("error", "无法读取或创建本地数据库快照，请稍后重试") }
+    }
+  }
+
+  override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
+    selectionArgs: Array<out String>?, sortOrder: String?): Cursor? = throw UnsupportedOperationException()
+  override fun getType(uri: Uri): String? = null
+  override fun insert(uri: Uri, values: ContentValues?): Uri? = throw UnsupportedOperationException()
+  override fun update(uri: Uri, values: ContentValues?, selection: String?,
+    selectionArgs: Array<out String>?): Int = throw UnsupportedOperationException()
+  override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int =
+    throw UnsupportedOperationException()
+
+  private fun openDatabase(file: File, flags: Int): SQLiteDatabase = SQLiteDatabase.openDatabase(
+    file.absolutePath,
+    null,
+    flags or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
+    // Android's default corruption handler may delete even a read-only source.
+    DatabaseErrorHandler { Log.e("AutoDbBackup", "SQLite reported corruption; database file retained") }
+  )
+
+  private fun hasBackupData(database: SQLiteDatabase): Boolean {
+    // Native SQLite bypasses the logical-to-physical name mapping in database.ts.
+    val businessTables = listOf(
+      "出库单",
+      "出库明细",
+      "拆包记录",
+      "补打追溯码登记",
+      "内部标签包装",
+      "销售退货记录",
+      "物料绑定",
+      "物料绑定版本",
+      "入库记录",
+      "盘点记录"
+    )
+
+    return businessTables.any { tableName ->
+      tableExists(database, tableName) && tableHasRows(database, tableName)
+    } || hasSavedConfiguration(database)
+  }
+
+  private fun hasSavedConfiguration(database: SQLiteDatabase): Boolean {
+    if (listOf("仓库", "解析规则文件夹").any { tableExists(database, it) && tableHasRows(database, it) }) return true
+    if (tableExists(database, "扫码解析规则")) {
+      // Read column indexes at runtime because old rule tables may lack timestamps.
+      database.rawQuery("SELECT * FROM [扫码解析规则]", null).use { cursor ->
+        val id = cursor.getColumnIndexOrThrow("id")
+        val created = cursor.getColumnIndex("created_at")
+        val updated = cursor.getColumnIndex("updated_at")
+        while (cursor.moveToNext()) {
+          if (cursor.getString(id) != "default_jihai" ||
+            (created >= 0 && updated >= 0 && cursor.getString(created) != cursor.getString(updated))
+          ) return true
+        }
+      }
+    }
+    if (!tableExists(database, CONFIG_TABLE)) return false
+    return database.rawQuery(
+      """
+      SELECT 1 FROM [系统配置]
+      WHERE (key IN (${PORTABLE_DATA_KEYS.joinToString(",") { "?" }})
+        OR key GLOB 'relabel_job_v1:*'
+        OR key GLOB 'inbound_scan_records:*'
+        OR key GLOB 'inbound_pending_data:*')
+        AND TRIM(value) NOT IN ('', '[]', '{}', 'null') AND (key <> ? OR TRIM(value) <> ?)
+      LIMIT 1
+      """.trimIndent(),
+      PORTABLE_DATA_KEYS + arrayOf(UPDATE_SERVER_KEY, DEFAULT_UPDATE_SERVER.trim())
+    ).use { it.moveToFirst() }
+  }
+
+  private fun tableExists(database: SQLiteDatabase, tableName: String): Boolean {
+    database.rawQuery(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+      arrayOf(tableName)
+    ).use { cursor ->
+      return cursor.moveToFirst()
+    }
+  }
+
+  private fun tableHasRows(database: SQLiteDatabase, tableName: String): Boolean {
+    database.rawQuery("SELECT 1 FROM [$tableName] LIMIT 1", null).use { cursor ->
+      return cursor.moveToFirst()
+    }
+  }
+
+  private data class DatabaseSchemaEntry(
+    val type: String,
+    val name: String,
+    val tableName: String,
+    val sql: String?
+  )
+
+  private fun readDatabaseSchema(database: SQLiteDatabase): List<DatabaseSchemaEntry> {
+    val schema = mutableListOf<DatabaseSchemaEntry>()
+    database.rawQuery(
+      "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name, tbl_name",
+      null
+    ).use { cursor ->
+      while (cursor.moveToNext()) {
+        schema.add(DatabaseSchemaEntry(
+          type = cursor.getString(0),
+          name = cursor.getString(1),
+          tableName = cursor.getString(2),
+          sql = if (cursor.isNull(3)) null else cursor.getString(3)
+        ))
+      }
+    }
+    return schema
+  }
+
+  private fun validateDatabaseSnapshot(
+    backupFile: File,
+    expectedSchema: List<DatabaseSchemaEntry>
+  ) {
+    openDatabase(backupFile, SQLiteDatabase.OPEN_READONLY)
+      .use { snapshot ->
+        snapshot.rawQuery("PRAGMA integrity_check", null).use { cursor ->
+          if (!cursor.moveToFirst() || cursor.getString(0).trim().lowercase(Locale.US) != "ok" ||
+            cursor.moveToNext()) {
+            throw IllegalStateException("SQLite snapshot integrity validation failed")
+          }
+        }
+        if (readDatabaseSchema(snapshot) != expectedSchema) {
+          // Concurrent schema changes are retried rather than publishing an ambiguous snapshot.
+          throw IllegalStateException("SQLite snapshot schema validation failed")
+        }
+      }
+  }
+  private fun createDatabaseSnapshot(databaseFile: File, backupFile: File): Bundle {
+    val directory = requireNotNull(backupFile.parentFile)
+    check(directory.isDirectory || directory.mkdirs() || directory.isDirectory) { "无法创建数据库快照目录" }
+    check(!backupFile.exists()) { "数据库快照文件已存在" }
+    val signatureBefore = AutoDatabaseBackupScheduler.getDatabaseSignature(databaseFile)
+    val escapedPath = backupFile.absolutePath.replace("'", "''")
+    try {
+      // Framework SQLite can classify VACUUM INTO as a write statement even though
+      // only its output file is written. Keep the source in Expo's WAL mode and
+      // disable locale metadata and index writes in openDatabase.
+      val expectedSchema = openDatabase(
+        databaseFile, SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING
+      ).use { database ->
+        val schema = readDatabaseSchema(database)
+        database.execSQL("VACUUM INTO '" + escapedPath + "'")
+        schema
+      }
+      check(backupFile.isFile && backupFile.length() > 0L) { "SQLite did not create a valid database snapshot" }
+      validateDatabaseSnapshot(backupFile, expectedSchema)
+      val signatureAfter = AutoDatabaseBackupScheduler.getDatabaseSignature(databaseFile)
+      return openDatabase(backupFile, SQLiteDatabase.OPEN_READONLY).use { snapshot ->
+        Bundle().apply {
+          putString("server", readEffectiveUpdateServer(snapshot))
+          if (signatureBefore == signatureAfter) putString("signature", signatureAfter)
+        }
+      }
+    } catch (error: Exception) {
+      backupFile.delete()
+      throw error
+    }
+  }
+
+  private fun readEffectiveUpdateServer(database: SQLiteDatabase): String {
+    if (tableExists(database, CONFIG_TABLE) && readConfigValue(database, PORTABLE_SETTINGS_MARKER) == "1") {
+      val serverUrl = readConfigValue(database, UPDATE_SERVER_KEY)?.trim().orEmpty()
+      return serverUrl.ifEmpty { DEFAULT_UPDATE_SERVER }
+    }
+    return readLegacyUpdateServerMirror()
+  }
+
+  private fun isRestorePending(databaseFile: File): Boolean = File("${databaseFile.absolutePath}.backup").exists()
+
+  private fun readConfigValue(database: SQLiteDatabase, key: String): String? = database.rawQuery(
+    "SELECT value FROM [系统配置] WHERE key = ? LIMIT 1", arrayOf(key)
+  ).use { if (it.moveToFirst()) it.getString(0) else null }
+
+  private fun readLegacyUpdateServerMirror(): String {
+    // Expo's documentDirectory maps to filesDir. JS publishes with same-directory rename,
+    // so a reader sees either the old complete configuration or the new complete one.
+    val configFile = File(requireNotNull(context).filesDir, "auto-db-backup/server-config.json")
+    if (!configFile.exists()) return DEFAULT_UPDATE_SERVER // Older installations have no mirror yet.
+    try {
+      if (configFile.length() > 64 * 1024) throw IllegalStateException()
+      val config = JSONObject(configFile.readText(StandardCharsets.UTF_8))
+      if (config.optInt("version") != 1) throw IllegalStateException()
+      val serverUrl = config.optString("serverUrl").trim()
+      val uri = URI(serverUrl)
+      if (uri.scheme?.lowercase(Locale.US) !in listOf("http", "https") || uri.host.isNullOrBlank()) throw IllegalStateException()
+      return serverUrl
+    } catch (_: Exception) {
+      // Never silently send a backup to the build-time destination when a newer setting is corrupt.
+      // Do not attach the original exception: URI/JSON errors may contain credentials.
+      throw IllegalStateException("NAS 后台配置无法读取，请打开 APP 同步服务器配置后重试")
+    }
+  }
+
+  companion object {
     private const val CONFIG_TABLE = "系统配置"
     private const val PORTABLE_SETTINGS_MARKER = "portable_pda_settings_v1"
     private const val UPDATE_SERVER_KEY = "@update_server_url"
@@ -907,6 +1003,5 @@ class AutoDatabaseBackupWorker(
       "inbound_pending_data"
     )
     private val DEFAULT_UPDATE_SERVER = BuildConfig.UPDATE_SERVER_URL
-    private val backupInProgress = AtomicBoolean(false)
   }
 }

@@ -4,7 +4,7 @@ import { Stack } from 'expo-router';
 import RootLayout from '@/app/_layout';
 import { OtaStartup } from '@/components/OtaStartup';
 import {
-  checkpointDatabaseToDisk,
+  checkpointDatabaseInBackground,
   ensureDatabaseConnectionReady,
   initDatabase,
 } from '@/utils/database';
@@ -46,7 +46,7 @@ jest.mock('@/constants/theme', () => ({
 jest.mock('@/utils/responsive', () => ({ MIN_TOUCH_TARGET: 48 }));
 jest.mock('@/utils/database', () => ({
   initDatabase: jest.fn(),
-  checkpointDatabaseToDisk: jest.fn(async () => undefined),
+  checkpointDatabaseInBackground: jest.fn(async () => undefined),
   ensureDatabaseConnectionReady: jest.fn(async () => undefined),
 }));
 jest.mock('@/utils/feedback', () => ({
@@ -90,7 +90,7 @@ const expectDatabaseLifecycleInactive = () => {
   expect(AppState.addEventListener).not.toHaveBeenCalled();
   expect(listeners.size).toBe(0);
   expect(ensureDatabaseConnectionReady).not.toHaveBeenCalled();
-  expect(checkpointDatabaseToDisk).not.toHaveBeenCalled();
+  expect(checkpointDatabaseInBackground).not.toHaveBeenCalled();
   expect(maybeRunAutoNasBackup).not.toHaveBeenCalled();
 };
 

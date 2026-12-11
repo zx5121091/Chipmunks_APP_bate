@@ -1,5 +1,4 @@
 import { createRequire } from 'node:module';
-import type { SQLiteDatabase } from 'expo-sqlite';
 import { Platform } from 'react-native';
 
 jest.mock('@react-native-async-storage/async-storage', () =>
@@ -12,17 +11,21 @@ const sqlite = new DatabaseSync(':memory:');
 const originalPlatform = Object.getOwnPropertyDescriptor(Platform, 'OS');
 let mockTransactions = 0;
 let mockCheckpoints = 0;
-let mockBusyCheckpoint = false;
+let mockCheckpointPaused: (() => Promise<void>) | undefined;
 let mockFailUnpackUpdate = false;
 let mockBeforeOrderUpdate: (() => Promise<void>) | undefined;
 const mockAdapter = {
   closeAsync: async () => { /* Simulate reopening this same persisted fixture. */ },
-  execAsync: async (sql: string) => { sqlite.exec(sql); },
+  execAsync: async (sql: string) => {
+    if (sql === 'BEGIN IMMEDIATE TRANSACTION') mockTransactions++;
+    sqlite.exec(sql);
+  },
   getAllAsync: async <T,>(sql: string, params: string[] = []) => sqlite.prepare(sql).all(...params) as T[],
   getFirstAsync: async <T,>(sql: string, params: string[] = []) => {
-    if (sql === 'PRAGMA wal_checkpoint(FULL)') {
+    if (sql === 'PRAGMA wal_checkpoint(PASSIVE)') {
       mockCheckpoints++;
-      if (mockBusyCheckpoint) return { busy: 1, log: 1, checkpointed: 0 } as T;
+      await mockCheckpointPaused?.();
+      return { busy: 0, log: 2, checkpointed: 1 } as T;
     }
     return (sqlite.prepare(sql).get(...params) || null) as T | null;
   },
@@ -38,12 +41,6 @@ const mockAdapter = {
     const result = sqlite.prepare(sql).run(...params);
     return { changes: Number(result.changes), lastInsertRowId: Number(result.lastInsertRowid) };
   },
-  withExclusiveTransactionAsync: async (task: (db: SQLiteDatabase) => Promise<void>) => {
-    mockTransactions++;
-    sqlite.exec('BEGIN IMMEDIATE');
-    try { await task(mockAdapter as unknown as SQLiteDatabase); sqlite.exec('COMMIT'); }
-    catch (error) { sqlite.exec('ROLLBACK'); throw error; }
-  },
 };
 let database: typeof import('../database');
 const warehouse = { id: 'HEADER-W1', name: '无锡仓库' };
@@ -56,7 +53,8 @@ beforeAll(async () => {
 });
 beforeEach(() => {
   mockTransactions = mockCheckpoints = 0;
-  mockBusyCheckpoint = mockFailUnpackUpdate = false;
+  mockFailUnpackUpdate = false;
+  mockCheckpointPaused = undefined;
   mockBeforeOrderUpdate = undefined;
 });
 afterAll(() => {
@@ -148,19 +146,29 @@ it('rolls back header and linked material changes when a later linked update fai
     .toEqual({ customer_name: '客户 A' });
 });
 
-it('retains real-write checkpoint batching and repairs a pending checkpoint even before a no-op', async () => {
-  mockBusyCheckpoint = true;
+it('returns committed writes without waiting for the batched passive checkpoint', async () => {
+  jest.useFakeTimers();
+  let reachCheckpoint!: () => void;
+  let releaseCheckpoint!: () => void;
+  const started = new Promise<void>(resolve => { reachCheckpoint = resolve; });
+  const release = new Promise<void>(resolve => { releaseCheckpoint = resolve; });
+  mockCheckpointPaused = async () => { reachCheckpoint(); await release; };
   try {
     for (let index = 0; index < 20; index++) {
       await database.upsertOrder(`HEADER-CHECKPOINT-${index}`, '客户 A', warehouse);
     }
-    expect(mockCheckpoints).toBeGreaterThan(0);
-  } finally { mockBusyCheckpoint = false; }
-  mockTransactions = mockCheckpoints = 0;
+    expect(mockCheckpoints).toBe(0);
+    expect(sqlite.prepare('SELECT COUNT(*) AS count FROM [出库单] WHERE order_no LIKE ?')
+      .get('HEADER-CHECKPOINT-%')).toEqual({ count: 20 });
+    jest.advanceTimersByTime(500);
+    await started;
+    expect(mockCheckpoints).toBe(1);
+  } finally {
+    releaseCheckpoint();
+    jest.useRealTimers();
+  }
+  mockTransactions = 0;
   await database.upsertOrder('HEADER-CHECKPOINT-19', '客户 A', warehouse);
   expect(mockCheckpoints).toBe(1);
   expect(mockTransactions).toBe(0);
-  mockCheckpoints = 0;
-  await database.upsertOrder('HEADER-CHECKPOINT-19', '客户 A', warehouse);
-  expect(mockCheckpoints).toBe(0);
 });

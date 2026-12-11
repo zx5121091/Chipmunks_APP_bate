@@ -15,6 +15,10 @@ import {
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'));
 jest.mock('../logger', () => ({ logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
+jest.mock('expo', () => ({
+  ...jest.requireActual('expo'),
+  requireOptionalNativeModule: (name: string) => name === 'WarehouseDatabaseMaintenance' ? mockMaintenance : null,
+}));
 jest.mock('expo-sqlite', () => ({ openDatabaseAsync: async (name: string, _options: unknown, directory?: string) =>
   mockOpenDatabase(name, directory) }));
 jest.mock('expo-file-system/legacy', () => {
@@ -34,13 +38,18 @@ jest.mock('expo-file-system/legacy', () => {
     readAsStringAsync: async (uri: string, options: { position: number; length: number }) =>
       disk.readFileSync(fileURLToPath(uri)).subarray(options.position, options.position + options.length).toString('base64'),
     moveAsync: async ({ from, to }: { from: string; to: string }) => disk.renameSync(fileURLToPath(from), fileURLToPath(to)),
-    copyAsync: async ({ from, to }: { from: string; to: string }) => disk.copyFileSync(fileURLToPath(from), fileURLToPath(to)),
+    copyAsync: async ({ from, to }: { from: string; to: string }) => {
+      await mockBeforeCopy?.(from, to);
+      disk.copyFileSync(fileURLToPath(from), fileURLToPath(to));
+    },
     deleteAsync: async (uri: string) => disk.rmSync(fileURLToPath(uri), { recursive: true, force: true }),
   };
 });
 
 const { DatabaseSync } = createRequire(__filename)('node:sqlite') as typeof import('node:sqlite');
 const connections = new Set<InstanceType<typeof DatabaseSync>>();
+let mockBeforeCopy: ((from: string, to: string) => Promise<void>) | undefined;
+const mockMaintenance = { acquireAsync: jest.fn(async () => true), releaseAsync: jest.fn(async () => undefined) };
 const mockOpenDatabase = (name: string, directory = path.join(mockDocumentRoot, 'SQLite')) => {
   const connection = new DatabaseSync(path.join(directory, name));
   connections.add(connection);
@@ -128,4 +137,73 @@ it('migrates an existing device and restores its settings and saved work from on
   expect(await getPortableSetting(STORAGE_KEYS.SOUND_ENABLED)).toBe('true');
   expect(await getPortableSetting(STORAGE_KEYS.SYNC_CONFIG)).toBe(JSON.stringify(sync));
   expect(await database.getSystemConfigValue('inbound_scan_records:account:W')).toBeNull();
+
+  // Pause when the previous connection is already closed, but before replacing its file.
+  let reached!: () => void;
+  let resume!: () => void;
+  const copyStarted = new Promise<void>(resolve => { reached = resolve; });
+  const continueCopy = new Promise<void>(resolve => { resume = resolve; });
+  mockBeforeCopy = async (_from, to) => {
+    if (!to.endsWith('.db.backup')) return;
+    expect(connections.size).toBe(0);
+    expect(mockMaintenance.acquireAsync).toHaveBeenCalledTimes(3);
+    expect(mockMaintenance.releaseAsync).toHaveBeenCalledTimes(2);
+    reached();
+    await continueCopy;
+  };
+  const restoring = database.importDatabaseFile(restoreAsset(backup.filePath!));
+  await copyStarted;
+  const wake = database.ensureDatabaseConnectionReady('wake during replacement');
+  const read = getPortableSetting(STORAGE_KEYS.SOUND_ENABLED);
+  const oldWrite = setPortableSetting(STORAGE_KEYS.SOUND_ENABLED, 'stale save');
+  const oldWriteResult = expect(oldWrite).rejects.toThrow('数据库已恢复');
+  try {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(connections.size).toBe(0);
+  } finally {
+    mockBeforeCopy = undefined;
+    resume();
+  }
+  await expect(restoring).resolves.toMatchObject({ success: true });
+  await expect(wake).resolves.toBeUndefined();
+  await expect(read).resolves.toBe('false');
+  await oldWriteResult;
+  expect(mockMaintenance.releaseAsync).toHaveBeenCalledTimes(3);
+
+  mockMaintenance.acquireAsync.mockResolvedValueOnce(false);
+  await expect(database.importDatabaseFile(restoreAsset(backup.filePath!))).resolves.toMatchObject({
+    success: false, message: expect.stringContaining('后台数据库备份'),
+  });
+  expect(mockMaintenance.releaseAsync).toHaveBeenCalledTimes(3);
+  await expect(getPortableSetting(STORAGE_KEYS.SOUND_ENABLED)).resolves.toBe('false');
+
+  const invalidPath = path.join(fixture, 'unexpected-schema.db');
+  const invalid = new DatabaseSync(invalidPath);
+  try { invalid.exec('CREATE TABLE unrelated_test(value)'); } finally { invalid.close(); }
+  await expect(database.importDatabaseFile(restoreAsset(pathToFileURL(invalidPath).href))).resolves.toMatchObject({
+    success: false, message: expect.stringContaining('已回滚到原数据库'),
+  });
+  expect(mockMaintenance.releaseAsync).toHaveBeenCalledTimes(4);
+  await expect(getPortableSetting(STORAGE_KEYS.SOUND_ENABLED)).resolves.toBe('false');
+  await expect(database.getSystemConfigValue('inbound_scan_records:account:W')).resolves.toBe('[{"id":"draft"}]');
+
+  // An interrupted previous restore must not touch either file if the native worker owns the lease.
+  const { DATABASE_RESTORE_JOURNAL_KEY } = require('../databaseRestoreJournal') as typeof import('../databaseRestoreJournal');
+  const live = path.join(mockDocumentRoot, 'SQLite', 'palm_warehouse_v2.db');
+  const rollback = `${live}.backup`;
+  await database.checkpointDatabaseToDisk();
+  fs.copyFileSync(live, rollback);
+  await AsyncStorage.setItem(DATABASE_RESTORE_JOURNAL_KEY, JSON.stringify({
+    version: 1, phase: 'pending', startedAtMs: Date.now(), hadOriginal: true,
+    databasePath: pathToFileURL(live).href, backupPath: pathToFileURL(rollback).href,
+  }));
+  mockMaintenance.acquireAsync.mockResolvedValueOnce(false);
+  await expect(database.reinitializeDatabase()).rejects.toThrow('后台数据库备份');
+  expect(fs.existsSync(live)).toBe(true);
+  expect(fs.existsSync(rollback)).toBe(true);
+  expect(connections.size).toBe(0);
+  await expect(database.initDatabase()).resolves.toBeUndefined();
+  expect(fs.existsSync(rollback)).toBe(false);
+  await expect(AsyncStorage.getItem(DATABASE_RESTORE_JOURNAL_KEY)).resolves.toBeNull();
+  await expect(getPortableSetting(STORAGE_KEYS.SOUND_ENABLED)).resolves.toBe('false');
 });

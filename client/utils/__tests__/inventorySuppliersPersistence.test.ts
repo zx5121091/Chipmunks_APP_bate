@@ -326,10 +326,26 @@ it('rejects linked configuration missing its supplier name before replacing loca
 });
 
 it('performs supplier and exact-code lookup while SQLite is query-only', async () => {
-  const supplier = (await suppliers())[0];
+  const catalogue = await suppliers();
+  const supplier = catalogue[0];
   sqlite.exec('PRAGMA query_only = ON');
   try {
+    await expect(suppliers()).resolves.toEqual(catalogue);
     expect(await database.getInventorySupplierById(supplier.id)).toMatchObject({ id: supplier.id, name: supplier.name });
     expect(await database.getInventoryBindingByCode('CODE-OLD-1')).toMatchObject({ inventory_code: 'CODE-OLD-1' });
   } finally { sqlite.exec('PRAGMA query_only = OFF'); }
+});
+
+it('retries a locked supplier lookup and reports a failed read separately from a missing supplier', async () => {
+  const params = { scanModel: 'OLD-1', inventoryCode: 'CODE-OLD-1' };
+  const read = jest.spyOn(mockAdapter, 'getFirstAsync');
+  try {
+    read.mockRejectedValueOnce(new Error('database is locked'));
+    await expect(database.getSupplierForInventoryBinding(params)).resolves.toBe('Supplier A');
+    read.mockRejectedValueOnce(new Error('no such table: simulated supplier read failure'));
+    await expect(database.getSupplierForInventoryBinding(params)).rejects.toThrow('未能读取物料绑定供应商');
+    await expect(database.getSupplierForInventoryBinding({ scanModel: 'UNBOUND' })).resolves.toBeNull();
+  } finally {
+    read.mockRestore();
+  }
 });
