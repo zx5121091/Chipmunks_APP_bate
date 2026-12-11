@@ -2965,10 +2965,11 @@ const ensurePackageMatchIndexes = async (database: SQLite.SQLiteDatabase): Promi
         CREATE TRIGGER IF NOT EXISTS trg_${table}_package_match_insert AFTER INSERT ON ${table}
         WHEN ${differs('NEW.')}
         BEGIN
-          -- LOW-2 note: this UPDATE will fire trg_*_package_match_update. Because the UPDATE
-          -- sets the match column to the correct value, the second trigger's WHEN condition
-          -- evaluates to false and no further recursion occurs. The extra trigger evaluation
-          -- is intentional; removing it would require inlining the expression into every INSERT.
+          -- LOW-B correction: this UPDATE targets only the match_* columns. The UPDATE
+          -- trigger is declared as AFTER UPDATE OF <original columns>, so match_* columns
+          -- are not in the OF list and this UPDATE does NOT fire the update trigger at all.
+          -- No recursion, no extra evaluation — the WHEN guard on the update trigger is
+          -- never even reached.
           UPDATE ${table} SET ${assignments('NEW.')} WHERE rowid = NEW.rowid;
         END;
         CREATE TRIGGER IF NOT EXISTS trg_${table}_package_match_update AFTER UPDATE OF ${columns.join(', ')} ON ${table}
@@ -4952,7 +4953,39 @@ export const addMaterialsBatch = async (
       material,
     }));
 
+    // MED-A fix: addMaterialsBatch has no idempotency check. If COMMIT lands but
+    // the return value is lost due to a transient error, runExclusiveWriteTransaction
+    // retries the whole task and every INSERT collides with its own primary key.
+    // Detect this by checking for existing rows at the start of the transaction:
+    // all ids present and matching → return the saved ids without re-inserting;
+    // some ids present → content mismatch error (same as saveSalesReturnWithOrder);
+    // none present → proceed with normal inserts.
+    let materialIds: string[] = [];
     await runExclusiveWriteTransaction(database, 'addMaterialsBatch', async (transactionDatabase) => {
+      const ids = preparedMaterials.map(({ id }) => id);
+      const existing = ids.length
+        ? await transactionDatabase.getAllAsync<{ id: string; order_no: string | null; operation_type: string | null; model: string | null; raw_content: string | null }>(
+            `SELECT id, order_no, operation_type, model, raw_content FROM materials WHERE id IN (${ids.map(() => '?').join(',')})`, ids)
+        : [];
+      if (existing.length === preparedMaterials.length) {
+        // Every row is already present — this is an idempotent retry after a successful COMMIT.
+        const existingById = new Map(existing.map(row => [row.id, row]));
+        for (const { id, material } of preparedMaterials) {
+          const row = existingById.get(id);
+          const expectedOp = material.operation_type === 'outbound' || material.operation_type === 'inventory'
+            ? material.operation_type : 'outbound';
+          if (!row || row.order_no !== (material.order_no || '') ||
+              row.operation_type !== expectedOp || row.model !== (material.model || '') ||
+              row.raw_content !== material.raw_content) {
+            throw new Error('批量物料任务已保存且内容不同，请重新加载核对');
+          }
+        }
+        materialIds = ids;
+        return;
+      }
+      if (existing.length > 0) {
+        throw new Error('批量物料任务已部分保存且状态不一致，请重新加载核对');
+      }
       for (const { id, scannedAt, material } of preparedMaterials) {
         // 参数验证
         if (!material.order_no || typeof material.order_no !== 'string') {
@@ -4976,9 +5009,8 @@ export const addMaterialsBatch = async (
           batch: material.batch || '', quantity, scanned_at: scannedAt,
         });
       }
+      materialIds = ids;
     });
-
-    const materialIds = preparedMaterials.map(({ id }) => id);
     logger.log('[addMaterialsBatch] 批量添加完成，成功:', materialIds.length);
     return materialIds;
   } catch (error) {

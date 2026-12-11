@@ -41,6 +41,19 @@
 - 改 Android 键盘或窗口策略时，运行 `node --test client/scripts/check-android-keyboard.cjs`。有原生改动时，用包含该改动的新 APK 验收。真机复查键盘弹出和收起、返回、展开、切账套及扫码恢复。
 - 分开记录源码、自动化和真机结果。组件测试与模拟布局用于确认结构和约束，Web、模拟器也不能代替 PDA 的实际字体、排版、触摸和帧时间。设备或构建未就绪时，把对应项目标为待验。交付时写明改动、验证结果和仍待确认的范围。
 
+### SQLite 队列不变量（硬性规则）
+
+所有业务 SQL 共用一条 `serializedDatabaseOperationQueue`。**在队列任务内部**（`runSerializedDatabaseOperation`、`useDatabaseOnQueue`、`runExclusiveWriteTransaction`、`runDatabaseTransaction` 的 task 回调中）**禁止**调用以下任何函数，否则会造成整库队列永久挂起，无超时保护：
+
+- `getDb()`（返回 `queuedDatabase` proxy，会再次进入队列）
+- `runDatabaseReadWithRetry`
+- `useDatabaseOnQueue`
+- 任何以上述函数为底层实现的导出函数（如 `getActiveRules`、`getInventoryBindingsByModel`、`detectRule` 等）
+
+正确做法：所有需要在事务体内执行的查询，通过传入的 `transactionDatabase` 或 `database` 参数直连调用，或将业务逻辑提取为接受 `database` 参数的内部函数（如 `getReturnSourcesWithDatabase`、`getReturnCreditsWithDatabase`）。
+
+审查新增事务体时，逐行核对是否违反本约束。
+
 ## 6. 当前验收清单
 
 验收基线截至 2026-12-03。`dd19d47` 的 11 套专项测试共 183 项通过。前一版 `447ced2` 的静态检查和全量 135 套、2,131 项测试通过，用户反馈红米操作流畅。以下待验项用包含对应改动的构建复查，旧版结果随对应版本记录。
