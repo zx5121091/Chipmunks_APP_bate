@@ -2,9 +2,10 @@ import { createRequire } from 'node:module';
 import type { SQLiteDatabase } from 'expo-sqlite';
 import { Platform } from 'react-native';
 import { buildUnpackLabelSheet } from '../labelExport';
-import { buildPackageKey } from '../packageRecognition';
+import { buildPackageKey, getPackageMatchKey } from '../packageRecognition';
 import { recordDeletionDetail } from '../recordDeletionDetail';
 import { internalLabelPackageKey, parseInternalLabel } from '../internalLabelCode';
+import { inboundSyncContentVersion } from '../inboundExport';
 
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'));
@@ -126,6 +127,81 @@ it('initializes new databases without the retired placeholder definitions and st
   const backup = await database.exportBackupData();
   expect(backup.customFields).toEqual([]);
   expect(backup.stats?.customFields).toBe(0);
+});
+
+it('backfills indexed package identities and keeps direct SQLite writes and rollbacks in sync', async () => {
+  const legacyKey = JSON.stringify(['OLD-RULE', [['sourceNo', 'MATCH-LEGACY']]]);
+  const equivalentKey = JSON.stringify(['NEW-RULE', [['sourceNo', 'MATCH-LEGACY']]]);
+  const internalKey = 'HLS:MATCH-INTERNAL';
+  const lookup = (key: string) => sqlite.prepare(
+    'SELECT id FROM [出库明细] WHERE match_package_key = ? ORDER BY rowid',
+  ).all(getPackageMatchKey(key)).map(row => row.id);
+  const ids = ['MATCH-OLD', 'MATCH-RAW', 'MATCH-NUMERIC', 'MATCH-SPLIT'];
+  try {
+    sqlite.exec(`
+      DROP TRIGGER trg_materials_package_match_insert;
+      DROP TRIGGER trg_materials_package_match_update;
+      DROP INDEX idx_materials_match_package_key;
+      ALTER TABLE [出库明细] DROP COLUMN match_package_key;
+      DROP TRIGGER trg_unpack_records_package_match_insert;
+      DROP TRIGGER trg_unpack_records_package_match_update;
+      DROP INDEX idx_unpack_records_match_package_key;
+      DROP INDEX idx_unpack_records_match_parent_package_key;
+      DROP INDEX idx_unpack_records_match_root_package_key;
+      ALTER TABLE [拆包记录] DROP COLUMN match_package_key;
+      ALTER TABLE [拆包记录] DROP COLUMN match_parent_package_key;
+      ALTER TABLE [拆包记录] DROP COLUMN match_root_package_key;
+    `);
+    const insert = sqlite.prepare('INSERT INTO [出库明细] (id, model, scanned_at, package_key) VALUES (?, ?, ?, ?)');
+    for (const [id, key] of [[ids[0], legacyKey], [ids[1], internalKey], [ids[2], '["NUMERIC",7]']]) {
+      insert.run(id, 'M', '2026-11-26T09:00:00Z', key);
+    }
+    sqlite.prepare(`INSERT INTO [拆包记录] (id, original_material_id, order_no, model, original_quantity, new_quantity,
+      pair_id, unpacked_at, created_at, updated_at, package_key, parent_package_key, root_package_key)
+      VALUES (?, ?, 'MATCH-ORDER', 'M', '2', '1', 'MATCH-PAIR', 'TIME', 'TIME', 'TIME', ?, ?, ?)`)
+      .run(ids[3], ids[0], internalKey, legacyKey, legacyKey);
+    await database.reinitializeDatabase();
+    const indexUsage = sqlite.prepare(`EXPLAIN QUERY PLAN SELECT * FROM [出库明细]
+      WHERE match_package_key = ? AND (warehouse_id = ? OR warehouse_id IS NULL OR warehouse_id = '') LIMIT 1`)
+      .all(getPackageMatchKey(equivalentKey), warehouse.id);
+    expect(indexUsage).toContainEqual(expect.objectContaining({ detail: expect.stringContaining('idx_materials_match_package_key') }));
+    const oldLookup = sqlite.prepare(`SELECT id FROM [出库明细]
+      WHERE (CASE WHEN json_valid(package_key) THEN COALESCE(json_extract(package_key, '$[1]'), package_key)
+        ELSE package_key END) = ? ORDER BY rowid`);
+    for (const key of [legacyKey, equivalentKey, internalKey, 'MISSING', '7']) {
+      expect(lookup(key)).toEqual(oldLookup.all(getPackageMatchKey(key)).map(row => row.id));
+    }
+    expect(lookup(equivalentKey)).toEqual([ids[0]]);
+    expect(lookup(internalKey)).toEqual([ids[1]]);
+    const preservedMaterial = await database.getMaterialById(ids[0]);
+    expect(preservedMaterial).toMatchObject({ package_key: legacyKey });
+    expect(preservedMaterial).not.toHaveProperty('match_package_key');
+    expect(sqlite.prepare(`SELECT package_key, match_package_key, match_parent_package_key, match_root_package_key
+      FROM [拆包记录] WHERE id = ?`).get(ids[3])).toMatchObject({
+      package_key: internalKey, match_package_key: internalKey,
+      match_parent_package_key: getPackageMatchKey(legacyKey), match_root_package_key: getPackageMatchKey(legacyKey),
+    });
+
+    sqlite.exec('BEGIN IMMEDIATE');
+    try {
+      sqlite.prepare('UPDATE [出库明细] SET package_key = ? WHERE id = ?').run('HLS:MATCH-NEW', ids[0]);
+      expect(lookup('HLS:MATCH-NEW')).toEqual([ids[0]]);
+      expect(lookup(legacyKey)).toEqual([]);
+    } finally {
+      sqlite.exec('ROLLBACK');
+    }
+    expect(lookup(equivalentKey)).toEqual([ids[0]]);
+    insert.run('MATCH-INSERT', 'M', '2026-11-26T09:00:00Z', equivalentKey);
+    expect(lookup(legacyKey)).toEqual([ids[0], 'MATCH-INSERT']);
+    sqlite.prepare('UPDATE [出库明细] SET package_key = NULL WHERE id = ?').run('MATCH-INSERT');
+    expect(lookup(legacyKey)).toEqual([ids[0]]);
+  } finally {
+    sqlite.prepare('DELETE FROM [拆包记录] WHERE id = ?').run(ids[3]);
+    for (const id of [...ids, 'MATCH-INSERT']) {
+      sqlite.prepare('DELETE FROM [出库明细] WHERE id = ?').run(id);
+      sqlite.prepare('DELETE FROM [删除回收站] WHERE original_id = ?').run(id);
+    }
+  }
 });
 
 it('persists internal labels, checks their revision and keeps equal-quantity packs distinct across warehouses', async () => {
@@ -1431,6 +1507,43 @@ it('rejects a present but incomplete optional print task table before restoring 
     .resolves.toBeUndefined();
 });
 
+it('checks persisted inbound columns while accepting an additive column that initialization can recreate', async () => {
+  const adapter = mockAdapter as unknown as SQLiteDatabase;
+  sqlite.exec('SAVEPOINT restore_business_columns');
+  try {
+    sqlite.exec('ALTER TABLE [入库记录] DROP COLUMN erp_account_key');
+    await expect(database.validateRestoredDatabaseSchema(adapter)).resolves.toBeUndefined();
+    sqlite.exec('ALTER TABLE [入库记录] DROP COLUMN warehouse_name');
+    await expect(database.validateRestoredDatabaseSchema(adapter)).rejects.toThrow('入库记录 缺少字段: warehouse_name');
+  } finally {
+    sqlite.exec('ROLLBACK TO restore_business_columns; RELEASE restore_business_columns');
+  }
+});
+
+it('rejects orphan binding versions that were written with foreign-key enforcement disabled', async () => {
+  const adapter = mockAdapter as unknown as SQLiteDatabase;
+  sqlite.exec('PRAGMA foreign_keys = OFF; SAVEPOINT restore_binding_parent');
+  try {
+    sqlite.prepare('INSERT INTO [物料绑定版本] (binding_id, version) VALUES (?, ?)')
+      .run('RESTORE-MISSING-BINDING', 'V1');
+    await expect(database.validateRestoredDatabaseSchema(adapter)).rejects.toThrow('数据库关联校验失败');
+  } finally {
+    sqlite.exec('ROLLBACK TO restore_binding_parent; RELEASE restore_binding_parent; PRAGMA foreign_keys = ON');
+  }
+});
+
+it('checks that internal label operation records name registered packages', async () => {
+  const adapter = mockAdapter as unknown as SQLiteDatabase;
+  sqlite.exec('SAVEPOINT restore_label_parent');
+  try {
+    sqlite.prepare('INSERT INTO [出库明细] (id, model, scanned_at, package_key) VALUES (?, ?, ?, ?)')
+      .run('RESTORE-MISSING-PACKAGE', 'IC', '2026-12-11', internalLabelPackageKey('MISSING-PACKAGE'));
+    await expect(database.validateRestoredDatabaseSchema(adapter)).rejects.toThrow('出库明细引用了不存在的内部标签包装');
+  } finally {
+    sqlite.exec('ROLLBACK TO restore_label_parent; RELEASE restore_label_parent');
+  }
+});
+
 const returnMaterial = (id: string, traceNo: string, quantity = 100, customer = '客户 A') => ({
   ...material, id, order_no: `RETURN-${id}`, customer_name: customer,
   inventory_code: `RETURN-CODE-${traceNo || id}`, traceNo, quantity,
@@ -1885,8 +1998,11 @@ it('rejects backups with incomplete internal-label tables or with labels but no 
 
     sqlite.exec('DROP TABLE [内部标签打印任务]');
     sqlite.exec('ALTER TABLE [内部标签包装] RENAME TO [测试保留的内部标签包装]');
-    for (const table of ['出库明细', '拆包记录', '盘点记录', '销售退货记录']) {
+    for (const table of ['出库明细', '入库记录', '拆包记录', '盘点记录', '销售退货记录']) {
       sqlite.exec(`UPDATE [${table}] SET package_key = NULL WHERE package_key GLOB 'HLS:*'`);
+    }
+    for (const column of ['parent_package_key', 'root_package_key']) {
+      sqlite.exec(`UPDATE [拆包记录] SET [${column}] = NULL WHERE [${column}] GLOB 'HLS:*'`);
     }
     await expect(database.validateRestoredDatabaseSchema(db)).resolves.toBeUndefined();
 
@@ -2315,6 +2431,62 @@ it.each(['inbound', 'inventory'] as const)('atomically deletes a %s detail and i
   await remove(no + 'B');
   await remove(no + 'A');
   expect(state('A')).toBeUndefined();
+});
+
+it('invalidates only changed inbound documents and rejects stale receipts for unchanged record IDs', async () => {
+  const inboundNo = 'II-RECEIPT-CONTENT';
+  const model = 'INBOUND-RECEIPT-BINDING';
+  const bindingId = await database.addInventoryBinding({ scan_model: model, inventory_code: 'RECEIPT-V1', version: '' });
+  const row = { ...receipt, inbound_no: inboundNo, traceNo: '' };
+  await database.addInboundRecordsBatch([
+    { ...row, id: 'RECEIPT-BINDING', inventory_code: 'RECEIPT-V1', scan_model: model },
+    { ...row, id: 'RECEIPT-OTHER-MODEL', inventory_code: 'OTHER', scan_model: 'OTHER' },
+    { ...row, id: 'RECEIPT-OTHER-ACCOUNT', erp_account_key: 'other', inventory_code: 'OTHER', scan_model: 'OTHER' },
+  ]);
+  const read = () => database.getInboundRecordsByNo(inboundNo, warehouse.id, account);
+  const originalRows = await read();
+  const ids = originalRows.map(item => item.id);
+  const originalVersion = inboundSyncContentVersion(originalRows);
+  const write = (status: 'success' | 'failed', version: string, fileName?: string) =>
+    database.updateInboundDocumentSyncStatus(inboundNo, warehouse.id, status, fileName, 'timeout', account, ids, version);
+  await write('success', originalVersion, 'old.xlsx');
+  await database.updateInboundDocumentSyncStatus(inboundNo, warehouse.id, 'success', 'other.xlsx', undefined, 'other');
+
+  await database.updateInventoryBinding(bindingId, { inventory_code: 'RECEIPT-V2' });
+  const changedRows = await read();
+  expect(changedRows.map(item => item.id)).toEqual(ids);
+  expect(changedRows.every(item => item.sync_status === 'pending' && item.sync_file_name == null && item.synced_at == null)).toBe(true);
+  expect(changedRows.find(item => item.id === 'RECEIPT-BINDING')?.inventory_code).toBe('RECEIPT-V2');
+  await expect(write('success', originalVersion, 'old.xlsx')).rejects.toThrow('单据明细已变化');
+  const currentVersion = inboundSyncContentVersion(changedRows);
+  await write('success', currentVersion, 'new.xlsx');
+  await expect(write('failed', originalVersion)).rejects.toThrow('单据明细已变化');
+  await write('failed', currentVersion);
+  expect((await read()).every(item => item.sync_status === 'success' && item.sync_file_name === 'new.xlsx')).toBe(true);
+  expect(await database.getInboundRecordsByNo(inboundNo, warehouse.id, 'other')).toEqual([
+    expect.objectContaining({ sync_status: 'success', sync_file_name: 'other.xlsx' }),
+  ]);
+});
+
+it('rechecks legacy inbound fallback codes when a generic binding changes or is deleted', async () => {
+  const no = 'II-RECEIPT-LEGACY-FALLBACK';
+  const model = 'INBOUND-RECEIPT-LEGACY-MODEL';
+  const binding = await database.addInventoryBinding({ scan_model: model, inventory_code: 'LEGACY-RECEIPT-V1', version: '' });
+  await database.addInboundRecord({ ...receipt, id: no, inbound_no: no, scan_model: model, inventory_code: '',
+    version: 'UNBOUND-VERSION', traceNo: '' });
+  const read = () => database.getInboundRecordsByNo(no, warehouse.id, account);
+  const acknowledge = async () => database.updateInboundDocumentSyncStatus(
+    no, warehouse.id, 'success', 'legacy.xlsx', undefined, account, [no], inboundSyncContentVersion(await read()),
+  );
+  expect(await read()).toEqual([expect.objectContaining({ inventory_code: 'LEGACY-RECEIPT-V1' })]);
+  await acknowledge();
+  await database.updateInventoryBinding(binding, { description: '说明更新' });
+  expect(await read()).toEqual([expect.objectContaining({ sync_status: 'success', sync_file_name: 'legacy.xlsx' })]);
+  await database.updateInventoryBinding(binding, { inventory_code: 'LEGACY-RECEIPT-V2' });
+  expect(await read()).toEqual([expect.objectContaining({ inventory_code: 'LEGACY-RECEIPT-V2', sync_status: 'pending', sync_file_name: null })]);
+  await acknowledge();
+  await database.deleteInventoryBinding(binding);
+  expect(await read()).toEqual([expect.objectContaining({ inventory_code: '', sync_status: 'pending', sync_file_name: null })]);
 });
 
 it('preserves count-time codes, ERP snapshots and sync receipts after ordinary bindings change', async () => {

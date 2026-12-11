@@ -34,7 +34,7 @@ import { formatSyncErrorMessage, syncExcelToComputer } from '@/utils/excel';
 import {
   buildInboundExportFileNameFromNo,
   buildInboundSheets,
-  type InboundExportRecord,
+  inboundSyncContentVersion,
 } from '@/utils/inboundExport';
 import { STORAGE_KEYS, type SyncConfig } from '@/constants/config';
 import { safeJsonParseNullable } from '@/utils/json';
@@ -352,6 +352,7 @@ export default function InboundRecordsScreen() {
       setSyncingKeys((prev) => new Set(prev).add(key));
 
       let computerAccepted = false;
+      let writeFailure: ((message?: string) => Promise<void>) | undefined;
       try {
         const records = await getInboundRecordsByNo(item.inbound_no, item.warehouse_id, item.erp_account_key ?? '');
         if (!ownsPage()) return;
@@ -361,12 +362,16 @@ export default function InboundRecordsScreen() {
         }
         const scope = { type: 'inbound' as const, no: item.inbound_no, warehouseId: item.warehouse_id, accountKey: item.erp_account_key ?? '' };
         const ids = records.map(record => record.id);
-        const repaired = await repairAcceptedDocument(scope, ids);
+        const contentVersion = inboundSyncContentVersion(records);
+        const repaired = await repairAcceptedDocument(scope, ids, contentVersion);
         if (!ownsPage()) return;
         if (repaired !== 'none') {
           if (repaired === 'saved') {
             computerAccepted = true;
             showNotice('电脑此前已接收文件，本机同步状态已补记', 'success');
+            await refreshDocumentSummaries();
+          } else if (repaired === 'stale') {
+            showNotice(receiptWarning(repaired), 'warning');
             await refreshDocumentSummaries();
           } else {
             showNotice('暂时无法补记或核对本机回执，请稍后重试。本次未重新发送文件。', 'warning');
@@ -385,9 +390,11 @@ export default function InboundRecordsScreen() {
           document.inbound_no === item.inbound_no && document.erp_account_key !== item.erp_account_key);
         const fileName = buildInboundExportFileNameFromNo(item.warehouse_name, item.inbound_no,
           sharedFileName ? item.erp_account_key || '历史账套' : undefined);
-        const exportRecords: InboundExportRecord[] = records.map((record) => ({ ...record }));
+        writeFailure = message => updateInboundDocumentSyncStatus(
+          scope.no, scope.warehouseId, 'failed', undefined, message, scope.accountKey, ids, contentVersion,
+        );
         const result = await syncExcelToComputer(
-          buildInboundSheets(exportRecords),
+          buildInboundSheets(records),
           '/inbound',
           syncConfig,
           undefined,
@@ -399,12 +406,14 @@ export default function InboundRecordsScreen() {
 
         computerAccepted = result.success;
         if (result.success) {
-          const receipt = await recordAcceptedDocument(scope, ids, result.fileName || fileName);
+          const receipt = await recordAcceptedDocument(scope, ids, result.fileName || fileName, contentVersion);
           if (!ownsPage()) return;
           if (receipt === 'saved') showNotice('入库单已重新同步', 'success');
           else showNotice(receiptWarning(receipt), 'warning');
         } else {
-          await updateInboundDocumentSyncStatus(scope.no, scope.warehouseId, 'failed', undefined, result.message, scope.accountKey);
+          const markFailure = writeFailure;
+          writeFailure = undefined;
+          await markFailure(result.message);
           if (!ownsPage()) return;
           showNotice(`同步失败：${formatSyncErrorMessage(result.message)}`, 'warning');
         }
@@ -416,14 +425,7 @@ export default function InboundRecordsScreen() {
           return;
         }
         try {
-          await updateInboundDocumentSyncStatus(
-            item.inbound_no,
-            item.warehouse_id,
-            'failed',
-            undefined,
-            error instanceof Error ? error.message : String(error),
-            item.erp_account_key ?? ''
-          );
+          await writeFailure?.(error instanceof Error ? error.message : String(error));
         } catch {
           // A status-write failure must not swallow the sync error or prevent a retry.
         }

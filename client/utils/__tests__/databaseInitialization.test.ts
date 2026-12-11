@@ -5,10 +5,17 @@ import type { SQLiteDatabase } from 'expo-sqlite';
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'));
 jest.mock('../logger', () => ({ logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
+jest.mock('expo', () => ({
+  ...jest.requireActual('expo'),
+  requireOptionalNativeModule: (name: string) => name === 'WarehouseDatabaseMaintenance'
+    ? { acquireAsync: async () => true, releaseAsync: async () => undefined }
+    : null,
+}));
 jest.mock('expo-sqlite', () => ({
   openDatabaseAsync: (...args: unknown[]) => mockOpenDatabase(...args),
 }));
 jest.mock('../databaseRestoreJournal', () => ({
+  ...jest.requireActual('../databaseRestoreJournal'),
   recoverInterruptedDatabaseRestore: () => mockRecoverDatabaseRestore(),
 }));
 jest.mock('../workDraftIsolation', () => ({
@@ -177,19 +184,30 @@ it('reports a persistent lock after bounded retries and permits a new manual ini
 });
 
 it('shares recovery and native initialization across concurrent calls', async () => {
+  const storage = require('@react-native-async-storage/async-storage') as typeof import('@react-native-async-storage/async-storage').default;
+  const { DATABASE_RESTORE_JOURNAL_KEY } = require('../databaseRestoreJournal') as typeof import('../databaseRestoreJournal');
+  await storage.setItem(DATABASE_RESTORE_JOURNAL_KEY, 'journal exists');
   const recovery = deferred();
-  mockRecoverDatabaseRestore.mockImplementation(() => recovery.promise);
+  const enteredRecovery = deferred();
+  mockRecoverDatabaseRestore.mockImplementation(() => {
+    enteredRecovery.resolve();
+    return recovery.promise;
+  });
   const first = database.initDatabase();
   const second = database.initDatabase();
   const result = Promise.all([first, second]);
 
   try {
-    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    await Promise.race([
+      enteredRecovery.promise,
+      result.then(() => { throw new Error('Initialization completed before recovery'); }),
+    ]);
     expect(mockRecoverDatabaseRestore).toHaveBeenCalledTimes(1);
     expect(mockOpenDatabase).not.toHaveBeenCalled();
   } finally {
     recovery.resolve();
-    await result;
+    try { await result; }
+    finally { await storage.removeItem(DATABASE_RESTORE_JOURNAL_KEY); }
   }
 
   expect(mockRecoverWorkDraftIsolation).toHaveBeenCalledTimes(1);

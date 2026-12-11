@@ -143,6 +143,22 @@ it('restores original jobs when the database replacement is rolled back', async 
   expect(await listIsolatedWorkDrafts()).toEqual([]);
 });
 
+it('keeps late draft writes recoverable until the database rollback is durably committed', async () => {
+  const key = '@outbound_work_draft';
+  mockActiveEntries.set(key, 'before');
+  const id = await beginWorkDraftIsolation('interrupted.db');
+  await workDraftStorage.setItem(key, 'late');
+  const commitDb = jest.fn(async () => { throw new Error('database journal could not commit'); });
+  await expect(rollbackWorkDraftIsolation(id, undefined, commitDb)).rejects.toThrow('could not commit');
+  expect(mockActiveEntries.get(key)).toBe('late');
+
+  // Startup can still replace the rolled-back SQLite file with its pre-merge copy.
+  mockActiveEntries.set(key, 'before');
+  await recoverInterruptedWorkDraftIsolation();
+  const [archive] = await listIsolatedWorkDrafts();
+  expect(archive).toMatchObject({ id, lateEntries: [[key, 'late']] });
+});
+
 it('refuses to overwrite another active job and retains the archived copy', async () => {
   mockActiveEntries.set('@outbound_work_draft', 'A');
   const id = await beginWorkDraftIsolation('old.db');

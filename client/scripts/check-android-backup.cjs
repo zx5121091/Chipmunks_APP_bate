@@ -138,6 +138,7 @@ test('startup and work-time backup use the same OS lease as database restore', (
   assert.match(bridge, /AsyncFunction\("acquireAsync"\)[\s\S]*AsyncFunction\("releaseAsync"\)[\s\S]*OnDestroy/);
   assert.match(provider, /DatabaseMaintenanceLock\.tryAcquire\(context\)[\s\S]*lease\.use \{[\s\S]*if \(isRestorePending\(databaseFile\)\)[\s\S]*openDatabase\(databaseFile/);
   assert.match(provider, /File\("\$\{databaseFile\.absolutePath\}\.backup"\)\.exists\(\)/);
+  assert.match(provider, /File\("\$\{databaseFile\.absolutePath\}\.restore-in-progress"\)\.exists\(\)/);
   assert.doesNotMatch(worker, /DatabaseMaintenanceLock|tryLock\(/, 'Never hold the file lease through NAS network I/O');
 });
 
@@ -282,6 +283,33 @@ test('legacy JSON expression indexes are removed before native-compatible snapsh
     assert.doesNotMatch(JSON.stringify(expectedSchema), /json_valid|json_extract/);
     create();
     validatedSnapshot(snapshotPath, expectedSchema);
+  });
+});
+
+test('plain package match indexes can be snapshotted without the application trigger functions', () => {
+  withSnapshotFixture(({ source, sourcePath, snapshotPath }) => {
+    // Simulate JSON functions absent from a native SQLite connection. The source
+    // writes use this function, while the worker only copies the stored result.
+    source.function('app_package_identity', key => key.toLowerCase());
+    source.exec(`
+      CREATE TABLE packages (package_key TEXT, match_package_key);
+      CREATE INDEX idx_package_match ON packages (match_package_key);
+      CREATE TRIGGER refresh_package_match AFTER INSERT ON packages BEGIN
+        UPDATE packages SET match_package_key = app_package_identity(new.package_key) WHERE rowid = new.rowid;
+      END;
+      INSERT INTO packages (package_key) VALUES ('HLS:EXAMPLE');
+    `);
+    const worker = new DatabaseSync(sourcePath);
+    try {
+      assert.throws(() => worker.prepare("SELECT app_package_identity('test')"), /no such function/);
+      worker.exec(`VACUUM INTO '${snapshotPath.replace(/'/g, "''")}'`);
+    } finally { worker.close(); }
+
+    validatedSnapshot(snapshotPath, source.prepare(snapshotSchemaQuery).all());
+    const snapshot = new DatabaseSync(snapshotPath, { readOnly: true });
+    try {
+      assert.equal(snapshot.prepare('SELECT match_package_key FROM packages').get().match_package_key, 'hls:example');
+    } finally { snapshot.close(); }
   });
 });
 

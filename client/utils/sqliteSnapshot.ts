@@ -43,7 +43,7 @@ function nativeFilePath(uri: string): string {
 const pathIdentity = (path: string) => /^[a-z]:\//i.test(path) ? path.toLowerCase() : path;
 const schemaIdentity = (rows: SchemaRow[]) => JSON.stringify(rows.map(row => [row.type, row.name, row.tbl_name, row.sql]));
 
-async function openSnapshotConnection(uri: string): Promise<SnapshotConnection> {
+export async function openSnapshotConnection(uri: string): Promise<SQLite.SQLiteDatabase> {
   const path = nativeFilePath(uri);
   const split = path.lastIndexOf('/');
   return SQLite.openDatabaseAsync(path.slice(split + 1), { useNewConnection: true }, path.slice(0, split));
@@ -57,7 +57,7 @@ export async function readSnapshotNasPreference(
   const fs = options.fileSystem ?? FileSystem;
   const info = await fs.getInfoAsync(uri);
   if (!info.exists || info.isDirectory || !info.size) throw new Error('备份文件不存在或为空');
-  const snapshot = await (options.openSnapshot ?? openSnapshotConnection)(uri);
+  const snapshot: SnapshotConnection = await (options.openSnapshot ?? openSnapshotConnection)(uri);
   try {
     await snapshot.execAsync('PRAGMA query_only = ON');
     const rows = await snapshot.getAllAsync<{ key: string; value: string }>(

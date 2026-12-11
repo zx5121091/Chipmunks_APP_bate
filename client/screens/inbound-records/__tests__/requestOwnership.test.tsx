@@ -688,7 +688,7 @@ describe.each(variants)('$name repeat document sync', variant => {
     expect(calls[1][1]).toBe(variant.name === 'inbound' ? '/inbound' : '/inventory');
     expect(calls[1][0]).toEqual(variant.name === 'inbound' ? buildInboundSheets(rows) : buildInventorySheets(rows.map(row => ({ ...row, account_name: '账套 A' }))));
     expect(variant.update).toHaveBeenLastCalledWith(no, 'W1', 'success', fileName, undefined,
-      ...(variant.name === 'inbound' ? ['shanghai-chipmunk'] : []), ['NEW', 'OLD']);
+      ...(variant.name === 'inbound' ? ['shanghai-chipmunk', ['NEW', 'OLD'], expect.any(String)] : [['NEW', 'OLD']]));
     expect(button().props.disabled).toBe(false);
   });
 

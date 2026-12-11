@@ -2,13 +2,15 @@ import { OtaStartup } from '@/components/OtaStartup';
 import { MotionContent } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import '../global.css';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Stack } from 'expo-router';
+import * as DocumentPicker from 'expo-document-picker';
 import * as SplashScreen from 'expo-splash-screen';
-import { ActivityIndicator, AppState, Platform, StyleSheet, Text, View, type AppStateStatus } from 'react-native';
+import { ActivityIndicator, AppState, Platform, ScrollView, StyleSheet, Text, View, type AppStateStatus } from 'react-native';
 import {
   checkpointDatabaseInBackground,
   ensureDatabaseConnectionReady,
+  importDatabaseFile,
   initDatabase,
 } from '@/utils/database';
 import { Provider } from '@/components/Provider';
@@ -77,40 +79,124 @@ type DatabaseGateScreenProps = {
   onRetryInitializeDatabase: () => void;
 };
 
+function DatabaseGateButton({ label, onPress, primary = false }: {
+  label: string;
+  onPress: () => void;
+  primary?: boolean;
+}) {
+  const { theme } = useTheme();
+  return (
+    <TouchableOpacity
+      accessibilityRole="button"
+      activeOpacity={0.86}
+      onPress={onPress}
+      style={[
+        databaseGateStyles.actionButton,
+        primary ? { backgroundColor: theme.primary } : { borderWidth: 1, borderColor: theme.primary },
+      ]}
+    >
+      <Text style={[databaseGateStyles.actionText, { color: primary ? theme.buttonPrimaryText : theme.primary }]}>
+        {label}
+      </Text>
+    </TouchableOpacity>
+  );
+}
+
 function DatabaseGateScreen({
   databaseInitializing,
   databaseInitError,
   onRetryInitializeDatabase,
 }: DatabaseGateScreenProps) {
   const { theme } = useTheme();
+  const actionInProgress = useRef(false);
+  const [backup, setBackup] = useState<DocumentPicker.DocumentPickerAsset>();
+  const [restoreActivity, setRestoreActivity] = useState<'picking' | 'restoring'>();
+  const [restoreMessage, setRestoreMessage] = useState('');
+
+  const pickBackup = async () => {
+    if (actionInProgress.current) return;
+    actionInProgress.current = true;
+    setRestoreMessage('');
+    setRestoreActivity('picking');
+    try {
+      const result = await DocumentPicker.getDocumentAsync({ type: '*/*', copyToCacheDirectory: true });
+      if (!result.canceled) setBackup(result.assets[0]);
+    } catch (error) {
+      setRestoreMessage(`无法选择备份文件：${getErrorMessage(error)}`);
+    } finally {
+      actionInProgress.current = false;
+      setRestoreActivity(undefined);
+    }
+  };
+
+  const restoreBackup = async () => {
+    if (!backup || actionInProgress.current) return;
+    actionInProgress.current = true;
+    setRestoreActivity('restoring');
+    setRestoreMessage('');
+    try {
+      const result = await importDatabaseFile(backup, { recoverAtStartup: true });
+      setBackup(undefined);
+      if (result.success) {
+        onRetryInitializeDatabase();
+      } else {
+        setRestoreMessage(result.message);
+      }
+    } catch (error) {
+      setBackup(undefined);
+      setRestoreMessage(`恢复数据库失败：${getErrorMessage(error)}`);
+    } finally {
+      actionInProgress.current = false;
+      setRestoreActivity(undefined);
+    }
+  };
+
+  const retry = () => {
+    if (actionInProgress.current) return;
+    setRestoreMessage('');
+    onRetryInitializeDatabase();
+  };
 
   return (
     <MotionContent contentKey={databaseInitializing} direction="fade" style={[databaseGateStyles.container, { backgroundColor: theme.backgroundRoot }]}>
-      {databaseInitializing ? (
+      {databaseInitializing || restoreActivity ? (
         <View style={databaseGateStyles.centerContent}>
           <ActivityIndicator size="large" color={theme.primary} />
           <Text style={[databaseGateStyles.initializingText, { color: theme.textPrimary }]}>
-            正在初始化数据库
+            {databaseInitializing ? '正在初始化数据库' : restoreActivity === 'picking' ? '正在选择备份文件' : '正在恢复数据库'}
           </Text>
         </View>
       ) : (
-        <View style={databaseGateStyles.errorContent}>
+        <ScrollView contentContainerStyle={databaseGateStyles.errorContent}>
           <Text style={[databaseGateStyles.errorTitle, { color: theme.textPrimary }]}>
             数据库初始化失败
           </Text>
           <Text style={[databaseGateStyles.errorMessage, { color: theme.textSecondary }]}>
             {getErrorMessage(databaseInitError)}
           </Text>
-          <TouchableOpacity
-            activeOpacity={0.86}
-            onPress={onRetryInitializeDatabase}
-            style={[databaseGateStyles.retryButton, { backgroundColor: theme.primary }]}
-          >
-            <Text style={[databaseGateStyles.retryText, { color: theme.buttonPrimaryText }]}>
-              重试初始化
+          {restoreMessage ? (
+            <Text accessibilityLiveRegion="polite" style={[databaseGateStyles.errorMessage, { color: theme.textPrimary }]}>
+              {restoreMessage}
             </Text>
-          </TouchableOpacity>
-        </View>
+          ) : null}
+          {backup ? (
+            <>
+              <Text style={[databaseGateStyles.errorMessage, { color: theme.textPrimary }]}>
+                {backup.name}
+              </Text>
+              <Text style={[databaseGateStyles.errorMessage, { color: theme.textSecondary }]}>
+                恢复后，本机数据库中的记录将替换为这份备份中的记录。
+              </Text>
+              <DatabaseGateButton label="确认恢复" onPress={restoreBackup} primary />
+              <DatabaseGateButton label="取消" onPress={() => setBackup(undefined)} />
+            </>
+          ) : (
+            <>
+              <DatabaseGateButton label="重试初始化" onPress={retry} primary />
+              {Platform.OS !== 'web' && <DatabaseGateButton label="从备份恢复" onPress={pickBackup} />}
+            </>
+          )}
+        </ScrollView>
       )}
     </MotionContent>
   );
@@ -127,7 +213,9 @@ const databaseGateStyles = StyleSheet.create({
     gap: Spacing.sm,
   },
   errorContent: {
+    flexGrow: 1,
     gap: Spacing.sm,
+    justifyContent: 'center',
   },
   initializingText: {
     ...Typography.bodyMedium,
@@ -140,7 +228,7 @@ const databaseGateStyles = StyleSheet.create({
   errorMessage: {
     ...Typography.small,
   },
-  retryButton: {
+  actionButton: {
     alignItems: 'center',
     alignSelf: 'flex-start',
     borderRadius: BorderRadius.md,
@@ -149,7 +237,7 @@ const databaseGateStyles = StyleSheet.create({
     paddingHorizontal: Spacing.lg,
     paddingVertical: Spacing.sm,
   },
-  retryText: {
+  actionText: {
     ...Typography.smallMedium,
     fontWeight: '700',
   },

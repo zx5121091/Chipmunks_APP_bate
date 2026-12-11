@@ -25,6 +25,7 @@ import threading
 import uuid
 from zipfile import BadZipFile
 from decimal import Decimal, InvalidOperation
+from collections import Counter
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 from openpyxl.styles import Font, Alignment, Border, Side
@@ -1326,6 +1327,10 @@ class InventoryArchiveStaleError(ValueError):
     pass
 
 
+class InventoryArchiveConflictError(ValueError):
+    pass
+
+
 def inventory_archive_revision(workbook):
     keywords = workbook.properties.keywords or ''
     if not keywords.startswith('palm-inventory-revision:'):
@@ -1334,6 +1339,26 @@ def inventory_archive_revision(workbook):
     if not match:
         raise ValueError('盘点单归档版本无效，请从盘点记录重新同步。')
     return int(match.group(1))
+
+
+def inventory_archive_row(row, ignored_column=None):
+    cells = [value for index, value in enumerate(row) if index != ignored_column]
+    while cells and cells[-1] in (None, ''):
+        cells.pop()
+    return tuple(('bool', value) if isinstance(value, bool) else None if value == '' else value for value in cells)
+
+
+def inventory_archive_content(workbook):
+    # Re-exports can reorder detail rows and change workbook metadata or formatting.
+    content = {}
+    for sheet in workbook.worksheets:
+        rows = iter(sheet.iter_rows(values_only=True))
+        header = inventory_archive_row(next(rows, ()))
+        # The initial export's displayed creation time is produced before the DB insert.
+        ignored_column = header.index('创建时间') if sheet.title == '盘点明细' and '创建时间' in header else None
+        details = (inventory_archive_row(row, ignored_column) for row in rows)
+        content[sheet.title] = (header, Counter(row for row in details if row))
+    return content
 
 
 def save_inventory_document(workbook, save_path, request_bytes):
@@ -1357,23 +1382,25 @@ def save_inventory_document(workbook, save_path, request_bytes):
         with open(candidate, 'rb') as stream:
             try:
                 existing = load_workbook(stream, read_only=True)
-                try:
-                    same_document = existing.properties.identifier == marker
-                finally:
-                    existing.close()
             except (ValueError, KeyError, SyntaxError, BadZipFile):
                 continue
-        if same_document:
-            saved_revision = inventory_archive_revision(existing)
-            if saved_revision is not None:
-                if incoming_revision is None or incoming_revision < saved_revision:
-                    raise InventoryArchiveStaleError('电脑已保存更新的盘点单，请刷新盘点记录后同步最新内容。')
-                if incoming_revision == saved_revision:
+            try:
+                if existing.properties.identifier != marker:
+                    continue
+                saved_revision = inventory_archive_revision(existing)
+                if saved_revision is not None and incoming_revision == saved_revision:
+                    if inventory_archive_content(workbook) != inventory_archive_content(existing):
+                        raise InventoryArchiveConflictError('电脑和掌上仓库的盘点单版本相同，但明细不同。请核对电脑上的盘点表和本机备份后再处理。')
                     return candidate, True
-            if marker.startswith('palm-inventory-legacy:'):
-                return candidate, True
-            save_workbook_atomically(workbook, candidate)
-            return candidate, False
+            finally:
+                existing.close()
+        if saved_revision is not None:
+            if incoming_revision is None or incoming_revision < saved_revision:
+                raise InventoryArchiveStaleError('电脑已保存更高版本的盘点单。请核对电脑上的盘点表，若本机刚恢复过备份，请先核对备份版本。')
+        if marker.startswith('palm-inventory-legacy:'):
+            return candidate, True
+        save_workbook_atomically(workbook, candidate)
+        return candidate, False
     for index in range(1, 10001):
         candidate = save_path if index == 1 else os.path.join(directory, f'{stem} ({index}){extension}')
         if os.path.lexists(candidate):
@@ -1824,6 +1851,8 @@ class Inventory:
             if notification_category == 'inventory':
                 if isinstance(e, InventoryArchiveStaleError):
                     return json_response({'success': False, 'code': 'INVENTORY_ARCHIVE_STALE', 'message': str(e)})
+                if isinstance(e, InventoryArchiveConflictError):
+                    return json_response({'success': False, 'code': 'INVENTORY_ARCHIVE_CONFLICT', 'message': str(e)})
                 if isinstance(e, PermissionError):
                     return json_response({'success': False, 'code': 'INVENTORY_ARCHIVE_UNAVAILABLE',
                                           'message': '盘点归档文件或目录无法写入。请关闭电脑上打开的盘点表，或检查目录权限后重试。'})

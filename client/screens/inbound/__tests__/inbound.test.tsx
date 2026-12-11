@@ -162,6 +162,18 @@ async function refresh() {
   await tick();
 }
 
+const commitInboundRows: typeof database.addInboundRecordsBatch = async (rows, options) => {
+  const previous = await database.getInboundRecordsByNo(rows[0].inbound_no, rows[0].warehouse_id);
+  const persisted = rows.map((row, index) => ({
+    ...row,
+    id: row.id ?? `test-inbound-${index}`,
+    created_at: '2026-10-31T09:00:00Z',
+    completion_status: options?.completionStatus,
+  }));
+  jest.mocked(database.getInboundRecordsByNo).mockResolvedValue([...previous, ...persisted]);
+  return persisted.map(row => row.id);
+};
+
 beforeEach(async () => {
   mockInboundScreenFocused = true;
   mockInboundVoucherCode = undefined;
@@ -172,6 +184,7 @@ beforeEach(async () => {
   await AsyncStorage.clear();
   jest.mocked(database.getAllWarehouses).mockResolvedValue([warehouse]);
   jest.mocked(database.getInboundRecordsByNo).mockResolvedValue([]);
+  jest.mocked(database.addInboundRecordsBatch).mockReset().mockImplementation(commitInboundRows);
   jest.mocked(database.checkInboundTraceNoExists).mockReset().mockResolvedValue(false);
   jest.mocked(database.getActiveRules).mockResolvedValue([]);
   jest.mocked(buildRuleConflictDiagnostic).mockReset();
@@ -597,7 +610,10 @@ it('protects an inbound commit and permits departure while the saved receipt is 
   await mount();
   await scan();
   let finishWrite!: (ids: string[]) => void;
-  jest.mocked(database.addInboundRecordsBatch).mockReturnValueOnce(new Promise(resolve => { finishWrite = resolve; }));
+  jest.mocked(database.addInboundRecordsBatch).mockImplementationOnce(async (rows, options) => {
+    await new Promise<string[]>(resolve => { finishWrite = resolve; });
+    return commitInboundRows(rows, options);
+  });
   await act(async () => { void complete().props.onPress(); });
   await act(async () => { root!.root.findByType(UiPageHeader).props.onBack(); });
   expect(useToast().showToast).toHaveBeenCalledWith('入库单正在保存，请等本机写入完成后返回', 'warning');

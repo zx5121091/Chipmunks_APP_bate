@@ -1,16 +1,19 @@
 import TestRenderer, { act } from 'react-test-renderer';
-import { ActivityIndicator, AppState, Text, TouchableOpacity, type AppStateStatus } from 'react-native';
+import { ActivityIndicator, AppState, Platform, Text, TouchableOpacity, type AppStateStatus } from 'react-native';
+import { getDocumentAsync } from 'expo-document-picker';
 import { Stack } from 'expo-router';
 import RootLayout from '@/app/_layout';
 import { OtaStartup } from '@/components/OtaStartup';
 import {
   checkpointDatabaseInBackground,
   ensureDatabaseConnectionReady,
+  importDatabaseFile,
   initDatabase,
 } from '@/utils/database';
 import { maybeRunAutoNasBackup } from '@/utils/autoNasBackup';
 
 jest.mock('../../global.css', () => ({}));
+jest.mock('expo-document-picker', () => ({ getDocumentAsync: jest.fn() }));
 // OTA native behavior is tested in OtaStartup.test.tsx; here only verify its gate.
 jest.mock('@/components/OtaStartup', () => ({ OtaStartup: jest.fn(() => null) }));
 jest.mock('expo-router', () => ({
@@ -46,6 +49,7 @@ jest.mock('@/constants/theme', () => ({
 jest.mock('@/utils/responsive', () => ({ MIN_TOUCH_TARGET: 48 }));
 jest.mock('@/utils/database', () => ({
   initDatabase: jest.fn(),
+  importDatabaseFile: jest.fn(),
   checkpointDatabaseInBackground: jest.fn(async () => undefined),
   ensureDatabaseConnectionReady: jest.fn(async () => undefined),
 }));
@@ -73,14 +77,18 @@ let renderer: TestRenderer.ReactTestRenderer | undefined;
 let previousAppState: typeof AppState.currentState;
 const listeners = new Set<(state: AppStateStatus) => void>();
 const initialize = jest.mocked(initDatabase);
+const pickDocument = jest.mocked(getDocumentAsync);
+const importBackup = jest.mocked(importDatabaseFile);
+const asset = { name: '仓库备份.db', uri: 'file:///cache/warehouse.db' };
 const hasText = (value: string) => renderer!.root.findAllByType(Text)
   .some(node => node.props.children === value);
-const pressRetry = async () => {
+const press = async (text: string) => {
   const button = renderer!.root.findAllByType(TouchableOpacity).find(node =>
-    node.findAllByType(Text).some(label => label.props.children === '重试初始化'));
+    node.findAllByType(Text).some(label => label.props.children === text));
   expect(button).toBeDefined();
   await act(async () => { button!.props.onPress(); });
 };
+const pressRetry = () => press('重试初始化');
 const mountAndInitialize = async () => {
   await act(async () => { renderer = TestRenderer.create(<RootLayout />); });
   await act(async () => { await jest.advanceTimersByTimeAsync(0); });
@@ -99,6 +107,8 @@ beforeEach(() => {
   jest.useFakeTimers();
   jest.clearAllMocks();
   initialize.mockReset().mockResolvedValue(undefined);
+  pickDocument.mockReset().mockResolvedValue({ canceled: true, assets: null });
+  importBackup.mockReset();
   previousAppState = AppState.currentState;
   AppState.currentState = 'active';
   listeners.clear();
@@ -169,4 +179,54 @@ it('keeps retry available after another initialization failure and admits the ap
   expect(renderer!.root.findAllByType(Stack)).toHaveLength(1);
   expect(hasText('重试初始化')).toBe(false);
   expect(AppState.addEventListener).toHaveBeenCalledTimes(1);
+});
+
+it('requires confirmation before replacing the database and opens the app after startup recovery', async () => {
+  initialize.mockRejectedValueOnce(new Error('数据库损坏'));
+  pickDocument.mockResolvedValue({ canceled: false, assets: [asset] });
+  let completeRestore!: (result: Awaited<ReturnType<typeof importDatabaseFile>>) => void;
+  importBackup.mockReturnValue(new Promise(resolve => { completeRestore = resolve; }));
+
+  await mountAndInitialize();
+  await press('从备份恢复');
+  expect(hasText(asset.name)).toBe(true);
+  expect(importBackup).not.toHaveBeenCalled();
+  await press('确认恢复');
+  expect(importBackup).toHaveBeenCalledWith(asset, { recoverAtStartup: true });
+  expect(hasText('正在恢复数据库')).toBe(true);
+  expect(renderer!.root.findAllByType(TouchableOpacity)).toHaveLength(0);
+  expectDatabaseLifecycleInactive();
+
+  await act(async () => { completeRestore({ success: true, message: '数据库已恢复', needRestart: false }); });
+  expect(initialize).toHaveBeenCalledTimes(2);
+  expect(renderer!.root.findAllByType(Stack)).toHaveLength(1);
+  expect(OtaStartup).toHaveBeenCalled();
+});
+
+it('allows cancellation, reports an invalid backup and leaves startup actions available', async () => {
+  initialize.mockRejectedValueOnce(new Error('数据库损坏'));
+  pickDocument.mockResolvedValue({ canceled: false, assets: [asset] });
+  importBackup.mockResolvedValue({ success: false, message: '数据库表 入库记录 缺少字段: warehouse_name' });
+
+  await mountAndInitialize();
+  await press('从备份恢复');
+  await press('取消');
+  expect(hasText(asset.name)).toBe(false);
+  expect(importBackup).not.toHaveBeenCalled();
+
+  await press('从备份恢复');
+  await press('确认恢复');
+  expect(hasText('数据库表 入库记录 缺少字段: warehouse_name')).toBe(true);
+  expect(hasText('从备份恢复')).toBe(true);
+  expect(hasText('重试初始化')).toBe(true);
+  expectDatabaseLifecycleInactive();
+});
+
+it('continues to offer only initialization retry on Web', async () => {
+  jest.replaceProperty(Platform, 'OS', 'web');
+  initialize.mockRejectedValueOnce(new Error('初始化失败'));
+
+  await mountAndInitialize();
+  expect(hasText('重试初始化')).toBe(true);
+  expect(hasText('从备份恢复')).toBe(false);
 });

@@ -954,7 +954,9 @@ class AutoDatabaseSnapshotProvider : ContentProvider() {
     return readLegacyUpdateServerMirror()
   }
 
-  private fun isRestorePending(databaseFile: File): Boolean = File("${databaseFile.absolutePath}.backup").exists()
+  private fun isRestorePending(databaseFile: File): Boolean =
+    File("${databaseFile.absolutePath}.restore-in-progress").exists() ||
+      File("${databaseFile.absolutePath}.backup").exists()
 
   private fun readConfigValue(database: SQLiteDatabase, key: String): String? = database.rawQuery(
     "SELECT value FROM [系统配置] WHERE key = ? LIMIT 1", arrayOf(key)

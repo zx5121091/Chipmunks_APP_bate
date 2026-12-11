@@ -33,6 +33,7 @@ jest.mock('expo-file-system/legacy', () => {
       return entry ? { exists: true, isDirectory: entry.isDirectory(), size: entry.size } : { exists: false };
     },
     readDirectoryAsync: async (uri: string) => disk.readdirSync(fileURLToPath(uri)),
+    writeAsStringAsync: async (uri: string, value: string) => disk.writeFileSync(fileURLToPath(uri), value),
     makeDirectoryAsync: async (uri: string, options: { intermediates: boolean }) =>
       disk.mkdirSync(fileURLToPath(uri), { recursive: options.intermediates }),
     readAsStringAsync: async (uri: string, options: { position: number; length: number }) =>
@@ -157,6 +158,11 @@ it('migrates an existing device and restores its settings and saved work from on
   const read = getPortableSetting(STORAGE_KEYS.SOUND_ENABLED);
   const oldWrite = setPortableSetting(STORAGE_KEYS.SOUND_ENABLED, 'stale save');
   const oldWriteResult = expect(oldWrite).rejects.toThrow('数据库已恢复');
+  const oldScan = database.addMaterial({
+    id: 'old-scan-during-restore', order_no: 'OLD-SCAN', customer_name: 'Test', model: 'TEST', batch: '', quantity: 1,
+    productionDate: '', traceNo: 'OLD-SCAN-TRACE', raw_content: 'stale scan',
+  });
+  const oldScanResult = expect(oldScan).rejects.toThrow('数据库已恢复');
   try {
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(connections.size).toBe(0);
@@ -168,6 +174,8 @@ it('migrates an existing device and restores its settings and saved work from on
   await expect(wake).resolves.toBeUndefined();
   await expect(read).resolves.toBe('false');
   await oldWriteResult;
+  await oldScanResult;
+  await expect(database.getMaterialById('old-scan-during-restore')).resolves.toBeNull();
   expect(mockMaintenance.releaseAsync).toHaveBeenCalledTimes(3);
 
   mockMaintenance.acquireAsync.mockResolvedValueOnce(false);
@@ -204,6 +212,56 @@ it('migrates an existing device and restores its settings and saved work from on
   expect(connections.size).toBe(0);
   await expect(database.initDatabase()).resolves.toBeUndefined();
   expect(fs.existsSync(rollback)).toBe(false);
+  await expect(AsyncStorage.getItem(DATABASE_RESTORE_JOURNAL_KEY)).resolves.toBeNull();
+  await expect(getPortableSetting(STORAGE_KEYS.SOUND_ENABLED)).resolves.toBe('false');
+});
+
+it('preserves a legacy orphan, then repairs a blocked startup from a validated picker backup', async () => {
+  Object.defineProperty(Platform, 'OS', { configurable: true, value: 'android' });
+  mockDocumentRoot = path.join(fixture, 'startup-repair');
+  const directory = path.join(mockDocumentRoot, 'SQLite');
+  fs.mkdirSync(directory, { recursive: true });
+  await AsyncStorage.clear();
+  const database = require('../database') as typeof import('../database');
+  await database.reinitializeDatabase();
+  await setPortableSetting(STORAGE_KEYS.SOUND_ENABLED, 'false');
+  const { DATABASE_RESTORE_JOURNAL_KEY } = require('../databaseRestoreJournal') as typeof import('../databaseRestoreJournal');
+  const live = path.join(directory, 'palm_warehouse_v2.db');
+  const rollback = `${live}.backup`;
+  const exported = await database.exportDatabaseFile();
+  expect(exported.success).toBe(true);
+  fs.writeFileSync(rollback, 'legacy-orphan');
+  await expect(database.reinitializeDatabase()).resolves.toBeUndefined();
+  const orphan = fs.readdirSync(directory).find(name => name.startsWith('palm_warehouse_v2.db.backup.preserved-'));
+  expect(orphan).toBeDefined();
+  expect(fs.readFileSync(path.join(directory, orphan!), 'utf8')).toBe('legacy-orphan');
+  expect(fs.existsSync(rollback)).toBe(false);
+
+  await database.checkpointDatabaseToDisk();
+  const originalBytes = fs.readFileSync(live);
+  fs.writeFileSync(rollback, 'x');
+  const interrupted = JSON.stringify({
+    version: 1, phase: 'pending', startedAtMs: Date.now(), hadOriginal: true,
+    databasePath: pathToFileURL(live).href, backupPath: pathToFileURL(rollback).href,
+  });
+  await AsyncStorage.setItem(DATABASE_RESTORE_JOURNAL_KEY, interrupted);
+  await expect(database.reinitializeDatabase()).rejects.toThrow('不是完整的 SQLite 文件');
+  expect(fs.readFileSync(live)).toEqual(originalBytes);
+  expect(fs.readFileSync(rollback, 'utf8')).toBe('x');
+  expect(connections.size).toBe(0);
+  fs.writeFileSync(live, 'unreadable-original');
+  fs.writeFileSync(`${live}-wal`, 'old-wal');
+
+  await expect(database.importDatabaseFile(restoreAsset(exported.filePath!), { recoverAtStartup: true })).resolves.toMatchObject({
+    success: true, needRestart: false, missingPortableSettings: false,
+  });
+  const preserved = fs.readdirSync(directory).find(name => name.startsWith('.restore-preserved-'));
+  expect(preserved).toBeDefined();
+  const readPreserved = (file: string) => fs.readFileSync(path.join(directory, preserved!, file), 'utf8');
+  expect(readPreserved(path.basename(live))).toBe('unreadable-original');
+  expect(readPreserved(`${path.basename(live)}-wal`)).toBe('old-wal');
+  expect(readPreserved(path.basename(rollback))).toBe('x');
+  expect(readPreserved('restore-journal.json')).toBe(interrupted);
   await expect(AsyncStorage.getItem(DATABASE_RESTORE_JOURNAL_KEY)).resolves.toBeNull();
   await expect(getPortableSetting(STORAGE_KEYS.SOUND_ENABLED)).resolves.toBe('false');
 });

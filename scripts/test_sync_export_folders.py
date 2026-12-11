@@ -330,6 +330,43 @@ class WarehouseArchiveTest(unittest.TestCase):
         self.assertEqual(Path(self.upload(endpoint, body=current, **args)['path']), path)
         self.assertNotEqual(path.read_bytes(), saved)
 
+    def test_equal_inventory_revision_only_accepts_matching_business_content(self):
+        args = {'file_name': '盘点.xlsx', 'warehouse_name': '主仓'}
+        endpoint = server.Inventory()
+        def archive(quantity, *, retry=False):
+            workbook = load_workbook(io.BytesIO(self.workbook_bytes(quantity, 'stable-count', 3)))
+            detail = workbook.create_sheet('盘点明细')
+            detail.append(['数量', '创建时间'])
+            values = [quantity, 2]
+            for value in reversed(values) if retry else values:
+                detail.append([value, '2026-12-11 09:00:01' if retry else '2026-12-11 09:00:00'])
+            if retry:
+                workbook.properties.creator = 'Different export'
+            stream = io.BytesIO()
+            workbook.save(stream)
+            workbook.close()
+            return stream.getvalue()
+
+        path = Path(self.upload(endpoint, body=archive(7), **args)['path'])
+        saved = path.read_bytes()
+        self.notifications.reset_mock()
+
+        # A restored PDA can reach the same revision through a different set of edits.
+        status, result = self.request(endpoint, params=args, body=archive(12),
+                                      content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        self.assertEqual(status, 200)
+        self.assertFalse(result['success'])
+        self.assertEqual(result['code'], 'INVENTORY_ARCHIVE_CONFLICT')
+        self.assertNotIn('path', result)
+        self.assertFalse(any(call.args[1] == 'success' for call in self.notifications.call_args_list))
+        self.assertEqual(path.read_bytes(), saved)
+        self.assertEqual(list(path.parent.iterdir()), [path])
+
+        self.notifications.reset_mock()
+        self.assertEqual(self.upload(endpoint, body=archive(7, retry=True), **args)['message'], '此版本已归档')
+        self.notifications.assert_not_called()
+        self.assertEqual(path.read_bytes(), saved)
+
     def test_summary_rows_do_not_inflate_the_notification(self):
         for endpoint, category, detail in ((server.Inventory(), 'inventory', '盘点明细'), (server.Inbound(), 'inbound', '入库明细')):
             workbook = Workbook()

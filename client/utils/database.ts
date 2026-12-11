@@ -9,6 +9,7 @@ import { Base64 } from 'js-base64';
 import { STORAGE_KEYS, UPDATE_CONFIG, ExportType, SyncConfig } from '@/constants/config';
 import { formatDate, getISODateTime, getToday, getTodayLocal } from './time';
 import { parseQuantity } from './quantity';
+import { DocumentSyncSnapshotChangedError, inboundSyncContentVersion } from './inboundExport';
 import { getTraceIdentity } from './scannerInput';
 import { normalizeOrderBatch } from './orderMaterialGroups';
 import { buildSalesReturnNotes, SalesReturnScanRejectionError } from './salesReturn';
@@ -29,7 +30,7 @@ import { safeJsonParseNullable } from './json';
 import { logger } from './logger';
 import { bindingMatchesVersion, getBindingVersions, normalizeBindingVersions } from './bindingVersions';
 import { getDatabaseBackupDateString, sanitizeBackupFileName } from './backupNaming';
-import { createValidatedDatabaseSnapshot } from './sqliteSnapshot';
+import { createValidatedDatabaseSnapshot, openSnapshotConnection } from './sqliteSnapshot';
 import {
   getPortableSetting, PORTABLE_RELABEL_PREFIXES, PORTABLE_SETTING_KEYS, PORTABLE_SETTINGS_MARKER,
 } from './portableSettings';
@@ -55,12 +56,12 @@ import {
   releaseWorkDraftIsolationAttempt, rollbackWorkDraftIsolation,
 } from './workDraftIsolation';
 import {
-  beginDatabaseRestoreJournal, completeDatabaseRestoreJournal,
+  armDatabaseRestoreJournal, beginDatabaseRepairJournal, beginDatabaseRestoreJournal, completeDatabaseRestoreJournal,
+  databaseRestoreCandidatePath, databaseRestoreMarkerPath, replaceDatabaseWithValidatedCopy,
   recoverInterruptedDatabaseRestore, releaseDatabaseRestoreJournal,
   DATABASE_RESTORE_JOURNAL_KEY,
 } from './databaseRestoreJournal';
 import {
-  buildInboundModelVersionKey,
   deduplicateInboundRowsById,
   normalizeInboundModel,
   normalizeInboundVersion,
@@ -133,6 +134,20 @@ const DATABASE_BACKUP_BUSINESS_TABLES = (Object.keys(DATABASE_BACKUP_TABLE_CLASS
 const SQL_METHOD_NAMES = new Set(['execAsync', 'getAllAsync', 'getFirstAsync', 'runAsync']);
 const translatedDatabaseCache = new WeakMap<object, SQLite.SQLiteDatabase>();
 
+type DatabaseRow = Record<string, unknown>;
+const hidePackageMatchColumns = (result: DatabaseRow | DatabaseRow[] | null) => {
+  const hideFromRow = (row: DatabaseRow | null) => {
+    if (!row || !('match_package_key' in row)) return;
+    // Keep the indexed projection out of public rows, wildcard joins and exports.
+    delete row.match_root_package_key;
+    delete row.match_parent_package_key;
+    delete row.match_package_key;
+  };
+  if (Array.isArray(result)) result.forEach(hideFromRow);
+  else hideFromRow(result);
+  return result;
+};
+
 const translateDatabaseSql = (sql: string): string =>
   (Object.entries(DATABASE_TABLE_NAMES) as Array<[LogicalDatabaseTableName, string]>).reduce(
     (translatedSql, [logicalName, physicalName]) =>
@@ -159,8 +174,13 @@ const wrapDatabaseWithChineseTableNames = (
       }
 
       if (SQL_METHOD_NAMES.has(String(property))) {
-        return (sql: string, ...args: unknown[]) =>
-          Reflect.apply(value, target, [translateDatabaseSql(sql), ...args]);
+        return (sql: string, ...args: unknown[]) => {
+          const result = Reflect.apply(value, target, [translateDatabaseSql(sql), ...args]);
+          if (sql.includes('*') && (property === 'getAllAsync' || property === 'getFirstAsync')) {
+            return (result as Promise<DatabaseRow | DatabaseRow[] | null>).then(hidePackageMatchColumns);
+          }
+          return result;
+        };
       }
 
       return value.bind(target);
@@ -195,8 +215,18 @@ const isWebPlatform = Platform.OS === 'web';
 // Web 预览适配器以相同的版本键和冲突规则投影历史绑定。
 // Keep the legacy first version in the binding row. Only additional versions live in
 // the child table, so existing databases need no destructive conversion.
-const packageIdentitySql = (column: string) =>
+const extractPackageIdentitySql = (column: string) =>
   `CASE WHEN json_valid(${column}) THEN COALESCE(json_extract(${column}, '$[1]'), ${column}) ELSE ${column} END`;
+const packageMatchColumn = (column: string) => column.replace(/[^.]+$/, 'match_$&');
+const packageIdentitySql = (column: string) =>
+  isWebPlatform ? extractPackageIdentitySql(column) : packageMatchColumn(column);
+const PACKAGE_KEY_COLUMNS = {
+  materials: ['package_key'],
+  unpack_records: ['package_key', 'parent_package_key', 'root_package_key'],
+  inbound_records: ['package_key'],
+  inventory_check_records: ['package_key'],
+  sales_return_records: ['package_key'],
+};
 
 const INVENTORY_BINDING_LOOKUP_SOURCE = `(
   SELECT scan_model, version, inventory_code, supplier FROM inventory_bindings
@@ -2891,6 +2921,58 @@ const ensureTraceNoUniqueIndexes = async (database: SQLite.SQLiteDatabase): Prom
   await ensureTraceNoUniqueIndex(database, 'inbound_records', 'idx_inbound_records_trace_unique');
 };
 
+const ensurePackageMatchIndexes = async (database: SQLite.SQLiteDatabase): Promise<void> => {
+  const schemaObjects = await database.getAllAsync<{ name: string }>(
+    "SELECT name FROM sqlite_master WHERE name GLOB 'idx_*_match_*package_key' OR name GLOB 'trg_*_package_match_*'",
+  );
+  const existingNames = new Set(schemaObjects.map(({ name }) => name));
+  const pendingTables = Object.entries(PACKAGE_KEY_COLUMNS).filter(([table, columns]) =>
+    !columns.every(column => existingNames.has(`idx_${table}_${packageMatchColumn(column)}`)) ||
+    !existingNames.has(`trg_${table}_package_match_insert`) || !existingNames.has(`trg_${table}_package_match_update`),
+  );
+  if (!pendingTables.length) return;
+
+  await runDatabaseTransaction(database, 'migratePackageMatchIndexes', async transaction => {
+    for (const [table, columns] of pendingTables) {
+      const tableColumns = await transaction.getAllAsync<{ name: string }>(`PRAGMA table_info(${table})`);
+      for (const column of columns) {
+        const matchColumn = packageMatchColumn(column);
+        if (!tableColumns.some(({ name }) => name === matchColumn)) {
+          // No type affinity: preserve even non-text scalar results from historical JSON.
+          await transaction.execAsync(`ALTER TABLE ${table} ADD COLUMN ${matchColumn}`);
+        }
+      }
+      const assignments = (prefix: string) => columns.map(column =>
+        `${packageMatchColumn(column)} = ${extractPackageIdentitySql(`${prefix}${column}`)}`).join(', ');
+      const differs = (prefix: string) => columns.map(column =>
+        `${prefix}${packageMatchColumn(column)} IS NOT ${extractPackageIdentitySql(`${prefix}${column}`)}`).join(' OR ');
+      await transaction.execAsync(`UPDATE ${table} SET ${assignments('')} WHERE ${differs('')}`);
+
+      // The Android backup worker may use SQLite without JSON. VACUUM can copy
+      // ordinary columns and indexes without executing these application write triggers.
+      for (const column of columns) {
+        const matchColumn = packageMatchColumn(column);
+        await transaction.execAsync(`
+          CREATE INDEX IF NOT EXISTS idx_${table}_${matchColumn} ON ${table} (${matchColumn})
+          WHERE ${matchColumn} IS NOT NULL
+        `);
+      }
+      await transaction.execAsync(`
+        CREATE TRIGGER IF NOT EXISTS trg_${table}_package_match_insert AFTER INSERT ON ${table}
+        WHEN ${differs('NEW.')}
+        BEGIN
+          UPDATE ${table} SET ${assignments('NEW.')} WHERE rowid = NEW.rowid;
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_${table}_package_match_update AFTER UPDATE OF ${columns.join(', ')} ON ${table}
+        WHEN ${differs('NEW.')}
+        BEGIN
+          UPDATE ${table} SET ${assignments('NEW.')} WHERE rowid = NEW.rowid;
+        END;
+      `);
+    }
+  });
+};
+
 const ensureRollingInventoryTraceNoIndex = async (
   database: SQLite.SQLiteDatabase
 ): Promise<void> => {
@@ -2939,21 +3021,13 @@ const withDatabaseMaintenanceLease = async <T,>(task: () => Promise<T>): Promise
   finally { await maintenance.releaseAsync(); }
 };
 
-const initializeDatabaseOnQueue = async (recover = true): Promise<void> => {
-  if (db && !databaseNeedsClose) return;
-  await closeActiveDatabase();
-  if (recover) {
-    const restoreJournal = await AsyncStorage.getItem(DATABASE_RESTORE_JOURNAL_KEY);
-    if (restoreJournal !== null) {
-      await withDatabaseMaintenanceLease(recoverInterruptedDatabaseRestore);
-    } else await recoverInterruptedDatabaseRestore();
-    await recoverInterruptedWorkDraftIsolation();
-  }
+const openInitializedDatabaseOnQueue = async (validate?: (connection: SQLite.SQLiteDatabase) => Promise<void>): Promise<void> => {
   await runWithTransientDatabaseRetry('initDatabase', async () => {
     await closeActiveDatabase();
     const connection = await openWarehouseDatabase();
     try {
       await performDatabaseInitialization(connection);
+      await validate?.(connection);
       db = connection;
     } catch (error) {
       try { await closeDatabase(connection); }
@@ -2966,6 +3040,51 @@ const initializeDatabaseOnQueue = async (recover = true): Promise<void> => {
     }
   }, [120, 300]);
   databaseConnectionActivityAt = Date.now();
+};
+
+const initializeDatabaseOnQueue = async (recover = true): Promise<void> => {
+  if (db && !databaseNeedsClose) return;
+  await closeActiveDatabase();
+  if (recover) {
+    const restoreJournal = await AsyncStorage.getItem(DATABASE_RESTORE_JOURNAL_KEY);
+    if (restoreJournal !== null) {
+      await withDatabaseMaintenanceLease(async () => {
+        try {
+          await recoverInterruptedWorkDraftIsolation();
+          const recovery = await recoverInterruptedDatabaseRestore(validateRestoreFile, repair => openInitializedDatabaseOnQueue(
+            repair ? validateRestoredDatabaseSchema : undefined,
+          ));
+          if (recovery === 'repaired') databaseRestoreGeneration++;
+        } catch (error) {
+          if (db) databaseNeedsClose = true;
+          throw error;
+        }
+      });
+    } else {
+      if (FileSystem.documentDirectory) {
+        const databasePath = getDatabaseFilePath();
+        if (await hasUntrackedRestoreFiles(databasePath) && !await hasSQLiteHeader(databasePath)) {
+          throw new Error('原数据库无法打开，已保留旧恢复副本，请选择有效的数据库备份');
+        }
+      }
+      await recoverInterruptedWorkDraftIsolation();
+    }
+  }
+  if (!db) await openInitializedDatabaseOnQueue();
+  if (recover && FileSystem.documentDirectory) {
+    const databasePath = getDatabaseFilePath();
+    try {
+      if (await hasUntrackedRestoreFiles(databasePath)) {
+        await withDatabaseMaintenanceLease(async () => {
+          if (await AsyncStorage.getItem(DATABASE_RESTORE_JOURNAL_KEY) === null) {
+            await quarantineUntrackedRestoreFiles(databasePath);
+          }
+        });
+      }
+    } catch (error) {
+      logger.warn('[initDatabase] 暂未归档旧版数据库恢复副本:', error);
+    }
+  }
 };
 
 export const initDatabase = (): Promise<void> => {
@@ -3387,7 +3506,7 @@ const performDatabaseInitialization = async (db: SQLite.SQLiteDatabase): Promise
   if (!ruleColumns.some(column => column.name === 'packaging_fields')) {
     await db.execAsync('ALTER TABLE qr_code_rules ADD COLUMN packaging_fields TEXT');
   }
-  for (const table of ['materials', 'unpack_records', 'inbound_records', 'inventory_check_records', 'sales_return_records']) {
+  for (const table of Object.keys(PACKAGE_KEY_COLUMNS)) {
     const columns = await db.getAllAsync<{ name: string }>(`PRAGMA table_info(${table})`);
     if ((table === 'inbound_records' || table === 'inventory_check_records') &&
         !columns.some(column => column.name === 'scanned_at')) {
@@ -3396,9 +3515,7 @@ const performDatabaseInitialization = async (db: SQLite.SQLiteDatabase): Promise
     if (!columns.some(column => column.name === 'package_key')) {
       await db.execAsync(`ALTER TABLE ${table} ADD COLUMN package_key TEXT`);
     }
-    // The Android background backup worker uses the system SQLite build, which
-    // may not include JSON functions. Keep package identity extraction in app
-    // queries, but do not persist an expression index that VACUUM must rebuild.
+    // Retire the old expression index before installing the plain match index.
     await db.execAsync(`DROP INDEX IF EXISTS idx_${table}_package_identity`);
     await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_${table}_package_key ON ${table} (package_key)`);
   }
@@ -3419,6 +3536,7 @@ const performDatabaseInitialization = async (db: SQLite.SQLiteDatabase): Promise
     CREATE INDEX IF NOT EXISTS idx_materials_legacy_package ON materials (rule_id, sourceNo) WHERE package_key IS NULL;
     CREATE INDEX IF NOT EXISTS idx_inbound_legacy_package ON inbound_records (rule_id, sourceNo) WHERE package_key IS NULL;
   `);
+  await ensurePackageMatchIndexes(db);
   await runDatabaseTransaction(db, 'migrateLegacyRuleFields', async transaction => {
     const rows = await transaction.getAllAsync<RuleRecordRow>('SELECT * FROM qr_code_rules');
     for (const row of rows) {
@@ -3738,13 +3856,6 @@ export const upsertOrder = async (
   warehouse?: OrderWarehouseInfo
 ): Promise<void> => {
   try {
-    // 首次使用时先建立数据库连接。
-    if (!db) {
-      logger.warn('[upsertOrder] 数据库未初始化，等待初始化...');
-      await initDatabase();
-      logger.log('[upsertOrder] 数据库初始化完成');
-    }
-
     const database = getDb();
     await runExclusiveWriteTransaction(database, 'upsertOrder', async (transactionDatabase) => {
       await upsertOrderWithDatabase(transactionDatabase, orderNo, customerName, warehouse);
@@ -4547,7 +4658,6 @@ const allocateSalesReturnWithDatabase = async (
 export const saveSalesReturnWithOrder = async (params: {
   material: MaterialWritePayload; requiredQuantity: number; notes?: string
 }): Promise<SalesReturnRecord> => {
-  if (!db) await initDatabase();
   const material = prepareMaterialWritePayload(params.material);
   const quantity = parseQuantity(material.quantity, { min: 1 });
   const required = parseQuantity(params.requiredQuantity, { min: 1 });
@@ -4776,13 +4886,6 @@ export const addMaterialsBatch = async (
   }>
 ): Promise<string[]> => {
   try {
-    // 首次使用时先建立数据库连接。
-    if (!db) {
-      logger.warn('[addMaterialsBatch] 数据库未初始化，等待初始化...');
-      await initDatabase();
-      logger.log('[addMaterialsBatch] 数据库初始化完成');
-    }
-
     const database = getDb();
     logger.log('[addMaterialsBatch] 开始批量添加，数量:', materials.length);
 
@@ -5042,13 +5145,6 @@ export const addMaterial = async (material: MaterialWritePayload): Promise<strin
     logger.log('[addMaterial] db状态', db ? '已初始化' : 'null');
     logger.log('[addMaterial] 全局isInitializing', isInitializing);
 
-    // 首次使用时先建立数据库连接。
-    if (!db) {
-      logger.warn('[addMaterial] 数据库未初始化，等待初始化...');
-      await initDatabase();
-      logger.log('[addMaterial] 数据库初始化完成');
-    }
-
     const database = getDb();
     const preparedMaterial = prepareMaterialWritePayload(material);
     logger.log('[addMaterial] 获取数据库连接成功');
@@ -5067,12 +5163,6 @@ export const addMaterialWithOrder = async (
   warehouse?: OrderWarehouseInfo
 ): Promise<string> => {
   try {
-    if (!db) {
-      logger.warn('[addMaterialWithOrder] 数据库未初始化，等待初始化...');
-      await initDatabase();
-      logger.log('[addMaterialWithOrder] 数据库初始化完成');
-    }
-
     const database = getDb();
     const preparedMaterial = prepareMaterialWritePayload(material);
     const materialId = await runExclusiveWriteTransaction(
@@ -5390,7 +5480,7 @@ const getInternalLabelJob = async (database: SQLite.SQLiteDatabase, id: string) 
 const pendingInternalLabelChanges = new Set<Promise<unknown>>();
 
 async function writeInternalLabelChange<T>(context: string, change: (db: SQLite.SQLiteDatabase) => Promise<T>): Promise<T> {
-  const operation = initDatabase().then(() => runExclusiveWriteTransaction(getDb(), context, change));
+  const operation = runExclusiveWriteTransaction(getDb(), context, change);
   pendingInternalLabelChanges.add(operation);
   try {
     return await operation;
@@ -6563,11 +6653,6 @@ const normalizeSavedUnpackRecord = (record: UnpackRecord): UnpackRecord => {
 // 添加拆包记录
 export const addUnpackRecord = async (record: UnpackRecordInsert): Promise<string> => {
   try {
-    if (!db) {
-      logger.warn('[addUnpackRecord] 数据库未初始化，等待初始化...');
-      await initDatabase();
-    }
-
     const database = getDb();
     const insertedRecord = await insertUnpackRecord(database, record);
     return insertedRecord.id;
@@ -6683,11 +6768,6 @@ export const saveUnpackOperation = async (params: {
   }
 
   const trimmedNewTraceNo = params.newTraceNo?.trim();
-
-  if (!db) {
-    logger.warn('[saveUnpackOperation] 数据库未初始化，等待初始化...');
-    await initDatabase();
-  }
 
   const database = getDb();
   const pairId = params.operationId || generateId();
@@ -7132,7 +7212,6 @@ export const updateUnpackPrintTask = async (
   patch: Partial<Pick<UnpackPrintTask, 'status' | 'last_error' | 'last_message' | 'submitted_at'>>,
   expectedStatus?: UnpackPrintTaskStatus
 ): Promise<boolean> => {
-  if (!db) await initDatabase();
   return runExclusiveWriteTransaction(getDb(), 'updateUnpackPrintTask', async transaction => {
     const existing = await transaction.getFirstAsync<UnpackPrintTask>(
       'SELECT * FROM unpack_print_tasks WHERE pair_id = ?', [pairId]);
@@ -7147,7 +7226,6 @@ export const updateUnpackPrintTask = async (
 };
 
 export const claimUnpackPrintTask = async (pairId: string): Promise<boolean> => {
-  if (!db) await initDatabase();
   return runExclusiveWriteTransaction(getDb(), 'claimUnpackPrintTask', async transaction => {
     const existing = await transaction.getFirstAsync<UnpackPrintTask>(
       'SELECT * FROM unpack_print_tasks WHERE pair_id = ?', [pairId]);
@@ -7364,7 +7442,6 @@ export const reserveLabelCorrectionTraceNo = async <T>(
   preferredTraceNo: string,
   buildCorrectedLabel: (traceNo: string, detectCurrentRule: (content: string) => Promise<QRCodeRule | null>) => Promise<T>,
 ): Promise<T | null> => {
-  if (!db) await initDatabase();
   const sourceIdentity = getTraceIdentity(sourceTraceNo);
   return runExclusiveWriteTransaction(getDb(), 'reserveLabelCorrectionTraceNo', async (database) => {
     const detectCurrentRule = (content: string) => detectRule(content, undefined, database);
@@ -7839,23 +7916,22 @@ const buildInventoryBindingSearchClause = (keyword?: string) => {
   };
 };
 
+const getAllInventoryBindingsWithDatabase = async (database: SQLite.SQLiteDatabase): Promise<InventoryBinding[]> =>
+  hydrateInventoryBindingVersions(database, await database.getAllAsync<InventoryBinding>(
+    'SELECT * FROM inventory_bindings ORDER BY created_at DESC',
+  ));
+
 // 获取所有物料绑定
 export const getAllInventoryBindings = async (): Promise<InventoryBinding[]> => {
   try {
-    return await runDatabaseReadWithRetry('getAllInventoryBindings', async () => {
-      const database = getDb();
-      const results = await database.getAllAsync<InventoryBinding>(
-        'SELECT * FROM inventory_bindings ORDER BY created_at DESC'
-      );
-      return hydrateInventoryBindingVersions(database, results);
-    });
+    return await runDatabaseReadWithRetry('getAllInventoryBindings', () => getAllInventoryBindingsWithDatabase(getDb()));
   } catch (error) {
     logger.error('获取物料绑定列表失败:', error);
     throw error;
   }
 };
 
-const hydrateInboundRecordRows = async (rows: InboundRecordRow[]): Promise<InboundRecord[]> => {
+const hydrateInboundRecordRows = async (database: SQLite.SQLiteDatabase, rows: InboundRecordRow[]): Promise<InboundRecord[]> => {
   const uniqueRows = deduplicateInboundRowsById(rows);
   const normalizedRows = uniqueRows.map((row) => ({
     ...row,
@@ -7864,19 +7940,9 @@ const hydrateInboundRecordRows = async (rows: InboundRecordRow[]): Promise<Inbou
     inventory_code: String(row.inventory_code || '').trim(),
     rawContent: row.rawContent ?? row.raw_content ?? '',
   }));
-  const missingInventoryCodeKeys = new Set(
-    normalizedRows
-      .filter((row) => !row.inventory_code && row.scan_model)
-      .map((row) => buildInboundModelVersionKey(row.scan_model, row.version))
-  );
-  let bindings: InventoryBinding[] = [];
-  if (missingInventoryCodeKeys.size > 0) {
-    try {
-      bindings = await getAllInventoryBindings();
-    } catch (error) {
-      logger.warn('[hydrateInboundRecordRows] 读取物料绑定失败，保留原入库记录:', error);
-    }
-  }
+  const bindings = normalizedRows.some(row => !row.inventory_code && row.scan_model)
+    ? await getAllInventoryBindingsWithDatabase(database)
+    : [];
 
   return normalizedRows.map((row) => {
     const inventoryCode =
@@ -8189,6 +8255,15 @@ const assertInventoryBindingReturnLinks = async (
   if (allocations.some(record => protectedReturnIds.has(record.return_id))) throw failure();
 };
 
+const markInboundDocumentsForResync = async (database: SQLite.SQLiteDatabase, rows: InboundSyncScope[]) => {
+  const documents = new Map(rows.map(scope => [
+    JSON.stringify([scope.inbound_no, scope.warehouse_id, scope.erp_account_key?.trim() || '']), scope,
+  ]));
+  for (const scope of documents.values()) {
+    await writeDocumentSyncStatus(database, scope, 'pending');
+  }
+};
+
 const syncInventoryCodeToHistoricalRecordsWithDatabase = async (
   database: SQLite.SQLiteDatabase,
   scanModel: string,
@@ -8217,10 +8292,17 @@ const syncInventoryCodeToHistoricalRecordsWithDatabase = async (
      AND ${excludeInternalLabelHistory()}`,
     [normalizedInventoryCode, normalizedModel, normalizedVersion]
   );
+  const changedInboundRows = `TRIM(scan_model) = ? COLLATE NOCASE AND COALESCE(TRIM(version), '') = ? COLLATE NOCASE
+    AND ${excludeInternalLabelHistory()} AND COALESCE(TRIM(inventory_code), '') <> ?`;
+  const changedInboundParams = [normalizedModel, normalizedVersion, normalizedInventoryCode || ''];
+  const affectedRows = await database.getAllAsync<InboundSyncScope>(
+    `SELECT inbound_no, warehouse_id, erp_account_key FROM inbound_records WHERE ${changedInboundRows}`,
+    changedInboundParams,
+  );
+  await markInboundDocumentsForResync(database, affectedRows);
   await database.runAsync(
-    `UPDATE inbound_records SET inventory_code = ? WHERE TRIM(scan_model) = ? COLLATE NOCASE AND COALESCE(TRIM(version), '') = ? COLLATE NOCASE
-     AND ${excludeInternalLabelHistory()}`,
-    [normalizedInventoryCode, normalizedModel, normalizedVersion]
+    `UPDATE inbound_records SET inventory_code = ? WHERE ${changedInboundRows}`,
+    [normalizedInventoryCode, ...changedInboundParams],
   );
   // Completed inventory counts keep the code captured alongside their ERP stock snapshot.
 };
@@ -8232,6 +8314,25 @@ const getInventoryBindingsForModel = async (
   await database.getAllAsync<InventoryBinding>(
     'SELECT * FROM inventory_bindings WHERE TRIM(scan_model) = ? COLLATE NOCASE ORDER BY created_at DESC', [model.trim()],
   ));
+
+const invalidateChangedLegacyInboundBindings = async (
+  database: SQLite.SQLiteDatabase,
+  model: string,
+  previous: InventoryBinding[],
+) => {
+  // Older rows without a stored code derive it when read, including a generic binding fallback.
+  const rows = await database.getAllAsync<InboundSyncScope & Pick<InboundRecord, 'scan_model' | 'version'>>(
+    `SELECT inbound_no, warehouse_id, erp_account_key, scan_model, version FROM inbound_records
+     WHERE TRIM(scan_model) = ? COLLATE NOCASE AND COALESCE(TRIM(inventory_code), '') = ''`,
+    [model],
+  );
+  if (!rows.length) return;
+  const current = await getInventoryBindingsForModel(database, model);
+  await markInboundDocumentsForResync(database, rows.filter(row =>
+    resolveInboundInventoryCodeFromBindings(previous, row.scan_model, row.version) !==
+    resolveInboundInventoryCodeFromBindings(current, row.scan_model, row.version),
+  ));
+};
 
 export const getInventoryBindingsByModel = async (model: string): Promise<InventoryBinding[]> => {
   if (!model.trim()) return [];
@@ -8255,7 +8356,7 @@ const assertInventoryBindingAvailable = async (
   database: SQLite.SQLiteDatabase,
   binding: Pick<InventoryBinding, 'scan_model' | 'inventory_code' | 'versions'>,
   excludedId?: string,
-): Promise<void> => {
+): Promise<InventoryBinding[]> => {
   const codeMatch = await database.getFirstAsync<{ id: string }>(
     'SELECT id FROM inventory_bindings WHERE TRIM(inventory_code) = ? COLLATE NOCASE',
     [binding.inventory_code],
@@ -8263,12 +8364,12 @@ const assertInventoryBindingAvailable = async (
   if (codeMatch && codeMatch.id !== excludedId) {
     throw new Error(`存货编码「${binding.inventory_code}」已存在，请编辑已有绑定`);
   }
-  const conflict = findBindingVersionConflict(
-    await getInventoryBindingsForModel(database, binding.scan_model), binding.versions ?? [], excludedId,
-  );
+  const previousBindings = await getInventoryBindingsForModel(database, binding.scan_model);
+  const conflict = findBindingVersionConflict(previousBindings, binding.versions ?? [], excludedId);
   if (conflict !== undefined) {
     throw new Error(`型号「${binding.scan_model}」的版本号「${conflict}」已存在绑定，请核对已有记录`);
   }
+  return previousBindings;
 };
 
 const replaceInventoryBindingAdditionalVersions = async (
@@ -8308,7 +8409,7 @@ export const addInventoryBinding = async (
     throw new Error('物料绑定的型号和存货编码不能为空');
   }
   await runExclusiveWriteTransaction(getDb(), 'addInventoryBinding', async database => {
-    await assertInventoryBindingAvailable(database, normalized);
+    const previousBindings = await assertInventoryBindingAvailable(database, normalized);
     await database.runAsync(
       'INSERT INTO inventory_bindings (id, scan_model, version, inventory_code, supplier, description, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
       [id, normalized.scan_model, versions[0] ?? '', normalized.inventory_code,
@@ -8316,6 +8417,7 @@ export const addInventoryBinding = async (
     );
     await replaceInventoryBindingAdditionalVersions(database, id, versions);
     await syncInventoryBindingVersionsToHistory(database, normalized);
+    await invalidateChangedLegacyInboundBindings(database, normalized.scan_model, previousBindings);
     await registerInventorySupplierWithDatabase(database, binding.supplier);
   });
   return id;
@@ -8346,7 +8448,10 @@ export const updateInventoryBinding = async (
       throw new Error('物料绑定的型号和存货编码不能为空');
     }
     const versionsChanged = JSON.stringify(existingVersions) !== JSON.stringify(versions);
-    await assertInventoryBindingAvailable(database, next, id);
+    const previousModel = existing.scan_model.trim();
+    const modelChanged = next.scan_model.toUpperCase() !== previousModel.toUpperCase();
+    const previousBindings = await assertInventoryBindingAvailable(database, next, id);
+    const previousModelBindings = modelChanged ? await getInventoryBindingsForModel(database, previousModel) : [];
     // Removing an alias at the same time must not bypass the return identity protection.
     if (next.inventory_code.toUpperCase() !== existing.inventory_code.trim().toUpperCase()) {
       for (const version of existingVersions.length ? existingVersions : ['']) {
@@ -8358,9 +8463,10 @@ export const updateInventoryBinding = async (
       [next.scan_model, versions[0] ?? '', next.inventory_code, next.supplier || null, next.description || null, id],
     );
     if (versionsChanged) await replaceInventoryBindingAdditionalVersions(database, id, versions);
-    if (versionsChanged || next.scan_model !== existing.scan_model.trim() ||
-        next.inventory_code !== existing.inventory_code.trim()) {
+    if (versionsChanged || next.scan_model !== previousModel || next.inventory_code !== existing.inventory_code.trim()) {
       await syncInventoryBindingVersionsToHistory(database, next);
+      await invalidateChangedLegacyInboundBindings(database, next.scan_model, previousBindings);
+      if (modelChanged) await invalidateChangedLegacyInboundBindings(database, previousModel, previousModelBindings);
     }
     await registerInventorySupplierWithDatabase(database, next.supplier);
   });
@@ -8369,9 +8475,14 @@ export const updateInventoryBinding = async (
 export const deleteInventoryBinding = async (id: string): Promise<void> => {
   if (typeof id !== 'string' || !id.trim()) return;
   await runExclusiveWriteTransaction(getDb(), 'deleteInventoryBinding', async database => {
+    const binding = await database.getFirstAsync<InventoryBinding>('SELECT * FROM inventory_bindings WHERE id = ?', [id.trim()]);
+    if (!binding) return;
+    const model = binding.scan_model.trim();
+    const previousBindings = await getInventoryBindingsForModel(database, model);
     // Explicit deletion also keeps the Web preview adapter consistent with SQLite's FK cascade.
     await database.runAsync('DELETE FROM inventory_binding_versions WHERE binding_id = ?', [id.trim()]);
     await database.runAsync('DELETE FROM inventory_bindings WHERE id = ?', [id.trim()]);
+    await invalidateChangedLegacyInboundBindings(database, model, previousBindings);
   });
 };
 
@@ -8404,9 +8515,8 @@ export const importInventoryBindings = async (
       const versions = existing ? normalizeBindingVersions([...existingVersions, ...incomingVersions]) : incomingVersions;
       const sameIdentity = !existing || existing.scan_model.trim().toUpperCase() === model.toUpperCase();
       const sameMode = !existing || Boolean(existingVersions.length) === Boolean(incomingVersions.length);
-      const conflict = findBindingVersionConflict(
-        await getInventoryBindingsForModel(database, model), versions, existing?.id,
-      );
+      const previousBindings = await getInventoryBindingsForModel(database, model);
+      const conflict = findBindingVersionConflict(previousBindings, versions, existing?.id);
       if (!sameIdentity || !sameMode || conflict !== undefined) {
         const location = binding.excelRow ? `第 ${binding.excelRow} 行：` : '';
         result.conflicts.push(`${location}${model}${incomingVersions.length ? '/' + incomingVersions.join('、') : ''}（${code}）` +
@@ -8428,6 +8538,7 @@ export const importInventoryBindings = async (
             await syncInventoryBindingVersionsToHistory(database, {
               scan_model: existing.scan_model.trim(), inventory_code: existing.inventory_code.trim(), versions,
             });
+            await invalidateChangedLegacyInboundBindings(database, model, previousBindings);
           }
           result.updated++;
         } else result.unchanged++;
@@ -8439,6 +8550,7 @@ export const importInventoryBindings = async (
         );
         await replaceInventoryBindingAdditionalVersions(database, id, versions);
         await syncInventoryBindingVersionsToHistory(database, { scan_model: model, inventory_code: code, versions });
+        await invalidateChangedLegacyInboundBindings(database, model, previousBindings);
         result.inserted++;
       }
       await registerInventorySupplierWithDatabase(database, supplier);
@@ -8631,18 +8743,18 @@ export const getInboundDocumentSummaries = async (
   }
 };
 
-export const getInboundRecordsByNo = async (
+const getInboundDocumentRows = async (
+  database: SQLite.SQLiteDatabase,
   inboundNo: string,
   warehouseId?: string,
   accountKey?: string
 ): Promise<InboundRecord[]> => {
-  try {
-    const trimmedInboundNo = inboundNo.trim();
-    if (!trimmedInboundNo) {
-      return [];
-    }
+  const trimmedInboundNo = inboundNo.trim();
+  if (!trimmedInboundNo) {
+    return [];
+  }
 
-    let sql = `SELECT
+  let sql = `SELECT
       i.id,
       i.inbound_no,
       i.warehouse_id,
@@ -8673,24 +8785,31 @@ export const getInboundRecordsByNo = async (
       i.sync_message
     FROM inbound_records i
     WHERE i.inbound_no = ?`;
-    const params: SQLite.SQLiteBindValue[] = [trimmedInboundNo];
+  const params: SQLite.SQLiteBindValue[] = [trimmedInboundNo];
 
-    if (warehouseId) {
-      sql += ' AND i.warehouse_id = ?';
-      params.push(warehouseId);
-    }
+  if (warehouseId) {
+    sql += ' AND i.warehouse_id = ?';
+    params.push(warehouseId);
+  }
 
-    if (accountKey !== undefined) {
-      sql += " AND COALESCE(TRIM(i.erp_account_key), '') = ?";
-      params.push(accountKey.trim());
-    }
-    sql += ' ORDER BY i.created_at DESC, i.id DESC';
+  if (accountKey !== undefined) {
+    sql += " AND COALESCE(TRIM(i.erp_account_key), '') = ?";
+    params.push(accountKey.trim());
+  }
+  sql += ' ORDER BY i.created_at DESC, i.id DESC';
 
-    const rows = await runDatabaseReadWithRetry('getInboundRecordsByNo', () =>
-      getDb().getAllAsync<InboundRecordRow>(sql, params)
+  return hydrateInboundRecordRows(database, await database.getAllAsync<InboundRecordRow>(sql, params));
+};
+
+export const getInboundRecordsByNo = async (
+  inboundNo: string,
+  warehouseId?: string,
+  accountKey?: string
+): Promise<InboundRecord[]> => {
+  try {
+    return await runDatabaseReadWithRetry('getInboundRecordsByNo', () =>
+      getInboundDocumentRows(getDb(), inboundNo, warehouseId, accountKey),
     );
-
-    return await hydrateInboundRecordRows(rows);
   } catch (error) {
     logger.error('[getInboundRecordsByNo] 获取入库单明细失败:', error);
     throw error;
@@ -8810,11 +8929,6 @@ const insertInboundRecord = async (
 // 添加入库记录
 export const addInboundRecord = async (record: InboundRecordInsert): Promise<string> => {
   try {
-    if (!db) {
-      logger.warn('[addInboundRecord] 数据库未初始化，等待初始化...');
-      await initDatabase();
-    }
-
     const database = getDb();
     let id = '';
     await runExclusiveWriteTransaction(database, 'addInboundRecord', async (transactionDatabase) => {
@@ -8836,11 +8950,6 @@ export const addInboundRecordsBatch = async (
   }
 
   try {
-    if (!db) {
-      logger.warn('[addInboundRecordsBatch] 数据库未初始化，等待初始化...');
-      await initDatabase();
-    }
-
     const database = getDb();
     return await runExclusiveWriteTransaction(database, 'addInboundRecordsBatch', async (transactionDatabase) => {
       const ids: string[] = [];
@@ -8896,7 +9005,9 @@ export const addInboundRecordsBatch = async (
       }
       if (options) {
         await transactionDatabase.runAsync(
-          "UPDATE inbound_records SET completion_status = ?, sync_status = 'pending' WHERE inbound_no = ? AND warehouse_id = ? AND COALESCE(TRIM(erp_account_key), '') = ?",
+          `UPDATE inbound_records SET completion_status = ?, sync_status = 'pending',
+            sync_file_name = NULL, synced_at = NULL, sync_message = NULL
+            WHERE inbound_no = ? AND warehouse_id = ? AND COALESCE(TRIM(erp_account_key), '') = ?`,
           [options.completionStatus, scope.inbound_no, scope.warehouse_id, scope.erp_account_key?.trim() || ''],
         );
       }
@@ -8911,7 +9022,7 @@ export const addInboundRecordsBatch = async (
 function assertSyncReceiptMatches(rows: { id: string }[], expectedIds: readonly string[]) {
   const ids = new Set(expectedIds);
   if (!rows.length || rows.length !== ids.size || rows.some(row => !ids.has(row.id))) {
-    throw new Error('单据明细已变化，请重新核对同步回执');
+    throw new DocumentSyncSnapshotChangedError();
   }
 }
 
@@ -8925,23 +9036,34 @@ async function writeDocumentSyncStatus(
   fileName?: string,
   message?: string,
   expectedIds?: readonly string[],
+  expectedContentVersion?: string,
 ): Promise<void> {
   const inbound = 'inbound_no' in scope;
   const table = inbound ? 'inbound_records' : 'inventory_check_records';
   const where = inbound
     ? "inbound_no = ? AND warehouse_id = ? AND COALESCE(TRIM(erp_account_key), '') = ?"
     : 'check_no = ? AND warehouse_id = ?';
+  const accountKey = inbound ? scope.erp_account_key?.trim() || '' : '';
   const params = inbound
-    ? [scope.inbound_no, scope.warehouse_id, scope.erp_account_key?.trim() || '']
+    ? [scope.inbound_no, scope.warehouse_id, accountKey]
     : [scope.check_no, scope.warehouse_id];
   if (expectedIds) {
-    const rows = await transaction.getAllAsync<{ id: string }>(
-      `SELECT id FROM ${table} WHERE ${where}`, params,
-    );
-    assertSyncReceiptMatches(rows, expectedIds);
+    if (inbound && expectedContentVersion !== undefined) {
+      const rows = await getInboundDocumentRows(transaction, scope.inbound_no, scope.warehouse_id, accountKey);
+      assertSyncReceiptMatches(rows, expectedIds);
+      if (inboundSyncContentVersion(rows) !== expectedContentVersion) throw new DocumentSyncSnapshotChangedError();
+    } else {
+      const rows = await transaction.getAllAsync<{ id: string }>(
+        `SELECT id FROM ${table} WHERE ${where}`, params,
+      );
+      assertSyncReceiptMatches(rows, expectedIds);
+    }
   }
+  const protectAccepted = inbound && expectedIds && status !== 'success'
+    ? " AND COALESCE(sync_status, 'pending') <> 'success'"
+    : '';
   await transaction.runAsync(
-    `UPDATE ${table} SET sync_status = ?, sync_file_name = ?, synced_at = ?, sync_message = ? WHERE ${where}`,
+    `UPDATE ${table} SET sync_status = ?, sync_file_name = ?, synced_at = ?, sync_message = ? WHERE ${where}${protectAccepted}`,
     [status, status === 'success' ? fileName || null : null, status === 'success' ? getISODateTime() : null,
       status === 'failed' ? message || null : null, ...params],
   );
@@ -8955,6 +9077,7 @@ export const updateInboundDocumentSyncStatus = async (
   message?: string,
   accountKey = '',
   expectedIds?: readonly string[],
+  expectedContentVersion?: string,
 ): Promise<void> => {
   const trimmedInboundNo = inboundNo.trim();
   const trimmedWarehouseId = warehouseId.trim();
@@ -8967,7 +9090,7 @@ export const updateInboundDocumentSyncStatus = async (
     await runExclusiveWriteTransaction(database, 'updateInboundDocumentSyncStatus', async (transactionDatabase) => {
       await writeDocumentSyncStatus(transactionDatabase,
         { inbound_no: trimmedInboundNo, warehouse_id: trimmedWarehouseId, erp_account_key: accountKey },
-        status, fileName, message, expectedIds,
+        status, fileName, message, expectedIds, expectedContentVersion,
       );
     });
   } catch (error) {
@@ -9041,11 +9164,6 @@ export const deleteInboundDocument = async (
 // 生成盘点单号
 export const generateCheckNo = async (warehouseId: string): Promise<string> => {
   try {
-    if (!db) {
-      logger.warn('[generateCheckNo] 数据库未初始化，等待初始化...');
-      await initDatabase();
-    }
-
     const database = getDb();
     const today = getLocalDateString();
     const todayPrefix = `PD-${today}`;
@@ -9515,11 +9633,6 @@ export const addInventoryCheckRecord = async (
   record: InventoryCheckRecordInsert
 ): Promise<string> => {
   try {
-    if (!db) {
-      logger.warn('[addInventoryCheckRecord] 数据库未初始化，等待初始化...');
-      await initDatabase();
-    }
-
     const database = getDb();
     let id = '';
     await runExclusiveWriteTransaction(database, 'addInventoryCheckRecord', async (transactionDatabase) => {
@@ -9540,11 +9653,6 @@ export const addInventoryCheckRecordsBatch = async (
   }
 
   try {
-    if (!db) {
-      logger.warn('[addInventoryCheckRecordsBatch] 数据库未初始化，等待初始化...');
-      await initDatabase();
-    }
-
     const database = getDb();
     return await runExclusiveWriteTransaction(database, 'addInventoryCheckRecordsBatch', async (transactionDatabase) => {
       const ids: string[] = [];
@@ -11180,20 +11288,35 @@ export const reserveExportSequence = async (type: ExportType, date: Date): Promi
 // ========== 数据库文件备份/恢复 ==========
 
 const SQLITE_FILE_HEADER = 'SQLite format 3\u0000';
+// Columns that initialization cannot reconstruct. The startup migrations add
+// package keys, ERP snapshots, rule folder metadata and other additive fields.
 const RESTORE_SCHEMA_REQUIREMENTS: Record<string, string[]> = {
   system_config: ['key', 'value'],
-  orders: ['id', 'order_no', 'created_at'],
-  materials: ['id', 'order_no', 'quantity', 'scanned_at'],
-  qr_code_rules: ['id', 'name', 'separator', 'field_order', 'is_active'],
+  orders: ['id', 'order_no', 'customer_name', 'warehouse_id', 'warehouse_name', 'created_at'],
+  materials: [
+    'id', 'order_no', 'customer_name', 'operation_type', 'model', 'batch', 'quantity', 'package',
+    'version', 'productionDate', 'traceNo', 'sourceNo', 'scanned_at', 'raw_content', 'customFields',
+    'isUnpacked', 'original_quantity', 'remaining_quantity', 'warehouse_id', 'warehouse_name',
+    'inventory_code', 'rule_id', 'rule_name',
+  ],
+  qr_code_rules: [
+    'id', 'name', 'description', 'separator', 'field_order', 'custom_field_ids', 'is_active',
+    'supplier_name', 'match_conditions', 'field_prefixes', 'created_at', 'updated_at',
+  ],
   qr_rule_folders: ['id', 'name', 'display_order', 'created_at', 'updated_at'],
-  warehouses: ['id', 'name', 'is_default', 'created_at'],
-  inventory_bindings: ['id', 'scan_model', 'inventory_code', 'created_at'],
+  warehouses: ['id', 'name', 'description', 'is_default', 'sort_order', 'created_at'],
+  inventory_bindings: ['id', 'scan_model', 'version', 'inventory_code', 'supplier', 'description', 'created_at'],
   inventory_binding_versions: ['binding_id', 'version'],
   inventory_suppliers: ['id', 'name', 'created_at'],
   internal_label_packages: ['id', 'account_key', 'warehouse_code', 'inventory_code', 'label_json', 'state', 'issued_revision', 'pending_job_id'],
   internal_label_print_jobs: ['id', 'task_json', 'created_at'],
   label_trace_reservations: ['source_trace', 'traceNo', 'trace_identity'],
-  unpack_records: ['id', 'original_material_id', 'new_quantity', 'pair_id', 'unpacked_at'],
+  unpack_records: [
+    'id', 'original_material_id', 'order_no', 'customer_name', 'model', 'batch', 'package',
+    'version', 'warehouse_id', 'warehouse_name', 'inventory_code', 'original_quantity', 'new_quantity',
+    'productionDate', 'traceNo', 'new_traceNo', 'sourceNo', 'label_type', 'pair_id', 'status', 'notes',
+    'unpacked_at', 'printed_at', 'created_at', 'updated_at',
+  ],
   unpack_print_tasks: [
     'pair_id', 'order_no', 'warehouse_id', 'warehouse_name', 'shipment_record_id',
     'remainder_record_id', 'status', 'attempt_count', 'last_error', 'last_message',
@@ -11206,23 +11329,20 @@ const RESTORE_SCHEMA_REQUIREMENTS: Record<string, string[]> = {
     'scanned_at', 'returned_at', 'source_kind', 'source_material_ids', 'notes', 'user_notes',
   ],
   sales_return_allocations: ['id', 'return_id', 'material_id', 'pair_id', 'quantity', 'created_at'],
-  inbound_records: ['id', 'inbound_no', 'warehouse_id', 'scan_model', 'quantity', 'created_at'],
+  inbound_records: [
+    'id', 'inbound_no', 'warehouse_id', 'warehouse_name', 'inventory_code', 'scan_model', 'batch',
+    'quantity', 'in_date', 'notes', 'raw_content', 'created_at', 'package', 'version', 'productionDate',
+    'traceNo', 'sourceNo', 'customFields', 'rule_id', 'rule_name', 'sync_status', 'sync_file_name',
+    'synced_at', 'sync_message',
+  ],
   inventory_check_documents: ['check_no', 'warehouse_id', 'archive_id'],
   inventory_check_records: [
-    'id',
-    'check_no',
-    'warehouse_id',
-    'scan_model',
-    'check_type',
-    'created_at',
+    'id', 'check_no', 'warehouse_id', 'warehouse_name', 'inventory_code', 'scan_model', 'batch',
+    'quantity', 'check_type', 'actual_quantity', 'check_date', 'notes', 'created_at', 'package',
+    'version', 'productionDate', 'traceNo', 'sourceNo', 'customFields', 'rule_id', 'rule_name',
+    'sync_status', 'sync_file_name', 'synced_at', 'sync_message',
   ],
-  recycle_bin: [
-    'id',
-    'entity_type',
-    'payload',
-    'deleted_at',
-    'expires_at',
-  ],
+  recycle_bin: ['id', 'entity_type', 'original_id', 'warehouse_id', 'document_no', 'payload', 'deleted_at', 'expires_at'],
 };
 // Older full backups legitimately lack these later tables.
 // If present, however, their complete schema is required.
@@ -11234,7 +11354,6 @@ const RESTORE_REQUIRED_TABLES = new Set(
       'label_trace_reservations', 'inventory_check_documents',
     ].includes(tableName))
 );
-const INTERNAL_LABEL_REFERENCE_TABLES = new Set(['materials', 'inbound_records', 'unpack_records', 'inventory_check_records', 'sales_return_records']);
 
 const getSelectedDatabaseFileName = (asset: { name?: string; uri: string }): string => {
   if (asset.name?.trim()) {
@@ -11269,49 +11388,41 @@ const hasSQLiteHeader = async (fileUri: string): Promise<boolean> => {
 };
 
 export const validateRestoredDatabaseSchema = async (
-  database: SQLite.SQLiteDatabase
+  database: SQLite.SQLiteDatabase,
+  options?: { originalRollback?: boolean },
 ): Promise<void> => {
   const schemaDatabase = wrapDatabaseWithChineseTableNames(database);
-  const integrityRows = await schemaDatabase.getAllAsync<{ quick_check: string }>('PRAGMA quick_check');
+  const integrityRows = await schemaDatabase.getAllAsync<{ integrity_check: string }>('PRAGMA integrity_check(1)');
   const integrityMessages = integrityRows
-    .map((row) => String(row.quick_check || '').trim())
+    .map((row) => String(row.integrity_check || '').trim())
     .filter(Boolean);
   if (integrityMessages.length !== 1 || integrityMessages[0].toLowerCase() !== 'ok') {
     throw new Error(`数据库完整性校验失败: ${integrityMessages.join('；') || '未返回校验结果'}`);
   }
 
-  const returnTable = await schemaDatabase.getFirstAsync<{ name: string }>(
-    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-    [getPhysicalDatabaseTableName('sales_return_records')]);
-  const allocationTable = await schemaDatabase.getFirstAsync<{ name: string }>(
-    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-    [getPhysicalDatabaseTableName('sales_return_allocations')]);
-  if (Boolean(returnTable) !== Boolean(allocationTable)) {
+  const tables = new Set((await schemaDatabase.getAllAsync<{ name: string }>(
+    "SELECT name FROM sqlite_master WHERE type = 'table'"
+  )).map(row => row.name));
+  const hasTable = (table: string) => tables.has(getPhysicalDatabaseTableName(table));
+  const missingTable = [...RESTORE_REQUIRED_TABLES].find(tableName => !hasTable(tableName));
+  if (missingTable) throw new Error(`数据库缺少必要数据表: ${getPhysicalDatabaseTableName(missingTable)}`);
+  // A rollback copy represents the previously open database. Retain its pre-existing schema and data issues.
+  if (options?.originalRollback) return;
+  if (hasTable('sales_return_records') !== hasTable('sales_return_allocations')) {
     throw new Error('销售退货数据表不完整：退货记录和再次出库关联必须同时存在');
   }
-  const internalLabelTables = await schemaDatabase.getAllAsync<{ name: string }>(
-    "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?)",
-    [getPhysicalDatabaseTableName('internal_label_packages'), getPhysicalDatabaseTableName('internal_label_print_jobs')]
-  );
-  if (internalLabelTables.length === 1) {
+  const hasInternalLabelRegistry = hasTable('internal_label_packages');
+  if (hasInternalLabelRegistry !== hasTable('internal_label_print_jobs')) {
     throw new Error('内部标签数据表不完整：包装登记和打印任务必须同时存在');
   }
 
+  const columnsByTable = new Map<string, Set<string>>();
   for (const [tableName, requiredColumns] of Object.entries(RESTORE_SCHEMA_REQUIREMENTS)) {
-    const tableExists = await schemaDatabase.getFirstAsync<{ name: string }>(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-      [getPhysicalDatabaseTableName(tableName)]
-    );
-
-    if (!tableExists) {
-      if (RESTORE_REQUIRED_TABLES.has(tableName)) {
-        throw new Error(`数据库缺少必要数据表: ${getPhysicalDatabaseTableName(tableName)}`);
-      }
-      continue;
-    }
+    if (!hasTable(tableName)) continue;
 
     const columns = await schemaDatabase.getAllAsync<{ name: string }>(`PRAGMA table_info(${tableName})`);
     const columnSet = new Set(columns.map((column) => column.name));
+    columnsByTable.set(tableName, columnSet);
     const missingColumns = requiredColumns.filter((column) => !columnSet.has(column));
 
     if (missingColumns.length > 0) {
@@ -11319,27 +11430,56 @@ export const validateRestoredDatabaseSchema = async (
         `数据库表 ${getPhysicalDatabaseTableName(tableName)} 缺少字段: ${missingColumns.join(', ')}`
       );
     }
-    if (internalLabelTables.length === 0 && INTERNAL_LABEL_REFERENCE_TABLES.has(tableName) &&
-      columnSet.has('package_key') && await schemaDatabase.getFirstAsync(
-        `SELECT 1 FROM ${tableName} WHERE package_key GLOB ? LIMIT 1`, [internalLabelPackageKey('*')]
-      )) {
-      throw new Error('备份含内部标签作业记录，但缺少包装登记和打印任务，请选择完整数据库备份');
+  }
+
+  const foreignKeyViolation = await schemaDatabase.getFirstAsync<{ table: string; parent: string }>(
+    'SELECT "table", parent FROM pragma_foreign_key_check LIMIT 1'
+  );
+  if (foreignKeyViolation) {
+    throw new Error(`数据库关联校验失败：${foreignKeyViolation.table} 引用了不存在的 ${foreignKeyViolation.parent} 记录`);
+  }
+
+  // Older copies may have the version table without an SQLite FK constraint.
+  if (hasTable('inventory_binding_versions') && await schemaDatabase.getFirstAsync(`
+    SELECT 1 FROM inventory_binding_versions v
+    WHERE NOT EXISTS (SELECT 1 FROM inventory_bindings b WHERE b.id = v.binding_id)
+    LIMIT 1
+  `)) {
+    throw new Error('备份中的物料绑定版本引用了不存在的物料绑定');
+  }
+
+  const labelPrefix = internalLabelPackageKey('');
+  for (const [table, referenceColumns] of Object.entries(PACKAGE_KEY_COLUMNS)) {
+    const columns = columnsByTable.get(table);
+    for (const column of referenceColumns) {
+      if (!columns?.has(column)) continue;
+      const missingPackage = hasInternalLabelRegistry
+        ? `AND NOT EXISTS (SELECT 1 FROM internal_label_packages p WHERE p.id = substr(r.${column}, ?))`
+        : '';
+      if (!await schemaDatabase.getFirstAsync(
+        `SELECT 1 FROM ${table} r WHERE r.${column} GLOB ? ${missingPackage} LIMIT 1`,
+        hasInternalLabelRegistry ? [`${labelPrefix}*`, labelPrefix.length + 1] : [`${labelPrefix}*`]
+      )) continue;
+      if (!hasInternalLabelRegistry) {
+        throw new Error('备份含内部标签作业记录，但缺少包装登记和打印任务，请选择完整数据库备份');
+      }
+      throw new Error(`备份中的${getPhysicalDatabaseTableName(table)}引用了不存在的内部标签包装，请选择完整数据库备份`);
     }
   }
-  const ruleColumns = await schemaDatabase.getAllAsync<{ name: string }>('PRAGMA table_info(qr_code_rules)');
-  if (ruleColumns.some(column => column.name === 'folder_id')) {
-    const references = await schemaDatabase.getAllAsync<{ folder_id: string }>(
-      "SELECT folder_id FROM qr_code_rules WHERE folder_id IS NOT NULL AND TRIM(folder_id) != ''");
-    if (references.length) {
-      const folderTable = await schemaDatabase.getFirstAsync<{ name: string }>(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", [getPhysicalDatabaseTableName('qr_rule_folders')]);
-      if (!folderTable) throw new Error('备份含规则文件夹归属，但缺少文件夹定义，请选择完整数据库备份');
-      const folders = await schemaDatabase.getAllAsync<{ id: string }>('SELECT id FROM qr_rule_folders');
-      const folderIds = new Set(folders.map(folder => folder.id));
-      if (references.some(reference => !folderIds.has(reference.folder_id))) {
-        throw new Error('备份中的解析规则引用了不存在的文件夹，请选择完整数据库备份');
-      }
-    }
+  if (!columnsByTable.get('qr_code_rules')?.has('folder_id')) return;
+  if (!hasTable('qr_rule_folders')) {
+    const reference = await schemaDatabase.getFirstAsync(
+      "SELECT 1 FROM qr_code_rules WHERE folder_id IS NOT NULL AND TRIM(folder_id) != '' LIMIT 1");
+    if (reference) throw new Error('备份含规则文件夹归属，但缺少文件夹定义，请选择完整数据库备份');
+    return;
+  }
+  if (await schemaDatabase.getFirstAsync(`
+    SELECT 1 FROM qr_code_rules r
+    WHERE r.folder_id IS NOT NULL AND TRIM(r.folder_id) != ''
+      AND NOT EXISTS (SELECT 1 FROM qr_rule_folders f WHERE f.id = r.folder_id)
+    LIMIT 1
+  `)) {
+    throw new Error('备份中的解析规则引用了不存在的文件夹，请选择完整数据库备份');
   }
 };
 
@@ -11588,12 +11728,51 @@ export const removeSystemConfigValue = async (key: string): Promise<void> => {
   await changeSystemConfigEntries([[trimmedKey, null]]);
 };
 
-const deleteDatabaseSidecarFiles = async (dbFilePath: string): Promise<void> => {
-  await Promise.all(
-    ['-wal', '-shm'].map((suffix) =>
-      FS.deleteAsync(`${dbFilePath}${suffix}`, { idempotent: true })
-    )
-  );
+const validateRestoreFile = async (path: string, validateRelationships = false): Promise<void> => {
+  if (!await hasSQLiteHeader(path)) throw new Error('数据库恢复副本不是完整的 SQLite 文件');
+  const connection = await openSnapshotConnection(path);
+  try {
+    await connection.execAsync('PRAGMA query_only = ON');
+    await validateRestoredDatabaseSchema(connection, { originalRollback: !validateRelationships });
+  } finally { await closeDatabase(connection); }
+};
+
+const restoreAttemptId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+const RESTORE_BACKUP_SUFFIXES = ['.backup', '.backup-wal', '.backup-shm', '.backup-journal'];
+
+const hasUntrackedRestoreFiles = async (databasePath: string): Promise<boolean> =>
+  (await FS.getInfoAsync(`${databasePath}.backup`)).exists ||
+  (await FS.getInfoAsync(databaseRestoreMarkerPath(databasePath))).exists;
+
+const quarantineUntrackedRestoreFiles = async (databasePath: string): Promise<void> => {
+  const preserved = `${databasePath}.backup.preserved-${restoreAttemptId()}`;
+  // Keep older untracked rollback artifacts together, including any SQLite sidecars.
+  for (const suffix of RESTORE_BACKUP_SUFFIXES) {
+    const file = `${databasePath}${suffix}`;
+    if ((await FS.getInfoAsync(file)).exists) {
+      await FS.moveAsync({ from: file, to: `${preserved}${suffix.slice('.backup'.length)}` });
+    }
+  }
+  const marker = databaseRestoreMarkerPath(databasePath);
+  if ((await FS.getInfoAsync(marker)).exists) await FS.deleteAsync(marker, { idempotent: true });
+};
+
+const preserveUnreadableDatabaseFiles = async (databasePath: string, id: string): Promise<void> => {
+  const parent = databasePath.slice(0, databasePath.lastIndexOf('/') + 1);
+  const preserved = `${parent}.restore-preserved-${id}/`;
+  await FS.makeDirectoryAsync(preserved, { intermediates: false });
+  const previousJournal = await AsyncStorage.getItem(DATABASE_RESTORE_JOURNAL_KEY);
+  if (previousJournal !== null) await FS.writeAsStringAsync(`${preserved}restore-journal.json`, previousJournal);
+  const files = await FS.readDirectoryAsync(parent);
+  const base = databasePath.slice(parent.length);
+  const managed = new Set(['', '-wal', '-shm', '-journal', ...RESTORE_BACKUP_SUFFIXES, '.restore-in-progress', '.restore-replacement']);
+  for (const name of files) {
+    if (!name.startsWith(base)) continue;
+    const suffix = name.slice(base.length);
+    if (!managed.has(suffix) && !/^\.restore-(?:candidate-[\da-z-]+|replacement)(?:-(?:wal|shm|journal))?$/.test(suffix)) continue;
+    if (name.startsWith(`${base}.restore-candidate-${id}`)) continue;
+    await FS.copyAsync({ from: `${parent}${name}`, to: `${preserved}${name}` });
+  }
 };
 
 const getNextDatedBackupFileName = async (
@@ -11695,8 +11874,58 @@ export const exportDatabaseFile = async (): Promise<{
   }
 };
 
+const getRestoredDatabaseStats = async (database: SQLite.SQLiteDatabase) => ({
+  orders: (await database.getFirstAsync<{ count: number }>('SELECT COUNT(*) as count FROM orders'))?.count ?? 0,
+  materials: (await database.getFirstAsync<{ count: number }>('SELECT COUNT(*) as count FROM materials'))?.count ?? 0,
+  rules: (await database.getFirstAsync<{ count: number }>('SELECT COUNT(*) as count FROM qr_code_rules'))?.count ?? 0,
+  warehouses: (await database.getFirstAsync<{ count: number }>('SELECT COUNT(*) as count FROM warehouses'))?.count ?? 0,
+});
+
+const recoverDatabaseFromStartup = async (databasePath: string, sourceFileUri: string) =>
+  withDatabaseMaintenanceLease(() => runSerializedDatabaseOperation('recoverDatabaseFromStartup', async () => {
+    if (db && !databaseNeedsClose) throw new Error('数据库已正常打开，请在设置中恢复备份');
+    await closeActiveDatabase();
+    const id = restoreAttemptId();
+    const backupPath = `${databasePath}.backup`;
+    const candidate = databaseRestoreCandidatePath(databasePath, id);
+    const parent = databasePath.slice(0, databasePath.lastIndexOf('/') + 1);
+    let protectCandidate = false;
+    try {
+      await FS.makeDirectoryAsync(parent, { intermediates: true });
+      await FS.copyAsync({ from: sourceFileUri, to: candidate });
+      await validateRestoreFile(candidate, true);
+      const staged = wrapDatabaseWithChineseTableNames(await openSnapshotConnection(candidate));
+      let missingPortableSettings: boolean;
+      try { missingPortableSettings = !(await hasPortableSettingsMarker(staged)); }
+      finally { await closeDatabase(staged); }
+
+      await preserveUnreadableDatabaseFiles(databasePath, id);
+      const hadOriginal = (await FS.getInfoAsync(databasePath)).exists;
+      // A storage error can leave an already persisted journal. Keep its candidate in that case.
+      protectCandidate = true;
+      await beginDatabaseRepairJournal({ databasePath, backupPath, hadOriginal, repairId: id });
+      await recoverInterruptedWorkDraftIsolation();
+      await replaceDatabaseWithValidatedCopy(databasePath, candidate, path => validateRestoreFile(path, true));
+      await openInitializedDatabaseOnQueue(validateRestoredDatabaseSchema);
+      if (!db || databaseNeedsClose) throw new Error('备份恢复后数据库连接未就绪');
+      const stats = await getRestoredDatabaseStats(db);
+      await completeDatabaseRestoreJournal();
+      databaseRestoreGeneration++;
+      return { success: true, message: '数据库已从备份恢复', needRestart: false, missingPortableSettings, stats };
+    } catch (error) {
+      if (db) databaseNeedsClose = true;
+      throw error;
+    } finally {
+      releaseDatabaseRestoreJournal();
+      if (!protectCandidate) await FS.deleteAsync(candidate, { idempotent: true }).catch(() => undefined);
+    }
+  }));
+
 // 恢复数据库文件
-export const importDatabaseFile = async (pickedAsset?: { uri: string; name?: string }): Promise<{
+export const importDatabaseFile = async (
+  pickedAsset?: { uri: string; name?: string },
+  options?: { recoverAtStartup?: boolean },
+): Promise<{
   success: boolean;
   message: string;
   needRestart?: boolean;
@@ -11725,6 +11954,11 @@ export const importDatabaseFile = async (pickedAsset?: { uri: string; name?: str
       return { success: false, message: '请选择有效的 SQLite 数据库备份文件' };
     }
 
+    if (options?.recoverAtStartup) {
+      const finishOtaOperation = beginOtaSensitiveOperation();
+      try { return await recoverDatabaseFromStartup(databasePath, sourceFileUri); }
+      finally { finishOtaOperation(); }
+    }
     await initDatabase();
     return await withDatabaseMaintenanceLease(async () => {
       const finishOtaOperation = beginOtaSensitiveOperation();
@@ -11736,6 +11970,7 @@ export const importDatabaseFile = async (pickedAsset?: { uri: string; name?: str
         draftIsolationId = isolationId;
         return await runSerializedDatabaseOperation('importDatabaseFile', async () => {
           let journalStarted = false;
+          let replacementBegan = false;
           try {
             if (!db || databaseNeedsClose) throw new Error('数据库连接未就绪，请重试');
             if (await AsyncStorage.getItem(DATABASE_RESTORE_JOURNAL_KEY)) {
@@ -11750,30 +11985,28 @@ export const importDatabaseFile = async (pickedAsset?: { uri: string; name?: str
               throw new Error('无法保存完整的原数据库副本，已停止恢复');
             }
 
-            await FS.deleteAsync(backupPath, { idempotent: true });
-            await FS.copyAsync({ from: databasePath, to: backupPath });
-            await beginDatabaseRestoreJournal({ databasePath, backupPath, hadOriginal: true });
+            await quarantineUntrackedRestoreFiles(databasePath);
             journalStarted = true;
+            await beginDatabaseRestoreJournal({ databasePath, backupPath, hadOriginal: true });
+            await FS.copyAsync({ from: databasePath, to: backupPath });
+            await validateRestoreFile(backupPath);
+            await armDatabaseRestoreJournal();
 
-            await FS.deleteAsync(databasePath, { idempotent: true });
-            await deleteDatabaseSidecarFiles(databasePath);
-            await FS.copyAsync({ from: sourceFileUri, to: databasePath });
+            await replaceDatabaseWithValidatedCopy(databasePath, sourceFileUri, async path => {
+              await validateRestoreFile(path, true);
+              replacementBegan = true;
+            });
 
             const restored = await openWarehouseDatabase();
             db = restored;
             databaseNeedsClose = true;
-            await validateRestoredDatabaseSchema(restored);
             const missingPortableSettings = !(await hasPortableSettingsMarker(restored));
             if (missingPortableSettings) await preserveSettingsForLegacyDatabase(restored, previousSettings);
 
-            const stats = {
-              orders: (await restored.getFirstAsync<{ count: number }>('SELECT COUNT(*) as count FROM orders'))?.count ?? 0,
-              materials: (await restored.getFirstAsync<{ count: number }>('SELECT COUNT(*) as count FROM materials'))?.count ?? 0,
-              rules: (await restored.getFirstAsync<{ count: number }>('SELECT COUNT(*) as count FROM qr_code_rules'))?.count ?? 0,
-              warehouses: (await restored.getFirstAsync<{ count: number }>('SELECT COUNT(*) as count FROM warehouses'))?.count ?? 0,
-            };
             await closeActiveDatabase();
-            await initializeDatabaseOnQueue(false);
+            await openInitializedDatabaseOnQueue(validateRestoredDatabaseSchema);
+            if (!db || databaseNeedsClose) throw new Error('备份恢复后数据库连接未就绪');
+            const stats = await getRestoredDatabaseStats(db);
             await completeWorkDraftIsolation(isolationId);
             await completeDatabaseRestoreJournal();
             databaseRestoreGeneration++;
@@ -11781,15 +12014,9 @@ export const importDatabaseFile = async (pickedAsset?: { uri: string; name?: str
             return { success: true, message: '数据库文件恢复成功', needRestart: true, missingPortableSettings, stats };
           } catch (restoreError) {
             logger.error('恢复数据库失败，尝试保留原库:', restoreError);
-            if (journalStarted) {
+            if (replacementBegan) {
               await closeActiveDatabase();
-              const backup = await FS.getInfoAsync(backupPath);
-              if (!backup.exists || backup.isDirectory || !backup.size) {
-                throw new Error('原数据库恢复副本缺失或不完整，已停止回滚以保护当前数据', { cause: restoreError });
-              }
-              await FS.deleteAsync(databasePath, { idempotent: true });
-              await deleteDatabaseSidecarFiles(databasePath);
-              await FS.copyAsync({ from: backupPath, to: databasePath });
+              await replaceDatabaseWithValidatedCopy(databasePath, backupPath, validateRestoreFile);
             }
 
             await initializeDatabaseOnQueue(false);
@@ -11800,8 +12027,7 @@ export const importDatabaseFile = async (pickedAsset?: { uri: string; name?: str
               listEntries: prefix => readSystemConfigEntriesByPrefix(original, prefix),
               changeEntries: entries => runDatabaseTransaction(original, 'rollbackWorkDraftIsolation', connection =>
                 writeSystemConfigEntries(connection, entries)),
-            });
-            if (journalStarted) await completeDatabaseRestoreJournal();
+            }, journalStarted ? completeDatabaseRestoreJournal : undefined);
             draftIsolationId = undefined;
 
             const detail = restoreError instanceof Error ? restoreError.message : '未知错误';

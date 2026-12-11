@@ -49,9 +49,10 @@ const legacySql = `SELECT m.*,
   ) ib ON TRIM(ib.scan_model) COLLATE NOCASE = TRIM(m.model) COLLATE NOCASE
     AND COALESCE(TRIM(ib.version), '') COLLATE NOCASE = COALESCE(TRIM(m.version), '') COLLATE NOCASE
   WHERE m.order_no = ?`;
+// Run against today's fixture schema but keep the previous public row shape.
 const previousRows = (warehouse?: string) => sqlite.prepare(
   `${legacySql}${warehouse ? ' AND m.warehouse_id = ?' : ''} ORDER BY m.scanned_at DESC, m.id DESC`
-).all(...(warehouse ? ['ORDER', warehouse] : ['ORDER'])).map(row => ({
+).all(...(warehouse ? ['ORDER', warehouse] : ['ORDER'])).map(({ match_package_key: _matchPackageKey, ...row }) => ({
   ...row, customFields: row.customFields ? JSON.parse(String(row.customFields)) : undefined,
   isUnpacked: row.isUnpacked === 1,
 }));

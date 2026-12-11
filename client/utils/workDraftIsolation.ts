@@ -254,13 +254,19 @@ export const completeWorkDraftIsolation = async (id: string): Promise<void> => {
 export const releaseWorkDraftIsolationAttempt = (): void => { isolationActive = false; };
 
 /** Only use after the original database has been restored successfully. */
-export const rollbackWorkDraftIsolation = async (id: string, access = portableDraftDatabase): Promise<void> => {
+export const rollbackWorkDraftIsolation = async (
+  id: string,
+  access = portableDraftDatabase,
+  commitDatabaseRecovery?: () => Promise<void>,
+): Promise<void> => {
   try {
     await serializeStorageOperation(async () => {
       const archive = await readArchive(id);
       const current = await captureActiveEntries(access);
       const entries = new Map([...archive.entries, ...current, ...archive.lateEntries]);
       await access.changeEntries([...entries]);
+      // A pending SQLite recovery can still replace these rows. Keep the archive visible until it cannot.
+      await commitDatabaseRecovery?.();
       await saveArchive({ ...archive, state: 'rolled-back' });
       draftWriteArchiveId = null;
       await AsyncStorage.removeItem(PENDING_KEY);

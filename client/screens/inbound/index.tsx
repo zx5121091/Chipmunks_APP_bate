@@ -69,13 +69,14 @@ import {
 import { useToast } from '@/utils/toast';
 import { useScannerSession } from '@/hooks/useScannerSession';
 import { Str } from '@/resources/strings';
-import { formatDate, getISODateTime } from '@/utils/time';
+import { formatDate } from '@/utils/time';
 import { STORAGE_KEYS } from '@/constants/config';
 
 import { formatSyncErrorMessage, syncExcelToComputer } from '@/utils/excel';
 import {
   buildInboundExportFileNameFromNo,
   buildInboundSheets,
+  inboundSyncContentVersion,
   type InboundExportRecord,
 } from '@/utils/inboundExport';
 import type { SyncConfig } from '@/constants/config';
@@ -1464,20 +1465,10 @@ export default function InboundScreen() {
   const syncInboundSnapshot = async (
     records: InboundExportRecord[],
     warehouse: Pick<Warehouse, 'id' | 'name'>,
-    inboundNo: string
-  ): Promise<{ success: boolean; skipped: boolean; fileName?: string; message?: string }> => {
-    const savedSyncConfig = await getPortableSetting(STORAGE_KEYS.SYNC_CONFIG);
-    const syncConfig = savedSyncConfig
-      ? safeJsonParseNullable<SyncConfig>(savedSyncConfig, 'inbound.syncConfig')
-      : null;
-
-    if (!syncConfig?.ip) {
-      return { success: false, skipped: true };
-    }
-
-    const sameNumber = await getInboundRecordsByNo(inboundNo, warehouse.id);
-    const sharedFileName = sameNumber.some(record =>
-      (record.erp_account_key?.trim() || '') !== (selectedAccountKey || ''));
+    inboundNo: string,
+    sharedFileName: boolean,
+    syncConfig: SyncConfig,
+  ) => {
     const fileName = buildInboundExportFileNameFromNo(warehouse.name, inboundNo,
       sharedFileName ? selectedAccountKey || '历史账套' : undefined);
     const result = await syncExcelToComputer(
@@ -1605,10 +1596,8 @@ export default function InboundScreen() {
       if (!isSessionActive(sessionId)) return;
 
       const today = formatDate(new Date().toISOString());
-      const createdAt = getISODateTime();
 
       const recordsToSave: Parameters<typeof addInboundRecordsBatch>[0] = [];
-      const exportRecords: InboundExportRecord[] = [...savedInboundRecordsRef.current];
       for (const record of recordsSnapshot) {
         const base = {
           id: record.id,
@@ -1635,7 +1624,6 @@ export default function InboundScreen() {
           rule_name: record.ruleName,
         };
         recordsToSave.push(base);
-        exportRecords.push({ ...base, created_at: createdAt });
       }
       const savedCount = recordsToSave.length;
       const syncedRecordIds = [...savedInboundRecordsRef.current, ...recordsSnapshot].map(record => record.id);
@@ -1674,13 +1662,22 @@ export default function InboundScreen() {
         if (receiptWriteRef.current === write) receiptWriteRef.current = null;
       }
 
-      let syncResult: Awaited<ReturnType<typeof syncInboundSnapshot>> = {
-        success: false,
-        skipped: false,
-        message: '电脑同步失败，请稍后重试',
-      };
+      let syncResult: { success: boolean; skipped: boolean; fileName?: string; message?: string } = { success: false, skipped: true };
+      let contentVersion: string | undefined;
       try {
-        syncResult = await syncInboundSnapshot(exportRecords, currentWarehouse, inboundNo);
+        const savedSyncConfig = await getPortableSetting(STORAGE_KEYS.SYNC_CONFIG);
+        const syncConfig = savedSyncConfig ? safeJsonParseNullable<SyncConfig>(savedSyncConfig, 'inbound.syncConfig') : null;
+        if (syncConfig?.ip) {
+          const sameNumber = await getInboundRecordsByNo(inboundNo, currentWarehouse.id);
+          const account = selectedAccountKey?.trim() || '';
+          const exportRecords = sameNumber.filter(record => (record.erp_account_key?.trim() || '') === account);
+          const expectedIds = new Set(syncedRecordIds);
+          if (exportRecords.length !== expectedIds.size || exportRecords.some(record => !expectedIds.has(record.id))) {
+            throw new Error('本机入库单明细已有变化，请在入库记录中核对并同步');
+          }
+          contentVersion = inboundSyncContentVersion(exportRecords);
+          syncResult = await syncInboundSnapshot(exportRecords, currentWarehouse, inboundNo, sameNumber.length > exportRecords.length, syncConfig);
+        }
       } catch (syncError) {
         logger.warn('[handleSaveInbound] 入库已保存，但同步流程异常:', syncError);
         syncResult = {
@@ -1691,17 +1688,19 @@ export default function InboundScreen() {
       }
       const receipt = syncResult.success
         ? await recordAcceptedDocument({ type: 'inbound' as const, no: inboundNo, warehouseId: currentWarehouse.id, accountKey: selectedAccountKey },
-          syncedRecordIds, syncResult.fileName)
+          syncedRecordIds, syncResult.fileName, contentVersion)
         : null;
-      if (!syncResult.success) {
+      if (!syncResult.success && !syncResult.skipped && contentVersion) {
         try {
           await updateInboundDocumentSyncStatus(
             inboundNo,
             currentWarehouse.id,
-            syncResult.skipped ? 'pending' : 'failed',
+            'failed',
             syncResult.fileName,
             syncResult.message,
-            selectedAccountKey
+            selectedAccountKey,
+            syncedRecordIds,
+            contentVersion,
           );
         } catch (statusError) {
           logger.warn('[handleSaveInbound] 入库单同步状态更新失败:', statusError);

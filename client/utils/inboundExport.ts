@@ -77,3 +77,13 @@ export const buildInboundSheets = (records: InboundExportRecord[]): ExcelSheet[]
     ),
   ];
 };
+
+// The upload and the transactional recheck both read the document in the same database order.
+export const inboundSyncContentVersion = (records: InboundExportRecord[]): string =>
+  JSON.stringify(buildInboundSheets(records));
+
+export class DocumentSyncSnapshotChangedError extends Error {
+  constructor() {
+    super('单据明细已变化，请重新核对同步回执');
+  }
+}

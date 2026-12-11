@@ -2,21 +2,28 @@ jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'));
 jest.mock('expo-file-system/legacy', () => ({
   documentDirectory: 'file:///private/app/',
-  getInfoAsync: jest.fn(), copyAsync: jest.fn(), deleteAsync: jest.fn(),
+  getInfoAsync: jest.fn(), copyAsync: jest.fn(), deleteAsync: jest.fn(), moveAsync: jest.fn(), writeAsStringAsync: jest.fn(),
 }));
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as FileSystem from 'expo-file-system/legacy';
 import {
-  DATABASE_RESTORE_JOURNAL_KEY, beginDatabaseRestoreJournal, completeDatabaseRestoreJournal,
-  recoverInterruptedDatabaseRestore, releaseDatabaseRestoreJournal,
+  DATABASE_RESTORE_JOURNAL_KEY, armDatabaseRestoreJournal, beginDatabaseRepairJournal, beginDatabaseRestoreJournal,
+  completeDatabaseRestoreJournal, databaseRestoreCandidatePath, databaseRestoreMarkerPath,
+  recoverInterruptedDatabaseRestore as recover, releaseDatabaseRestoreJournal,
 } from '../databaseRestoreJournal';
 
 const fs = jest.mocked(FileSystem);
 const databasePath = 'file:///private/app/SQLite/palm_warehouse_v2.db';
 const backupPath = `${databasePath}.backup`;
 let files: Map<string, string>;
-const begin = () => beginDatabaseRestoreJournal({ databasePath, backupPath, hadOriginal: true });
+const prepare = () => beginDatabaseRestoreJournal({ databasePath, backupPath, hadOriginal: true });
+const begin = async () => { await prepare(); await armDatabaseRestoreJournal(); };
+const verify = jest.fn(async (uri: string) => {
+  if (files.get(uri) !== 'original-database') throw new Error('数据库恢复副本不完整');
+});
+const open = jest.fn(async (_repair: boolean) => undefined);
+const recoverInterruptedDatabaseRestore = () => recover(verify, open);
 const journal = async () => JSON.parse((await AsyncStorage.getItem(DATABASE_RESTORE_JOURNAL_KEY))!);
 
 beforeEach(async () => {
@@ -33,6 +40,13 @@ beforeEach(async () => {
     if (value === undefined) throw new Error('missing file');
     files.set(to, value);
   });
+  fs.moveAsync.mockImplementation(async ({ from, to }) => {
+    const value = files.get(from);
+    if (value === undefined) throw new Error('missing staged file');
+    files.set(to, value);
+    files.delete(from);
+  });
+  fs.writeAsStringAsync.mockImplementation(async (uri, value) => { files.set(uri, value); });
 });
 
 it('does nothing on an ordinary startup without a journal', async () => {
@@ -84,6 +98,59 @@ it('retains the rollback copy and pending journal if copying back is interrupted
   expect(files.get(databasePath)).toBe('original-database');
 });
 
+it('leaves the live file and pending recovery untouched when the rollback copy is nonempty but corrupt', async () => {
+  await begin();
+  files.set(backupPath, 'x');
+  files.set(databasePath, 'current-database');
+  releaseDatabaseRestoreJournal();
+  await expect(recoverInterruptedDatabaseRestore()).rejects.toThrow('副本不完整');
+  expect(files.get(databasePath)).toBe('current-database');
+  expect(files.get(backupPath)).toBe('x');
+  expect((await journal()).phase).toBe('pending');
+  expect(open).not.toHaveBeenCalled();
+});
+
+it('keeps the rollback source and journal until the recovered live file successfully opens', async () => {
+  await begin();
+  releaseDatabaseRestoreJournal();
+  open.mockRejectedValueOnce(new Error('open failed'));
+  await expect(recoverInterruptedDatabaseRestore()).rejects.toThrow('open failed');
+  expect(files.get(backupPath)).toBe('original-database');
+  expect((await journal()).phase).toBe('pending');
+  await expect(recoverInterruptedDatabaseRestore()).resolves.toBe('rolled-back');
+});
+
+it('cleans only artifacts from an interrupted preparation without replacing the live file', async () => {
+  await prepare();
+  expect((await journal()).phase).toBe('preparing');
+  expect(files.has(databaseRestoreMarkerPath(databasePath))).toBe(true);
+  files.set(backupPath, 'partial');
+  releaseDatabaseRestoreJournal();
+  await expect(recoverInterruptedDatabaseRestore()).resolves.toBe('validated-cleanup');
+  expect(files.get(databasePath)).toBe('original-database');
+  expect(files.has(backupPath)).toBe(false);
+  expect(files.has(databaseRestoreMarkerPath(databasePath))).toBe(false);
+});
+
+it('resumes an interrupted startup repair from its confirmed candidate', async () => {
+  const repairId = '1750-candidate';
+  const candidate = databaseRestoreCandidatePath(databasePath, repairId);
+  files.set(candidate, 'verified-new-database');
+  files.set(databasePath, 'unreadable-original');
+  await beginDatabaseRepairJournal({ databasePath, backupPath, hadOriginal: true, repairId });
+  releaseDatabaseRestoreJournal();
+
+  const validate = jest.fn(async (staged: string, repair: boolean) => {
+    expect(repair).toBe(true);
+    expect(files.get(staged)).toBe('verified-new-database');
+    expect(files.get(databasePath)).toBe('unreadable-original');
+  });
+  await expect(recover(validate, open)).resolves.toBe('repaired');
+  expect(open).toHaveBeenCalledWith(true);
+  expect(files.get(databasePath)).toBe('verified-new-database');
+  expect(files.has(candidate)).toBe(false);
+});
+
 it('marks validated before deleting the rollback copy after a successful restore', async () => {
   await begin();
   files.set(databasePath, 'validated-new-database');
@@ -131,6 +198,7 @@ it('does not delete the backup if the durable validated transition fails', async
 it('removes an interrupted new import when no database existed before the restore', async () => {
   files.clear();
   await beginDatabaseRestoreJournal({ databasePath, backupPath, hadOriginal: false });
+  await armDatabaseRestoreJournal();
   files.set(databasePath, 'partial-first-import');
   releaseDatabaseRestoreJournal();
   await expect(recoverInterruptedDatabaseRestore()).resolves.toBe('rolled-back');
@@ -138,10 +206,11 @@ it('removes an interrupted new import when no database existed before the restor
   expect(fs.copyAsync).not.toHaveBeenCalled();
 });
 
-it('refuses to begin without the promised complete original backup', async () => {
+it('refuses to arm replacement without the promised complete original backup', async () => {
   files.delete(backupPath);
-  await expect(begin()).rejects.toThrow('备份缺失或为空');
-  expect(await AsyncStorage.getItem(DATABASE_RESTORE_JOURNAL_KEY)).toBeNull();
+  await prepare();
+  await expect(armDatabaseRestoreJournal()).rejects.toThrow('备份缺失或为空');
+  expect((await journal()).phase).toBe('preparing');
   expect(files.get(databasePath)).toBe('original-database');
 });
 
