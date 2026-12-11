@@ -4725,29 +4725,26 @@ export const saveSalesReturnWithOrder = async (params: {
     if (received + quantity > required) {
       throw new SalesReturnScanRejectionError(`退货数量超出应退数量，应退 ${required}、已收 ${received}、本次 ${quantity}`);
     }
-    const previousReturns = traceNo || packageKey
-      ? await getReturnSourcesWithDatabase(transaction, traceNo, undefined, packageKey) : [];
-    // MED-1 fix: build the legacy-return supplement once, before the pre-check, so that
-    // both the "already returned" gate and the per-shipment cap use the identical snapshot.
+    // MED-1 fix: legacy returns written before the packageKey field existed identify only
+    // by traceNo. getReturnSourcesWithDatabase does not include them when searching by
+    // packageKey, so merge them into the source snapshot before the first credit query.
+    // This ensures the "already returned" gate and the per-shipment cap both operate on the
+    // same complete set, with correct allocation-adjusted available quantities.
     const identity = getTraceIdentity(traceNo);
-    const legacySupplementMap = new Map<string, SalesReturnRecord>();
+    const previousReturnsBase = traceNo || packageKey
+      ? await getReturnSourcesWithDatabase(transaction, traceNo, undefined, packageKey) : [];
+    let previousReturns = previousReturnsBase;
     if (packageKey && identity) {
       const legacyRows = await transaction.getAllAsync<SalesReturnStoredRow>(
         'SELECT * FROM sales_return_records WHERE UPPER(TRIM(traceNo)) = ?', [identity]);
-      for (const row of legacyRows) {
-        if (!row.package_key?.trim() && row.inventory_code.trim().toUpperCase() === material.inventory_code!.trim().toUpperCase()
-            && !previousReturns.some(r => r.id === row.id)) {
-          legacySupplementMap.set(row.id, mapSalesReturnRecord(row));
-        }
-      }
+      const toAdd = legacyRows.filter(row =>
+        !row.package_key?.trim() &&
+        row.inventory_code.trim().toUpperCase() === material.inventory_code!.trim().toUpperCase() &&
+        !previousReturnsBase.some(r => r.id === row.id));
+      if (toAdd.length) previousReturns = [...previousReturnsBase, ...toAdd];
     }
     const credits = await getReturnCreditsWithDatabase(transaction, traceNo, material.inventory_code!, undefined, undefined, previousReturns);
-    // Include legacy receipts in the "already returned" check so that pre-check and cap
-    // calculation operate on the same set of historical receipts.
-    const allPriorCredits = credits.length && legacySupplementMap.size
-      ? [...credits, ...[...legacySupplementMap.values()].map(record => ({ record, available: record.quantity }))]
-      : credits;
-    if (allPriorCredits.some(item => item.available > 0)) {
+    if (credits.some(item => item.available > 0)) {
       throw new SalesReturnScanRejectionError(
         `${packageKey ? '此包装' : `追溯码 ${traceNo}`}已验收回库且尚未再次发出，本次未录入`
       );
@@ -4761,9 +4758,8 @@ export const saveSalesReturnWithOrder = async (params: {
       // A multi-split shipment can produce sourceMaterialIds with more than one entry,
       // and older return receipts may reference a different entry in that set.
       const shipmentIds = new Set(source.sourceMaterialIds);
-      // Seed receipts from credits; legacy supplement was already computed above.
+      // credits already includes legacy records (from the merged previousReturns above).
       const receipts = new Map(credits.map(({ record }) => [record.id, record]));
-      for (const [id, record] of legacySupplementMap) receipts.set(id, record);
       let returnedForShipment = 0;
       for (const record of receipts.values()) {
         const sameLabel = packageKey && record.package_key?.trim() ? packageKeysMatch(record.package_key, packageKey) :
@@ -6124,10 +6120,12 @@ const deleteMaterialsWithDatabase = async (
   const deleting = new Set(ids);
   // A fully shipped split stores a zero-quantity remainder for the pair, but never prints it.
   const physicalLabelSql = "(u.label_type != 'remaining' OR TRIM(u.new_quantity) != '0')";
-  // LOW-4 fix: when new_traceNo is NULL (legacy records before the field existed), falling
-  // back to traceNo would match the *original* shipment label rather than a child label.
-  // Use an empty string instead so the OR branch below only fires for genuine child traces.
-  const childTraceSql = "UPPER(COALESCE(NULLIF(TRIM(u.new_traceNo), ''), ''))";
+  // When new_traceNo is NULL (legacy records before the field existed), the child label was
+  // printed with the original traceNo. The fallback to u.traceNo is intentional: it correctly
+  // matches subsequent outbounds that reference the child via the original trace. Because the
+  // materials table has a unique trace index, m.id != ? already excludes the parent, so the
+  // fallback does not produce false positives.
+  const childTraceSql = "UPPER(COALESCE(NULLIF(TRIM(u.new_traceNo), ''), TRIM(u.traceNo), ''))";
   const returnedSources = await transactionDatabase.getAllAsync<{ source_material_ids: string }>(
     'SELECT source_material_ids FROM sales_return_records');
   for (const returned of returnedSources) {
