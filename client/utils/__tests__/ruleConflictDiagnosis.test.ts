@@ -1,7 +1,7 @@
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'));
 
-import type { QRCodeRule } from '../database';
+import { InventoryBindingConflictError, type QRCodeRule } from '../database';
 import {
   buildRuleConflictDiagnostic,
   formatRuleConflictDiagnostic,
@@ -64,6 +64,28 @@ describe('rule conflict diagnosis', () => {
 
     await expect(buildRuleConflictDiagnostic('PN:MODEL-A/LOT-B/100', [baseRule, specific]))
       .resolves.toBeNull();
+  });
+
+  it('shows an ambiguous binding beside the other rule candidates without assigning its code', async () => {
+    const ruleB: QRCodeRule = {
+      ...baseRule,
+      id: 'rule-b',
+      name: '规则 B',
+      fieldOrder: ['batch', 'model', 'quantity'],
+    };
+    const diagnostic = await buildRuleConflictDiagnostic('MODEL-A/LOT-B/100', [baseRule, ruleB], {
+      lookupInventoryCode: async (model) => {
+        if (model === 'MODEL-A') throw new InventoryBindingConflictError('');
+        return 'IC.000001';
+      },
+      isInventoryCodeInCurrentDocument: () => true,
+    });
+
+    expect(diagnostic?.candidates).toEqual([
+      expect.objectContaining({ ruleId: 'rule-a', bindingConflict: true, inventoryCode: null, isInCurrentDocument: null }),
+      expect.objectContaining({ ruleId: 'rule-b', inventoryCode: 'IC.000001', isInCurrentDocument: true }),
+    ]);
+    expect(formatRuleConflictDiagnostic(diagnostic!, '当前出库单')).toContain('存在冲突，请核对物料绑定');
   });
 
   it('states that diagnostics are read-only and never claim to auto-select a rule', async () => {

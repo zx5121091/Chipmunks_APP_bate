@@ -5,6 +5,7 @@ import {
   normalizeInboundModel,
   normalizeInboundVersion,
   resolveInboundInventoryCodeFromBindings,
+  resolveInventoryBindingFromSnapshot,
 } from '../inboundRecords';
 
 describe('inboundRecords', () => {
@@ -59,6 +60,34 @@ describe('inboundRecords', () => {
     expect(resolveInboundInventoryCodeFromBindings(bindings, 'MODEL-A', 'V2')).toBe('ic.shared');
     expect(resolveInboundInventoryCodeFromBindings(bindings, 'MODEL-A', 'V10')).toBe('ic.default');
     expect(resolveInboundInventoryCodeFromBindings(bindings, 'MODEL-A', '')).toBe('ic.default');
+  });
+
+  it('leaves old inbound rows without a stored code readable when exact aliases conflict', () => {
+    const bindings = [
+      { scan_model: ' MODEL-A ', versions: ['V1', 'V2'], inventory_code: 'ic.one' },
+      { scan_model: 'model-a', version: ' v2 ', inventory_code: 'ic.two' },
+      { scan_model: 'MODEL-A', version: '', inventory_code: 'ic.default' },
+    ];
+
+    expect(resolveInventoryBindingFromSnapshot(bindings, 'MODEL-A', ' V2 '))
+      .toEqual({ inventoryCode: '', isAmbiguous: true });
+    expect(resolveInboundInventoryCodeFromBindings(bindings, 'MODEL-A', 'V2')).toBe('');
+    expect(resolveInboundInventoryCodeFromBindings(bindings, 'MODEL-A', 'V3')).toBe('ic.default');
+  });
+
+  it('preserves the code spelling of an unambiguous exact match despite conflicting generic bindings', () => {
+    const bindings = [
+      { scan_model: 'MODEL-A', version: '', inventory_code: 'ic.one' },
+      { scan_model: 'model-a', versions: [], inventory_code: 'ic.two' },
+      { scan_model: 'MODEL-A', version: 'V1', inventory_code: ' ic.shared ' },
+      { scan_model: 'MODEL-A', version: 'v1', inventory_code: 'IC.SHARED' },
+    ];
+
+    expect(resolveInventoryBindingFromSnapshot(bindings, 'MODEL-A', 'V1'))
+      .toEqual({ inventoryCode: 'ic.shared', isAmbiguous: false });
+    expect(resolveInventoryBindingFromSnapshot(bindings, 'MODEL-A', 'V2'))
+      .toEqual({ inventoryCode: '', isAmbiguous: true });
+    expect(resolveInboundInventoryCodeFromBindings(bindings, 'MODEL-A')).toBe('');
   });
 
   it('removes duplicate query rows with the same database id only', () => {

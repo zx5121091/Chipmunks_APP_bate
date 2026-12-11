@@ -32,7 +32,7 @@ import { logger } from '@/utils/logger';
 import { DONGWEI_SUPPLIER, getDongweiRuleFieldCount } from '@/utils/dongweiLabel';
 import { isRongpaiSupplier, getRongpaiFieldCount } from '@/utils/rongpaiLabel';
 import { assertDongweiSixPrintSupported, assertRongpaiEightPrintSupported, DongweiPrintCompatibilityError } from '@/utils/dongweiPrintCompatibility';
-import { resolveInboundInventoryCodeFromBindings } from '@/utils/inboundRecords';
+import { resolveInventoryBindingFromSnapshot } from '@/utils/inboundRecords';
 
 export interface LabelReprintRecord {
   model: string;
@@ -223,8 +223,15 @@ export const prepareLabelReprint = async (raw: string): Promise<LabelReprintTask
     );
   }
   const bindings = await getInventoryBindingsByModel(model);
+  const material = resolveInventoryBindingFromSnapshot(bindings, model, fields.version);
+  if (material.isAmbiguous) {
+    throw new LabelReprintValidationError(
+      '物料绑定冲突',
+      `型号「${model}」匹配到多个存货编码，本次未打印。请核对物料绑定后重扫。`
+    );
+  }
   const supplier = resolveLabelReprintSupplier(model, bindings);
-  const inventoryCode = resolveInboundInventoryCodeFromBindings(bindings, model, fields.version) || undefined;
+  const inventoryCode = material.inventoryCode || undefined;
   // The Geehy and Leadcore templates use the same P/N fallback for both operations.
   const usesInventoryPartNumber = supplier === '珠海极海半导体有限公司' || supplier === '珠海领芯科技有限公司';
   const dongweiFieldCount = supplier === DONGWEI_SUPPLIER ? getDongweiRuleFieldCount(rule) : undefined;

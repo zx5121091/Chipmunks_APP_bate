@@ -1549,6 +1549,34 @@ const returnMaterial = (id: string, traceNo: string, quantity = 100, customer = 
   inventory_code: `RETURN-CODE-${traceNo || id}`, traceNo, quantity,
 });
 
+it('rejects a valid revised internal label above the original shipment quantity', async () => {
+  const { createInternalLabelTasks }: typeof import('../internalLabels') = require('../internalLabels');
+  const { prepareLabelReprint, applyLabelQuantityCorrection }: typeof import('../labelReprint') = require('../labelReprint');
+  const stock = { accountKey: account, warehouseName: warehouse.name, warehouseCode: '001',
+    inventoryCode: 'IC.HLS-RETURN-CAP', inventoryName: '测试内标', specification: 'SOIC8', quantity: 40 } as const;
+  const [original] = await createInternalLabelTasks(stock, [40]);
+  const outgoing = { ...material, id: 'HLS-RETURN-CAP-SALE', order_no: 'HLS-RETURN-CAP-SALE', customer_name: '客户 A',
+    inventory_code: stock.inventoryCode, model: stock.inventoryName, traceNo: '', quantity: 40,
+    raw_content: original.sourceQr, package_key: internalLabelPackageKey(original.internalPackageId!) };
+  await database.addMaterialWithOrder(outgoing, outgoing.customer_name, warehouse);
+
+  const revise = async (sourceQr: string, quantity: number) => {
+    const correction = await applyLabelQuantityCorrection(await prepareLabelReprint(sourceQr), quantity);
+    await database.storeInternalLabelPrintTask({ ...correction, status: 'submitted', printedCopies: 1 });
+    await database.finishInternalLabelCorrection(correction.id, true);
+    return correction.sourceQr;
+  };
+  const oversizedQr = await revise(original.sourceQr, 70);
+  const returned = { ...outgoing, id: 'HLS-RETURN-CAP-RECEIPT', order_no: 'HLS-RETURN-CAP-RECEIPT' };
+  await expect(database.saveSalesReturnWithOrder({ material: { ...returned, quantity: 70, raw_content: oversizedQr },
+    requiredQuantity: 100 })).rejects.toThrow('原发货 40、本次最多可退 40');
+  expect(await database.getSalesReturnById(returned.id)).toBeNull();
+
+  const validQr = await revise(oversizedQr, 40);
+  await expect(database.saveSalesReturnWithOrder({ material: { ...returned, raw_content: validQr }, requiredQuantity: 100 }))
+    .resolves.toMatchObject({ quantity: 40, source_kind: 'trace_matched', source_material_ids: [outgoing.id] });
+});
+
 it('rejects a split source trace for a sales return and accepts the actual shipped child', async () => {
   const source = returnMaterial('RETURN-SPLIT-SOURCE', 'RETURN-SPLIT-LABEL', 100);
   const split = await database.saveUnpackOperation({
@@ -1562,10 +1590,31 @@ it('rejects a split source trace for a sales return and accepts the actual shipp
   await expect(database.saveSalesReturnWithOrder({ material: incoming, requiredQuantity: 150 }))
     .rejects.toThrow('扫描实际发货子标签');
   await expect(database.saveSalesReturnWithOrder({
+    material: { ...incoming, id: 'RETURN-SPLIT-OVER-LIMIT', traceNo: split.shippedRecord.new_traceNo, quantity: 41 },
+    requiredQuantity: 150,
+  })).rejects.toThrow('原发货 40、本次最多可退 40');
+  await expect(database.saveSalesReturnWithOrder({
     material: { ...incoming, id: 'RETURN-SPLIT-CHILD', traceNo: split.shippedRecord.new_traceNo, quantity: 40 },
     requiredQuantity: 150,
   })).resolves.toMatchObject({ quantity: 40, source_kind: 'trace_matched', source_material_ids: [source.id] });
   expect(await database.getSalesReturnById(incoming.id)).toBeNull();
+});
+
+it('uses the final traced child shipment quantity instead of the parent’s aggregate after several splits', async () => {
+  const source = returnMaterial('RETURN-FINAL-SPLIT-SOURCE', 'RETURN-FINAL-SPLIT-TRACE');
+  await database.saveUnpackOperation({
+    material: source, createMaterial: { material: source, customerName: source.customer_name, warehouse },
+    shippedQuantity: 60, remainingQuantity: 40,
+  });
+  const latest = await database.saveUnpackOperation({ material: source, shippedQuantity: 40, remainingQuantity: 0 });
+  expect(await database.getMaterial(source.id)).toMatchObject({ quantity: 100, traceNo: latest.shippedRecord.new_traceNo });
+
+  const incoming = { ...source, id: 'RETURN-FINAL-SPLIT-RECEIPT', order_no: 'RETURN-FINAL-SPLIT-RECEIPT',
+    traceNo: latest.shippedRecord.new_traceNo };
+  await expect(database.saveSalesReturnWithOrder({ material: { ...incoming, quantity: 41 }, requiredQuantity: 100 }))
+    .rejects.toThrow('原发货 40、本次最多可退 40');
+  await expect(database.saveSalesReturnWithOrder({ material: { ...incoming, quantity: 40 }, requiredQuantity: 100 }))
+    .resolves.toMatchObject({ quantity: 40, source_material_ids: [source.id] });
 });
 
 it('accepts a split remainder for return only after a separate shipment to its actual customer', async () => {
@@ -1588,21 +1637,87 @@ it('accepts a split remainder for return only after a separate shipment to its a
   })).resolves.toMatchObject({ source_kind: 'trace_matched', source_material_ids: [sale.id] });
 });
 
-it('keeps the original split when a subsequent outbound used a case variant of its remaining trace', async () => {
-  const source = returnMaterial('DEPENDENCY-SOURCE', 'DEPENDENCY-TRACE', 100);
+it.each(['current', 'legacy'])('keeps the original split when a subsequent outbound used a case variant of its %s remaining trace', async labelVersion => {
+  const source = returnMaterial(`DEPENDENCY-SOURCE-${labelVersion}`, `DEPENDENCY-TRACE-${labelVersion}`, 100);
   const split = await database.saveUnpackOperation({
     material: source, createMaterial: { material: source, customerName: source.customer_name, warehouse },
     shippedQuantity: 40, remainingQuantity: 60,
   });
-  const sale = { ...source, id: 'DEPENDENCY-RESALE', order_no: 'DEPENDENCY-RESALE', quantity: 60,
-    traceNo: split.remainingRecord.new_traceNo.toLowerCase() };
+  const legacyTrace = labelVersion === 'legacy';
+  if (legacyTrace) sqlite.prepare("UPDATE [拆包记录] SET new_traceNo = '' WHERE id = ?").run(split.remainingRecord.id);
+  const traceNo = legacyTrace ? split.remainingRecord.traceNo : split.remainingRecord.new_traceNo;
+  const sale = { ...source, id: `DEPENDENCY-RESALE-${labelVersion}`, order_no: `DEPENDENCY-RESALE-${labelVersion}`,
+    quantity: 60, traceNo: traceNo.toLowerCase() };
   await database.addMaterialWithOrder(sale, sale.customer_name, warehouse);
+  await expect(database.deleteMaterial(source.id)).rejects.toThrow('后续出库');
   await expect(database.deleteUnpackRecord(split.shippedRecord.id)).rejects.toThrow('后续出库');
   await expect(database.deleteOrder(source.order_no, warehouse.id)).rejects.toThrow('后续出库');
+  expect(await database.getMaterial(source.id)).not.toBeNull();
   expect(await database.getUnpackPrintTask(split.pairId)).not.toBeNull();
   await database.deleteMaterial(sale.id);
   await database.deleteUnpackRecord(split.shippedRecord.id);
   expect(await database.getMaterial(source.id)).toBeNull();
+});
+
+it.each([
+  ['receipt detail', 'shipped', 'inbound', 'material', false],
+  ['count with a legacy label', 'shipped', 'inventory', 'order', true],
+  ['count with a remainder label', 'remaining', 'inventory', 'label', false],
+] as const)('protects a trace-only split child referenced by %s', async (name, childType, referenceType, deletion, legacyTrace) => {
+  const id = `TRACE-DEPENDENCY-${name}`;
+  const source = returnMaterial(id, `SPLIT-${id}`, 100);
+  const split = await database.saveUnpackOperation({
+    material: source, createMaterial: { material: source, customerName: source.customer_name, warehouse },
+    shippedQuantity: 40, remainingQuantity: 60,
+  });
+  const child = childType === 'shipped' ? split.shippedRecord : split.remainingRecord;
+  expect(child.package_key).toBeFalsy();
+  if (legacyTrace) sqlite.prepare("UPDATE [拆包记录] SET new_traceNo = '' WHERE id = ?").run(child.id);
+  const trace = legacyTrace ? child.traceNo : child.new_traceNo;
+  const downstream = { ...common, id: `NEXT-${id}`, traceNo: ` ${trace.toLowerCase()} `,
+    quantity: Number(child.new_quantity), warehouse_id: 'TRACE-DESTINATION', warehouse_name: '接收仓' };
+  if (referenceType === 'inbound') {
+    await database.addInboundRecord({ ...receipt, ...downstream, inbound_no: downstream.id });
+  } else {
+    await database.addInventoryCheckRecord({ ...downstream, scan_model: source.model, check_no: downstream.id,
+      check_type: 'whole', check_date: '2026-09-10' });
+  }
+
+  const deleteSplit = () => {
+    if (deletion === 'order') return database.deleteOrder(source.order_no, warehouse.id);
+    if (deletion === 'label') return database.deleteUnpackRecord(child.id);
+    return database.deleteMaterial(source.id);
+  };
+  await expect(deleteSplit()).rejects.toThrow('拆包后的标签已有入库或盘点记录');
+  expect(await database.getMaterial(source.id)).not.toBeNull();
+  expect(await database.getOrder(source.order_no, warehouse.id)).not.toBeNull();
+  expect(await database.getUnpackPrintTaskRecords(split.pairId)).toHaveLength(2);
+  expect(await database.getUnpackPrintTask(split.pairId)).not.toBeNull();
+
+  if (referenceType === 'inbound') await database.deleteInboundRecord(downstream.id);
+  else await database.deleteInventoryCheckRecord(downstream.id);
+  await deleteSplit();
+  expect(await database.getMaterial(source.id)).toBeNull();
+  expect(await database.getUnpackHistoryByMaterialId(source.id)).toHaveLength(0);
+  expect(await database.getUnpackPrintTask(split.pairId)).toBeNull();
+});
+
+it('does not mistake the original pack count for a downstream count of an unprinted zero remainder', async () => {
+  const source = returnMaterial('ZERO-REMAINDER-DELETE', 'ZERO-REMAINDER-TRACE');
+  const count = { ...common, id: 'ZERO-REMAINDER-PREVIOUS-COUNT', scan_model: source.model,
+    inventory_code: source.inventory_code, traceNo: source.traceNo, quantity: source.quantity,
+    check_no: 'ZERO-REMAINDER-PREVIOUS-COUNT', check_type: 'whole' as const, check_date: '2026-09-10' };
+  await database.addInventoryCheckRecord(count);
+  const split = await database.saveUnpackOperation({
+    material: source, createMaterial: { material: source, customerName: source.customer_name, warehouse },
+    shippedQuantity: source.quantity, remainingQuantity: 0,
+  });
+  expect(split.remainingRecord).toMatchObject({ new_traceNo: '', new_quantity: '0' });
+
+  await database.deleteMaterial(source.id);
+
+  expect(await database.getInventoryCheckRecordsByNo(count.check_no, warehouse.id)).toHaveLength(1);
+  expect(await database.getUnpackPrintTask(split.pairId)).toBeNull();
 });
 
 it('protects retained split labels on whole-order deletion and removes the print job only after dependencies are gone', async () => {
@@ -1969,6 +2084,8 @@ it('accepts a legitimate next customer return after all prior receipt quantity w
     requiredQuantity: 100,
   })).rejects.toThrow('对应客户 客户 B');
   const secondReturn = { ...resale, id: 'CYCLE-RETURN-B', order_no: 'CYCLE-RETURN-B' };
+  await expect(database.saveSalesReturnWithOrder({ material: { ...secondReturn, quantity: 101 }, requiredQuantity: 150 }))
+    .rejects.toThrow('原发货 100、本次最多可退 100');
   expect(await database.saveSalesReturnWithOrder({ material: secondReturn, requiredQuantity: 100 }))
     .toMatchObject({ source_kind: 'trace_matched', customer_name: '客户 B', source_material_ids: [resale.id] });
   expect((await database.getReturnedTraceAllowance(source.traceNo, source.inventory_code, warehouse.id)).quantity).toBe(100);
@@ -2487,6 +2604,25 @@ it('rechecks legacy inbound fallback codes when a generic binding changes or is 
   await acknowledge();
   await database.deleteInventoryBinding(binding);
   expect(await read()).toEqual([expect.objectContaining({ inventory_code: '', sync_status: 'pending', sync_file_name: null })]);
+});
+
+it('keeps old inbound details readable without assigning one of several conflicting binding codes', async () => {
+  const no = 'II-LEGACY-CONFLICTING-CODE';
+  const model = 'INBOUND-LEGACY-CONFLICTING-CODE';
+  const insert = sqlite.prepare(`INSERT INTO [物料绑定]
+    (id, scan_model, version, inventory_code, created_at) VALUES (?, ?, ?, ?, '2026-09-01')`);
+  insert.run(`${no}-A`, model, 'V1', 'CONFLICTING-A');
+  insert.run(`${no}-B`, model.toLowerCase(), 'v1', 'CONFLICTING-B');
+  insert.run(`${no}-DEFAULT`, model, '', 'CONFLICTING-DEFAULT');
+  for (const [suffix, code] of [['missing', ''], ['stored', 'HISTORICAL-CODE']]) {
+    await database.addInboundRecord({ ...receipt, id: `${no}-${suffix}`, inbound_no: no,
+      scan_model: model, version: 'V1', inventory_code: code, traceNo: '' });
+  }
+
+  expect(await database.getInboundRecordsByNo(no, warehouse.id, account)).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: `${no}-missing`, inventory_code: '' }),
+    expect.objectContaining({ id: `${no}-stored`, inventory_code: 'HISTORICAL-CODE' }),
+  ]));
 });
 
 it('preserves count-time codes, ERP snapshots and sync receipts after ordinary bindings change', async () => {

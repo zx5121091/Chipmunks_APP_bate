@@ -77,6 +77,49 @@ it('matches any whole configured version and keeps exact matches ahead of a gene
     .toBe('两个版本的供应商');
 });
 
+it('refuses ambiguous legacy exact bindings, including aliases, without falling back to the generic binding', async () => {
+  sqlite.exec(`INSERT INTO [物料绑定] (id, scan_model, version, inventory_code, created_at) VALUES
+    ('EXACT-OLD', ' LEGACY-EXACT-CONFLICT ', ' v1 ', 'EXACT-OLD-A', '2026-09-01'),
+    ('EXACT-OTHER', 'legacy-exact-conflict', 'V1', 'EXACT-OLD-B', '2026-09-01'),
+    ('EXACT-ALIAS', 'legacy-exact-conflict', 'V2', 'EXACT-OLD-C', '2026-09-01'),
+    ('EXACT-GENERIC', 'LEGACY-EXACT-CONFLICT', '', 'EXACT-OLD-GENERIC', '2026-09-01');
+    INSERT INTO [物料绑定版本] (binding_id, version) VALUES ('EXACT-OTHER', 'V2');`);
+
+  const model = ' legacy-exact-conflict ';
+  await expect(database.getExactInventoryCodeByModelVersion(model, 'V1'))
+    .rejects.toThrow(database.InventoryBindingConflictError);
+  await expect(database.getInventoryBindingMatchByModel(model, ' v2 '))
+    .rejects.toThrow('同一型号和版本对应多个存货编码');
+  await expect(database.getInventoryCodeByModel(model, 'V1'))
+    .rejects.toThrow('请在物料绑定中核对后重扫');
+  await expect(database.getInventoryBindingMatchByModel(model, 'V3'))
+    .resolves.toEqual({ inventoryCode: 'EXACT-OLD-GENERIC', matchKind: 'generic' });
+});
+
+it('rejects ambiguous generic fallback but still permits an unambiguous exact version', async () => {
+  sqlite.exec(`INSERT INTO [物料绑定] (id, scan_model, version, inventory_code, created_at) VALUES
+    ('GENERIC-OLD', ' LEGACY-GENERIC-CONFLICT ', ' ', 'GENERIC-OLD-A', '2026-09-01'),
+    ('GENERIC-OTHER', 'legacy-generic-conflict', '', 'GENERIC-OLD-B', '2026-09-01'),
+    ('GENERIC-EXACT', 'LEGACY-GENERIC-CONFLICT', 'V1', 'GENERIC-OLD-EXACT', '2026-09-01');`);
+
+  const model = 'LEGACY-GENERIC-CONFLICT';
+  await expect(database.getInventoryCodeByModel(model))
+    .rejects.toThrow('通用绑定对应多个存货编码');
+  await expect(database.getInventoryCodeByModel(model, 'V2'))
+    .rejects.toThrow(database.InventoryBindingConflictError);
+  await expect(database.getInventoryBindingMatchByModel(model, 'V1'))
+    .resolves.toEqual({ inventoryCode: 'GENERIC-OLD-EXACT', matchKind: 'exact' });
+});
+
+it('recovers the existing code when legacy aliases differ only in code case and padding', async () => {
+  sqlite.exec(`INSERT INTO [物料绑定] (id, scan_model, version, inventory_code, created_at) VALUES
+    ('SAME-OLD', ' LEGACY-SAME-CODE ', ' V1 ', 'same-old-code ', '2026-09-01'),
+    ('SAME-OTHER', 'legacy-same-code', 'V1', 'SAME-OLD-CODE', '2026-09-01');`);
+
+  await expect(database.getInventoryBindingMatchByModel('LEGACY-SAME-CODE', ' v1 '))
+    .resolves.toEqual({ inventoryCode: 'SAME-OLD-CODE', matchKind: 'exact' });
+});
+
 it('keeps version aliases on count details while summaries follow the two inventory codes', async () => {
   const model = 'COUNT-MODEL-A';
   const id = await database.addInventoryBinding({ scan_model: model, inventory_code: '001.00', version: '001' });

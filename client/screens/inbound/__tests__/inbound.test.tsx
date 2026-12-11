@@ -355,6 +355,21 @@ it.each(['不在ERP采购入库单', '超出本单数量', '已扫过此追溯�
   expect(feedbackSuccess).toHaveBeenCalledTimes(duplicate ? 1 : 0);
 });
 
+it('keeps an ambiguous binding out of the inbound draft and looks it up again on rescan', async () => {
+  const { InventoryBindingConflictError } = jest.requireActual<typeof database>('@/utils/database');
+  await mount();
+  jest.mocked(database.getInventoryCodeByModel).mockRejectedValueOnce(new InventoryBindingConflictError('V1'));
+
+  await scan('Model A/V1/100');
+  expect(useToast().showToast).toHaveBeenCalledWith(expect.stringContaining('物料绑定冲突'), 'error');
+  expect(feedbackSuccess).not.toHaveBeenCalled();
+  expect(await AsyncStorage.getItem(draftKey)).toBeNull();
+
+  await scan('Model A/V1/100');
+  expect(database.getInventoryCodeByModel).toHaveBeenCalledTimes(2);
+  expect(feedbackSuccess).toHaveBeenCalledTimes(1);
+});
+
 it('checks historical receipts before accepting a package and distinguishes a failed lookup from a duplicate', async () => {
   await mount();
   jest.mocked(database.parseWithRule).mockReturnValue({
@@ -1126,13 +1141,15 @@ it('does not enable scanning or overwrite a draft when restoration fails', async
   expect(scanner().props.editable).toBe(true);
 });
 
-it('keeps a verified inbound draft visible when its inventory lookup fails, then recovers on refresh', async () => {
+it.each(['read error', 'binding conflict'])('keeps an inbound draft reviewable after a %s and recovers on refresh', async failure => {
   const records = [{ id: 'saved-scan', model: 'Model A', batch: '', quantity: 100, scanTime: '', rawContent: 'Model A/100' }];
   await AsyncStorage.setItem(draftKey, JSON.stringify(records));
   await AsyncStorage.setItem(draftKey.replace('scan_records', 'pending_data'), JSON.stringify({
     inboundNo: no, warehouseId: warehouse.id, accountKey: account.key,
   }));
-  jest.mocked(database.getInventoryCodeByModel).mockRejectedValueOnce(new Error('NativeDatabase.getFirstAsync failed'));
+  const { InventoryBindingConflictError } = jest.requireActual<typeof database>('@/utils/database');
+  jest.mocked(database.getInventoryCodeByModel).mockRejectedValueOnce(failure === 'binding conflict'
+    ? new InventoryBindingConflictError('V1') : new Error('NativeDatabase.getFirstAsync failed'));
 
   await mount();
   expect(scanner().props.editable).toBe(false);

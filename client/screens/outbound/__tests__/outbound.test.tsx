@@ -233,17 +233,19 @@ afterEach(async () => {
   jest.useRealTimers();
 });
 
-it('keeps an unreadable version binding out of order history and looks it up again on rescan', async () => {
+it.each(['物料绑定读取失败', '物料绑定冲突'])('keeps %s out of order history and looks up the binding again on rescan', async message => {
   jest.mocked(database.parseWithRule).mockReturnValue({ standardFields: {
     model: 'Model A', version: 'V1', quantity: '100',
   }, customFields: {} });
+  const { InventoryBindingConflictError } = jest.requireActual<typeof database>('@/utils/database');
   jest.mocked(database.getInventoryBindingMatchByModel)
-    .mockRejectedValueOnce(new Error('物料绑定读取失败，请重试'))
+    .mockRejectedValueOnce(message === '物料绑定冲突'
+      ? new InventoryBindingConflictError('V1') : new Error('物料绑定读取失败，请重试'))
     .mockResolvedValueOnce({ inventoryCode: 'A', matchKind: 'exact' });
   await scan(no);
   await scan('Model A/V1/100');
   expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
-  expect(useToast().showToast).toHaveBeenCalledWith(expect.stringContaining('物料绑定读取失败'), 'error');
+  expect(useToast().showToast).toHaveBeenCalledWith(expect.stringContaining(message), 'error');
   await scan('Model A/V1/100');
   expect(database.getInventoryBindingMatchByModel).toHaveBeenCalledTimes(2);
   expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(1);

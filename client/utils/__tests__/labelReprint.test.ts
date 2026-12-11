@@ -8,6 +8,7 @@ import {
   getLabelPrintCopies,
   parseLabelCorrectionQuantity,
   IgnoredLabelReprintScan,
+  LabelReprintValidationError,
   resolveLabelReprintSupplier,
   submitLabelReprint,
   type LabelReprintTask,
@@ -115,6 +116,21 @@ describe('label reprint reads and original content', () => {
     ]);
     const task = await prepareLabelReprint(raw);
     expect(task.record).toMatchObject({ inventory_code: 'IC.EXACT', source_qr: raw });
+  });
+
+  it.each(['exact version', 'generic fallback'])('rejects a conflicting %s before preparing a label task', async kind => {
+    const company = '珠海极海半导体有限公司';
+    const exact = kind === 'exact version';
+    jest.mocked(getInventoryBindingsByModel).mockResolvedValueOnce([
+      { ...binding(exact ? 'V1' : '', company), versions: exact ? ['V1', '31317.TB'] : [], inventory_code: 'IC.ONE' },
+      { ...binding(exact ? '31317.TB' : '', company), inventory_code: 'IC.TWO' },
+    ]);
+
+    const pendingTask = prepareLabelReprint(raw);
+    await expect(pendingTask).rejects.toBeInstanceOf(LabelReprintValidationError);
+    await expect(pendingTask).rejects.toMatchObject({ title: '物料绑定冲突', message: expect.stringContaining('本次未打印') });
+    expect(generateId).not.toHaveBeenCalled();
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 
   it('creates a new task for each deliberate scan even when contents are identical', async () => {

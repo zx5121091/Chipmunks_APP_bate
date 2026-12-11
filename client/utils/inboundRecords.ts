@@ -22,17 +22,18 @@ export const buildInboundModelVersionKey = (
 ): string =>
   `${buildInboundModelKey(model)}\u0001${normalizeInboundVersion(version).toUpperCase()}`;
 
-export const resolveInboundInventoryCodeFromBindings = (
+export const resolveInventoryBindingFromSnapshot = (
   bindings: readonly InventoryBindingIdentity[],
   model?: string | null,
   version?: string | null
-): string => {
+): { inventoryCode: string; isAmbiguous: boolean } => {
   const modelKey = buildInboundModelKey(model);
   if (!modelKey) {
-    return '';
+    return { inventoryCode: '', isAmbiguous: false };
   }
 
-  let defaultInventoryCode = '';
+  const exactCodes = new Map<string, string>();
+  const defaultCodes = new Map<string, string>();
   for (const binding of bindings) {
     if (normalizeInboundModel(binding.scan_model).toUpperCase() !== modelKey) {
       continue;
@@ -43,16 +44,28 @@ export const resolveInboundInventoryCodeFromBindings = (
       continue;
     }
 
-    if (bindingMatchesVersion(binding, version)) {
-      return inventoryCode;
-    }
-    if (getBindingVersions(binding).length === 0 && !defaultInventoryCode) {
-      defaultInventoryCode = inventoryCode;
+    const codes = bindingMatchesVersion(binding, version) ? exactCodes
+      : getBindingVersions(binding).length === 0 ? defaultCodes : null;
+    // Match SQLite's ASCII case folding and keep the first code's original spelling.
+    const codeKey = inventoryCode.replace(/[a-z]/g, letter => letter.toUpperCase());
+    if (codes && !codes.has(codeKey)) {
+      codes.set(codeKey, inventoryCode);
     }
   }
 
-  return defaultInventoryCode;
+  const codes = exactCodes.size ? exactCodes : defaultCodes;
+  return {
+    inventoryCode: codes.size === 1 ? codes.values().next().value ?? '' : '',
+    isAmbiguous: codes.size > 1,
+  };
 };
+
+// An old inbound row with no stored code stays readable even if the bindings conflict.
+export const resolveInboundInventoryCodeFromBindings = (
+  bindings: readonly InventoryBindingIdentity[],
+  model?: string | null,
+  version?: string | null
+): string => resolveInventoryBindingFromSnapshot(bindings, model, version).inventoryCode;
 
 export const deduplicateInboundRowsById = <T extends { id?: string | null }>(
   records: readonly T[]

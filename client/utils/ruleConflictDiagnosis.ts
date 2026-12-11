@@ -1,6 +1,7 @@
 import {
   analyzeQRCodeRuleDetection,
   getExactInventoryCodeByModelVersion,
+  InventoryBindingConflictError,
   parseWithRule,
   type QRCodeRule,
 } from './database';
@@ -13,6 +14,7 @@ export interface RuleConflictCandidateDiagnostic {
   model: string;
   version: string;
   inventoryCode: string | null;
+  bindingConflict?: true;
   isInCurrentDocument: boolean | null;
 }
 
@@ -48,7 +50,16 @@ export const buildRuleConflictDiagnostic = async (
     const rawVersion = standardFields.version || '';
     const model = (options.normalizeModel?.(rawModel) ?? rawModel).trim();
     const version = (options.normalizeVersion?.(rawVersion) ?? rawVersion).trim();
-    const inventoryCode = model ? await lookupInventoryCode(model, version) : null;
+    let inventoryCode: string | null = null;
+    let bindingConflict: true | undefined;
+    if (model) {
+      try {
+        inventoryCode = await lookupInventoryCode(model, version);
+      } catch (error) {
+        if (!(error instanceof InventoryBindingConflictError)) throw error;
+        bindingConflict = true;
+      }
+    }
 
     return {
       ruleId: rule.id,
@@ -56,6 +67,7 @@ export const buildRuleConflictDiagnostic = async (
       model,
       version,
       inventoryCode,
+      ...(bindingConflict ? { bindingConflict } : {}),
       isInCurrentDocument: inventoryCode && options.isInventoryCodeInCurrentDocument
         ? options.isInventoryCodeInCurrentDocument(inventoryCode)
         : null,
@@ -77,7 +89,7 @@ export const formatRuleConflictDiagnostic = (
       `• ${candidate.ruleName}`,
       `  型号：${candidate.model || '未解析'}`,
       `  版本：${candidate.version || '-'}`,
-      `  精确绑定：${candidate.inventoryCode || '未找到'}`,
+      `  精确绑定：${candidate.bindingConflict ? '存在冲突，请核对物料绑定' : candidate.inventoryCode || '未找到'}`,
     ];
     if (documentLabel) {
       lines.push(`  ${documentLabel}：${candidate.inventoryCode
