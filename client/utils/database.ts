@@ -1143,7 +1143,11 @@ const isPermanentSqlErrorMessage = (normalizedMessage: string): boolean =>
 
 const isClosedDatabaseError = (message: string): boolean =>
   message.includes('closed resource') || message.includes('database is closed') ||
-  message.includes('database is not open');
+  message.includes('database is not open') ||
+  // MED-2 fix: useDatabaseOnQueue throws this when databaseNeedsClose is true after a
+  // failed ROLLBACK. Including it here makes isTransientDatabaseOperationError return true
+  // so the caller's retry loop triggers a reconnect rather than surfacing the raw message.
+  message.includes('数据库连接未就绪');
 
 const isSqliteLockMessage = (message: string): boolean =>
   message.includes('database is locked') || message.includes('database locked') ||
@@ -2961,6 +2965,10 @@ const ensurePackageMatchIndexes = async (database: SQLite.SQLiteDatabase): Promi
         CREATE TRIGGER IF NOT EXISTS trg_${table}_package_match_insert AFTER INSERT ON ${table}
         WHEN ${differs('NEW.')}
         BEGIN
+          -- LOW-2 note: this UPDATE will fire trg_*_package_match_update. Because the UPDATE
+          -- sets the match column to the correct value, the second trigger's WHEN condition
+          -- evaluates to false and no further recursion occurs. The extra trigger evaluation
+          -- is intentional; removing it would require inlining the expression into every INSERT.
           UPDATE ${table} SET ${assignments('NEW.')} WHERE rowid = NEW.rowid;
         END;
         CREATE TRIGGER IF NOT EXISTS trg_${table}_package_match_update AFTER UPDATE OF ${columns.join(', ')} ON ${table}
@@ -4719,8 +4727,27 @@ export const saveSalesReturnWithOrder = async (params: {
     }
     const previousReturns = traceNo || packageKey
       ? await getReturnSourcesWithDatabase(transaction, traceNo, undefined, packageKey) : [];
+    // MED-1 fix: build the legacy-return supplement once, before the pre-check, so that
+    // both the "already returned" gate and the per-shipment cap use the identical snapshot.
+    const identity = getTraceIdentity(traceNo);
+    const legacySupplementMap = new Map<string, SalesReturnRecord>();
+    if (packageKey && identity) {
+      const legacyRows = await transaction.getAllAsync<SalesReturnStoredRow>(
+        'SELECT * FROM sales_return_records WHERE UPPER(TRIM(traceNo)) = ?', [identity]);
+      for (const row of legacyRows) {
+        if (!row.package_key?.trim() && row.inventory_code.trim().toUpperCase() === material.inventory_code!.trim().toUpperCase()
+            && !previousReturns.some(r => r.id === row.id)) {
+          legacySupplementMap.set(row.id, mapSalesReturnRecord(row));
+        }
+      }
+    }
     const credits = await getReturnCreditsWithDatabase(transaction, traceNo, material.inventory_code!, undefined, undefined, previousReturns);
-    if (credits.some(item => item.available > 0)) {
+    // Include legacy receipts in the "already returned" check so that pre-check and cap
+    // calculation operate on the same set of historical receipts.
+    const allPriorCredits = credits.length && legacySupplementMap.size
+      ? [...credits, ...[...legacySupplementMap.values()].map(record => ({ record, available: record.quantity }))]
+      : credits;
+    if (allPriorCredits.some(item => item.available > 0)) {
       throw new SalesReturnScanRejectionError(
         `${packageKey ? '此包装' : `追溯码 ${traceNo}`}已验收回库且尚未再次发出，本次未录入`
       );
@@ -4730,24 +4757,19 @@ export const saveSalesReturnWithOrder = async (params: {
       customerName: material.customer_name, accountKey: material.erp_account_key,
     });
     if (source.shippedQuantity !== undefined) {
-      const identity = getTraceIdentity(traceNo);
-      const [shipmentId] = source.sourceMaterialIds;
+      // Use a Set so that any of the tracked source IDs counts, not just the first one.
+      // A multi-split shipment can produce sourceMaterialIds with more than one entry,
+      // and older return receipts may reference a different entry in that set.
+      const shipmentIds = new Set(source.sourceMaterialIds);
+      // Seed receipts from credits; legacy supplement was already computed above.
       const receipts = new Map(credits.map(({ record }) => [record.id, record]));
-      if (packageKey && identity) {
-        // Older receipts can identify this exact shipment and trace without a package key.
-        const legacyReturns = await transaction.getAllAsync<SalesReturnStoredRow>(
-          'SELECT * FROM sales_return_records WHERE UPPER(TRIM(traceNo)) = ?', [identity]);
-        for (const row of legacyReturns) {
-          if (!row.package_key?.trim() && row.inventory_code.trim().toUpperCase() === material.inventory_code!.trim().toUpperCase()) {
-            receipts.set(row.id, mapSalesReturnRecord(row));
-          }
-        }
-      }
+      for (const [id, record] of legacySupplementMap) receipts.set(id, record);
       let returnedForShipment = 0;
       for (const record of receipts.values()) {
         const sameLabel = packageKey && record.package_key?.trim() ? packageKeysMatch(record.package_key, packageKey) :
           !!identity && getTraceIdentity(record.traceNo) === identity;
-        if (record.source_kind === 'trace_matched' && sameLabel && record.source_material_ids.includes(shipmentId)) {
+        if (record.source_kind === 'trace_matched' && sameLabel
+            && record.source_material_ids.some(id => shipmentIds.has(id))) {
           returnedForShipment += record.quantity;
         }
       }
@@ -6102,7 +6124,10 @@ const deleteMaterialsWithDatabase = async (
   const deleting = new Set(ids);
   // A fully shipped split stores a zero-quantity remainder for the pair, but never prints it.
   const physicalLabelSql = "(u.label_type != 'remaining' OR TRIM(u.new_quantity) != '0')";
-  const childTraceSql = "UPPER(COALESCE(NULLIF(TRIM(u.new_traceNo), ''), TRIM(u.traceNo), ''))";
+  // LOW-4 fix: when new_traceNo is NULL (legacy records before the field existed), falling
+  // back to traceNo would match the *original* shipment label rather than a child label.
+  // Use an empty string instead so the OR branch below only fires for genuine child traces.
+  const childTraceSql = "UPPER(COALESCE(NULLIF(TRIM(u.new_traceNo), ''), ''))";
   const returnedSources = await transactionDatabase.getAllAsync<{ source_material_ids: string }>(
     'SELECT source_material_ids FROM sales_return_records');
   for (const returned of returnedSources) {
@@ -8158,6 +8183,10 @@ export const getExactInventoryCodeByModelVersion = async (
 
     const normalizedVersion = typeof version === 'string' ? version.trim() : '';
     if (isWebPlatform) {
+      // LOW-1 note: getHistoryBindingKey lowercases for deduplication, while the SQLite
+      // path uses UPPER(TRIM(...)). Both fold ASCII letters, so the conflict detection is
+      // equivalent for all valid inventory codes. The only theoretical divergence is an
+      // inventory code with internal consecutive spaces, which is not a valid code format.
       const codes = (await getAllInventoryBindings())
         .filter(binding => binding.scan_model.trim().toUpperCase() === normalizedModel.toUpperCase() &&
           bindingMatchesVersion(binding, normalizedVersion))
@@ -9132,7 +9161,9 @@ async function writeDocumentSyncStatus(
       assertSyncReceiptMatches(rows, expectedIds);
     }
   }
-  const protectAccepted = inbound && expectedIds && status !== 'success'
+  // Protect an already-accepted document from being downgraded by a late failure receipt,
+  // regardless of whether this is an inbound or inventory-check document.
+  const protectAccepted = expectedIds && status !== 'success'
     ? " AND COALESCE(sync_status, 'pending') <> 'success'"
     : '';
   await transaction.runAsync(
@@ -12095,13 +12126,19 @@ export const importDatabaseFile = async (
             await initializeDatabaseOnQueue(false);
             const original = db;
             if (!original || databaseNeedsClose) throw new Error('无法重新打开原数据库', { cause: restoreError });
-            await rollbackWorkDraftIsolation(isolationId, {
-              getEntries: keys => readSystemConfigEntries(original, keys),
-              listEntries: prefix => readSystemConfigEntriesByPrefix(original, prefix),
-              changeEntries: entries => runDatabaseTransaction(original, 'rollbackWorkDraftIsolation', connection =>
-                writeSystemConfigEntries(connection, entries)),
-            }, journalStarted ? completeDatabaseRestoreJournal : undefined);
-            draftIsolationId = undefined;
+            // MED-3 fix: clear draftIsolationId inside a finally so that even when
+            // rollbackWorkDraftIsolation itself throws, the outer finally block no longer
+            // calls releaseWorkDraftIsolationAttempt() on an already-handled isolation id.
+            try {
+              await rollbackWorkDraftIsolation(isolationId, {
+                getEntries: keys => readSystemConfigEntries(original, keys),
+                listEntries: prefix => readSystemConfigEntriesByPrefix(original, prefix),
+                changeEntries: entries => runDatabaseTransaction(original, 'rollbackWorkDraftIsolation', connection =>
+                  writeSystemConfigEntries(connection, entries)),
+              }, journalStarted ? completeDatabaseRestoreJournal : undefined);
+            } finally {
+              draftIsolationId = undefined;
+            }
 
             const detail = restoreError instanceof Error ? restoreError.message : '未知错误';
             return { success: false, message: journalStarted ? `恢复失败，已回滚到原数据库：${detail}` : detail };

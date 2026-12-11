@@ -66,6 +66,7 @@
 | SQLite 连接、还原互斥与事务重试 | 在亮屏闲置、锁屏唤醒和 Android 收工备份时分别扫码，核对保存数量及追溯码。分别在后台快照、换库和回滚未完成时触发唤醒读取，核对连接顺序及恢复副本。对解析规则、物料绑定导入、入库和盘点注入锁错误，确认重试只报告成功提交的结果。从验收 APK 查询 `sqlite_source_id()`，确认包含 `WAL-reset backport 268c9da28706e163`。 | 2026-12-11 工作区版本。业务 SQL、重开和还原共用应用内队列，使用同一条配置好的 Expo SQLite 连接。扫码提交后即解除保存等待，日常 WAL 合并使用 PASSIVE。整库换库持有 Android 跨进程锁，旧库排队的写入不能进入已恢复的新库。客户端 26 套共 689 项、Android 备份和启动集成专项共 42 项通过。相关 TypeScript、ESLint、独立 Kotlin 编译、Expo 模块自动链接和补丁后的 ARM64 SQLite 库编译通过。D6 锁屏唤醒、独立后台进程、18 点备份及实际换机恢复待新版 APK 真机验收。 |
 | 整库恢复、作业回执与包装查重 | 模拟复制到一半中断、回滚副本损坏、原库无法启动和恢复期间提交扫码。核对原库及 SQLite 的 WAL、SHM 文件、恢复后的设置、待处理作业副本和拒绝的旧写入。让盘点归档收到同单同版本的不同内容，让入库上传过程中修改有效存货编码或倒序返回回执。核对归档原件和同步状态，再用带历史包装键的备份核对查重。 | 2026-12-11 工作区版本。恢复先校验暂存副本，写入 Android 可见的恢复标记，完成开库后才清理回滚源。启动失败可选择备份，旧库文件另行保留。新版同步助手识别盘点同版本内容冲突，保留原件。入库回执核对当次记录及内容版本，旧版仅含记录 ID 的待落库回执需重新同步。隔离 SQLite 的初始化和备份恢复共 20 项通过，Android 备份检查 37 项、同步助手盘点归档 21 项、最终入库回执和绑定定向复验 28 项通过。包装查重旧库迁移及查询计划已验证命中索引。D6 启动页文件选择、恢复中断和 18 点自动备份，以及真实同步助手归档需随新版交付实测。 |
 | 扫码绑定冲突、退货数量与拆包追溯 | 对旧库中同型号版本指向不同编码的标签扫码，确认提示冲突，修正绑定后重新扫码。使用已发 40 的内部标签，换贴成 70 后扫退货单，确认不会超收。用发货子标签和余料标签分别保存入库或盘点，再删除原出库明细或整单，核对原出库、拆包和打印任务仍可查。 | 2026-12-11 工作区版本，SQLite 与绑定冲突 6 套 279 项、入库和出库页面 2 套 256 项、盘点和标签补打 2 套 104 项通过。增加旧拆包码字段缺失时仍拦截后续出库、无效零数量余料不误判为已打印标签、换贴数量超过原发货量不落库、绑定歧义阻止补打，以及旧入库明细保留原编码或对冲突显示空编码。客户端 TypeScript、改动文件 ESLint 和差异空白检查通过。D6 实物扫码、实际 ERP 退货单和打印标签回扫待验。 |
+| 数据库修复代码审查：ee979f4..87e4e7c | 只读静态审查 0da244d / 8136adb / 87e4e7c 三个提交。审查后按发现问题直接修复，详见本节后的「数据库修复代码审查结果」段落。修复后需覆盖：① 对同一追溯码多轮拆包发货后扫退货，确认不会超收；② 盘点单成功同步后让迟到的失败回执到达，确认同步状态不被降级；③ 旧格式（无 package_key）退货记录与新格式混合时，预检和数量上限行为一致；④ ROLLBACK 失败后下一笔扫码能自动重连数据库；⑤ 恢复数据库中途 rollbackWorkDraftIsolation 失败后不遗留孤立草稿副本。 | 2026-12-11 静态审查完成，五类问题均已修复并提交。真机以上五个场景待新版 APK 验收。 |
 | 历史单据圆角与滚动 | 入库和盘点记录各取两张单，分别展开、收起，再交替开合。每次收起核对两张的单号、同步按钮、日期、账套、型号数、明细数及数量，确认四角完整。展开时核对表头上圆角和末行下圆角。出库历史同样检查两张订单收起后的单号、客户和日期。长列表快滑、回滑并切换筛选，展开长单滑到最后一个批次或包装。 | 2026-12-08，用户在 D6 确认上一版展开正常，但第一、第二张单据各自收起后摘要均会变空。本次移除整卡裁剪，5 套专项共 127 项通过，三个页面及依赖通过 TypeScript 检查。本版 D6 实际文字、圆角和长列表滚动待真机复验。 |
 | 入库和盘点记录开合 | 首次点开长单号，等明细就绪时再换行并显示型号。读取持续 200 毫秒才显示转圈。在读取中点收起，检查箭头立即恢复、迟到的明细不会自动展开。再点同一张单，检查缓存明细直接显示。分别在列表顶部和底部收起长单，观察相邻卡片的间距及滚动位置。 | 2026-12-08，两个页面的记录与滚动专项共 79 项通过，页面及其依赖通过 TypeScript 检查。D6 首开和收起时的画面、列表底部回移待真机复验。 |
 | 高频作业、搜索与弹窗 | 入库、出库、盘点在扫码框输入但不提交，确认列表稳定；入库或出库只展开选中的 ERP 行。物料绑定快速搜索、展开或收起单卡，旧结果不覆盖新输入。设置分组、弹窗开关和正文更新顺畅，关闭后能继续扫码。 | 4 英寸操作手感待验。 |
@@ -110,6 +111,61 @@
 | 首页最近单据顺序与大库查询 | 斜杠日期和 ISO 日期混存时，较旧的单据可能排在前面。首页取 3 项仍需聚合三类历史，隔离 SQLite 查询计划已确认。处理时核对混合日期、时区和同时间排序，测量大库首页耗时。 [首页入口](../../client/screens/home/index.tsx) |
 | Excel 批量导入物料绑定占用数据库队列 | 3 万条出库、1.2 万条入库和 4000 条退货的合成库，导入 300 条新绑定在桌面 SQLite 约用 14 秒。处理时批量定位受影响的历史记录并保留原子提交，用实际 PDA 数据规模测等待。 [绑定导入](../../client/utils/database.ts) |
 | 旧 App 拒绝打开新版数据库前会写入 | 版本保护抛出错误前已清理旧导出计数，并可能生成安装 ID。处理时将版本判定移到业务写入前，验证新版库被拒绝后配置表和文件内容未改变。 [数据库初始化](../../client/utils/database.ts) |
+
+### 数据库修复代码审查结果（2026-12-11，ee979f4..87e4e7c）
+
+审查提交范围：0da244d（SQLite 连接重开、备份还原互斥及事务重试）、8136adb（数据库还原保护、同步回执和包装查重）、87e4e7c（绑定冲突、退货上限和拆包追溯）。审查为只读静态分析，不执行全量测试。以下所有问题均已在本次提交中修复。
+
+#### HIGH-1：退货数量上限 — `sourceMaterialIds` 只取第一项导致多来源路径漏计
+
+**文件**：`client/utils/database.ts`，`saveSalesReturnWithOrder` 函数。  
+**触发条件**：同一物料经历多轮拆包发货，每次拆包生成的子标签追溯到原始出库记录的路径不同，`sourceMaterialIds` 包含超过一个条目。历史退货记录的 `source_material_ids` 仅含第二个条目时，原代码 `includes(shipmentId)` 匹配失败，该笔历史退货不被计入 `returnedForShipment`，导致可退数量被高估、超额收货。  
+**修复**：将 `const [shipmentId] = ...` 改为 `const shipmentIds = new Set(...)` 并将 `includes` 改为 `some(id => shipmentIds.has(id))`，匹配任意来源 ID。
+
+#### HIGH-2：盘点单同步保护条件缺失 — 迟到失败回执可覆盖成功状态
+
+**文件**：`client/utils/database.ts`，`writeDocumentSyncStatus` 函数。  
+**触发条件**：盘点单已成功同步（`sync_status = 'success'`），之后一条迟到的 `failed` 状态回执调用 `updateInventoryCheckDocumentSyncStatus`。原代码 `protectAccepted` 仅对 `inbound` 路径追加 `<> 'success'` 条件，盘点单路径无保护，UPDATE 直接将状态降级为 `failed` 并清除 `sync_file_name` 和 `synced_at`。  
+**修复**：移除 `inbound &&` 判断，使同一保护条件同时覆盖入库单和盘点单。
+
+#### MED-1：退货历史快照不一致 — 预检与数量上限使用不同记录集
+
+**文件**：`client/utils/database.ts`，`saveSalesReturnWithOrder` 函数。  
+**触发条件**：同一物料存在旧格式退货记录（有 `traceNo` 但无 `package_key`），当前版本再次以 `packageKey+traceNo` 扫退货。`previousReturns` 不捞无 `package_key` 的旧记录，导致 `credits` 预检认为没有回库余额（不拦截），但数量上限计算段却通过补捞 `legacyReturns` 把该旧记录计入，压缩可退数量，给出"最多可退 0"错误，逻辑矛盾。  
+**修复**：在事务开始时统一计算 `legacySupplementMap`，预检（`allPriorCredits`）和数量上限（`receipts`）均使用同一快照。
+
+#### MED-2：`'数据库连接未就绪'` 错误不触发自动重连
+
+**文件**：`client/utils/database.ts`，`isClosedDatabaseError` 函数。  
+**触发条件**：事务 ROLLBACK 失败后 `databaseNeedsClose = true`，下一次排队写操作进入 `useDatabaseOnQueue` 时抛出 `'数据库连接未就绪，请重试'`，但该消息不在 `isClosedDatabaseError` 的匹配列表中，`isTransientDatabaseOperationError` 返回 false，重试循环不触发重连，错误直接向上传播。  
+**修复**：在 `isClosedDatabaseError` 中追加对 `'数据库连接未就绪'` 的匹配。
+
+#### MED-3：恢复流程 — `rollbackWorkDraftIsolation` 失败时 `draftIsolationId` 未清零
+
+**文件**：`client/utils/database.ts`，`importDatabaseFile` 函数。  
+**触发条件**：恢复数据库失败后，内层 `catch` 调用 `rollbackWorkDraftIsolation` 本身抛出异常时，`draftIsolationId = undefined` 赋值未执行，外层 `finally` 调用 `releaseWorkDraftIsolationAttempt()` 而非 rollback，草稿副本遗留。  
+**修复**：将 `rollbackWorkDraftIsolation` 和 `draftIsolationId = undefined` 包在 `try/finally` 中，确保无论是否抛出都清零。
+
+#### LOW-1：Web 与 SQLite 路径存货编码归一化方向不同（注释说明）
+
+**文件**：`client/utils/database.ts`，`getExactInventoryCodeByModelVersion` 函数。  
+两条路径均能正确识别大小写等价编码；仅在存货编码含内部连续空格时理论上存在差异，实际不存在此类编码。已添加注释说明等价前提，避免后续误改。
+
+#### LOW-2：INSERT 触发器触发 UPDATE 触发器（注释说明）
+
+**文件**：`client/utils/database.ts`，`ensurePackageMatchIndexes` 函数中的触发器定义。  
+INSERT 触发器的 UPDATE 语句会再次触发 UPDATE 触发器，但 UPDATE 触发器的 `WHEN` 条件此时为 false，不递归。已添加注释说明这是有意设计，非死循环。
+
+#### LOW-3：恢复日志参数命名不一致（注释说明）
+
+**文件**：`client/utils/databaseRestoreJournal.ts`，`recoverInterruptedDatabaseRestore` 函数。  
+`repair` 参数与 `database.ts` 中 `validateRestoreFile` 的 `validateRelationships` 参数语义相同。已在 JSDoc 中注明两者等价，避免维护者混淆。
+
+#### LOW-4：`childTraceSql` 旧数据回退到 `traceNo` 导致误匹配原始标签
+
+**文件**：`client/utils/database.ts`，`deleteMaterialsWithDatabase` 函数。  
+旧 `unpack_records` 中 `new_traceNo IS NULL` 时，原 `COALESCE(NULLIF(TRIM(u.new_traceNo), ''), TRIM(u.traceNo), '')` 回退到原始标签追溯码，可误将使用原始码的后续出库视为子标签依赖，多拦截删除操作。  
+**修复**：改为 `COALESCE(NULLIF(TRIM(u.new_traceNo), ''), '')`，`new_traceNo` 为空时返回空字符串，使该 OR 分支不触发。
 
 ### D6 扫码兼容与摄像头备选（暂缓，2026-12-03）
 

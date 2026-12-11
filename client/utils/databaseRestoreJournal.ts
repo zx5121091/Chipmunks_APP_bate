@@ -138,7 +138,12 @@ export const completeDatabaseRestoreJournal = (): Promise<void> => serialize(asy
 /** A failed/interrupted restore must leave its persistent pending record for the next startup. */
 export const releaseDatabaseRestoreJournal = (): void => { liveRestore = false; };
 
-/** Run before SQLite is opened. Never permit schema initialization to mask an incomplete restore. */
+/** Run before SQLite is opened. Never permit schema initialization to mask an incomplete restore.
+ *
+ * LOW-3 note: the `repair` parameter here maps 1:1 to `validateRelationships` in
+ * `validateRestoreFile` in database.ts — both mean "run full FK/relationship checks".
+ * The different parameter names exist for historical reasons; treat them as synonyms.
+ */
 export const recoverInterruptedDatabaseRestore = (
   validateRecoveryFile: (path: string, repair: boolean) => Promise<void>,
   openRecoveredDatabase: (repair: boolean) => Promise<void>,
