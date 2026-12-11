@@ -4918,7 +4918,7 @@ export const getQueryFilteredOrders = async (params: Parameters<typeof getFilter
 
 // ========== 物料相关函数 ==========
 
-// 批量写入物料记录。
+// 创建批量任务时生成并保存 operationId。重提必须保留原 ID、明细和顺序。
 export const addMaterialsBatch = async (
   materials: Array<{
     order_no: string;
@@ -4941,78 +4941,70 @@ export const addMaterialsBatch = async (
     warehouse_id?: string;
     warehouse_name?: string;
     inventory_code?: string;
-  }>
+  }>,
+  operationId: string
 ): Promise<string[]> => {
   try {
+    if (!operationId?.trim()) throw new Error('批量物料任务缺少 ID');
     const database = getDb();
     logger.log('[addMaterialsBatch] 开始批量添加，数量:', materials.length);
 
-    const preparedMaterials = materials.map((material) => ({
-      id: generateId(),
-      scannedAt: material.scanned_at || getISODateTime(),
-      material,
-    }));
+    const idBase = 'material-batch:' + encodeURIComponent(operationId);
+    const preparedMaterials = materials.map((material, index) => {
+      if (!material.order_no || typeof material.order_no !== 'string') {
+        throw new Error('无效的 order_no');
+      }
+      if (!material.model || typeof material.model !== 'string') {
+        throw new Error('无效的 model');
+      }
+      if (!material.raw_content || typeof material.raw_content !== 'string') {
+        throw new Error('无效的 raw_content');
+      }
+      if (material.operation_type === 'sales_return') throw new Error('销售退货必须通过退货验收接口保存');
+      const operationType = material.operation_type === 'inventory' ? 'inventory' : 'outbound';
+      const quantity = parseQuantity(material.quantity, { min: operationType === 'outbound' ? 1 : 0 });
+      if (quantity === null) throw new Error('物料数量无效，拒绝保存');
+      return {
+        ...material,
+        id: idBase + ':' + index,
+        customer_name: material.customer_name || '',
+        operation_type: operationType,
+        batch: material.batch || '',
+        quantity,
+      } satisfies MaterialWritePayload;
+    });
+    const ids = preparedMaterials.map(({ id }) => id);
 
-    // MED-A fix: addMaterialsBatch has no idempotency check. If COMMIT lands but
-    // the return value is lost due to a transient error, runExclusiveWriteTransaction
-    // retries the whole task and every INSERT collides with its own primary key.
-    // Detect this by checking for existing rows at the start of the transaction:
-    // all ids present and matching → return the saved ids without re-inserting;
-    // some ids present → content mismatch error (same as saveSalesReturnWithOrder);
-    // none present → proceed with normal inserts.
-    let materialIds: string[] = [];
-    await runExclusiveWriteTransaction(database, 'addMaterialsBatch', async (transactionDatabase) => {
-      const ids = preparedMaterials.map(({ id }) => id);
-      const existing = ids.length
-        ? await transactionDatabase.getAllAsync<{ id: string; order_no: string | null; operation_type: string | null; model: string | null; raw_content: string | null }>(
-            `SELECT id, order_no, operation_type, model, raw_content FROM materials WHERE id IN (${ids.map(() => '?').join(',')})`, ids)
-        : [];
-      if (existing.length === preparedMaterials.length) {
-        // Every row is already present — this is an idempotent retry after a successful COMMIT.
+    return await runExclusiveWriteTransaction(database, 'addMaterialsBatch', async (transactionDatabase) => {
+      // ':' 和 ';' 在 SQLite 的二进制排序中相邻，按主键范围读取该任务的全部明细。
+      const existing = await transactionDatabase.getAllAsync<MaterialRecordRow>(
+        'SELECT * FROM materials WHERE id >= ? AND id < ?',
+        [idBase + ':', idBase + ';']
+      );
+      if (existing.length > 0) {
         const existingById = new Map(existing.map(row => [row.id, row]));
-        for (const { id, material } of preparedMaterials) {
-          const row = existingById.get(id);
-          const expectedOp = material.operation_type === 'outbound' || material.operation_type === 'inventory'
-            ? material.operation_type : 'outbound';
-          if (!row || row.order_no !== (material.order_no || '') ||
-              row.operation_type !== expectedOp || row.model !== (material.model || '') ||
-              row.raw_content !== material.raw_content) {
+        if (existing.length !== ids.length || ids.some(id => !existingById.has(id))) {
+          throw new Error('批量物料任务已保存且明细不完整或不同，请重新加载核对');
+        }
+        for (const material of preparedMaterials) {
+          const row = existingById.get(material.id)!;
+          verifyExistingMaterialWrite(row, material, material.quantity, material.id);
+          if ((row.customer_name || '') !== material.customer_name ||
+              (row.warehouse_name || '') !== (material.warehouse_name || '') ||
+              (row.rule_id || '') !== (material.rule_id || '') ||
+              (row.rule_name || '') !== (material.rule_name || '') ||
+              (material.scanned_at && row.scanned_at !== material.scanned_at)) {
             throw new Error('批量物料任务已保存且内容不同，请重新加载核对');
           }
         }
-        materialIds = ids;
-        return;
+        return ids;
       }
-      if (existing.length > 0) {
-        throw new Error('批量物料任务已部分保存且状态不一致，请重新加载核对');
+
+      for (const material of preparedMaterials) {
+        await insertMaterialWithDatabase(transactionDatabase, material);
       }
-      for (const { id, scannedAt, material } of preparedMaterials) {
-        // 参数验证
-        if (!material.order_no || typeof material.order_no !== 'string') {
-          throw new Error('无效的 order_no');
-        }
-        if (!material.model || typeof material.model !== 'string') {
-          throw new Error('无效的 model');
-        }
-        if (!material.raw_content || typeof material.raw_content !== 'string') {
-          throw new Error('无效的 raw_content');
-        }
-        const operationType: MaterialWritePayload['operation_type'] =
-          material.operation_type === 'outbound' || material.operation_type === 'inventory'
-            ? material.operation_type
-            : 'outbound';
-        if (material.operation_type === 'sales_return') throw new Error('销售退货必须通过退货验收接口保存');
-        const quantity = parseQuantity(material.quantity, { min: operationType === 'outbound' ? 1 : 0 });
-        if (quantity === null) throw new Error('物料数量无效，拒绝保存');
-        await insertMaterialWithDatabase(transactionDatabase, {
-          ...material, id, customer_name: material.customer_name || '', operation_type: operationType,
-          batch: material.batch || '', quantity, scanned_at: scannedAt,
-        });
-      }
-      materialIds = ids;
+      return ids;
     });
-    logger.log('[addMaterialsBatch] 批量添加完成，成功:', materialIds.length);
-    return materialIds;
   } catch (error) {
     logger.error('[addMaterialsBatch] 批量添加失败:', error);
     throw error;
@@ -5081,6 +5073,32 @@ const verifyMaterialWriteResult = (
   }
 };
 
+const verifyExistingMaterialWrite = (
+  existing: MaterialRecordRow,
+  material: MaterialWritePayload,
+  quantity: number,
+  materialId: string
+): void => {
+  verifyMaterialWriteResult(existing, material, materialId);
+  const sameValue = (left: unknown, right: unknown) => String(left ?? '') === String(right ?? '');
+  const customFieldsKey = (fields?: Record<string, string> | null) =>
+    JSON.stringify(Object.entries(fields || {}).sort(([left], [right]) => left.localeCompare(right)));
+  if (!sameValue(existing.quantity, quantity) ||
+    !sameValue(existing.warehouse_id, material.warehouse_id) ||
+    !sameValue(existing.inventory_code, material.inventory_code) ||
+    !sameValue(existing.batch, material.batch) ||
+    !sameValue(existing.version, material.version) ||
+    !sameValue(existing.traceNo, material.traceNo) ||
+    !sameValue(existing.package, material.package) ||
+    !sameValue(existing.productionDate, material.productionDate) ||
+    !sameValue(existing.sourceNo, material.sourceNo) ||
+    !sameValue(existing.package_key, material.package_key) ||
+    customFieldsKey(safeJsonParseNullable<Record<string, string>>(existing.customFields ?? null,
+      'materialIdempotency.customFields')) !== customFieldsKey(material.customFields)) {
+    throw new Error(`扫码任务已保存且内容不同，请重新加载核对: ${materialId}`);
+  }
+};
+
 const insertMaterialWithDatabase = async (
   database: SQLite.SQLiteDatabase,
   material: MaterialWritePayload,
@@ -5119,33 +5137,11 @@ const insertMaterialWithDatabase = async (
 
   // A scan event owns its ID. Identical physical packs without trace numbers
   // still receive different IDs, while retrying one event cannot append it twice.
-  const existing = await database.getFirstAsync<{
-    id: string; order_no: string | null; operation_type: string | null;
-    model: string | null; raw_content: string | null; quantity: number | string;
-    warehouse_id?: string | null; inventory_code?: string | null; batch?: string | null;
-    version?: string | null; traceNo?: string | null;
-    package?: string | null; productionDate?: string | null; sourceNo?: string | null;
-    customFields?: string | null; package_key?: string | null;
-  }>('SELECT * FROM materials WHERE id = ?', [materialId]);
+  const existing = await database.getFirstAsync<MaterialRecordRow>(
+    'SELECT * FROM materials WHERE id = ?', [materialId]
+  );
   if (existing) {
-    verifyMaterialWriteResult(existing, material, materialId);
-    const sameValue = (left: unknown, right: unknown) => String(left ?? '') === String(right ?? '');
-    const customFieldsKey = (fields?: Record<string, string> | null) =>
-      JSON.stringify(Object.entries(fields || {}).sort(([left], [right]) => left.localeCompare(right)));
-    if (!sameValue(existing.quantity, quantity) ||
-      !sameValue(existing.warehouse_id, material.warehouse_id) ||
-      !sameValue(existing.inventory_code, material.inventory_code) ||
-      !sameValue(existing.batch, material.batch) ||
-      !sameValue(existing.version, material.version) ||
-      !sameValue(existing.traceNo, material.traceNo) ||
-      !sameValue(existing.package, material.package) ||
-      !sameValue(existing.productionDate, material.productionDate) ||
-      !sameValue(existing.sourceNo, material.sourceNo) ||
-      !sameValue(existing.package_key, material.package_key) ||
-      customFieldsKey(safeJsonParseNullable<Record<string, string>>(existing.customFields ?? null,
-        'materialIdempotency.customFields')) !== customFieldsKey(material.customFields)) {
-      throw new Error(`扫码任务已保存且内容不同，请重新加载核对: ${materialId}`);
-    }
+    verifyExistingMaterialWrite(existing, material, quantity, materialId);
     return materialId;
   }
 

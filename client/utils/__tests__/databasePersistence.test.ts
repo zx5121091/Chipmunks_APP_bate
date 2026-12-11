@@ -17,6 +17,7 @@ const originalPlatform = Object.getOwnPropertyDescriptor(Platform, 'OS');
 let mockMigrationFailureId = '';
 let mockOrderWriteFailureId = '';
 let mockOutboxWriteFailure = false;
+let mockFailAfterCommit = false;
 let mockBeforeWriteTransaction: (() => void) | undefined;
 let mockSupplierAssignmentFailure = false;
 let mockFailAfterWrite: ((sql: string, params: string[]) => boolean) | undefined;
@@ -29,6 +30,10 @@ const mockAdapter = {
       beforeTransaction?.();
     }
     sqlite.exec(sql);
+    if (sql === 'COMMIT' && mockFailAfterCommit) {
+      mockFailAfterCommit = false;
+      throw new Error('Simulated lost response after COMMIT');
+    }
   },
   getAllAsync: async <T,>(sql: string, params: string[] = []) => sqlite.prepare(sql).all(...params) as T[],
   getFirstAsync: async <T,>(sql: string, params: string[] = []) => (sqlite.prepare(sql).get(...params) || null) as T | null,
@@ -2026,11 +2031,50 @@ it('uses the same transactional return allocations in batch writes and rejects s
   const incoming = returnMaterial('BATCH-ALLOWANCE-RETURN', 'BATCH-ALLOWANCE-TRACE');
   await database.saveSalesReturnWithOrder({ material: incoming, requiredQuantity: 100 });
   const outgoing = { ...incoming, order_no: 'RESALE-BATCH-ALLOWANCE', quantity: 60 };
-  await database.addMaterialsBatch([outgoing]);
+  await database.addMaterialsBatch([outgoing], 'RESALE-BATCH-ALLOWANCE');
   expect((await database.getReturnedTraceAllowance(incoming.traceNo, incoming.inventory_code, warehouse.id)).quantity).toBe(40);
-  await expect(database.addMaterialsBatch([{ ...outgoing, order_no: 'RESALE-BATCH-OVER', quantity: 41 }])).rejects.toThrow('超出已验收数量');
-  await expect(database.addMaterialsBatch([{ ...outgoing, operation_type: 'sales_return' }])).rejects.toThrow('退货验收接口');
+  await expect(database.addMaterialsBatch([{ ...outgoing, order_no: 'RESALE-BATCH-OVER', quantity: 41 }], 'RESALE-BATCH-OVER')).rejects.toThrow('超出已验收数量');
+  await expect(database.addMaterialsBatch([{ ...outgoing, operation_type: 'sales_return' }], 'RESALE-BATCH-RETURN')).rejects.toThrow('退货验收接口');
   expect(await database.getMaterialsByOrder('RESALE-BATCH-OVER', warehouse.id)).toEqual([]);
+});
+
+it('replays a batch with its original IDs after COMMIT succeeds but its response is lost', async () => {
+  const orderNo = 'BATCH-LOST-COMMIT';
+  const operationId = 'batch-operation:lost-commit';
+  const inputs = ['A', 'B'].map(suffix => ({ ...material, order_no: orderNo,
+    traceNo: '', raw_content: 'BATCH-LOST-COMMIT/' + suffix }));
+  const readIds = async () => (await database.getMaterialsByOrder(orderNo, warehouse.id)).map(row => row.id).sort();
+  mockFailAfterCommit = true;
+  try {
+    await expect(database.addMaterialsBatch(inputs, operationId)).rejects.toThrow('数据库写入结果待核对');
+  } finally {
+    mockFailAfterCommit = false;
+  }
+  const originalIds = await readIds();
+  expect(originalIds).toHaveLength(2);
+  const replayIds = await database.addMaterialsBatch(inputs.map(row => ({ ...row })), operationId);
+  expect([...replayIds].sort()).toEqual(originalIds);
+  expect(await readIds()).toEqual(originalIds);
+
+  const independentIds = await database.addMaterialsBatch(inputs, 'batch-operation:independent');
+  expect(await readIds()).toEqual([...originalIds, ...independentIds].sort());
+});
+
+it('rejects changed or partially present batches without adding rows', async () => {
+  const orderNo = 'BATCH-REPLAY-CONFLICT';
+  const operationId = 'batch-conflict';
+  const first = { ...material, order_no: orderNo, traceNo: '', raw_content: 'BATCH-REPLAY-FIRST' };
+  const second = { ...first, raw_content: 'BATCH-REPLAY-SECOND' };
+  const [firstId, secondId] = await database.addMaterialsBatch([first, second], operationId);
+
+  await expect(database.addMaterialsBatch([{ ...first, quantity: first.quantity + 1 }, second], operationId))
+    .rejects.toThrow('已保存且内容不同');
+  await expect(database.addMaterialsBatch([first], operationId)).rejects.toThrow('已保存且明细不完整或不同');
+  await expect(database.addMaterialsBatch([second, first], operationId)).rejects.toThrow('幂等校验失败');
+  await database.deleteMaterial(secondId);
+  await expect(database.addMaterialsBatch([first, second], operationId))
+    .rejects.toThrow('已保存且明细不完整或不同');
+  expect((await database.getMaterialsByOrder(orderNo, warehouse.id)).map(row => row.id)).toEqual([firstId]);
 });
 
 it('protects linked source/resale edits and keeps a warehouse referenced only by returns during configuration restore', async () => {
