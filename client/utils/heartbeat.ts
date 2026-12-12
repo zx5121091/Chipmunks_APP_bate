@@ -11,6 +11,7 @@ const successfulHealthChecks = new Map<string, {
   expiresAt: number;
   warehouseArchiveSession: string | null;
   inventoryArchive: boolean;
+  inboundArchive: boolean;
 }>();
 const inFlightHealthChecks = new Map<string, Promise<boolean>>();
 const healthCacheGenerations = new Map<string, number>();
@@ -23,6 +24,7 @@ type SyncHealthResponse = {
   pairingAuthenticated?: boolean;
   warehouseArchiveApiVersion?: number;
   inventoryArchiveApiVersion?: number;
+  inboundArchiveApiVersion?: number;
   labelReprintSessionId?: string;
 };
 
@@ -83,6 +85,11 @@ export const supportsInventoryArchive = (config: SyncConfig): boolean => {
   return Boolean(health && health.expiresAt > Date.now() && health.inventoryArchive);
 };
 
+export const supportsInboundArchive = (config: SyncConfig): boolean => {
+  const health = successfulHealthChecks.get(getHealthCacheKey(config));
+  return Boolean(health && health.expiresAt > Date.now() && health.inboundArchive);
+};
+
 export const getWarehouseArchiveSession = (config: SyncConfig): string | null => {
   const health = successfulHealthChecks.get(getHealthCacheKey(config));
   return health && health.expiresAt > Date.now() ? health.warehouseArchiveSession : null;
@@ -127,6 +134,7 @@ export const testConnection = async (
         successfulHealthChecks.set(cacheKey, {
           expiresAt: Date.now() + HEALTH_SUCCESS_CACHE_TTL_MS,
           inventoryArchive: payload?.inventoryArchiveApiVersion === 1,
+          inboundArchive: payload?.inboundArchiveApiVersion === 1,
           warehouseArchiveSession: payload?.warehouseArchiveApiVersion === 1
             ? payload.labelReprintSessionId || ''
             : null,

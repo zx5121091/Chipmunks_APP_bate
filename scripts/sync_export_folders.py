@@ -235,3 +235,24 @@ def get_document_save_path(data_root, filename, document_type, name='', document
         folder = _checked_child(folder, document_date.strftime('%y-%m月'))
         folder.mkdir(exist_ok=True)
     return str(_checked_child(folder, filename))
+
+
+def inbound_archive_files(data_root):
+    """Only inspect assistant destinations. Never recurse into arbitrary user folders."""
+    root = Path(data_root).resolve()
+    folders = [root]
+    for name in _read_registry(_checked_child(root, _REGISTRY_NAME)).values():
+        folder = _checked_child(_checked_child(root, name), DOCUMENT_FOLDERS['inbound'])
+        if folder.is_dir():
+            folders.append(folder)
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if re.fullmatch(r'\d{2}-\d{2}月', entry.name) and entry.is_dir(follow_symlinks=False):
+                        folders.append(_checked_child(folder, entry.name))
+    for folder in folders:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if (entry.name.lower().endswith('.xlsx') and not entry.name.startswith('~$')
+                        and not re.search(r'_[0-9a-f]{32}\.tmp\.xlsx$', entry.name)
+                        and entry.is_file(follow_symlinks=False)):
+                    yield entry

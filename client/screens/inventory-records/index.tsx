@@ -345,7 +345,7 @@ export default function InventoryRecordsScreen() {
       setSyncingKeys((prev) => new Set(prev).add(key));
 
       let computerAccepted = false;
-      let expectedIds: string[] | undefined;
+      let submittedIds: string[] | undefined;
       try {
         const records = await getInventoryCheckRecordsByNo(item.check_no, item.warehouse_id);
         if (!ownsPage()) return;
@@ -355,7 +355,6 @@ export default function InventoryRecordsScreen() {
         }
         const scope = { type: 'inventory' as const, no: item.check_no, warehouseId: item.warehouse_id };
         const ids = records.map(record => record.id);
-        expectedIds = ids;
         const repaired = await repairAcceptedDocument(scope, ids);
         if (!ownsPage()) return;
         if (repaired !== 'none') {
@@ -391,8 +390,10 @@ export default function InventoryRecordsScreen() {
         }));
         const archive = await getInventoryCheckArchiveSnapshot(item.check_no, item.warehouse_id, ids);
         if (!ownsPage()) return;
+        const sheets = buildInventorySheets(exportRecords);
+        submittedIds = ids;
         const result = await syncExcelToComputer(
-          buildInventorySheets(exportRecords),
+          sheets,
           '/inventory',
           syncConfig,
           undefined,
@@ -420,6 +421,10 @@ export default function InventoryRecordsScreen() {
           if (ownsPage()) showNotice('电脑已接收文件，请重新打开记录页核对本机状态', 'warning');
           return;
         }
+        if (!submittedIds) {
+          if (ownsPage()) showNotice('未能准备盘点明细，请刷新后重试。本次未发送文件。', 'error');
+          return;
+        }
         try {
           await updateInventoryCheckDocumentSyncStatus(
             item.check_no,
@@ -427,7 +432,7 @@ export default function InventoryRecordsScreen() {
             'failed',
             undefined,
             error instanceof Error ? error.message : String(error),
-            expectedIds,
+            submittedIds,
           );
         } catch {
           // A status-write failure must not swallow the sync error or prevent a retry.

@@ -17,6 +17,7 @@ import {
   getSyncPairingHeaders,
   getSyncServiceBaseUrl,
   getWarehouseArchiveSession,
+  supportsInboundArchive,
   supportsInventoryArchive,
   invalidateSuccessfulHealthCheck,
   testConnection,
@@ -106,6 +107,8 @@ export interface ExportResult {
 
 export interface SyncExcelOptions {
   accountKey?: string;
+  inboundArchiveId?: string;
+  inboundArchiveRevision?: number;
   inventoryArchiveId?: string;
   inventoryArchiveRevision?: number;
   queryParams?: Record<string, string | undefined>;
@@ -142,12 +145,12 @@ const setStoredConnectionStatus = async (
  * 生成 Excel 文件（返回 base64）
  */
 export const generateExcelBase64 = (
-  sheets: ExcelSheet[], inventoryArchiveId?: string, inventoryArchiveRevision?: number,
+  sheets: ExcelSheet[], archiveId?: string, archiveRevision?: number, kind: 'inventory' | 'inbound' = 'inventory',
 ): string => {
   const wb = XLSX.utils.book_new();
-  if (inventoryArchiveId) wb.Props = { Subject: `palm-inventory:${inventoryArchiveId}` };
-  if (wb.Props && inventoryArchiveRevision !== undefined) {
-    wb.Props.Keywords = `palm-inventory-revision:${inventoryArchiveRevision}`;
+  if (archiveId) wb.Props = { Subject: `palm-${kind}:${archiveId}` };
+  if (wb.Props && archiveRevision !== undefined) {
+    wb.Props.Keywords = `palm-${kind}-revision:${archiveRevision}`;
   }
 
   for (const sheet of sheets) {
@@ -282,7 +285,9 @@ export const syncExcelToComputer = async (
 
   try {
     await waitForExportIdle();
-    const base64String = generateExcelBase64(sheets, options?.inventoryArchiveId, options?.inventoryArchiveRevision);
+    const base64String = options?.inboundArchiveId
+      ? generateExcelBase64(sheets, options.inboundArchiveId, options.inboundArchiveRevision, 'inbound')
+      : generateExcelBase64(sheets, options?.inventoryArchiveId, options?.inventoryArchiveRevision);
     const bytes = decodeBase64ToBytes(base64String);
     const body = toBinaryBody(bytes);
 
@@ -292,10 +297,15 @@ export const syncExcelToComputer = async (
       queryParams.set('name_suffix', nameSuffix);
     }
     if (exactFileName) {
-      // Older helpers replace same-name files. Include the stable identity in their filename.
-      const name = options?.inventoryArchiveId && !supportsInventoryArchive(syncConfig)
-        ? `${exactFileName.replace(/\.xlsx$/i, '').slice(0, 64)}_${options.inventoryArchiveId}.xlsx`
-        : exactFileName;
+      let name = exactFileName;
+      // Legacy helpers overwrite a same-name file. Reserve space within their 120-character
+      // limit so a late partial receipt cannot replace a completed receipt.
+      if (options?.inboundArchiveId && !supportsInboundArchive(syncConfig)) {
+        const suffix = `_${options.inboundArchiveId}_v${options.inboundArchiveRevision}.xlsx`;
+        name = Array.from(exactFileName.replace(/\.xlsx$/i, '')).slice(0, 120 - suffix.length).join('') + suffix;
+      } else if (options?.inventoryArchiveId && !supportsInventoryArchive(syncConfig)) {
+        name = `${exactFileName.replace(/\.xlsx$/i, '').slice(0, 64)}_${options.inventoryArchiveId}.xlsx`;
+      }
       queryParams.set('file_name', name);
     }
     Object.entries(options?.queryParams || {}).forEach(([key, value]) => {

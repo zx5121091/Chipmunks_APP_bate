@@ -7,6 +7,7 @@ const ARCHIVE_PREFIX = '@database_restore_work_copy_v1:';
 const PENDING_KEY = '@database_restore_work_copy_pending_v1';
 let isolationActive = false;
 let draftWriteArchiveId: string | null = null;
+let restartRequired = false;
 let storageOperations: Promise<void> = Promise.resolve();
 const activeDraftWrites = new Set<Promise<unknown>>();
 
@@ -19,7 +20,14 @@ export interface IsolatedWorkDraft {
   storage?: 'sqlite';
   entries: StoredEntry[];
   lateEntries: StoredEntry[];
+  // Apply these only to the original database, never to an incoming backup.
+  removedKeys?: string[];
+  rollbackPending?: boolean;
 }
+
+export const assertWorkDraftRecoveryReady = (): void => {
+  if (restartRequired) throw new Error('作业回滚尚未完成，请重启应用后再操作');
+};
 
 const workDraftKeys = [
   STORAGE_KEYS.OUTBOUND_WORK_DRAFT, STORAGE_KEYS.OUTBOUND_ORDER_NO,
@@ -53,7 +61,11 @@ const mutateDraftStorage = async <T,>(keys: readonly string[], operation: () => 
   if (!keys.some(isArchivedStorageKey)) return operation();
   const finish = beginOtaSensitiveOperation();
   try {
-    if (isolationActive || draftWriteArchiveId) return await serializeStorageOperation(operation);
+    assertWorkDraftRecoveryReady();
+    if (isolationActive || draftWriteArchiveId) return await serializeStorageOperation(() => {
+      assertWorkDraftRecoveryReady();
+      return operation();
+    });
     const result = operation();
     activeDraftWrites.add(result);
     try { return await result; }
@@ -100,6 +112,9 @@ const readArchive = async (id: string): Promise<IsolatedWorkDraft> => {
   if (archive.id !== id || typeof archive.createdAt !== 'string' ||
     typeof archive.databaseFileName !== 'string' || !validEntries(archive.entries) ||
     !validEntries(archive.lateEntries) ||
+    (archive.rollbackPending !== undefined && typeof archive.rollbackPending !== 'boolean') ||
+    (archive.removedKeys !== undefined && (!Array.isArray(archive.removedKeys) ||
+      !archive.removedKeys.every(key => typeof key === 'string' && isArchivedStorageKey(key)))) ||
       (archive.storage !== undefined && archive.storage !== 'sqlite') ||
     !['isolated', 'restored', 'rolled-back'].includes(archive.state || '')) {
     throw new Error('恢复前作业副本格式无效，未改变当前作业');
@@ -111,12 +126,30 @@ const saveArchive = async (archive: IsolatedWorkDraft): Promise<void> => {
   await AsyncStorage.setItem(`${ARCHIVE_PREFIX}${archive.id}`, JSON.stringify(archive));
 };
 
+/** A startup repair cannot verify which old AsyncStorage jobs are still current. */
+export const archiveLegacyWorkDrafts = async (repairId: string): Promise<void> => {
+  const entries = (await captureLegacyEntries()).filter(([key]) => isResumableDraftKey(key));
+  if (!entries.length) return;
+  await saveArchive({
+    id: `legacy-${repairId}`, createdAt: new Date().toISOString(),
+    databaseFileName: '旧版设备草稿（可能已完成，请核对后再恢复）',
+    state: 'isolated', entries, lateEntries: [],
+  });
+};
+
+const readIsolatedEntries = async (id: string): Promise<StoredEntry[]> => {
+  const archive = await readArchive(id);
+  const entries = new Map([...archive.entries, ...archive.lateEntries]);
+  for (const key of archive.removedKeys ?? []) entries.delete(key);
+  return [...entries];
+};
+
 const readDraftEntries = async (keys: readonly string[]): Promise<[string, string | null][]> => {
   const portableKeys = keys.filter(isArchivedStorageKey);
   const localKeys = keys.filter(key => !isArchivedStorageKey(key));
   const [portable, local] = await Promise.all([
     draftWriteArchiveId
-      ? readArchive(draftWriteArchiveId).then(archive => [...archive.entries, ...archive.lateEntries])
+      ? readIsolatedEntries(draftWriteArchiveId)
       : getPortableEntries(portableKeys),
     localKeys.length ? AsyncStorage.multiGet(localKeys) : [],
   ]);
@@ -136,7 +169,7 @@ export const workDraftStorage: typeof AsyncStorage = {
     const readKeys = async () => {
       const [drafts, local] = await Promise.all([
         draftWriteArchiveId
-          ? readArchive(draftWriteArchiveId).then(archive => [...archive.entries, ...archive.lateEntries])
+          ? readIsolatedEntries(draftWriteArchiveId)
           : captureActiveEntries(),
         AsyncStorage.getAllKeys(),
       ]);
@@ -159,6 +192,9 @@ export const workDraftStorage: typeof AsyncStorage = {
       if (draftWriteArchiveId) {
         const archive = await readArchive(draftWriteArchiveId);
         archive.lateEntries.push(...portable);
+        if (archive.removedKeys) {
+          archive.removedKeys = archive.removedKeys.filter(key => !portable.some(([written]) => written === key));
+        }
         await saveArchive(archive);
       } else {
         await changePortableEntries(portable);
@@ -170,16 +206,26 @@ export const workDraftStorage: typeof AsyncStorage = {
     ? workDraftStorage.multiRemove([key])
     : AsyncStorage.removeItem(key),
   multiRemove: keys => mutateDraftStorage(keys, async () => {
-    if (!draftWriteArchiveId) {
-      await changePortableEntries(keys.filter(isArchivedStorageKey).map(key => [key, null]));
+    const portable = keys.filter(isArchivedStorageKey);
+    if (draftWriteArchiveId && portable.length) {
+      const archive = await readArchive(draftWriteArchiveId);
+      archive.removedKeys = [...new Set([...(archive.removedKeys ?? []), ...portable])];
+      await saveArchive(archive);
+    } else if (portable.length) {
+      await changePortableEntries(portable.map(key => [key, null]));
     }
     const local = keys.filter(key => !isArchivedStorageKey(key));
     if (local.length) await AsyncStorage.multiRemove(local);
   }),
 };
 
-const finishPendingIsolation = async (id: string): Promise<IsolatedWorkDraft> => {
+const finishPendingIsolation = async (id: string, deferRollback?: (id: string) => void): Promise<IsolatedWorkDraft> => {
   const archive = await readArchive(id);
+  if (archive.storage === 'sqlite' && archive.state === 'isolated' && archive.rollbackPending && deferRollback) {
+    // Journal recovery must select the original file before we apply late writes.
+    deferRollback(id);
+    return archive;
+  }
   if (archive.storage === 'sqlite' || archive.state !== 'isolated') {
     // The database restore journal has already selected the authoritative file.
     // Its active drafts must not be captured or removed during app startup.
@@ -198,7 +244,7 @@ const finishPendingIsolation = async (id: string): Promise<IsolatedWorkDraft> =>
 };
 
 /** Complete an interrupted isolation before the app exposes the restored database. */
-export const recoverInterruptedWorkDraftIsolation = async (): Promise<void> => {
+export const recoverInterruptedWorkDraftIsolation = async (deferRollback?: (id: string) => void): Promise<void> => {
   if (isolationActive) return;
   const pendingId = await AsyncStorage.getItem(PENDING_KEY);
   if (!pendingId) return;
@@ -213,13 +259,15 @@ export const recoverInterruptedWorkDraftIsolation = async (): Promise<void> => {
       // Native startup recovers legacy AsyncStorage keys before migrating them.
       // Current draft writes target SQLite and may be waiting for this very init.
       // Only an explicit restore that snapshots the live store needs to drain them.
-      await finishPendingIsolation(id);
+      await finishPendingIsolation(id, deferRollback);
+      restartRequired = false;
     });
   } finally { isolationActive = false; }
 };
 
 /** Save the complete original values before replacing the active database. */
 export const beginWorkDraftIsolation = async (databaseFileName: string): Promise<string> => {
+  assertWorkDraftRecoveryReady();
   if (isolationActive) throw new Error('正在恢复数据库，请等待当前操作完成');
   isolationActive = true;
   try {
@@ -251,7 +299,11 @@ export const completeWorkDraftIsolation = async (id: string): Promise<void> => {
 };
 
 /** Keep the durable journal for the next initialization if an unexpected failure escaped. */
-export const releaseWorkDraftIsolationAttempt = (): void => { isolationActive = false; };
+export const releaseWorkDraftIsolationAttempt = (): void => {
+  restartRequired = true;
+  draftWriteArchiveId = null;
+  isolationActive = false;
+};
 
 /** Only use after the original database has been restored successfully. */
 export const rollbackWorkDraftIsolation = async (
@@ -259,18 +311,33 @@ export const rollbackWorkDraftIsolation = async (
   access = portableDraftDatabase,
   commitDatabaseRecovery?: () => Promise<void>,
 ): Promise<void> => {
+  const liveRollback = draftWriteArchiveId === id;
+  const merge = async () => {
+    const archive = await readArchive(id);
+    if (!archive.rollbackPending) {
+      // Successful isolation may already have cleared PENDING_KEY before a
+      // database journal failure. Re-arm it before attempting any merge.
+      await AsyncStorage.setItem(PENDING_KEY, id);
+      await saveArchive({ ...archive, rollbackPending: true });
+    }
+    const current = await captureActiveEntries(access);
+    const entries = new Map<string, string | null>([...archive.entries, ...current, ...archive.lateEntries]);
+    for (const key of archive.removedKeys ?? []) entries.set(key, null);
+    await access.changeEntries([...entries]);
+    // A pending SQLite recovery can still replace these rows. Keep the archive visible until it cannot.
+    await commitDatabaseRecovery?.();
+    await saveArchive({ ...archive, state: 'rolled-back', rollbackPending: false });
+    draftWriteArchiveId = null;
+    await AsyncStorage.removeItem(PENDING_KEY);
+  };
+  // Startup already owns the database queue. An ordinary draft operation
+  // waiting on this initialization must never prevent it from completing.
+  if (!liveRollback) return merge();
   try {
-    await serializeStorageOperation(async () => {
-      const archive = await readArchive(id);
-      const current = await captureActiveEntries(access);
-      const entries = new Map([...archive.entries, ...current, ...archive.lateEntries]);
-      await access.changeEntries([...entries]);
-      // A pending SQLite recovery can still replace these rows. Keep the archive visible until it cannot.
-      await commitDatabaseRecovery?.();
-      await saveArchive({ ...archive, state: 'rolled-back' });
-      draftWriteArchiveId = null;
-      await AsyncStorage.removeItem(PENDING_KEY);
-    });
+    await serializeStorageOperation(merge);
+  } catch (error) {
+    releaseWorkDraftIsolationAttempt();
+    throw error;
   } finally { isolationActive = false; }
 };
 
@@ -284,6 +351,7 @@ export const listIsolatedWorkDrafts = async (): Promise<IsolatedWorkDraft[]> => 
 
 /** Explicit operator action; never overwrite another unfinished job. */
 export const restoreIsolatedWorkDraft = async (id: string): Promise<void> => {
+  assertWorkDraftRecoveryReady();
   if (isolationActive) throw new Error('数据库恢复尚未完成，请重启应用后再核对作业副本');
   isolationActive = true;
   try {

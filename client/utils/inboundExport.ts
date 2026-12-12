@@ -78,8 +78,12 @@ export const buildInboundSheets = (records: InboundExportRecord[]): ExcelSheet[]
   ];
 };
 
-// The upload and the transactional recheck both read the document in the same database order.
-export const inboundSyncContentVersion = (records: InboundExportRecord[]): string =>
+export type InboundArchive = { inboundArchiveId: string; inboundArchiveRevision: number };
+
+// Include the revision as well as the ordered workbook. An earlier A → B → A upload
+// must not acknowledge revision 3 just because its rows match revision 1 again.
+export const inboundSyncContentVersion = (records: InboundExportRecord[], archive?: InboundArchive): string =>
+  (archive ? `palm-inbound:${archive.inboundArchiveId}:${archive.inboundArchiveRevision}\n` : '') +
   JSON.stringify(buildInboundSheets(records));
 
 export class DocumentSyncSnapshotChangedError extends Error {

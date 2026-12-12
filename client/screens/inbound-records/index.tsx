@@ -25,6 +25,7 @@ import {
   getAllWarehouses,
   getInboundDocumentSummaries,
   getInboundRecordsByNo,
+  getInboundArchiveSnapshot,
   InboundDocumentSummary,
   InboundRecord,
   updateInboundDocumentSyncStatus,
@@ -354,15 +355,16 @@ export default function InboundRecordsScreen() {
       let computerAccepted = false;
       let writeFailure: ((message?: string) => Promise<void>) | undefined;
       try {
-        const records = await getInboundRecordsByNo(item.inbound_no, item.warehouse_id, item.erp_account_key ?? '');
+        const snapshot = await getInboundArchiveSnapshot(item.inbound_no, item.warehouse_id, item.erp_account_key ?? '');
         if (!ownsPage()) return;
-        if (records.length === 0) {
+        if (!snapshot) {
           showNotice('该入库单没有可同步明细', 'warning');
           return;
         }
         const scope = { type: 'inbound' as const, no: item.inbound_no, warehouseId: item.warehouse_id, accountKey: item.erp_account_key ?? '' };
+        const { records, archive, sharedFileName } = snapshot;
         const ids = records.map(record => record.id);
-        const contentVersion = inboundSyncContentVersion(records);
+        const contentVersion = inboundSyncContentVersion(records, archive);
         const repaired = await repairAcceptedDocument(scope, ids, contentVersion);
         if (!ownsPage()) return;
         if (repaired !== 'none') {
@@ -386,8 +388,6 @@ export default function InboundRecordsScreen() {
         }
 
 
-        const sharedFileName = documents.some(document => document.warehouse_id === item.warehouse_id &&
-          document.inbound_no === item.inbound_no && document.erp_account_key !== item.erp_account_key);
         const fileName = buildInboundExportFileNameFromNo(item.warehouse_name, item.inbound_no,
           sharedFileName ? item.erp_account_key || '历史账套' : undefined);
         writeFailure = message => updateInboundDocumentSyncStatus(
@@ -401,7 +401,7 @@ export default function InboundRecordsScreen() {
           undefined,
           undefined,
           fileName,
-          { warehouse: { id: item.warehouse_id, name: item.warehouse_name }, accountKey: item.erp_account_key },
+          { warehouse: { id: item.warehouse_id, name: item.warehouse_name }, accountKey: item.erp_account_key, ...archive },
         );
 
         computerAccepted = result.success;
@@ -438,7 +438,7 @@ export default function InboundRecordsScreen() {
         if (pageActiveRef.current) setSyncingKeys(new Set(syncingKeysRef.current));
       }
     })();
-  }, [capturePageOwner, documents, refreshDocumentSummaries, selectedWarehouseId, showNotice]);
+  }, [capturePageOwner, refreshDocumentSummaries, selectedWarehouseId, showNotice]);
 
   const { rows: historyRows, continuedDocumentKeys } = useHistoryRows({
     documents: visibleDocuments,

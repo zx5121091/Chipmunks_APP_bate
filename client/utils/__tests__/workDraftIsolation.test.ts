@@ -143,6 +143,23 @@ it('restores original jobs when the database replacement is rolled back', async 
   expect(await listIsolatedWorkDrafts()).toEqual([]);
 });
 
+it('replays clears in order when rolling back, without erasing a later replacement', async () => {
+  const removed = '@outbound_work_draft';
+  const replaced = 'inbound_pending_data:account:W:II';
+  mockActiveEntries.set(removed, 'before');
+  mockActiveEntries.set(replaced, 'before');
+  const id = await beginWorkDraftIsolation('bad.db');
+  await workDraftStorage.setItem(removed, 'late');
+  await workDraftStorage.multiRemove([removed, replaced]);
+  expect(await workDraftStorage.getItem(removed)).toBeNull();
+  expect(await workDraftStorage.getAllKeys()).not.toContain(removed);
+  await workDraftStorage.setItem(replaced, 'replacement');
+  await rollbackWorkDraftIsolation(id);
+  expect(mockActiveEntries.has(removed)).toBe(false);
+  expect(mockActiveEntries.get(replaced)).toBe('replacement');
+  expect(await listIsolatedWorkDrafts()).toEqual([]);
+});
+
 it('keeps late draft writes recoverable until the database rollback is durably committed', async () => {
   const key = '@outbound_work_draft';
   mockActiveEntries.set(key, 'before');
@@ -151,6 +168,8 @@ it('keeps late draft writes recoverable until the database rollback is durably c
   const commitDb = jest.fn(async () => { throw new Error('database journal could not commit'); });
   await expect(rollbackWorkDraftIsolation(id, undefined, commitDb)).rejects.toThrow('could not commit');
   expect(mockActiveEntries.get(key)).toBe('late');
+  await expect(workDraftStorage.setItem(key, 'not persisted')).rejects.toThrow('重启');
+  await expect(workDraftStorage.removeItem(key)).rejects.toThrow('重启');
 
   // Startup can still replace the rolled-back SQLite file with its pre-merge copy.
   mockActiveEntries.set(key, 'before');

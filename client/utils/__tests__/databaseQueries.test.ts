@@ -39,6 +39,11 @@ it('preserves binding lookups and warehouse-scoped SQL aggregates in the web dat
       expect.objectContaining({ warehouse_id: 'W2', record_count: 1, model_count: 1, total_quantity: 900 }),
     ]);
     expect(await database.getInboundDocumentSummaries('UNKNOWN')).toEqual([]);
+    const first = await database.getInboundArchiveSnapshot('TEST-IN-001', 'W1', '');
+    const second = await database.getInboundArchiveSnapshot('TEST-IN-001', 'W2', '');
+    expect(first?.archive.inboundArchiveRevision).toBe(2);
+    expect(second?.archive.inboundArchiveRevision).toBe(1);
+    expect(first?.archive.inboundArchiveId).not.toBe(second?.archive.inboundArchiveId);
   } finally {
     if (platform) Object.defineProperty(Platform, 'OS', platform);
   }

@@ -109,6 +109,7 @@ jest.mock('@/utils/erpPurchaseReceive', () => ({
 jest.mock('@/utils/database', () => ({
   initDatabase: jest.fn(),
   getAllWarehouses: jest.fn(), getInboundRecordsByNo: jest.fn(), getInboundDocumentSummaries: jest.fn(),
+  getInboundArchiveSnapshot: jest.fn(),
   checkInboundTraceNoExists: jest.fn(),
   getInventoryCodeByModel: jest.fn(), addInboundRecordsBatch: jest.fn(),
   getInventorySupplierById: jest.fn(), getInventoryBindingByCode: jest.fn(),
@@ -184,6 +185,12 @@ beforeEach(async () => {
   await AsyncStorage.clear();
   jest.mocked(database.getAllWarehouses).mockResolvedValue([warehouse]);
   jest.mocked(database.getInboundRecordsByNo).mockResolvedValue([]);
+  jest.mocked(database.getInboundArchiveSnapshot).mockImplementation(async (...args) => {
+    const records = await database.getInboundRecordsByNo(...args);
+    return records.length ? {
+      records, sharedFileName: false, archive: { inboundArchiveId: 'inbound-1', inboundArchiveRevision: 2 },
+    } : null;
+  });
   jest.mocked(database.addInboundRecordsBatch).mockReset().mockImplementation(commitInboundRows);
   jest.mocked(database.checkInboundTraceNoExists).mockReset().mockResolvedValue(false);
   jest.mocked(database.getActiveRules).mockResolvedValue([]);
@@ -1584,6 +1591,9 @@ it('resumes saved quantity, exports the full cumulative receipt and only saves n
   const exported = JSON.stringify(jest.mocked(syncExcelToComputer).mock.calls.at(-1)![0]);
   expect(exported).toContain('PREVIOUS-TRACE');
   expect(exported).toContain('NEW-TRACE');
+  expect(jest.mocked(syncExcelToComputer).mock.calls.at(-1)?.[7]).toMatchObject({
+    inboundArchiveId: 'inbound-1', inboundArchiveRevision: 2,
+  });
 });
 
 it('warns about local receipt failure after a completed inbound file reached the computer', async () => {

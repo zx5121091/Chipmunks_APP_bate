@@ -50,14 +50,25 @@ jest.mock('expo-file-system/legacy', () => {
 const { DatabaseSync } = createRequire(__filename)('node:sqlite') as typeof import('node:sqlite');
 const connections = new Set<InstanceType<typeof DatabaseSync>>();
 let mockBeforeCopy: ((from: string, to: string) => Promise<void>) | undefined;
+let mockBusyCheckpoint: (() => Promise<void>) | undefined;
+let mockFailBegin = false;
 const mockMaintenance = { acquireAsync: jest.fn(async () => true), releaseAsync: jest.fn(async () => undefined) };
 const mockOpenDatabase = (name: string, directory = path.join(mockDocumentRoot, 'SQLite')) => {
   const connection = new DatabaseSync(path.join(directory, name));
   connections.add(connection);
   const adapter = {
-    execAsync: async (sql: string) => { connection.exec(sql); },
+    execAsync: async (sql: string) => {
+      if (mockFailBegin && sql === 'BEGIN IMMEDIATE TRANSACTION') throw new Error('SQLITE_BUSY during draft rollback');
+      connection.exec(sql);
+    },
     getAllAsync: async (sql: string, params: string[] = []) => connection.prepare(sql).all(...params),
-    getFirstAsync: async (sql: string, params: string[] = []) => connection.prepare(sql).get(...params) ?? null,
+    getFirstAsync: async (sql: string, params: string[] = []) => {
+      if (mockBusyCheckpoint && sql === 'PRAGMA wal_checkpoint(TRUNCATE)') {
+        await mockBusyCheckpoint();
+        return { busy: 1, log: 2, checkpointed: 1 };
+      }
+      return connection.prepare(sql).get(...params) ?? null;
+    },
     runAsync: async (sql: string, params: string[] = []) => connection.prepare(sql).run(...params),
     closeAsync: async () => { connection.close(); connections.delete(connection); },
     withExclusiveTransactionAsync: async (task: (transaction: unknown) => Promise<void>) => {
@@ -264,4 +275,107 @@ it('preserves a legacy orphan, then repairs a blocked startup from a validated p
   expect(readPreserved('restore-journal.json')).toBe(interrupted);
   await expect(AsyncStorage.getItem(DATABASE_RESTORE_JOURNAL_KEY)).resolves.toBeNull();
   await expect(getPortableSetting(STORAGE_KEYS.SOUND_ENABLED)).resolves.toBe('false');
+});
+
+it.each([false, true])('restores an unmarked startup backup without importing obsolete device data (interrupted=%s)', async interrupted => {
+  Object.defineProperty(Platform, 'OS', { configurable: true, value: 'android' });
+  mockDocumentRoot = path.join(fixture, `repair-legacy-${interrupted}`);
+  fs.mkdirSync(path.join(mockDocumentRoot, 'SQLite'), { recursive: true });
+  const database = require('../database') as typeof import('../database');
+  const { listIsolatedWorkDrafts } = require('../workDraftIsolation') as typeof import('../workDraftIsolation');
+  const { DATABASE_RESTORE_JOURNAL_KEY } = require('../databaseRestoreJournal') as typeof import('../databaseRestoreJournal');
+  await AsyncStorage.clear();
+  await database.reinitializeDatabase();
+  await setPortableSetting(STORAGE_KEYS.SOUND_ENABLED, 'false');
+  const backup = await database.exportDatabaseFile();
+  expect(backup.success).toBe(true);
+  const legacy = new DatabaseSync(fileURLToPath(backup.filePath!));
+  try { legacy.prepare('DELETE FROM [系统配置] WHERE key = ?').run(PORTABLE_SETTINGS_MARKER); }
+  finally { legacy.close(); }
+
+  const oldEntries: [string, string][] = [
+    [STORAGE_KEYS.OUTBOUND_WORK_DRAFT, 'closed order'],
+    [STORAGE_KEYS.UPDATE_SERVER_URL, 'https://old.example.invalid'],
+    [STORAGE_KEYS.SYNC_CONFIG, JSON.stringify(sync)],
+    ['relabel_job_v1:old', 'old relabel job'],
+  ];
+  await AsyncStorage.multiSet([...oldEntries, [DATABASE_RESTORE_JOURNAL_KEY, '{invalid']]);
+  await expect(database.reinitializeDatabase()).rejects.toThrow('恢复保护记录损坏');
+  if (interrupted) {
+    mockBeforeCopy = async (_from, to) => {
+      if (to.endsWith('.restore-replacement')) throw new Error('interrupted replacement');
+    };
+  }
+  try {
+    const result = await database.importDatabaseFile(restoreAsset(backup.filePath!), { recoverAtStartup: true });
+    if (interrupted) {
+      expect(result).toMatchObject({ success: false, message: 'interrupted replacement' });
+      mockBeforeCopy = undefined;
+      await database.initDatabase();
+    } else {
+      expect(result).toMatchObject({ success: true, missingPortableSettings: true });
+    }
+  } finally { mockBeforeCopy = undefined; }
+  await database.reinitializeDatabase();
+  expect(await database.getSystemConfigValue(PORTABLE_SETTINGS_MARKER)).toBe('1');
+  expect(await getPortableSetting(STORAGE_KEYS.SOUND_ENABLED)).toBe('false');
+  expect(await database.getSystemConfigEntries(oldEntries.map(([key]) => key)))
+    .toEqual(oldEntries.map(([key]) => [key, null]));
+  expect(await listIsolatedWorkDrafts()).toEqual([expect.objectContaining({ entries: [oldEntries[0]] })]);
+  expect(await AsyncStorage.getItem(DATABASE_RESTORE_JOURNAL_KEY)).toBeNull();
+});
+
+it('blocks saves after checkpoint and draft rollback both fail, then replays only the original job on cold start', async () => {
+  Object.defineProperty(Platform, 'OS', { configurable: true, value: 'android' });
+  mockDocumentRoot = path.join(fixture, 'rollback-busy');
+  fs.mkdirSync(path.join(mockDocumentRoot, 'SQLite'), { recursive: true });
+  await AsyncStorage.clear();
+  const database = require('../database') as typeof import('../database');
+  const { workDraftStorage } = require('../workDraftIsolation') as typeof import('../workDraftIsolation');
+  await database.reinitializeDatabase();
+  const key = STORAGE_KEYS.OUTBOUND_WORK_DRAFT;
+  const cleared = 'inbound_pending_data:account:W:II';
+  await workDraftStorage.multiSet([[key, 'before'], [cleared, 'before']]);
+  const backup = await database.exportDatabaseFile();
+  expect(backup.success).toBe(true);
+  let attempts = 0;
+  mockBusyCheckpoint = async () => {
+    if (++attempts === 1) {
+      await workDraftStorage.setItem(key, 'last confirmed');
+      await workDraftStorage.removeItem(cleared);
+    }
+    if (attempts === 5) mockFailBegin = true;
+  };
+  try {
+    await expect(database.importDatabaseFile(restoreAsset(backup.filePath!))).resolves.toMatchObject({
+      success: false, needRestart: true, message: expect.stringContaining('重启'),
+    });
+    expect(attempts).toBe(5);
+    await expect(workDraftStorage.setItem(key, 'unconfirmed')).rejects.toThrow('重启');
+    await expect(workDraftStorage.removeItem(key)).rejects.toThrow('重启');
+    await expect(database.setSystemConfigValue(key, 'not allowed')).rejects.toThrow('重启');
+  } finally {
+    mockFailBegin = false;
+    mockBusyCheckpoint = undefined;
+  }
+  // Simulate process death while preserving the same on-disk database and AsyncStorage journal.
+  for (const connection of connections) connection.close();
+  connections.clear();
+  const persisted = await AsyncStorage.multiGet(await AsyncStorage.getAllKeys());
+  await jest.isolateModulesAsync(async () => {
+    const native = require('react-native') as typeof import('react-native');
+    Object.defineProperty(native.Platform, 'OS', { configurable: true, value: 'android' });
+    const storage = require('@react-native-async-storage/async-storage') as typeof AsyncStorage;
+    await storage.multiSet(persisted.filter((row): row is [string, string] => row[1] !== null));
+    const cold = require('../database') as typeof import('../database');
+    const drafts = require('../workDraftIsolation') as typeof import('../workDraftIsolation');
+    await cold.initDatabase();
+    expect(await cold.getSystemConfigValue(key)).toBe('last confirmed');
+    expect(await cold.getSystemConfigValue(cleared)).toBeNull();
+    expect(await storage.getItem('@database_restore_work_copy_pending_v1')).toBeNull();
+    expect(await drafts.listIsolatedWorkDrafts()).toEqual([]);
+    await drafts.workDraftStorage.setItem(key, 'next order');
+    await cold.reinitializeDatabase();
+    expect(await cold.getSystemConfigValue(key)).toBe('next order');
+  });
 });

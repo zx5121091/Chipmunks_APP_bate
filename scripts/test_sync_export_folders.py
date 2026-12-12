@@ -95,6 +95,7 @@ class WarehouseArchiveTest(unittest.TestCase):
         status, health = self.request(server.Health(), method='GET')
         self.assertEqual(status, 200)
         self.assertEqual(health['warehouseArchiveApiVersion'], 1)
+        self.assertEqual(health['inboundArchiveApiVersion'], 1)
         status, result = self.sync_roster({'id': 'w1', 'name': '主仓'}, key='wrong-key')
         self.assertEqual(status, 401)
         self.assertEqual(result['code'], 'SYNC_PAIRING_REQUIRED')
@@ -257,6 +258,125 @@ class WarehouseArchiveTest(unittest.TestCase):
         second = self.upload(server.Outbound(), file_name='同名.xlsx', warehouse_name='备仓', quantity=7)
         self.assertEqual(Path(second['path']), self.root / '备仓' / DOCUMENT_FOLDERS['outbound'] / '同名.xlsx')
         self.assertEqual(first_path.read_bytes(), first_content)
+
+    @staticmethod
+    def inbound_bytes(identity, revision, quantities, date='2026/12/31 16:00'):
+        workbook = Workbook()
+        if identity is not None:
+            workbook.properties.subject = 'palm-inbound:' + identity
+        if revision is not None:
+            workbook.properties.keywords = f'palm-inbound-revision:{revision}'
+        sheet = workbook.active
+        sheet.title = '入库明细'
+        sheet.append(['入库单号', '存货编码', '数量', '创建时间'])
+        for quantity in quantities:
+            sheet.append(['ERP-001', 'X', quantity, date])
+        stream = io.BytesIO()
+        workbook.save(stream)
+        workbook.close()
+        return stream.getvalue()
+
+    def rejected_inbound(self, args, body, code):
+        self.notifications.reset_mock()
+        status, result = self.request(server.Inbound(), params=args, body=body,
+                                      content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        self.assertEqual(status, 200)
+        self.assertFalse(result['success'])
+        self.assertEqual(result['code'], 'INBOUND_ARCHIVE_' + code)
+        self.assertNotIn('path', result)
+        self.assertEqual([call.args for call in self.notifications.call_args_list], [('inbound', 'failure')])
+
+    def test_inbound_late_partial_and_unversioned_upload_cannot_replace_complete_workbook(self):
+        args = dict(file_name='入库单.xlsx', warehouse_name='主仓')
+        quantities = [1, 2, 3, 4, 5, 6, 6]
+        result = self.upload(server.Inbound(), body=self.inbound_bytes('receipt_1', 2, quantities), **args)
+        self.assertEqual(result['count'], 7)
+        path = Path(result['path'])
+        saved = path.read_bytes()
+        for marker, revision in (('receipt_1', 1), ('receipt_1', None), (None, None)):
+            with self.subTest(identity=marker, revision=revision):
+                self.rejected_inbound(args, self.inbound_bytes(marker, revision, [1]), 'STALE')
+                self.assertEqual(path.read_bytes(), saved)
+        self.rejected_inbound(args, self.inbound_bytes('receipt_1', 2, quantities[:-1]), 'CONFLICT')
+        self.notifications.reset_mock()
+        retry = self.upload(server.Inbound(), body=self.inbound_bytes('receipt_1', 2, reversed(quantities)), **args)
+        self.assertEqual(retry['message'], '此版本已归档')
+        self.notifications.assert_not_called()
+        self.assertEqual(path.read_bytes(), saved)
+        self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_inbound_same_id_survives_month_filename_and_warehouse_name_changes(self):
+        first = dict(file_name='部分入库.xlsx', warehouse_name='主仓')
+        second = dict(file_name='完成入库.xlsx', warehouse_name='总仓')
+        old = self.inbound_bytes('abc-123', 1, [2, 3])
+        current = self.inbound_bytes('abc-123', 2, [3], '2027/01/02 08:00')
+        path = Path(self.upload(server.Inbound(), body=old, **first)['path'])
+        self.assertEqual(path.parent.name, '26-12月')
+        result = self.upload(server.Inbound(), body=current, **second)
+        self.assertEqual(Path(result['path']), path)
+        self.assertEqual(result['fileName'], path.name)
+        self.assertEqual(self.notifications.call_args.kwargs['document_path'], str(path))
+        server.inbound_file_metadata.cache_clear()
+        saved = path.read_bytes()
+        self.rejected_inbound(first, old, 'STALE')
+        self.assertEqual(path.read_bytes(), saved)
+        self.assertEqual(list(self.root.rglob('*.xlsx')), [path])
+        with path.open('rb') as stream:
+            workbook = load_workbook(stream)
+            self.assertEqual(workbook.properties.keywords, 'palm-inbound-revision:2')
+            self.assertEqual(workbook.active.max_row, 2)
+            workbook.close()
+
+    def test_inbound_same_filename_preserves_legacy_and_separates_different_accounts(self):
+        args = dict(file_name='同号.xlsx', warehouse_name='主仓')
+        legacy = Path(self.upload(server.Inbound(), body=self.inbound_bytes(None, None, [1]), **args)['path'])
+        original = legacy.read_bytes()
+        paths = []
+        for account in ('wuxi-duneng', 'shanghai-chipmunk'):
+            result = self.upload(server.Inbound(), body=self.inbound_bytes(account, 1, [4]), erp_account_key=account, **args)
+            self.assertEqual(self.notifications.call_args.kwargs['account'], server.ERP_ACCOUNT_NAMES[account])
+            paths.append(Path(result['path']))
+        self.assertEqual(len({legacy, *paths}), 3)
+        paths[0].unlink()
+        again = self.upload(server.Inbound(), body=self.inbound_bytes('shanghai-chipmunk', 2, [2]),
+                            erp_account_key='shanghai-chipmunk', **args)
+        self.assertEqual(Path(again['path']), paths[1])
+        self.assertEqual(legacy.read_bytes(), original)
+
+    def test_inbound_locked_file_keeps_last_good_version_until_retry(self):
+        args = dict(file_name='入库单.xlsx', warehouse_name='主仓')
+        path = Path(self.upload(server.Inbound(), body=self.inbound_bytes('locked', 1, [1]), **args)['path'])
+        saved = path.read_bytes()
+        latest = self.inbound_bytes('locked', 2, [2])
+        with patch.object(server.os, 'replace', side_effect=PermissionError('sharing violation')):
+            self.rejected_inbound(args, latest, 'UNAVAILABLE')
+        self.assertEqual(path.read_bytes(), saved)
+        self.assertEqual(list(path.parent.iterdir()), [path])
+        self.assertEqual(Path(self.upload(server.Inbound(), body=latest, **args)['path']), path)
+        self.assertNotEqual(path.read_bytes(), saved)
+
+    def test_inbound_upgrade_keeps_the_older_assistants_revision_named_copies(self):
+        args = dict(file_name='入库单.xlsx', warehouse_name='主仓')
+        folder = ensure_warehouse_folders(self.root, ['主仓'])['主仓'] / DOCUMENT_FOLDERS['inbound']
+        fallback = folder / '入库单_snapshot_v2.xlsx'
+        saved = self.inbound_bytes('snapshot', 2, [4])
+        fallback.write_bytes(saved)
+        self.rejected_inbound(args, self.inbound_bytes('snapshot', 1, [2]), 'STALE')
+        self.assertEqual(Path(self.upload(server.Inbound(), body=saved, **args)['path']), fallback)
+        path = Path(self.upload(server.Inbound(), body=self.inbound_bytes('snapshot', 3, [7]), **args)['path'])
+        self.assertEqual(path.name, args['file_name'])
+        self.assertEqual(fallback.read_bytes(), saved)
+        self.rejected_inbound(args, saved, 'STALE')
+
+    def test_inbound_an_unrelated_locked_workbook_does_not_block_new_receipts(self):
+        args = dict(file_name='入库单.xlsx', warehouse_name='主仓')
+        body = self.inbound_bytes('stable', 1, [5])
+        (self.root / '其他业务表.xlsx').write_bytes(self.workbook_bytes(1))
+        with patch.object(server, 'inbound_file_metadata', side_effect=PermissionError('file in use')):
+            result = self.upload(server.Inbound(), body=body, **args)
+            path = Path(result['path'])
+            self.rejected_inbound(args, self.inbound_bytes('stable', 2, [7]), 'UNAVAILABLE')
+            self.assertEqual(list(path.parent.iterdir()), [path])
 
     def test_count_identity_survives_collisions_and_a_missing_earlier_file(self):
         args = dict(file_name='同号盘点.xlsx', warehouse_name='主仓')

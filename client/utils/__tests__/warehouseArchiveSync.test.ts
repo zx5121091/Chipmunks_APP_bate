@@ -48,6 +48,27 @@ it.each([true, false])('sends a stable inventory identity end to end for archive
   expect(workbook.Props?.Keywords).toBe('palm-inventory-revision:3');
 });
 
+it.each([true, false])('sends identity and revision for inbound sync with archive support %s', async supported => {
+  const name = '入库单_' + '仓'.repeat(103) + '.xlsx';
+  const archiveId = 'f'.repeat(32);
+  for (const revision of [2, 1]) {
+    invalidateSuccessfulHealthCheck(config);
+    const suffix = `_${archiveId}_v${revision}.xlsx`;
+    const expected = supported ? name : name.slice(0, 120 - suffix.length) + suffix;
+    fetchMock.mockResolvedValueOnce(reply({ ...health, warehouseArchiveApiVersion: 1, inboundArchiveApiVersion: supported ? 1 : undefined }))
+      .mockResolvedValueOnce(reply({ success: true, fileName: expected }));
+    await expect(syncExcelToComputer(sheets, '/inbound', config, undefined, undefined, undefined, name,
+      { warehouse, accountKey: 'A', inboundArchiveId: archiveId, inboundArchiveRevision: revision }))
+      .resolves.toMatchObject({ success: true, fileName: expected });
+    const [rawUrl, init] = fetchMock.mock.calls.at(-1)!;
+    expect(new URL(rawUrl).searchParams.get('file_name')).toBe(expected);
+    expect(new URL(rawUrl).searchParams.get('erp_account_key')).toBe('A');
+    const workbook = XLSX.read(new Uint8Array(init.body), { type: 'array' });
+    expect(workbook.Props?.Subject).toBe(`palm-inbound:${archiveId}`);
+    expect(workbook.Props?.Keywords).toBe(`palm-inbound-revision:${revision}`);
+  }
+});
+
 it.each([true, false])('passes the warehouse only to helpers supporting archives: %s', async supported => {
   fetchMock.mockResolvedValueOnce(reply({ ...health, warehouseArchiveApiVersion: supported ? 1 : undefined }))
     .mockResolvedValueOnce(reply({ success: true, fileName: '盘点.xlsx' }));

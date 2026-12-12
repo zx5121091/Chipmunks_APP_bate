@@ -12,7 +12,7 @@ import { MotionCollapse } from '@/components/AppMotion';
 import InboundRecordsScreen from '../index';
 import InventoryRecordsScreen from '@/screens/inventory-records';
 import {
-  getInboundRecordsByNo, getInventoryCheckRecordsByNo,
+  getInboundRecordsByNo, getInboundArchiveSnapshot, getInventoryCheckRecordsByNo,
   getInternalLabelSpecifications,
   updateInboundDocumentSyncStatus, updateInventoryCheckDocumentSyncStatus,
   type InboundRecord, type InventoryCheckRecord,
@@ -62,6 +62,7 @@ jest.mock('@/utils/database', () => ({
   getAllWarehouses: jest.fn(async () => [{ id: 'W1', name: '仓库 A' }, { id: 'W2', name: '仓库 B' }]),
   getInboundDocumentSummaries: jest.fn(), getInventoryCheckDocumentSummaries: jest.fn(),
   getInboundRecordsByNo: jest.fn(async () => []), getInventoryCheckRecordsByNo: jest.fn(async () => []),
+  getInboundArchiveSnapshot: jest.fn(),
   getInventoryCheckArchiveSnapshot: jest.fn(async () => ({ inventoryArchiveId: 'archive-1', inventoryArchiveRevision: 1 })),
   getInternalLabelSpecifications: jest.fn(async () => new Map<string, string>()),
   deleteInboundDocument: jest.fn(async () => undefined), deleteInboundRecord: jest.fn(async () => undefined),
@@ -645,6 +646,12 @@ describe.each(variants)('$name repeat document sync', variant => {
     await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1', port: '8080' }));
     jest.mocked(variant.query).mockResolvedValue([{ ...document('A'), sync_status: status }]);
     jest.mocked(variant.read).mockResolvedValue([savedRow('OLD', 40)]);
+    jest.mocked(getInboundArchiveSnapshot).mockImplementation(async (...args) => {
+      const records = await getInboundRecordsByNo(...args);
+      return records.length ? {
+        records, sharedFileName: false, archive: { inboundArchiveId: 'inbound-1', inboundArchiveRevision: 3 },
+      } : null;
+    });
     jest.mocked(variant.update).mockResolvedValue(undefined);
     jest.mocked(syncExcelToComputer).mockResolvedValue({ success: true });
     await act(async () => { root = TestRenderer.create(<variant.Screen />); });
@@ -652,6 +659,18 @@ describe.each(variants)('$name repeat document sync', variant => {
   afterEach(async () => { if (root) await act(async () => { root.unmount(); }); });
 
   if (variant.name === 'inventory') {
+    it('keeps an accepted count untouched when reading its rows fails before upload', async () => {
+      await mount('success');
+      jest.mocked(getInventoryCheckRecordsByNo).mockRejectedValueOnce(new Error('database is closed'));
+      await pressSync();
+      expect(variant.update).not.toHaveBeenCalled();
+      expect(syncExcelToComputer).not.toHaveBeenCalled();
+      expect(root.root.findByType('Notice').props.text).toContain('本次未发送');
+      expect(button().props.disabled).toBe(false);
+      await pressSync();
+      expect(syncExcelToComputer).toHaveBeenCalledTimes(1);
+    });
+
     it('uses a registered specification when resyncing an older internal label count', async () => {
       await mount();
       const packageKey = 'HLS:ABC123456789';
@@ -683,7 +702,9 @@ describe.each(variants)('$name repeat document sync', variant => {
       : buildInventoryExportFileNameFromNo('仓库 A', 'complete', no);
     expect(calls.map(call => call[6])).toEqual([fileName, fileName]);
     expect(calls.map(call => call[7])).toEqual([
-      ...Array(2).fill({ warehouse: { id: 'W1', name: '仓库 A' }, accountKey: 'shanghai-chipmunk', ...(variant.name === 'inventory' ? { inventoryArchiveId: 'archive-1', inventoryArchiveRevision: 1 } : {}) }),
+      ...Array(2).fill({ warehouse: { id: 'W1', name: '仓库 A' }, accountKey: 'shanghai-chipmunk',
+        ...(variant.name === 'inventory' ? { inventoryArchiveId: 'archive-1', inventoryArchiveRevision: 1 }
+          : { inboundArchiveId: 'inbound-1', inboundArchiveRevision: 3 }) }),
     ]);
     expect(calls[1][1]).toBe(variant.name === 'inbound' ? '/inbound' : '/inventory');
     expect(calls[1][0]).toEqual(variant.name === 'inbound' ? buildInboundSheets(rows) : buildInventorySheets(rows.map(row => ({ ...row, account_name: '账套 A' }))));

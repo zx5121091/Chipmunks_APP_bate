@@ -46,6 +46,7 @@ import {
   generateId,
   updateInboundDocumentSyncStatus,
   getInboundRecordsByNo,
+  getInboundArchiveSnapshot,
 } from '@/utils/database';
 import { isQRCode, recoverConfirmedScannerContent, shouldWaitForQRCodeContinuation } from '@/utils/qrcodeParser';
 import { buildPackageKey, packageFieldValue, packageKeysMatch } from '@/utils/packageRecognition';
@@ -77,6 +78,7 @@ import {
   buildInboundExportFileNameFromNo,
   buildInboundSheets,
   inboundSyncContentVersion,
+  type InboundArchive,
   type InboundExportRecord,
 } from '@/utils/inboundExport';
 import type { SyncConfig } from '@/constants/config';
@@ -1468,6 +1470,7 @@ export default function InboundScreen() {
     inboundNo: string,
     sharedFileName: boolean,
     syncConfig: SyncConfig,
+    archive: InboundArchive,
   ) => {
     const fileName = buildInboundExportFileNameFromNo(warehouse.name, inboundNo,
       sharedFileName ? selectedAccountKey || '历史账套' : undefined);
@@ -1479,7 +1482,7 @@ export default function InboundScreen() {
       undefined,
       undefined,
       fileName,
-      { warehouse, accountKey: selectedAccountKey || undefined },
+      { warehouse, accountKey: selectedAccountKey || undefined, ...archive },
     );
 
     return {
@@ -1668,15 +1671,14 @@ export default function InboundScreen() {
         const savedSyncConfig = await getPortableSetting(STORAGE_KEYS.SYNC_CONFIG);
         const syncConfig = savedSyncConfig ? safeJsonParseNullable<SyncConfig>(savedSyncConfig, 'inbound.syncConfig') : null;
         if (syncConfig?.ip) {
-          const sameNumber = await getInboundRecordsByNo(inboundNo, currentWarehouse.id);
-          const account = selectedAccountKey?.trim() || '';
-          const exportRecords = sameNumber.filter(record => (record.erp_account_key?.trim() || '') === account);
+          const snapshot = await getInboundArchiveSnapshot(inboundNo, currentWarehouse.id, selectedAccountKey || '');
           const expectedIds = new Set(syncedRecordIds);
-          if (exportRecords.length !== expectedIds.size || exportRecords.some(record => !expectedIds.has(record.id))) {
+          if (!snapshot || snapshot.records.length !== expectedIds.size || snapshot.records.some(record => !expectedIds.has(record.id))) {
             throw new Error('本机入库单明细已有变化，请在入库记录中核对并同步');
           }
-          contentVersion = inboundSyncContentVersion(exportRecords);
-          syncResult = await syncInboundSnapshot(exportRecords, currentWarehouse, inboundNo, sameNumber.length > exportRecords.length, syncConfig);
+          contentVersion = inboundSyncContentVersion(snapshot.records, snapshot.archive);
+          syncResult = await syncInboundSnapshot(snapshot.records, currentWarehouse, inboundNo,
+            snapshot.sharedFileName, syncConfig, snapshot.archive);
         }
       } catch (syncError) {
         logger.warn('[handleSaveInbound] 入库已保存，但同步流程异常:', syncError);

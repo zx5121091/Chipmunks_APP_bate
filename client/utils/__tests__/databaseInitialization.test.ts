@@ -448,7 +448,8 @@ it('queues wake and connection recovery behind an in-flight query before closing
   await database.initDatabase();
   const oldReadStarted = deferred();
   const finishOldRead = deferred();
-  handles[0].adapter.getFirstAsync.mockImplementationOnce(async () => {
+  // A scan now looks up every warehouse carrying this split trace.
+  handles[0].adapter.getAllAsync.mockImplementationOnce(async () => {
     oldReadStarted.resolve();
     await finishOldRead.promise;
     throw new Error('database is closed');

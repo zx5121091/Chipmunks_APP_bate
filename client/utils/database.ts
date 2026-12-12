@@ -52,6 +52,7 @@ import {
 } from './internalLabelCode';
 import type { LabelReprintTask } from './labelReprint';
 import {
+  archiveLegacyWorkDrafts, assertWorkDraftRecoveryReady,
   beginWorkDraftIsolation, completeWorkDraftIsolation, isWorkDraftStorageKey, recoverInterruptedWorkDraftIsolation,
   releaseWorkDraftIsolationAttempt, rollbackWorkDraftIsolation,
 } from './workDraftIsolation';
@@ -96,6 +97,7 @@ const DATABASE_TABLE_NAMES = {
   inventory_binding_versions: '物料绑定版本',
   inventory_suppliers: '物料供应商',
   inbound_records: '入库记录',
+  inbound_documents: '入库归档登记',
   inventory_check_records: '盘点记录',
   inventory_check_documents: '盘点单号登记',
   recycle_bin: '删除回收站',
@@ -123,6 +125,7 @@ const DATABASE_BACKUP_TABLE_CLASSIFICATION = {
   inventory_binding_versions: 'business',
   inventory_suppliers: 'configuration',
   inbound_records: 'business',
+  inbound_documents: 'supporting',
   inventory_check_records: 'business',
   inventory_check_documents: 'supporting',
   recycle_bin: 'supporting',
@@ -1301,6 +1304,9 @@ const runSerializedDatabaseOperation = async <T>(
 
   const startedAt = Date.now();
   try {
+    // A task queued before a failed restore must not run after its draft
+    // rollback stopped midway, even if the original SQLite handle is open.
+    assertWorkDraftRecoveryReady();
     return await task();
   } finally {
     releaseCurrentOperation();
@@ -1536,101 +1542,90 @@ const getNextUnpackTraceNoAfter = (traceNo?: string | null): string => {
   return `${baseTraceNo}-${currentIndex + 1}`;
 };
 
-const canUseRemainingUnpackTraceNo = async (
+type RemainderScan = {
+  order_no: string;
+  warehouse_id?: string;
+  model: string;
+  batch: string;
+  inventory_code?: string;
+  quantity?: string | number;
+};
+
+class UnpackTraceError extends Error {}
+
+const readOutboundTrace = async (database: SQLite.SQLiteDatabase, trace: string) => {
+  const labels = await database.getAllAsync<Pick<UnpackRecord, 'label_type' | 'new_quantity' | 'warehouse_id' |
+    'original_material_id' | 'inventory_code' | 'traceNo' | 'new_traceNo' | 'pair_id'>>(
+    `SELECT label_type, new_quantity, warehouse_id, original_material_id, inventory_code, traceNo, new_traceNo, pair_id
+     FROM unpack_records WHERE UPPER(TRIM(traceNo)) = ? OR UPPER(TRIM(new_traceNo)) = ?`,
+    [trace, trace]
+  );
+  const matches = await database.getAllAsync<MaterialRecordRow>(
+    'SELECT * FROM materials WHERE UPPER(TRIM(traceNo)) = ?', [trace]
+  );
+  return { labels, matches };
+};
+
+// Supplier splits allocate their child traces globally. The parent keeps the
+// remainder trace even after a different warehouse takes the physical package.
+// On another split the consuming row changes trace, but its shipped row retains
+// the input trace. Resolve both edges before accepting the scan or its write.
+const checkRemainingUnpackTrace = async (
   database: SQLite.SQLiteDatabase,
-  traceNo: string,
-  currentOrderNo: string,
-  warehouseId?: string
-): Promise<boolean> => {
-  const trimmedTraceNo = getTraceIdentity(traceNo);
-  const trimmedWarehouseId = warehouseId?.trim();
-  if (!trimmedTraceNo || !trimmedWarehouseId) {
-    return false;
+  trace: string,
+  scan: RemainderScan,
+  history: Awaited<ReturnType<typeof readOutboundTrace>>,
+  continuingParentId?: string,
+): Promise<{ parent: MaterialRecordRow; warning?: string } | null> => {
+  const { labels, matches } = history;
+  const remainders = labels.filter(label => label.label_type === 'remaining' &&
+    (getTraceIdentity(label.new_traceNo) || getTraceIdentity(label.traceNo)) === trace &&
+    parseQuantity(label.new_quantity) !== null);
+  // Pre-pair backups can contain just the split material and its balance.
+  const candidates = remainders.length
+    ? matches.filter(row => remainders.some(label => label.original_material_id === row.id))
+    : matches.filter(row => !labels.length && row.isUnpacked && parseQuantity(row.remaining_quantity) !== null);
+  if (!remainders.length && !candidates.length) return null;
+  if (remainders.length > 1 || candidates.length > 1) {
+    throw new UnpackTraceError('余料标签对应多次拆包，请核对追溯码');
   }
-
-  const matchingMaterials = await database.getAllAsync<MaterialRecordRow>(
-    `SELECT *
-     FROM materials
-     WHERE UPPER(TRIM(traceNo)) = ? AND warehouse_id = ?
-     ORDER BY scanned_at DESC, id DESC`,
-    [trimmedTraceNo, trimmedWarehouseId]
+  const label = remainders[0];
+  const parent = candidates[0] ?? await database.getFirstAsync<MaterialRecordRow>(
+    'SELECT * FROM materials WHERE id = ?', [label.original_material_id]
   );
-  const remainingMaterials = matchingMaterials.filter((material) => {
-    const sameOrder = material.order_no === currentOrderNo;
-    const remainingQuantity = parseQuantity(material.remaining_quantity, { min: 0 }) ?? 0;
-    const isUnpacked = material.isUnpacked === 1 || material.isUnpacked === true;
-    return !sameOrder && isUnpacked && remainingQuantity > 0;
-  });
-
-  if (remainingMaterials.length !== 1) {
-    return false;
+  if (!parent) throw new UnpackTraceError('余料标签缺少原拆包记录，请核对');
+  const reject = (warning: string) => ({ parent, warning });
+  const sameOrder = parent.order_no === scan.order_no && parent.warehouse_id === scan.warehouse_id;
+  if (sameOrder && continuingParentId !== parent.id) return reject('本单已扫过此余料标签');
+  const differs = (a?: string, b?: string) => !!a?.trim() && !!b?.trim() &&
+    a.trim().toUpperCase() !== b.trim().toUpperCase();
+  if (differs(parent.model, scan.model) || differs(parent.batch, scan.batch) ||
+      differs(parent.inventory_code, scan.inventory_code) ||
+      (label && differs(label.inventory_code, scan.inventory_code))) {
+    return reject('余料标签与原拆包的物料或批次不一致，请核对');
   }
-
-  const remainingMaterial = remainingMaterials[0];
-  const remainingQuantity = parseQuantity(remainingMaterial.remaining_quantity, { min: 0 }) ?? 0;
-  const alreadyScannedByAnotherOrder = matchingMaterials.some(
-    (material) => material.id !== remainingMaterial.id && material.order_no !== currentOrderNo
-  );
-  if (alreadyScannedByAnotherOrder) {
-    return false;
-  }
-
-  const remainingLabel = await database.getFirstAsync<{ pair_id: string }>(
-    `SELECT pair_id
-     FROM unpack_records
-     WHERE label_type = ?
-       AND warehouse_id = ?
-       AND (
-         UPPER(TRIM(traceNo)) = ?
-         OR (UPPER(TRIM(new_traceNo)) = ? AND UPPER(TRIM(new_traceNo)) = UPPER(TRIM(traceNo)))
-       )
-     LIMIT 1`,
-    ['remaining', trimmedWarehouseId, trimmedTraceNo, trimmedTraceNo]
-  );
-
-  if (!remainingLabel) {
-    const shippedLabelWithSameTraceNo = await database.getFirstAsync<{ pair_id: string }>(
-      `SELECT pair_id
-       FROM unpack_records
-       WHERE label_type = ?
-         AND warehouse_id = ?
-         AND UPPER(TRIM(new_traceNo)) = ?
-       LIMIT 1`,
-      ['shipped', trimmedWarehouseId, trimmedTraceNo]
-    );
-    if (shippedLabelWithSameTraceNo) {
-      return false;
+  const consumed = getTraceIdentity(parent.traceNo) !== trace ||
+    matches.some(row => row.id !== parent.id) ||
+    labels.some(row => row.label_type === 'shipped' && getTraceIdentity(row.traceNo) === trace &&
+      row.pair_id !== label?.pair_id);
+  if (consumed) {
+    // A later, explicit return of this label can be sold again. Inherited
+    // credits from the split source alone never revive a consumed remainder.
+    const credits = await getReturnCreditsWithDatabase(database, trace,
+      scan.inventory_code || parent.inventory_code || '', scan.warehouse_id);
+    if (!continuingParentId && credits.some(({ record, available }) => available > 0 && getTraceIdentity(record.traceNo) === trace)) {
+      return null;
     }
-
-    logger.warn('[canUseRemainingUnpackTraceNo] 未找到对应拆包剩余标签，按老版本拆包剩余物料放行:', {
-      traceNo: trimmedTraceNo,
-      materialId: remainingMaterial.id,
-      orderNo: remainingMaterial.order_no,
-      remainingQuantity,
-      warehouseId: trimmedWarehouseId,
-    });
+    return reject('此余料标签已出库或已再次拆包，请核对最新标签');
   }
-
-  if (remainingLabel) {
-    const consumedByLaterUnpack = await database.getFirstAsync<{ pair_id: string }>(
-      `SELECT pair_id
-       FROM unpack_records
-       WHERE label_type = ?
-         AND warehouse_id = ?
-         AND UPPER(TRIM(traceNo)) = ?
-         AND pair_id != ?
-         AND new_traceNo IS NOT NULL
-         AND TRIM(new_traceNo) != ''
-         AND TRIM(new_traceNo) != TRIM(traceNo)
-       LIMIT 1`,
-      ['shipped', trimmedWarehouseId, trimmedTraceNo, remainingLabel.pair_id]
-    );
-    if (consumedByLaterUnpack) {
-      return false;
-    }
+  const remaining = parseQuantity(parent.remaining_quantity);
+  if (!parent.isUnpacked || remaining === null || (label && parseQuantity(label.new_quantity) !== remaining)) {
+    return reject('余料数量与原拆包记录不一致，请核对');
   }
-
-  return true;
+  if (parseQuantity(scan.quantity) !== remaining) {
+    return reject(`此余料应为 ${remaining} 件，请核对标签数量`);
+  }
+  return { parent };
 };
 
 const padDatePart = (value: string | number): string => String(value).padStart(2, '0');
@@ -1708,6 +1703,7 @@ const mockTables: Record<string, MockRow[]> = {
   qr_code_rules: [],
   qr_rule_folders: [],
   inbound_records: [],
+  inbound_documents: [],
   inventory_check_records: [],
   inventory_check_documents: [],
   unpack_records: [],
@@ -3030,12 +3026,15 @@ const withDatabaseMaintenanceLease = async <T,>(task: () => Promise<T>): Promise
   finally { await maintenance.releaseAsync(); }
 };
 
-const openInitializedDatabaseOnQueue = async (validate?: (connection: SQLite.SQLiteDatabase) => Promise<void>): Promise<void> => {
+const openInitializedDatabaseOnQueue = async (
+  validate?: (connection: SQLite.SQLiteDatabase) => Promise<void>,
+  settingsSource: 'upgrade' | 'backup' = 'upgrade',
+): Promise<void> => {
   await runWithTransientDatabaseRetry('initDatabase', async () => {
     await closeActiveDatabase();
     const connection = await openWarehouseDatabase();
     try {
-      await performDatabaseInitialization(connection);
+      await performDatabaseInitialization(connection, settingsSource);
       await validate?.(connection);
       db = connection;
     } catch (error) {
@@ -3054,15 +3053,25 @@ const openInitializedDatabaseOnQueue = async (validate?: (connection: SQLite.SQL
 const initializeDatabaseOnQueue = async (recover = true): Promise<void> => {
   if (db && !databaseNeedsClose) return;
   await closeActiveDatabase();
+  let pendingRollback: string | undefined;
+  const deferRollback = (id: string) => { pendingRollback = id; };
   if (recover) {
     const restoreJournal = await AsyncStorage.getItem(DATABASE_RESTORE_JOURNAL_KEY);
     if (restoreJournal !== null) {
       await withDatabaseMaintenanceLease(async () => {
         try {
-          await recoverInterruptedWorkDraftIsolation();
-          const recovery = await recoverInterruptedDatabaseRestore(validateRestoreFile, repair => openInitializedDatabaseOnQueue(
-            repair ? validateRestoredDatabaseSchema : undefined,
-          ));
+          await recoverInterruptedWorkDraftIsolation(deferRollback);
+          const recovery = await recoverInterruptedDatabaseRestore(validateRestoreFile, async repair => {
+            if (repair && pendingRollback) {
+              // A user-selected replacement supersedes the old rollback.
+              // Retain its archive for manual review, never merge into a different database.
+              await recoverInterruptedWorkDraftIsolation();
+              pendingRollback = undefined;
+            }
+            await openInitializedDatabaseOnQueue(
+              repair ? validateRestoredDatabaseSchema : undefined, repair ? 'backup' : 'upgrade',
+            );
+          });
           if (recovery === 'repaired') databaseRestoreGeneration++;
         } catch (error) {
           if (db) databaseNeedsClose = true;
@@ -3076,10 +3085,17 @@ const initializeDatabaseOnQueue = async (recover = true): Promise<void> => {
           throw new Error('原数据库无法打开，已保留旧恢复副本，请选择有效的数据库备份');
         }
       }
-      await recoverInterruptedWorkDraftIsolation();
+      await recoverInterruptedWorkDraftIsolation(deferRollback);
     }
   }
   if (!db) await openInitializedDatabaseOnQueue();
+  if (pendingRollback && db) {
+    try { await mergeRollbackDrafts(db, pendingRollback); }
+    catch (error) {
+      databaseNeedsClose = true;
+      throw error;
+    }
+  }
   if (recover && FileSystem.documentDirectory) {
     const databasePath = getDatabaseFilePath();
     try {
@@ -3112,7 +3128,9 @@ const openWarehouseDatabase = async (): Promise<SQLite.SQLiteDatabase> =>
     await SQLite.openDatabaseAsync(DATABASE_FILE_NAME, { useNewConnection: true })
   );
 
-const performDatabaseInitialization = async (db: SQLite.SQLiteDatabase): Promise<void> => {
+const performDatabaseInitialization = async (
+  db: SQLite.SQLiteDatabase, settingsSource: 'upgrade' | 'backup',
+): Promise<void> => {
   // The first CREATE/DELETE can also be locked during native reload or backup.
   // Set the wait policy before any schema, cleanup write or journal-mode change.
   await db.execAsync('PRAGMA busy_timeout = 5000;');
@@ -3436,6 +3454,15 @@ const performDatabaseInitialization = async (db: SQLite.SQLiteDatabase): Promise
         sync_message TEXT
       );
 
+      CREATE TABLE IF NOT EXISTS inbound_documents (
+        inbound_no TEXT NOT NULL,
+        warehouse_id TEXT NOT NULL,
+        erp_account_key TEXT NOT NULL,
+        archive_id TEXT NOT NULL,
+        archive_revision INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY (inbound_no, warehouse_id, erp_account_key)
+      );
+
       CREATE TABLE IF NOT EXISTS inventory_check_documents (
         check_no TEXT NOT NULL,
         warehouse_id TEXT NOT NULL,
@@ -3569,6 +3596,13 @@ const performDatabaseInitialization = async (db: SQLite.SQLiteDatabase): Promise
     if (!columns.some(column => column.name === 'erp_account_key')) {
       await db.execAsync(`ALTER TABLE ${table} ADD COLUMN erp_account_key TEXT`);
     }
+  }
+  if (!await db.getFirstAsync('SELECT value FROM system_config WHERE key = ?', ['inbound_document_registry_v1'])) {
+    // Backfill only after old databases have gained the ERP account column.
+    await db.execAsync(`INSERT OR IGNORE INTO inbound_documents (inbound_no, warehouse_id, erp_account_key, archive_id)
+      SELECT inbound_no, warehouse_id, COALESCE(TRIM(erp_account_key), ''), lower(hex(randomblob(16)))
+      FROM inbound_records GROUP BY inbound_no, warehouse_id, COALESCE(TRIM(erp_account_key), '')`);
+    await db.runAsync('INSERT OR REPLACE INTO system_config (key, value) VALUES (?, ?)', ['inbound_document_registry_v1', '1']);
   }
   await ensureTraceNoUniqueIndexes(db);
   await ensureRollingInventoryTraceNoIndex(db);
@@ -3705,7 +3739,13 @@ const performDatabaseInitialization = async (db: SQLite.SQLiteDatabase): Promise
     targetDbVersion.toString(),
   ]);
   await db.execAsync(`PRAGMA user_version = ${targetDbVersion}`);
-  await migratePortableSettings(db);
+  if (settingsSource === 'upgrade') {
+    await migratePortableSettings(db);
+  } else if (!await hasPortableSettingsMarker(db)) {
+    // A repair has no trusted previous SQLite settings. Do not resurrect the
+    // old device's AsyncStorage credentials, relabel jobs or finished orders.
+    await writeSystemConfigEntries(db, [[PORTABLE_SETTINGS_MARKER, '1']]);
+  }
   // Initialization may have to wait for journal recovery. Ordinary transactions
   // have their own bounded retries, so keep any single write-lock wait short.
   await db.execAsync('PRAGMA busy_timeout = 1000;');
@@ -5146,6 +5186,11 @@ const insertMaterialWithDatabase = async (
   }
 
   await validateInternalLabelMaterial(database, material);
+  const trace = getTraceIdentity(material.traceNo);
+  if (operationType === 'outbound' && trace && !material.package_key) {
+    const remainder = await checkRemainingUnpackTrace(database, trace, material, await readOutboundTrace(database, trace));
+    if (remainder?.warning) throw new UnpackTraceError(remainder.warning);
+  }
   if (operationType === 'outbound' && material.package_key) {
     await assertPackageIsNotSplitWithDatabase(database, material.package_key);
     if (await findUsedOutboundPackage(database, material.package_key, material.warehouse_id) &&
@@ -5775,12 +5820,11 @@ export const checkMaterialExists = async (
   batch: string,
   sourceNo?: string,
   traceNo?: string,
-  _quantity?: string,
+  quantity?: string,
   warehouseId?: string,
   packageKey?: string,
 ): Promise<{ material: MaterialRecord | null; isUnpacked: boolean; canRescan: boolean; warning?: string }> => {
-  const read = async () => {
-    const database = getDb();
+  const read = async (database: SQLite.SQLiteDatabase) => {
 
     // 参数验证
     if (!orderNo || typeof orderNo !== 'string' || orderNo.trim() === '') {
@@ -5802,21 +5846,9 @@ export const checkMaterialExists = async (
         canRescan,
       };
     }
-    const duplicateIdentifier =
-      traceNo && typeof traceNo === 'string' && traceNo.trim() !== ''
-        ? {
-            field: 'traceNo' as const,
-            value: getTraceIdentity(traceNo),
-            label: 'traceNo',
-          }
-          : null;
-
-    if (!duplicateIdentifier) {
+    const trace = getTraceIdentity(traceNo);
+    if (!trace) {
       return { material: null, isUnpacked: false, canRescan: false };
-    }
-
-    if (!isMaterialDuplicateIdentifierField(duplicateIdentifier.field)) {
-      throw new Error(`非法的重复校验字段: ${duplicateIdentifier.field}`);
     }
 
     const mapMaterialRecord = (record: MaterialRecordRow): MaterialRecord => ({
@@ -5830,21 +5862,10 @@ export const checkMaterialExists = async (
         ? warehouseId.trim()
         : null;
 
-    let sql = `SELECT * FROM materials WHERE order_no = ? AND UPPER(TRIM(${duplicateIdentifier.field})) = ?`;
-    const sqlParams: SQLite.SQLiteBindValue[] = [trimmedOrderNo, duplicateIdentifier.value];
-    if (trimmedWarehouseId) {
-      sql += " AND (warehouse_id = ? OR warehouse_id IS NULL OR warehouse_id = '')";
-      sqlParams.push(trimmedWarehouseId);
-    }
-
-    logger.log(
-      `[checkMaterialExists] SameOrder ${duplicateIdentifier.label} SQL:`,
-      sql,
-      'Params:',
-      sqlParams
-    );
-
-    const existingInSameOrder = await database.getFirstAsync<MaterialRecordRow>(sql, sqlParams);
+    const history = await readOutboundTrace(database, trace);
+    const inScope = (row: { warehouse_id?: string }) =>
+      !trimmedWarehouseId || !row.warehouse_id?.trim() || row.warehouse_id === trimmedWarehouseId;
+    const existingInSameOrder = history.matches.find(row => inScope(row) && row.order_no === trimmedOrderNo);
 
     if (existingInSameOrder) {
       const material = mapMaterialRecord(existingInSameOrder);
@@ -5852,45 +5873,36 @@ export const checkMaterialExists = async (
       return { material, isUnpacked: !!material.isUnpacked, canRescan: false };
     }
 
-    let otherOrderSql = `SELECT * FROM materials WHERE order_no != ? AND UPPER(TRIM(${duplicateIdentifier.field})) = ?`;
-    const otherOrderParams: SQLite.SQLiteBindValue[] = [trimmedOrderNo, duplicateIdentifier.value];
-    if (trimmedWarehouseId) {
-      otherOrderSql += " AND (warehouse_id = ? OR warehouse_id IS NULL OR warehouse_id = '')";
-      otherOrderParams.push(trimmedWarehouseId);
+    const remainder = await checkRemainingUnpackTrace(database, trace, {
+      order_no: trimmedOrderNo, warehouse_id: trimmedWarehouseId || undefined, model, batch, quantity,
+    }, history);
+    if (remainder) {
+      return { material: mapMaterialRecord(remainder.parent), isUnpacked: true,
+        canRescan: !remainder.warning, warning: remainder.warning };
     }
 
-    logger.log(
-      `[checkMaterialExists] OtherOrder ${duplicateIdentifier.label} SQL:`,
-      otherOrderSql,
-      'Params:',
-      otherOrderParams
-    );
-
-    const existingInOtherOrder = await database.getFirstAsync<MaterialRecordRow>(otherOrderSql, otherOrderParams);
+    const existingInOtherOrder = history.matches.find(inScope);
 
     if (existingInOtherOrder) {
       const material = mapMaterialRecord(existingInOtherOrder);
-      const canUseRemainingTraceNo = await canUseRemainingUnpackTraceNo(
-        database,
-        duplicateIdentifier.value,
-        trimmedOrderNo,
-        warehouseId
-      );
-      const returned = await getReturnCreditsWithDatabase(database, duplicateIdentifier.value,
+      const returned = await getReturnCreditsWithDatabase(database, trace,
         material.inventory_code || '', trimmedWarehouseId);
-      const canRescan = canUseRemainingTraceNo || returned.some(item => item.available > 0);
+      const canRescan = returned.some(item => item.available > 0);
       const warning = !material.warehouse_id?.trim()
         ? '历史出库记录缺少仓库，请核对'
         : undefined;
       return { material, isUnpacked: !!material.isUnpacked, canRescan, warning };
     }
 
+    if (!history.labels.some(inScope)) {
+      return { material: null, isUnpacked: false, canRescan: false };
+    }
     let unpackTraceSql = `
       SELECT m.*
       FROM unpack_records u
       JOIN materials m ON m.id = u.original_material_id
       WHERE (UPPER(TRIM(u.traceNo)) = ? OR UPPER(TRIM(u.new_traceNo)) = ?)`;
-    const unpackTraceParams: SQLite.SQLiteBindValue[] = [duplicateIdentifier.value, duplicateIdentifier.value];
+    const unpackTraceParams: SQLite.SQLiteBindValue[] = [trace, trace];
     if (trimmedWarehouseId) {
       unpackTraceSql += " AND (u.warehouse_id = ? OR u.warehouse_id IS NULL OR u.warehouse_id = '')";
       unpackTraceParams.push(trimmedWarehouseId);
@@ -5907,7 +5919,7 @@ export const checkMaterialExists = async (
     );
     if (existingInUnpackRecord) {
       const material = mapMaterialRecord(existingInUnpackRecord);
-      const returned = await getReturnCreditsWithDatabase(database, duplicateIdentifier.value,
+      const returned = await getReturnCreditsWithDatabase(database, trace,
         material.inventory_code || '', trimmedWarehouseId);
       return { material, isUnpacked: true, canRescan: returned.some(item => item.available > 0) };
     }
@@ -5917,9 +5929,10 @@ export const checkMaterialExists = async (
 
   try {
     await waitForDatabaseConnectionReady();
-    return await runDatabaseReadWithRetry('checkMaterialExists', read);
+    return await runDatabaseReadWithRetry('checkMaterialExists', () => useDatabaseOnQueue('checkMaterialExists', read));
   } catch (error) {
     logger.error('[checkMaterialExists] 检查物料重复失败:', error);
+    if (error instanceof UnpackTraceError) throw error;
     if (packageKey && error instanceof SplitPackageError) throw error;
     throw new Error(packageKey ? '包装重复校验失败，请重试' : '追溯码重复校验失败，请重试');
   }
@@ -6150,9 +6163,9 @@ const deleteMaterialsWithDatabase = async (
   const physicalLabelSql = "(u.label_type != 'remaining' OR TRIM(u.new_quantity) != '0')";
   // When new_traceNo is NULL (legacy records before the field existed), the child label was
   // printed with the original traceNo. The fallback to u.traceNo is intentional: it correctly
-  // matches subsequent outbounds that reference the child via the original trace. Because the
-  // materials table has a unique trace index, m.id != ? already excludes the parent, so the
-  // fallback does not produce false positives.
+  // matches subsequent outbounds that reference the child via the original trace.
+  // A supplier label can move between warehouses. Avoid linking unrelated historical
+  // products on trace alone, and prefer a package identity when both sides have one.
   const childTraceSql = "UPPER(COALESCE(NULLIF(TRIM(u.new_traceNo), ''), TRIM(u.traceNo), ''))";
   const returnedSources = await transactionDatabase.getAllAsync<{ source_material_ids: string }>(
     'SELECT source_material_ids FROM sales_return_records');
@@ -6177,7 +6190,13 @@ const deleteMaterialsWithDatabase = async (
            (TRIM(COALESCE(u.package_key, '')) != '' AND
             (${packageIdentitySql('m.package_key')}) = (${packageIdentitySql('u.package_key')})) OR (
              ${childTraceSql} != ''
-             AND COALESCE(m.warehouse_id, '') = COALESCE(u.warehouse_id, '')
+             AND (COALESCE(m.warehouse_id, '') = COALESCE(u.warehouse_id, '') OR (
+               (TRIM(COALESCE(m.package_key, '')) = '' OR TRIM(COALESCE(u.package_key, '')) = '')
+               AND (NULLIF(TRIM(m.inventory_code), '') IS NULL OR NULLIF(TRIM(u.inventory_code), '') IS NULL
+                    OR TRIM(m.inventory_code) = TRIM(u.inventory_code) COLLATE NOCASE)
+               AND (NULLIF(TRIM(m.batch), '') IS NULL OR NULLIF(TRIM(u.batch), '') IS NULL
+                    OR TRIM(m.batch) = TRIM(u.batch) COLLATE NOCASE)
+             ))
              AND (UPPER(TRIM(m.traceNo)) = ${childTraceSql} OR EXISTS (
                SELECT 1 FROM unpack_records next
                WHERE next.original_material_id = m.id AND UPPER(TRIM(next.traceNo)) = ${childTraceSql}
@@ -6377,15 +6396,6 @@ type MaterialUpdateField = (typeof MATERIAL_UPDATE_FIELDS)[number];
 
 const isMaterialUpdateField = (key: string): key is MaterialUpdateField => {
   return (MATERIAL_UPDATE_FIELDS as readonly string[]).includes(key);
-};
-
-const MATERIAL_DUPLICATE_IDENTIFIER_FIELDS = ['traceNo'] as const;
-type MaterialDuplicateIdentifierField = (typeof MATERIAL_DUPLICATE_IDENTIFIER_FIELDS)[number];
-
-const isMaterialDuplicateIdentifierField = (
-  key: string
-): key is MaterialDuplicateIdentifierField => {
-  return (MATERIAL_DUPLICATE_IDENTIFIER_FIELDS as readonly string[]).includes(key);
 };
 
 const DAILY_SEQUENCE_COLUMN_BY_TABLE = {
@@ -6945,6 +6955,12 @@ export const saveUnpackOperation = async (params: {
           throw new Error('当前可拆数量无效，无法拆包');
         }
         const packageKey = currentMaterial.package_key;
+        if (!packageKey && currentMaterial.isUnpacked && currentMaterial.traceNo?.trim()) {
+          const trace = getTraceIdentity(currentMaterial.traceNo);
+          const remainder = await checkRemainingUnpackTrace(transactionDatabase, trace,
+            { ...currentMaterial, quantity: availableQuantity }, await readOutboundTrace(transactionDatabase, trace), currentMaterial.id);
+          if (remainder?.warning) throw new UnpackTraceError(remainder.warning);
+        }
         if (packageKey) await assertPackageIsNotSplitWithDatabase(transactionDatabase, packageKey);
         const packageReturnSources = packageKey
           ? await getReturnSourcesWithDatabase(transactionDatabase, '', undefined, packageKey) : undefined;
@@ -8383,12 +8399,40 @@ const assertInventoryBindingReturnLinks = async (
   if (allocations.some(record => protectedReturnIds.has(record.return_id))) throw failure();
 };
 
+const inboundArchiveKey = (scope: InboundSyncScope) =>
+  [scope.inbound_no, scope.warehouse_id, scope.erp_account_key?.trim() || ''];
+
+const distinctInboundScopes = (rows: InboundSyncScope[]) =>
+  new Map(rows.map(scope => [JSON.stringify(inboundArchiveKey(scope)), scope])).values();
+
+const readInboundArchive = async (database: SQLite.SQLiteDatabase, scope: InboundSyncScope) =>
+  database.getFirstAsync<{ archive_id: string; archive_revision: number }>(
+    'SELECT archive_id, archive_revision FROM inbound_documents WHERE inbound_no = ? AND warehouse_id = ? AND erp_account_key = ?',
+    inboundArchiveKey(scope),
+  );
+
+// Only called inside the transaction changing the exported rows. Keep the identity even
+// after the last deletion so recreating the same receipt supersedes older uploads.
+const advanceInboundArchive = async (database: SQLite.SQLiteDatabase, scope: InboundSyncScope) => {
+  const current = await readInboundArchive(database, scope);
+  const key = inboundArchiveKey(scope);
+  if (current) {
+    await database.runAsync(
+      'UPDATE inbound_documents SET archive_revision = ? WHERE inbound_no = ? AND warehouse_id = ? AND erp_account_key = ?',
+      [current.archive_revision + 1, ...key],
+    );
+  } else {
+    await database.runAsync(
+      'INSERT INTO inbound_documents (inbound_no, warehouse_id, erp_account_key, archive_id, archive_revision) VALUES (?, ?, ?, ?, ?)',
+      [...key, generateId(), 1],
+    );
+  }
+};
+
 const markInboundDocumentsForResync = async (database: SQLite.SQLiteDatabase, rows: InboundSyncScope[]) => {
-  const documents = new Map(rows.map(scope => [
-    JSON.stringify([scope.inbound_no, scope.warehouse_id, scope.erp_account_key?.trim() || '']), scope,
-  ]));
-  for (const scope of documents.values()) {
-    await writeDocumentSyncStatus(database, scope, 'pending');
+  for (const scope of distinctInboundScopes(rows)) {
+    await advanceInboundArchive(database, scope);
+    await writeDocumentSyncStatus(database, scope, 'details-changed');
   }
 };
 
@@ -9061,6 +9105,7 @@ export const addInboundRecord = async (record: InboundRecordInsert): Promise<str
     let id = '';
     await runExclusiveWriteTransaction(database, 'addInboundRecord', async (transactionDatabase) => {
       id = await insertInboundRecord(transactionDatabase, record);
+      await advanceInboundArchive(transactionDatabase, record);
     });
     return id;
   } catch (error) {
@@ -9131,6 +9176,9 @@ export const addInboundRecordsBatch = async (
       for (const record of recordsToInsert) {
         ids.push(await insertInboundRecord(transactionDatabase, record));
       }
+      for (const document of distinctInboundScopes(recordsToInsert)) {
+        await advanceInboundArchive(transactionDatabase, document);
+      }
       if (options) {
         await transactionDatabase.runAsync(
           `UPDATE inbound_records SET completion_status = ?, sync_status = 'pending',
@@ -9157,10 +9205,30 @@ function assertSyncReceiptMatches(rows: { id: string }[], expectedIds: readonly 
 type InboundSyncScope = Pick<InboundRecord, 'inbound_no' | 'warehouse_id' | 'erp_account_key'>;
 type InventorySyncScope = Pick<InventoryCheckRecord, 'check_no' | 'warehouse_id'>;
 
+const requireInboundArchive = async (database: SQLite.SQLiteDatabase, scope: InboundSyncScope) => {
+  const row = await readInboundArchive(database, scope);
+  if (!row?.archive_id || !Number.isSafeInteger(row.archive_revision) || row.archive_revision < 1) {
+    throw new Error('无法确定入库单归档版本，请重新打开记录后再同步');
+  }
+  return { inboundArchiveId: row.archive_id, inboundArchiveRevision: row.archive_revision };
+};
+
+// Hold the same queue slot while resolving legacy bindings and reading the revision.
+// Otherwise an edit between the two reads could give an older workbook a newer revision.
+export const getInboundArchiveSnapshot = (inboundNo: string, warehouseId: string, accountKey: string) =>
+  runDatabaseReadWithRetry('getInboundArchiveSnapshot', () =>
+    useDatabaseOnQueue('getInboundArchiveSnapshot', async database => {
+      const sameNumber = await getInboundDocumentRows(database, inboundNo, warehouseId);
+      const records = sameNumber.filter(row => (row.erp_account_key?.trim() || '') === accountKey.trim());
+      if (!records.length) return null;
+      const archive = await requireInboundArchive(database, records[0]);
+      return { records, archive, sharedFileName: records.length !== sameNumber.length };
+    }));
+
 async function writeDocumentSyncStatus(
   transaction: SQLite.SQLiteDatabase,
   scope: InboundSyncScope | InventorySyncScope,
-  status: DocumentSyncStatus,
+  change: DocumentSyncStatus | 'details-changed',
   fileName?: string,
   message?: string,
   expectedIds?: readonly string[],
@@ -9179,7 +9247,9 @@ async function writeDocumentSyncStatus(
     if (inbound && expectedContentVersion !== undefined) {
       const rows = await getInboundDocumentRows(transaction, scope.inbound_no, scope.warehouse_id, accountKey);
       assertSyncReceiptMatches(rows, expectedIds);
-      if (inboundSyncContentVersion(rows) !== expectedContentVersion) throw new DocumentSyncSnapshotChangedError();
+      const archive = expectedContentVersion.startsWith('palm-inbound:')
+        ? await requireInboundArchive(transaction, scope) : undefined;
+      if (inboundSyncContentVersion(rows, archive) !== expectedContentVersion) throw new DocumentSyncSnapshotChangedError();
     } else {
       const rows = await transaction.getAllAsync<{ id: string }>(
         `SELECT id FROM ${table} WHERE ${where}`, params,
@@ -9187,9 +9257,10 @@ async function writeDocumentSyncStatus(
       assertSyncReceiptMatches(rows, expectedIds);
     }
   }
-  // Protect an already-accepted document from being downgraded by a late failure receipt,
-  // regardless of whether this is an inbound or inventory-check document.
-  const protectAccepted = expectedIds && status !== 'success'
+  // Only a local change to the exported rows invalidates a successful upload.
+  // A failed request is never evidence of a change, even without a snapshot.
+  const status = change === 'details-changed' ? 'pending' : change;
+  const protectAccepted = change !== 'details-changed' && status !== 'success'
     ? " AND COALESCE(sync_status, 'pending') <> 'success'"
     : '';
   await transaction.runAsync(
@@ -9247,13 +9318,14 @@ export const deleteInboundRecord = async (id: string): Promise<void> => {
       );
       if (!scope) return;
       await transactionDatabase.runAsync('DELETE FROM inbound_records WHERE id = ?', [trimmedId]);
+      await advanceInboundArchive(transactionDatabase, scope);
       if (scope.erp_account_key?.trim()) {
         await transactionDatabase.runAsync(
           "UPDATE inbound_records SET completion_status = 'partial' WHERE inbound_no = ? AND warehouse_id = ? AND COALESCE(TRIM(erp_account_key), '') = ?",
           [scope.inbound_no, scope.warehouse_id, scope.erp_account_key.trim()],
         );
       }
-      await writeDocumentSyncStatus(transactionDatabase, scope, 'pending');
+      await writeDocumentSyncStatus(transactionDatabase, scope, 'details-changed');
     });
   } catch (error) {
     logger.error('[deleteInboundRecord] 删除入库记录失败:', error);
@@ -9886,7 +9958,7 @@ export const deleteInventoryCheckRecord = async (id: string): Promise<void> => {
         'UPDATE inventory_check_documents SET archive_revision = archive_revision + 1 WHERE check_no = ? AND warehouse_id = ?',
         [scope.check_no, scope.warehouse_id],
       );
-      await writeDocumentSyncStatus(transactionDatabase, scope, 'pending');
+      await writeDocumentSyncStatus(transactionDatabase, scope, 'details-changed');
     });
   } catch (error) {
     logger.error('[deleteInventoryCheckRecord] 删除盘点记录失败:', error);
@@ -11465,6 +11537,7 @@ const RESTORE_SCHEMA_REQUIREMENTS: Record<string, string[]> = {
     'traceNo', 'sourceNo', 'customFields', 'rule_id', 'rule_name', 'sync_status', 'sync_file_name',
     'synced_at', 'sync_message',
   ],
+  inbound_documents: ['inbound_no', 'warehouse_id', 'erp_account_key', 'archive_id', 'archive_revision'],
   inventory_check_documents: ['check_no', 'warehouse_id', 'archive_id'],
   inventory_check_records: [
     'id', 'check_no', 'warehouse_id', 'warehouse_name', 'inventory_code', 'scan_model', 'batch',
@@ -11481,7 +11554,7 @@ const RESTORE_REQUIRED_TABLES = new Set(
     ![
       'unpack_print_tasks', 'sales_return_records', 'sales_return_allocations', 'inventory_suppliers',
       'inventory_binding_versions', 'internal_label_packages', 'internal_label_print_jobs', 'qr_rule_folders',
-      'label_trace_reservations', 'inventory_check_documents',
+      'label_trace_reservations', 'inventory_check_documents', 'inbound_documents',
     ].includes(tableName))
 );
 
@@ -11808,6 +11881,14 @@ const readSystemConfigEntriesByPrefix = async (database: SQLite.SQLiteDatabase, 
   return values.map(({ key, value }) => [key, value]);
 };
 
+const mergeRollbackDrafts = (original: SQLite.SQLiteDatabase, id: string, commit?: () => Promise<void>) =>
+  rollbackWorkDraftIsolation(id, {
+    getEntries: keys => readSystemConfigEntries(original, keys),
+    listEntries: prefix => readSystemConfigEntriesByPrefix(original, prefix),
+    changeEntries: entries => runDatabaseTransaction(original, 'rollbackWorkDraftIsolation', connection =>
+      writeSystemConfigEntries(connection, entries)),
+  }, commit);
+
 export const getSystemConfigEntries = async (keys: string[]): Promise<SystemConfigEntry[]> =>
   keys.length ? readSystemConfig('getSystemConfigEntries', database => readSystemConfigEntries(database, keys)) : [];
 
@@ -12031,12 +12112,15 @@ const recoverDatabaseFromStartup = async (databasePath: string, sourceFileUri: s
 
       await preserveUnreadableDatabaseFiles(databasePath, id);
       const hadOriginal = (await FS.getInfoAsync(databasePath)).exists;
+      // Archive legacy jobs before arming repair. An interruption after the
+      // journal is durable can then safely finish without reading legacy keys.
+      if (missingPortableSettings) await archiveLegacyWorkDrafts(id);
       // A storage error can leave an already persisted journal. Keep its candidate in that case.
       protectCandidate = true;
       await beginDatabaseRepairJournal({ databasePath, backupPath, hadOriginal, repairId: id });
       await recoverInterruptedWorkDraftIsolation();
       await replaceDatabaseWithValidatedCopy(databasePath, candidate, path => validateRestoreFile(path, true));
-      await openInitializedDatabaseOnQueue(validateRestoredDatabaseSchema);
+      await openInitializedDatabaseOnQueue(validateRestoredDatabaseSchema, 'backup');
       if (!db || databaseNeedsClose) throw new Error('备份恢复后数据库连接未就绪');
       const stats = await getRestoredDatabaseStats(db);
       await completeDatabaseRestoreJournal();
@@ -12069,6 +12153,13 @@ export const importDatabaseFile = async (
 }> => {
   let restoreTouchedDatabase = false;
   let draftIsolationId: string | undefined;
+  let incompleteIsolation = false;
+  const blockIncompleteRestore = () => {
+    if (!draftIsolationId) return;
+    incompleteIsolation = true;
+    draftIsolationId = undefined;
+    releaseWorkDraftIsolationAttempt();
+  };
   try {
     if (isWebPlatform) return { success: false, message: 'Web 平台不支持数据库文件恢复' };
     const selectedAsset = pickedAsset ?? (await DocumentPicker.getDocumentAsync({
@@ -12134,7 +12225,7 @@ export const importDatabaseFile = async (
             if (missingPortableSettings) await preserveSettingsForLegacyDatabase(restored, previousSettings);
 
             await closeActiveDatabase();
-            await openInitializedDatabaseOnQueue(validateRestoredDatabaseSchema);
+            await openInitializedDatabaseOnQueue(validateRestoredDatabaseSchema, 'backup');
             if (!db || databaseNeedsClose) throw new Error('备份恢复后数据库连接未就绪');
             const stats = await getRestoredDatabaseStats(db);
             await completeWorkDraftIsolation(isolationId);
@@ -12152,29 +12243,21 @@ export const importDatabaseFile = async (
             await initializeDatabaseOnQueue(false);
             const original = db;
             if (!original || databaseNeedsClose) throw new Error('无法重新打开原数据库', { cause: restoreError });
-            // MED-3 fix: clear draftIsolationId inside a finally so that even when
-            // rollbackWorkDraftIsolation itself throws, the outer finally block no longer
-            // calls releaseWorkDraftIsolationAttempt() on an already-handled isolation id.
-            try {
-              await rollbackWorkDraftIsolation(isolationId, {
-                getEntries: keys => readSystemConfigEntries(original, keys),
-                listEntries: prefix => readSystemConfigEntriesByPrefix(original, prefix),
-                changeEntries: entries => runDatabaseTransaction(original, 'rollbackWorkDraftIsolation', connection =>
-                  writeSystemConfigEntries(connection, entries)),
-              }, journalStarted ? completeDatabaseRestoreJournal : undefined);
-            } finally {
-              draftIsolationId = undefined;
-            }
+            await mergeRollbackDrafts(original, isolationId, journalStarted ? completeDatabaseRestoreJournal : undefined);
+            draftIsolationId = undefined;
 
             const detail = restoreError instanceof Error ? restoreError.message : '未知错误';
             return { success: false, message: journalStarted ? `恢复失败，已回滚到原数据库：${detail}` : detail };
           } finally {
             releaseDatabaseRestoreJournal();
-            if (draftIsolationId && restoreTouchedDatabase && db) databaseNeedsClose = true;
+            if (draftIsolationId) {
+              if (db) databaseNeedsClose = true;
+              blockIncompleteRestore();
+            }
           }
         });
       } finally {
-        if (draftIsolationId) releaseWorkDraftIsolationAttempt();
+        blockIncompleteRestore();
         releaseRelabelBarrier?.();
         finishOtaOperation();
       }
@@ -12183,9 +12266,9 @@ export const importDatabaseFile = async (
     logger.error('导入数据库文件失败:', error);
     return {
       success: false,
-      needRestart: restoreTouchedDatabase,
-      message: `${error instanceof Error ? error.message : '导入数据库文件失败'}${draftIsolationId
-        ? '。未完成作业已保存为恢复前作业副本，请重启后在设置中核对。' : ''}`,
+      needRestart: restoreTouchedDatabase || incompleteIsolation,
+      message: `${error instanceof Error ? error.message : '导入数据库文件失败'}${incompleteIsolation
+        ? '。作业恢复尚未完成，请重启应用后核对原作业和设置中的恢复前作业副本。' : ''}`,
     };
   }
 };

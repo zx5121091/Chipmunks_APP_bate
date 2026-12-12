@@ -1554,6 +1554,88 @@ const returnMaterial = (id: string, traceNo: string, quantity = 100, customer = 
   inventory_code: `RETURN-CODE-${traceNo || id}`, traceNo, quantity,
 });
 
+const splitForTransfer = async (id: string) => {
+  const source = returnMaterial(id, id);
+  const split = await database.saveUnpackOperation({
+    material: source, createMaterial: { material: source, customerName: source.customer_name, warehouse },
+    shippedQuantity: 40, remainingQuantity: 60,
+  });
+  const other = { id: 'TRANSFER-W', name: '调拨仓' };
+  const sale = { ...source, id: id + '-next', order_no: id + '-next', quantity: 60,
+    traceNo: split.remainingRecord.new_traceNo.toLowerCase(), warehouse_id: other.id, warehouse_name: other.name };
+  const check = (quantity = 60, scope = warehouse) => database.checkMaterialExists(
+    id + '-new', sale.model, sale.batch, undefined, sale.traceNo, String(quantity), scope.id);
+  return { source, split, other, sale, check };
+};
+
+it('checks the whole remainder in the write transaction, including new orders and another split', async () => {
+  const { source, other, sale, check } = await splitForTransfer('BALANCE');
+  for (const quantity of [59, 61]) {
+    expect(await check(quantity, other)).toMatchObject({ canRescan: false, warning: expect.stringContaining('60') });
+    await expect(database.addMaterialWithOrder({ ...sale, quantity }, '', other)).rejects.toThrow('60');
+  }
+  await expect(database.addMaterialWithOrder({ ...sale, inventory_code: 'OTHER' }, '', other)).rejects.toThrow('物料');
+  const wrong = { ...sale, quantity: 70 };
+  await expect(database.saveUnpackOperation({ material: wrong, createMaterial: { material: wrong, warehouse: other },
+    shippedQuantity: 30, remainingQuantity: 40 })).rejects.toThrow('60');
+  expect(await database.getMaterial(sale.id)).toBeNull();
+  expect(await database.getOrder(sale.order_no, other.id)).toBeNull();
+  expect(await check()).toMatchObject({ canRescan: true });
+  expect(await check(60, other)).toMatchObject({ canRescan: true });
+  await database.addMaterialWithOrder(sale, sale.customer_name, other);
+  await expect(database.addMaterialWithOrder(sale, sale.customer_name, other)).resolves.toBe(sale.id);
+  expect(await check()).toMatchObject({ canRescan: false });
+  await expect(database.addMaterialWithOrder({ ...sale, id: 'LATE-WRITE', order_no: 'LATE-WRITE',
+    warehouse_id: warehouse.id, warehouse_name: warehouse.name }, '', warehouse)).rejects.toThrow('已出库');
+  await expect(database.saveUnpackOperation({ material: source, shippedQuantity: 10, remainingQuantity: 50 }))
+    .rejects.toThrow('已出库');
+  await expect(database.deleteMaterial(source.id)).rejects.toThrow('后续出库');
+  await database.deleteMaterial(sale.id);
+  expect(await check()).toMatchObject({ canRescan: true });
+});
+
+it('keeps the original split and print job when a different warehouse splits the remainder again', async () => {
+  const { source, split, sale, other, check } = await splitForTransfer('REPACK');
+  const next = await database.saveUnpackOperation({
+    material: sale, createMaterial: { material: sale, warehouse: other }, shippedQuantity: 10, remainingQuantity: 50,
+  });
+  expect(await check()).toMatchObject({ canRescan: false });
+  await expect(database.deleteOrder(source.order_no, warehouse.id)).rejects.toThrow('后续出库');
+  await expect(database.deleteUnpackRecords([split.shippedRecord.id])).rejects.toThrow('后续出库');
+  expect(await database.getUnpackPrintTask(split.pairId)).not.toBeNull();
+  expect(await database.getUnpackPrintTaskRecords(split.pairId)).toHaveLength(2);
+  expect(await database.checkMaterialExists('THIRD', sale.model, sale.batch, undefined,
+    next.remainingRecord.new_traceNo, '50', warehouse.id)).toMatchObject({ canRescan: true });
+  await database.deleteMaterial(sale.id);
+  await database.deleteOrder(source.order_no, warehouse.id);
+  expect(await database.getUnpackPrintTask(split.pairId)).toBeNull();
+});
+
+it('protects a shipped child used across warehouses, including older labels without new_traceNo', async () => {
+  const { source, split, sale, other } = await splitForTransfer('SHIPPED-TRANSFER');
+  const shipped = { ...sale, traceNo: split.shippedRecord.new_traceNo.toLowerCase(), quantity: 40 };
+  await database.addMaterialWithOrder(shipped, '', other);
+  await expect(database.deleteOrder(source.order_no, warehouse.id)).rejects.toThrow('后续出库');
+  sqlite.prepare('UPDATE [拆包记录] SET traceNo = new_traceNo, new_traceNo = NULL WHERE id = ?')
+    .run(split.shippedRecord.id);
+  await expect(database.deleteMaterial(source.id)).rejects.toThrow('后续出库');
+  await database.deleteMaterial(sale.id);
+  await database.deleteMaterial(source.id);
+});
+
+it('accepts a direct return of a transferred remainder exactly up to its available credit', async () => {
+  const { other, sale, check } = await splitForTransfer('TRANSFER-RETURN');
+  await database.addMaterialWithOrder(sale, sale.customer_name, other);
+  await database.saveSalesReturnWithOrder({
+    material: { ...sale, id: 'TRANSFER-IN', order_no: 'TRANSFER-IN', quantity: 30 }, requiredQuantity: 30,
+  });
+  expect(await check(30, other)).toMatchObject({ canRescan: true });
+  expect(await check(60, warehouse)).toMatchObject({ canRescan: false });
+  await database.addMaterialWithOrder({ ...sale, id: 'TRANSFER-RESALE', order_no: 'TRANSFER-RESALE', quantity: 30 },
+    sale.customer_name, other);
+  expect(await check(30, other)).toMatchObject({ canRescan: false });
+});
+
 it('rejects a valid revised internal label above the original shipment quantity', async () => {
   const { createInternalLabelTasks }: typeof import('../internalLabels') = require('../internalLabels');
   const { prepareLabelReprint, applyLabelQuantityCorrection }: typeof import('../labelReprint') = require('../labelReprint');
@@ -2594,6 +2676,68 @@ it.each(['inbound', 'inventory'] as const)('atomically deletes a %s detail and i
   expect(state('A')).toBeUndefined();
 });
 
+it('keeps the inbound identity and advances its version only for committed changes within one warehouse and account', async () => {
+  const no = 'II-ARCHIVE-PARTIAL';
+  const rows = ['A', 'B', 'C'].map(id => ({ ...receipt, inbound_no: no, id: no + id, traceNo: no + id }));
+  const read = () => database.getInboundArchiveSnapshot(no, warehouse.id, account);
+  const partial = { completionStatus: 'partial' as const, expectedSavedIds: [] };
+  await database.addInboundRecordsBatch(rows.slice(0, 2), partial);
+  const first = (await read())!;
+  expect(first.archive.inboundArchiveRevision).toBe(1);
+  expect(first.records).toHaveLength(2);
+  expect(first.sharedFileName).toBe(false);
+  await database.addInboundRecordsBatch(rows.slice(0, 2), partial);
+  expect((await read())?.archive).toEqual(first.archive);
+  await database.addInboundRecordsBatch([
+    { ...rows[0], id: no + 'other', traceNo: '', erp_account_key: 'other' },
+    { ...rows[0], id: no + 'warehouse', traceNo: '', warehouse_id: 'another' },
+  ]);
+  expect((await read())?.sharedFileName).toBe(true);
+  for (const [warehouseId, key] of [[warehouse.id, 'other'], ['another', account]]) {
+    const other = await database.getInboundArchiveSnapshot(no, warehouseId, key);
+    expect(other?.records).toHaveLength(1);
+    expect(other?.archive.inboundArchiveId).not.toBe(first.archive.inboundArchiveId);
+  }
+  mockFailAfterWrite = sql => sql.includes('UPDATE [入库归档登记]');
+  await database.addInboundRecordsBatch([rows[2]], {
+    completionStatus: 'complete', expectedSavedIds: rows.slice(0, 2).map(row => row.id),
+  });
+  expect((await read())?.archive).toEqual({ ...first.archive, inboundArchiveRevision: 2 });
+  await database.deleteInboundRecord(rows[2].id);
+  await database.reinitializeDatabase();
+  const next = (await read())!;
+  expect(next.archive).toEqual({ ...first.archive, inboundArchiveRevision: 3 });
+  expect(inboundSyncContentVersion(next.records)).toBe(inboundSyncContentVersion(first.records));
+  const acknowledge = (version: string) => database.updateInboundDocumentSyncStatus(no, warehouse.id,
+    'success', 'in.xlsx', undefined, account, first.records.map(row => row.id), version);
+  await expect(acknowledge(inboundSyncContentVersion(first.records, first.archive))).rejects.toThrow('单据明细已变化');
+  await acknowledge(inboundSyncContentVersion(next.records, next.archive));
+  expect((await read())?.archive).toEqual(next.archive);
+  await database.deleteInboundDocument(no, warehouse.id, account);
+  expect(await read()).toBeNull();
+  await database.addInboundRecord(rows[0]);
+  expect((await read())?.archive).toEqual({ ...first.archive, inboundArchiveRevision: 4 });
+});
+
+it('registers pre-archive receipts under separate scopes once on upgrade', async () => {
+  const no = 'II-ARCHIVE-LEGACY';
+  await database.addInboundRecordsBatch([
+    { ...receipt, id: no + '1', inbound_no: no, traceNo: '', erp_account_key: undefined },
+    { ...receipt, id: no + '2', inbound_no: no, traceNo: '', erp_account_key: '' },
+    { ...receipt, id: no + '3', inbound_no: no, traceNo: '' },
+  ]);
+  sqlite.prepare('DELETE FROM [入库归档登记] WHERE inbound_no = ?').run(no);
+  sqlite.exec("DELETE FROM [系统配置] WHERE key = 'inbound_document_registry_v1'");
+  await database.reinitializeDatabase();
+  const legacy = await database.getInboundArchiveSnapshot(no, warehouse.id, '');
+  const current = await database.getInboundArchiveSnapshot(no, warehouse.id, account);
+  expect(legacy?.records).toHaveLength(2);
+  expect(legacy?.archive.inboundArchiveId).toMatch(/^[0-9a-f]{32}$/);
+  expect(current?.archive.inboundArchiveId).not.toBe(legacy?.archive.inboundArchiveId);
+  await database.reinitializeDatabase();
+  expect((await database.getInboundArchiveSnapshot(no, warehouse.id, ''))?.archive).toEqual(legacy?.archive);
+});
+
 it('invalidates only changed inbound documents and rejects stale receipts for unchanged record IDs', async () => {
   const inboundNo = 'II-RECEIPT-CONTENT';
   const model = 'INBOUND-RECEIPT-BINDING';
@@ -2608,12 +2752,15 @@ it('invalidates only changed inbound documents and rejects stale receipts for un
   const originalRows = await read();
   const ids = originalRows.map(item => item.id);
   const originalVersion = inboundSyncContentVersion(originalRows);
+  const originalArchive = (await database.getInboundArchiveSnapshot(inboundNo, warehouse.id, account))!.archive;
   const write = (status: 'success' | 'failed', version: string, fileName?: string) =>
     database.updateInboundDocumentSyncStatus(inboundNo, warehouse.id, status, fileName, 'timeout', account, ids, version);
   await write('success', originalVersion, 'old.xlsx');
   await database.updateInboundDocumentSyncStatus(inboundNo, warehouse.id, 'success', 'other.xlsx', undefined, 'other');
 
   await database.updateInventoryBinding(bindingId, { inventory_code: 'RECEIPT-V2' });
+  expect((await database.getInboundArchiveSnapshot(inboundNo, warehouse.id, account))?.archive)
+    .toEqual({ ...originalArchive, inboundArchiveRevision: originalArchive.inboundArchiveRevision + 1 });
   const changedRows = await read();
   expect(changedRows.map(item => item.id)).toEqual(ids);
   expect(changedRows.every(item => item.sync_status === 'pending' && item.sync_file_name == null && item.synced_at == null)).toBe(true);
@@ -2812,6 +2959,13 @@ it('applies accepted sync status only to the exact set of saved document rows', 
     expect((await database.getInventoryCheckRecordsByNo(no, warehouse.id))[0].sync_status).not.toBe('success');
     await inboundStatus([row.id]);
     await countStatus(['RECEIPT-COUNT']);
+    const before = (await database.getInventoryCheckRecordsByNo(no, warehouse.id))[0];
+    await database.updateInventoryCheckDocumentSyncStatus(no, warehouse.id, 'failed', undefined, 'read failed');
+    await database.updateInventoryCheckDocumentSyncStatus(no, warehouse.id, 'failed', undefined, 'late failure', ['RECEIPT-COUNT']);
+    await database.updateInboundDocumentSyncStatus(no, warehouse.id, 'failed', undefined, 'read failed', account);
+    expect((await database.getInventoryCheckRecordsByNo(no, warehouse.id))[0]).toMatchObject({
+      sync_status: 'success', synced_at: before.synced_at, sync_file_name: 'count.xlsx',
+    });
     expect((await database.getInboundRecordsByNo(no, warehouse.id, account))[0].sync_file_name).toBe('in.xlsx');
     expect((await database.getInventoryCheckRecordsByNo(no, warehouse.id))[0].sync_file_name).toBe('count.xlsx');
   } finally {

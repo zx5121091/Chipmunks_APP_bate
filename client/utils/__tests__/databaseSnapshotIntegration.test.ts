@@ -43,8 +43,11 @@ function exporter() {
     events.push('snapshot');
   });
   const finishOta = jest.fn();
+  const assertWorkDraftRecoveryReady = jest.fn();
   const gate = productionFunction<(label: string, task: () => Promise<unknown>) => Promise<unknown>>(
-    databaseSource, 'runSerializedDatabaseOperation', { beginOtaSensitiveOperation: () => finishOta, logger: { warn: jest.fn() } },
+    databaseSource, 'runSerializedDatabaseOperation', {
+      beginOtaSensitiveOperation: () => finishOta, logger: { warn: jest.fn() }, assertWorkDraftRecoveryReady,
+    },
     'let serializedDatabaseOperationQueue = Promise.resolve();');
   const fsAdapter = {
     documentDirectory: 'file:///private/',
@@ -71,8 +74,17 @@ function exporter() {
     refreshDatabaseConnectionAfterTransientError: jest.fn(),
     logger: { error: jest.fn(), warn: jest.fn() },
   });
-  return { exportFile, snapshot, events, fsAdapter, naming, finishOta };
+  return { exportFile, snapshot, events, fsAdapter, naming, finishOta, assertWorkDraftRecoveryReady };
 }
+
+it('blocks snapshots while draft recovery is incomplete and releases the queue on rejection', async () => {
+  const f = exporter();
+  f.assertWorkDraftRecoveryReady.mockImplementationOnce(() => { throw new Error('作业回滚尚未完成'); });
+  await expect(f.exportFile()).resolves.toMatchObject({ success: false, message: '作业回滚尚未完成' });
+  expect(f.snapshot).not.toHaveBeenCalled();
+  expect(f.finishOta).toHaveBeenCalledTimes(1);
+  await expect(f.exportFile()).resolves.toMatchObject({ success: true });
+});
 
 it('waits for the validated compact snapshot inside the serialized gate without first forcing a WAL checkpoint', async () => {
   const f = exporter(); const pending = deferred();

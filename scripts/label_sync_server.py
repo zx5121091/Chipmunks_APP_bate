@@ -23,18 +23,21 @@ import sqlite3
 import subprocess
 import threading
 import uuid
-from zipfile import BadZipFile
+from functools import lru_cache
+from zipfile import BadZipFile, ZipFile
 from decimal import Decimal, InvalidOperation
 from collections import Counter
 from openpyxl import load_workbook
+from openpyxl.packaging.core import DocumentProperties
 from openpyxl.utils import get_column_letter
+from openpyxl.xml.functions import fromstring
 from openpyxl.styles import Font, Alignment, Border, Side
 
 try:
     from . import sync_notification_center
     from .sync_notifications import BusinessNotificationDispatcher
     from .sync_document_notifications import DocumentTrayNotifications, open_saved_document
-    from .sync_export_folders import WAREHOUSE_ARCHIVE_API_VERSION, document_archive_details, ensure_warehouse_folders, get_document_save_path, migrate_warehouse_archive_registry
+    from .sync_export_folders import WAREHOUSE_ARCHIVE_API_VERSION, document_archive_details, ensure_warehouse_folders, get_document_save_path, inbound_archive_files, migrate_warehouse_archive_registry
     from .sync_connection_qr import ConnectionQrWindow
     from .sync_log_window import LogWindow, RuntimeLogBuffer
     from .sync_pairing_settings import PAIRING_ENV as SYNC_PAIRING_ENV, PairingSettingsWindow, hide_pairing_config, initialize_pairing_settings, migrate_pairing_config_file, read_pairing_settings
@@ -54,7 +57,7 @@ except ImportError:
     import sync_notification_center
     from sync_notifications import BusinessNotificationDispatcher
     from sync_document_notifications import DocumentTrayNotifications, open_saved_document
-    from sync_export_folders import WAREHOUSE_ARCHIVE_API_VERSION, document_archive_details, ensure_warehouse_folders, get_document_save_path, migrate_warehouse_archive_registry
+    from sync_export_folders import WAREHOUSE_ARCHIVE_API_VERSION, document_archive_details, ensure_warehouse_folders, get_document_save_path, inbound_archive_files, migrate_warehouse_archive_registry
     from sync_connection_qr import ConnectionQrWindow
     from sync_log_window import LogWindow, RuntimeLogBuffer
     from sync_pairing_settings import PAIRING_ENV as SYNC_PAIRING_ENV, PairingSettingsWindow, hide_pairing_config, initialize_pairing_settings, migrate_pairing_config_file, read_pairing_settings
@@ -1323,11 +1326,11 @@ def save_outbound_history_snapshot(workbook, save_path, request_bytes, history_n
     raise OSError('找不到可用的出库历史导出序号')
 
 
-class InventoryArchiveStaleError(ValueError):
+class DocumentArchiveStaleError(ValueError):
     pass
 
 
-class InventoryArchiveConflictError(ValueError):
+class DocumentArchiveConflictError(ValueError):
     pass
 
 
@@ -1341,22 +1344,22 @@ def inventory_archive_revision(workbook):
     return int(match.group(1))
 
 
-def inventory_archive_row(row, ignored_column=None):
+def archive_row(row, ignored_column=None):
     cells = [value for index, value in enumerate(row) if index != ignored_column]
     while cells and cells[-1] in (None, ''):
         cells.pop()
     return tuple(('bool', value) if isinstance(value, bool) else None if value == '' else value for value in cells)
 
 
-def inventory_archive_content(workbook):
+def archive_content(workbook):
     # Re-exports can reorder detail rows and change workbook metadata or formatting.
     content = {}
     for sheet in workbook.worksheets:
         rows = iter(sheet.iter_rows(values_only=True))
-        header = inventory_archive_row(next(rows, ()))
+        header = archive_row(next(rows, ()))
         # The initial export's displayed creation time is produced before the DB insert.
         ignored_column = header.index('创建时间') if sheet.title == '盘点明细' and '创建时间' in header else None
-        details = (inventory_archive_row(row, ignored_column) for row in rows)
+        details = (archive_row(row, ignored_column) for row in rows)
         content[sheet.title] = (header, Counter(row for row in details if row))
     return content
 
@@ -1389,20 +1392,25 @@ def save_inventory_document(workbook, save_path, request_bytes):
                     continue
                 saved_revision = inventory_archive_revision(existing)
                 if saved_revision is not None and incoming_revision == saved_revision:
-                    if inventory_archive_content(workbook) != inventory_archive_content(existing):
-                        raise InventoryArchiveConflictError('电脑和掌上仓库的盘点单版本相同，但明细不同。请核对电脑上的盘点表和本机备份后再处理。')
+                    if archive_content(workbook) != archive_content(existing):
+                        raise DocumentArchiveConflictError('电脑和掌上仓库的盘点单版本相同，但明细不同。请核对电脑上的盘点表和本机备份后再处理。')
                     return candidate, True
             finally:
                 existing.close()
         if saved_revision is not None:
             if incoming_revision is None or incoming_revision < saved_revision:
-                raise InventoryArchiveStaleError('电脑已保存更高版本的盘点单。请核对电脑上的盘点表，若本机刚恢复过备份，请先核对备份版本。')
+                raise DocumentArchiveStaleError('电脑已保存更高版本的盘点单。请核对电脑上的盘点表，若本机刚恢复过备份，请先核对备份版本。')
         if marker.startswith('palm-inventory-legacy:'):
             return candidate, True
         save_workbook_atomically(workbook, candidate)
         return candidate, False
+    return save_new_archive(workbook, save_path)
+
+
+def save_new_archive(workbook, save_path):
+    stem, extension = os.path.splitext(save_path)
     for index in range(1, 10001):
-        candidate = save_path if index == 1 else os.path.join(directory, f'{stem} ({index}){extension}')
+        candidate = save_path if index == 1 else f'{stem} ({index}){extension}'
         if os.path.lexists(candidate):
             continue
         try:
@@ -1410,7 +1418,105 @@ def save_inventory_document(workbook, save_path, request_bytes):
             return candidate, False
         except FileExistsError:
             continue
-    raise OSError('找不到可用的盘点归档文件名')
+    raise OSError('找不到可用的单据归档文件名')
+
+
+def inbound_archive_marker(properties):
+    # The PDA writes Subject. Older assistants saved that field without setting Identifier.
+    for value in (properties.subject, properties.identifier):
+        if value and value.startswith('palm-inbound:'):
+            return value
+    return None
+
+
+@lru_cache(maxsize=8192)
+def inbound_file_metadata(path, modified_ns, size):
+    # A partial receipt can move months or change names. Index only core metadata,
+    # without loading the detail rows of every spreadsheet at each upload.
+    try:
+        with ZipFile(path) as archive:
+            with archive.open('docProps/core.xml') as source:
+                properties = DocumentProperties.from_tree(fromstring(source.read(256 * 1024)))
+            return inbound_archive_marker(properties), properties.keywords
+    except (BadZipFile, KeyError, ValueError, SyntaxError, TypeError, RuntimeError):
+        # Encrypted and damaged files still own their names.
+        return None, None
+
+
+def inbound_revision(keywords):
+    match = re.fullmatch(r'palm-inbound-revision:([1-9][0-9]{0,15})', keywords or '')
+    if not match:
+        raise ValueError('入库单归档版本无效，请从入库记录重新同步。')
+    return int(match.group(1))
+
+
+def save_inbound_document(workbook, save_path):
+    """Run under EXCEL_WRITE_LOCK, including the version check and atomic publish."""
+    marker = inbound_archive_marker(workbook.properties)
+    keywords = workbook.properties.keywords or ''
+    if not marker:
+        if keywords.startswith('palm-inbound-revision:'):
+            raise ValueError('缺少入库单归档标识，请从入库记录重新同步。')
+        # Older PDAs can still update their own unversioned exports.
+        if os.path.lexists(save_path):
+            with open(save_path, 'rb') as stream:
+                existing = load_workbook(stream, read_only=True)
+                try:
+                    if inbound_archive_marker(existing.properties):
+                        raise DocumentArchiveStaleError('电脑已保存带版本的入库单，请使用新版掌上仓库同步。')
+                finally:
+                    existing.close()
+        save_workbook_atomically(workbook, save_path)
+        return save_path, False
+
+    if not re.fullmatch(r'palm-inbound:[a-zA-Z0-9_-]{1,64}', marker):
+        raise ValueError('入库单归档标识无效，请从入库记录重新同步。')
+    if not keywords:
+        raise DocumentArchiveStaleError('入库单缺少归档版本，请使用新版掌上仓库重新同步。')
+    revision = inbound_revision(keywords)
+    workbook.properties.identifier = marker
+    # Older assistants kept one file per revision. Preserve those snapshots.
+    legacy_suffix = re.compile(r'_' + re.escape(marker.split(':', 1)[1]) + r'_v[0-9]+\.xlsx$', re.I)
+    requested_name = os.path.basename(save_path)
+    latest = 0
+    destination = None
+    for entry in inbound_archive_files(DATA_ROOT):
+        try:
+            info = entry.stat(follow_symlinks=False)
+            saved_marker, saved_keywords = inbound_file_metadata(entry.path, info.st_mtime_ns, info.st_size)
+        except FileNotFoundError:
+            continue
+        except PermissionError:
+            if entry.name.casefold() == requested_name.casefold() or legacy_suffix.search(entry.name):
+                raise
+            continue
+        if saved_marker != marker:
+            continue
+        saved_revision = inbound_revision(saved_keywords)
+        if saved_revision > latest:
+            latest, destination = saved_revision, entry.path
+
+    if not destination:
+        # Never overwrite another PDA's same-name receipt, or an unidentified legacy file.
+        return save_new_archive(workbook, save_path)
+    if revision < latest:
+        raise DocumentArchiveStaleError('电脑已保存更高版本的入库单，请核对电脑上的入库表和本机备份。')
+    with open(destination, 'rb') as stream:
+        existing = load_workbook(stream, read_only=True)
+        try:
+            if (inbound_archive_marker(existing.properties) != marker or
+                    inbound_revision(existing.properties.keywords) != latest):
+                raise DocumentArchiveConflictError('电脑上的入库单已变更，请核对后重试。')
+            if revision == latest:
+                if archive_content(workbook) != archive_content(existing):
+                    raise DocumentArchiveConflictError('电脑和掌上仓库的入库单版本相同，但明细不同。请核对电脑上的入库表和本机备份。')
+                return destination, True
+        finally:
+            existing.close()
+    if legacy_suffix.search(os.path.basename(destination)):
+        return save_new_archive(workbook, save_path)
+    save_workbook_atomically(workbook, destination)
+    return destination, False
 
 
 def count_document_details(workbook, detail_sheet):
@@ -1593,6 +1699,7 @@ class Health:
             'dongweiLabelFieldCounts': list(DONGWEI_LABEL_FIELD_COUNTS),
             'rongpaiLabelFieldCounts': [8, 10],
             'inventoryArchiveApiVersion': 1,
+            'inboundArchiveApiVersion': 1,
             'warehouseArchiveApiVersion': WAREHOUSE_ARCHIVE_API_VERSION,
             'labelReprintSuppliers': sorted(NATIVE_LABEL_TEMPLATE_BY_SUPPLIER),
             'maxUploadBytes': MAX_UPLOAD_BYTES,
@@ -1688,19 +1795,31 @@ class Inbound:
                     apply_excel_styles(sheet)
                 total_rows = count_document_details(workbook, '入库明细')
 
-                save_workbook_atomically(workbook, save_path)
-                workbook.close()
+                try:
+                    save_path, duplicate = save_inbound_document(workbook, save_path)
+                    filename = os.path.basename(save_path)
+                finally:
+                    workbook.close()
             
             log(f"已保存入库单: {save_path} ({len(workbook.sheetnames)}个Sheet, 共{total_rows}条记录)")
             if account:
                 details['account'] = account
-            publish_business_notification('inbound', 'success', count=total_rows, file_name=filename, document_path=save_path, **details)
+            if not duplicate:
+                publish_business_notification('inbound', 'success', count=total_rows, file_name=filename, document_path=save_path, **details)
             
-            return json_response({'success': True, 'message': '保存成功', 'fileName': filename, 'path': save_path, 'count': total_rows})
+            return json_response({'success': True, 'message': '此版本已归档' if duplicate else '保存成功',
+                                  'fileName': filename, 'path': save_path, 'count': total_rows})
         except Exception as e:
             log(f"错误: {str(e)}")
             publish_business_notification('inbound', 'failure', reason=get_notification_failure_reason(e),
                                           **({'account': account} if account else {}))
+            if isinstance(e, DocumentArchiveStaleError):
+                return json_response({'success': False, 'code': 'INBOUND_ARCHIVE_STALE', 'message': str(e)})
+            if isinstance(e, DocumentArchiveConflictError):
+                return json_response({'success': False, 'code': 'INBOUND_ARCHIVE_CONFLICT', 'message': str(e)})
+            if isinstance(e, PermissionError):
+                return json_response({'success': False, 'code': 'INBOUND_ARCHIVE_UNAVAILABLE',
+                                      'message': '入库归档文件或目录无法写入。请关闭电脑上打开的入库表，或检查目录权限后重试。'})
             return json_response({'success': False, 'message': str(e)})
     
     def GET(self):
@@ -1849,9 +1968,9 @@ class Inventory:
             publish_business_notification(notification_category, 'failure', reason=get_notification_failure_reason(e),
                                           **({'account': account} if account and notification_category == 'inventory' else {}))
             if notification_category == 'inventory':
-                if isinstance(e, InventoryArchiveStaleError):
+                if isinstance(e, DocumentArchiveStaleError):
                     return json_response({'success': False, 'code': 'INVENTORY_ARCHIVE_STALE', 'message': str(e)})
-                if isinstance(e, InventoryArchiveConflictError):
+                if isinstance(e, DocumentArchiveConflictError):
                     return json_response({'success': False, 'code': 'INVENTORY_ARCHIVE_CONFLICT', 'message': str(e)})
                 if isinstance(e, PermissionError):
                     return json_response({'success': False, 'code': 'INVENTORY_ARCHIVE_UNAVAILABLE',
