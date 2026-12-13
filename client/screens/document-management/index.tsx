@@ -1,19 +1,22 @@
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { useMemo } from 'react';
 import { ScrollView, Text, View } from 'react-native';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon, getIconInk, type AppIconName } from '@/components/AppIcon';
+import { ModuleColors } from '@/constants/theme';
+import { withAlpha } from '@/utils/colors';
 import { useTheme } from '@/hooks/useTheme';
 import { Screen } from '@/components/Screen';
 import { AnimatedCard } from '@/components/AnimatedCard';
+import { UiTabHeader } from '@/components/UiRedesign';
 import { useSafeRouter } from '@/hooks/useSafeRouter';
 import { useCustomAlert } from '@/components/CustomAlert';
 import { createStyles } from './styles';
 
 type DocumentCard = {
-  id: string;
+  id: 'orders' | 'inbound' | 'inventory';
   title: string;
   description: string;
-  icon: keyof typeof Feather.glyphMap;
+  icon: AppIconName;
   route?: string;
   tone: 'primary' | 'muted';
 };
@@ -23,6 +26,7 @@ export default function DocumentManagementScreen() {
   const router = useSafeRouter();
   const alert = useCustomAlert();
   const styles = useResponsiveStyles(theme, createStyles);
+  const moduleColors = isDark ? ModuleColors.dark : ModuleColors.light;
 
   const cards = useMemo<DocumentCard[]>(
     () => [
@@ -76,24 +80,24 @@ export default function DocumentManagementScreen() {
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
       >
-        <View style={styles.header}>
-          <View style={styles.headerTextBlock}>
-            <Text style={styles.title}>单据管理</Text>
-            <Text style={styles.subtitle}>查看出库订单、入库记录和盘点记录</Text>
-          </View>
-        </View>
+        <UiTabHeader title="单据管理" subtitle="查看出库订单、入库记录和盘点记录" />
 
         <View style={styles.cardList}>
           {cards.map((card) => {
             const isPrimary = card.tone === 'primary';
+            const color = moduleColors[card.id === 'orders' ? 'outbound' : card.id];
             return (
               <AnimatedCard key={card.id} disablePressAnimation onPress={() => handleCardPress(card)}>
-                <View style={[styles.card, isPrimary ? styles.cardPrimary : styles.cardMuted]}>
-                  <View style={[styles.iconBox, isPrimary ? styles.iconBoxPrimary : styles.iconBoxMuted]}>
-                    <Feather
+                <View style={[styles.card, !isPrimary && styles.cardMuted]}>
+                  <View style={[styles.iconBox, isPrimary ? {
+                    backgroundColor: withAlpha(color, 0.16),
+                    borderColor: withAlpha(color, 0.12),
+                  } : styles.iconBoxMuted]}>
+                    <AppIcon
                       name={card.icon}
-                      size={isPrimary ? 24 : 22}
-                      color={isPrimary ? theme.primary : theme.textSecondary}
+                      ink={getIconInk(theme)}
+                      size={26}
+                      color={isPrimary ? color : theme.textSecondary}
                     />
                   </View>
 
@@ -104,10 +108,10 @@ export default function DocumentManagementScreen() {
                     <Text style={styles.cardDescription}>{card.description}</Text>
                   </View>
 
-                  <Feather
+                  <AppIcon
                     name={card.route ? 'chevron-right' : 'clock'}
-                    size={20}
-                    color={isPrimary ? theme.primary : theme.textMuted}
+                    size={17}
+                    color={isPrimary ? theme.textSecondary : theme.textMuted}
                   />
                 </View>
               </AnimatedCard>

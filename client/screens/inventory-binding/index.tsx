@@ -1,14 +1,15 @@
+import { UiInput } from '@/components/UiInput';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { AppModal as Modal } from '@/components/AppModal';
 import { useState, useCallback, useMemo, useRef } from 'react';
-import { View, Text, FlatList, TextInput, Keyboard, ScrollView } from 'react-native';
+import { View, Text, FlatList, Keyboard, ScrollView } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystemLegacy from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
 import * as XLSX from 'xlsx';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { useTheme } from '@/hooks/useTheme';
 import { AnimatedButton } from '@/components/AnimatedButton';
 import { Screen } from '@/components/Screen';
@@ -731,8 +732,7 @@ export default function InventoryBindingScreen() {
               showsVerticalScrollIndicator
             >
               <AppFormField label="扫描型号" required>
-                <TextInput
-                  style={styles.input}
+                <UiInput
                   value={formData.scan_model}
                   onChangeText={(text) => setFormData({ ...formData, scan_model: text })}
                   autoCapitalize="none"
@@ -743,8 +743,7 @@ export default function InventoryBindingScreen() {
               </AppFormField>
 
               <AppFormField label="存货编码" required>
-                <TextInput
-                  style={styles.input}
+                <UiInput
                   value={formData.inventory_code}
                   onChangeText={(text) => setFormData({ ...formData, inventory_code: text })}
                   autoCapitalize="none"
@@ -765,7 +764,7 @@ export default function InventoryBindingScreen() {
                   <Text style={[styles.supplierPickerText, !formData.supplier && styles.supplierPlaceholder]}>
                     {formData.supplier || '请选择供应商（选填）'}
                   </Text>
-                  <Feather name="chevron-down" size={18} color={theme.textMuted} />
+                  <AppIcon name="chevron-down" size={18} color={theme.textMuted} />
                 </TouchableOpacity>
               </AppFormField>
 
@@ -773,8 +772,8 @@ export default function InventoryBindingScreen() {
                 <View style={styles.versionInputs}>
                   {versionInputs.map((input, index) => (
                     <View key={input.id} style={styles.versionInputRow}>
-                      <TextInput
-                        style={[styles.input, styles.versionInput]}
+                      <UiInput
+                        containerStyle={styles.versionInput}
                         value={input.value}
                         onChangeText={(value) => setVersionInputs(current => current.map(row => row.id === input.id ? { ...row, value } : row))}
                         accessibilityLabel={`版本号${index + 1}`}
@@ -798,7 +797,7 @@ export default function InventoryBindingScreen() {
                           }
                         }}
                       >
-                        <Feather name={index === 0 ? 'plus' : 'minus'} size={19} color={index === 0 ? theme.primary : theme.textMuted} />
+                        <AppIcon name={index === 0 ? 'plus' : 'minus'} size={19} color={index === 0 ? theme.primary : theme.textMuted} />
                       </TouchableOpacity>
                     </View>
                   ))}
@@ -806,8 +805,7 @@ export default function InventoryBindingScreen() {
               </AppFormField>
 
               <AppFormField label="描述" style={styles.formGroupLast}>
-                <TextInput
-                  style={styles.input}
+                <UiInput
                   value={formData.description}
                   onChangeText={(text) => setFormData({ ...formData, description: text })}
                   placeholder="备注说明（选填）"

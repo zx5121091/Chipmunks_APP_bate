@@ -1,9 +1,10 @@
+import { UiInput } from '@/components/UiInput';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { AppModal as Modal } from '@/components/AppModal';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import { Keyboard, Text, TextInput, View, FlatList } from 'react-native';
-import { Feather } from '@expo/vector-icons';
+import { Keyboard, Text, View, FlatList } from 'react-native';
+import { AppIcon } from '@/components/AppIcon';
 import { AppEmptyState } from '@/components/AppEmptyState';
 import { AppFormField } from '@/components/AppFormField';
 import { AppModalActions } from '@/components/AppModalActions';
@@ -277,13 +278,13 @@ export function SupplierManager({ mode, value, onSelect, onDeleted, onClose, onA
                         }}>
                         <Text style={styles.unassignedEntryTitle}>未绑定供应商的物料</Text>
                         <Text style={styles.supplierHint}>{unassignedCount === null ? countFailed ? '点击查看' : '读取中' : `${unassignedCount} 条`}</Text>
-                        <Feather name="chevron-right" size={16} color={theme.textMuted} />
+                        <AppIcon name="chevron-right" size={16} color={theme.textMuted} />
                       </TouchableOpacity>
                       <AppFormField label="新增供应商">
                         <View style={styles.supplierAddRow}>
-                          <TextInput
+                          <UiInput
                             accessibilityLabel="供应商名称"
-                            style={[styles.input, styles.supplierNameInput]}
+                            containerStyle={styles.supplierNameInput}
                             value={newName}
                             onChangeText={setNewName}
                             editable={!busy}
@@ -301,9 +302,8 @@ export function SupplierManager({ mode, value, onSelect, onDeleted, onClose, onA
                       <Text style={styles.supplierHint}>用于打印的供应商名称应与同步助手中的模板名称一致。正在使用的名称不能删除。</Text>
                     </>
                   ) : null}
-                  <TextInput
+                  <UiInput
                     accessibilityLabel="搜索供应商"
-                    style={styles.input}
                     value={keyword}
                     editable={!busy}
                     onChangeText={setKeyword}
@@ -315,7 +315,7 @@ export function SupplierManager({ mode, value, onSelect, onDeleted, onClose, onA
                   {!managing && !loading && !loadFailed ? (
                     <TouchableOpacity accessibilityRole="button" accessibilityLabel="不设置供应商" style={styles.supplierOption} onPress={() => selectSupplier('')}>
                       <Text style={styles.supplierOptionName}>不设置供应商</Text>
-                      {!value ? <Feather name="check" size={18} color={theme.primary} /> : null}
+                      {!value ? <AppIcon name="check" size={18} color={theme.primary} /> : null}
                     </TouchableOpacity>
                   ) : null}
                   {!loading && !loadFailed ? <Text style={styles.supplierHint}>共 {suppliers.length} 个供应商{keyword.trim() ? ` · 匹配 ${filteredSuppliers.length} 个` : ''}</Text> : null}
@@ -338,9 +338,9 @@ export function SupplierManager({ mode, value, onSelect, onDeleted, onClose, onA
                   </TouchableOpacity>
                   {managing ? (
                     <TouchableOpacity accessibilityRole="button" accessibilityLabel={`删除供应商 ${item.name}`} style={styles.supplierDelete} disabled={busy} onPress={() => handleDelete(item)}>
-                      <Feather name="trash-2" size={18} color={item.binding_count + (item.rule_count || 0) > 0 ? theme.textMuted : theme.error} />
+                      <AppIcon name="trash-2" size={18} color={item.binding_count + (item.rule_count || 0) > 0 ? theme.textMuted : theme.error} />
                     </TouchableOpacity>
-                  ) : nameKey(value) === nameKey(item.name) ? <Feather name="check" size={18} color={theme.primary} /> : null}
+                  ) : nameKey(value) === nameKey(item.name) ? <AppIcon name="check" size={18} color={theme.primary} /> : null}
                 </View>
               )}
               ListEmptyComponent={

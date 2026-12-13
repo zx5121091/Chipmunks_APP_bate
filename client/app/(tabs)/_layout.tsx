@@ -4,6 +4,7 @@ import { WarehouseBottomNavigation } from '@/components/WarehouseBottomNavigatio
 import { BorderWidth } from '@/constants/theme';
 import { useTheme } from '@/hooks/useTheme';
 import { MainTabScene } from '@/components/MainTabScene';
+import { mainTabRouter } from '@/utils/mainTabRouter';
 
 export const unstable_settings = {
   initialRouteName: 'index',
@@ -25,6 +26,7 @@ export default function MainTabLayout() {
       <Tabs
         initialRouteName="index"
         backBehavior="history"
+        UNSTABLE_router={mainTabRouter}
         tabBar={(props) => <WarehouseBottomNavigation {...props} />}
         detachInactiveScreens
         screenLayout={({ route, children }) => <MainTabScene routeKey={route.key}>{children}</MainTabScene>}

@@ -16,12 +16,10 @@ jest.mock('@/hooks/useSafeRouter', () => ({ useSafeRouter: () => ({ back: mockBa
 jest.mock('@/hooks/useTheme', () => ({
   useTheme: () => ({ theme: require('@/constants/theme').Colors.light, isDark: false }),
 }));
-jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon' }));
 jest.mock('react-native-safe-area-context', () => ({
   useSafeAreaInsets: () => ({ top: 0, bottom: 24, left: 0, right: 0 }),
 }));
 jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
-jest.mock('@/components/UiAssetIcon', () => ({ UiAssetIcon: 'AssetIcon' }));
 jest.mock('@/components/AppPressable', () => ({ AppPressable: 'HelpPressable' }));
 
 let root: TestRenderer.ReactTestRenderer;

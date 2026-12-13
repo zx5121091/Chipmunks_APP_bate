@@ -3,6 +3,8 @@ import { Platform, StyleSheet, ScrollView, View, type ViewStyle, FlatList, Secti
 import { useSafeAreaInsets, type Edge } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import { AppModal } from '@/components/AppModal';
+import { Colors } from '@/constants/theme';
+import { getUiPageLight } from '@/constants/uiRedesign';
 
 /** 页面通用容器，只管理安全区和手动滚动，不跟随键盘抬升或缩窗。 */
 interface ScreenProps {
@@ -70,6 +72,7 @@ export const Screen = ({
     <View style={{
       flex: 1,
       backgroundColor,
+      ...(backgroundColor === Colors.light.backgroundRoot ? getUiPageLight(backgroundColor) : {}),
       paddingTop: hasTop ? insets.top : 0,
       paddingLeft: safeAreaEdges.includes('left') ? insets.left : 0,
       paddingRight: safeAreaEdges.includes('right') ? insets.right : 0,

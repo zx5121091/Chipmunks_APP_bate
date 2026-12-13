@@ -2,7 +2,8 @@ import React, { useContext, useState } from 'react';
 import { ScrollView, StyleProp, StyleSheet, View, ViewStyle, useWindowDimensions } from 'react-native';
 import { MotionSurface } from '@/components/AppMotion';
 import { useTheme } from '@/hooks/useTheme';
-import { BorderRadius, BorderWidth, Spacing } from '@/constants/theme';
+import { BorderWidth, Spacing } from '@/constants/theme';
+import { getUiModalShadow, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { APP_MODAL_MAX_WIDTH, getAppModalAvailableHeight, getAppModalMaxHeight, getAppModalWidth } from '@/constants/modal';
 import { AppModalAvailableHeight } from '@/components/AppModalViewport';
 import { withAlpha } from '@/utils/colors';
@@ -61,7 +62,7 @@ export function AppModalCard({
   if (reserveListViewport) {
     preferredListHeight = Math.min(Math.max(windowHeight * 0.66, 420), 560);
   } else if (typeof bodyContentHeight === 'number' && Number.isFinite(bodyContentHeight)) {
-    preferredListHeight = Math.max(0, bodyContentHeight) + headerHeight + (footer ? footerHeight : 0) + Spacing.md;
+    preferredListHeight = Math.max(0, bodyContentHeight) + headerHeight + (footer ? footerHeight : 0) + Spacing.sm + Spacing.md;
   }
 
   const computedSizeStyle: ViewStyle = (() => {
@@ -114,15 +115,11 @@ export function AppModalCard({
           width: modalWidth,
           maxWidth: APP_MODAL_MAX_WIDTH,
           backgroundColor: theme.backgroundElevated,
-          borderRadius: BorderRadius.md,
-          borderWidth: BorderWidth.normal,
+          borderRadius: UI_REDESIGN_TOKENS.radius.modal,
+          borderWidth: BorderWidth.thin,
           borderColor: theme.border,
           overflow: 'hidden',
-          shadowColor: theme.shadowColor,
-          shadowOffset: { width: 0, height: 12 },
-          shadowOpacity: theme.isDark ? 0.28 : 0.12,
-          shadowRadius: 22,
-          elevation: 12,
+          ...getUiModalShadow(theme),
         },
         style,
         computedSizeStyle,
@@ -147,8 +144,10 @@ export function AppModalCard({
           style={{
             flexShrink: 0,
             paddingHorizontal: Spacing.md,
-            paddingTop: Spacing.md,
-            paddingBottom: compactHeader ? Spacing.xs : Spacing.sm,
+            paddingTop: compactHeader ? Spacing.xs : Spacing.sm,
+            paddingBottom: Spacing.xs,
+            borderBottomWidth: BorderWidth.thin,
+            borderBottomColor: theme.borderLight,
           }}
         >
           <AppModalHeader title={title} subtitle={subtitle} compact={compactHeader} onClose={onClose} />
@@ -160,6 +159,7 @@ export function AppModalCard({
             {
               minHeight: 0,
               flexShrink: 1,
+              paddingTop: Spacing.sm,
               paddingHorizontal: Spacing.md,
               paddingBottom: Spacing.md,
             },
@@ -189,7 +189,7 @@ export function AppModalCard({
               paddingHorizontal: Spacing.md,
               paddingTop: Spacing.sm,
               paddingBottom: Spacing.md,
-              borderTopWidth: BorderWidth.normal,
+              borderTopWidth: BorderWidth.thin,
               borderTopColor: theme.border,
               backgroundColor: withAlpha(theme.backgroundTertiary, theme.isDark ? 0.18 : 0.34),
             }}

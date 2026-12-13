@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Animated, type StyleProp, type ViewStyle } from 'react-native';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { APP_MOTION } from '@/constants/motion';
 import { useAppMotion } from '@/hooks/useAppMotion';
 import { useOverlayPresence } from '@/hooks/useOverlayActivity';
@@ -88,7 +88,7 @@ export function MotionChevron({ expanded, color, size = 18, collapsed = 'right' 
   const name = collapsed === 'down'
     ? expanded ? 'chevron-up' : 'chevron-down'
     : expanded ? 'chevron-down' : 'chevron-right';
-  return <Feather name={name} size={size} color={color} />;
+  return <AppIcon name={name} size={size} color={color} />;
 }
 
 export function MotionSelection({ selected, style }: { selected: boolean; style?: StyleProp<ViewStyle> }) {

@@ -69,15 +69,15 @@ it('bounds tablet control sizes while preserving proportional canvas geometry', 
   expect(scaleControlSize(100)).toBeLessThanOrEqual(115);
 });
 
-it('refreshes settings base and merged styles across resize without freezing the initial tokens', () => {
+it('refreshes visible settings styles across resize without freezing the initial tokens', () => {
   resize(320, 640);
   const narrow = createSettingsStyles(Colors.light, 320, 640);
   expect(createSettingsStyles(Colors.light, 320, 640)).toBe(narrow);
   resize(1024, 1366);
   const wide = createSettingsStyles(Colors.light, 1024, 1366);
-  expect(wide.autoBackupDiagnosticCard.padding).toBeGreaterThan(narrow.autoBackupDiagnosticCard.padding);
-  expect(wide.autoBackupDiagnosticTitle.fontSize).toBeGreaterThan(narrow.autoBackupDiagnosticTitle.fontSize);
-  expect(wide.autoBackupDiagnosticCard.padding).toBe(Spacing.md);
+  expect(wide.aboutAppSection.paddingHorizontal).toBeGreaterThan(narrow.aboutAppSection.paddingHorizontal);
+  expect(wide.aboutAppName.fontSize).toBeGreaterThan(narrow.aboutAppName.fontSize);
+  expect(wide.aboutAppSection.paddingHorizontal).toBe(Spacing.md);
   resize(320, 640);
   expect(createSettingsStyles(Colors.light, 320, 640)).toEqual(narrow);
 });
@@ -101,8 +101,8 @@ it('invalidates settings pixel rounding on density changes without multiplying s
   Dimensions.set({ window: dense, screen: dense });
   const rounded = createSettingsStyles(Colors.light, 320, 640);
   expect(rounded).not.toBe(initial);
-  expect(rounded.autoBackupDiagnosticCard.padding).toBe(Spacing.md);
-  expect(rounded.autoBackupDiagnosticCard.padding).not.toBe(initial.autoBackupDiagnosticCard.padding);
+  expect(rounded.aboutAppSection.paddingHorizontal).toBe(Spacing.md);
+  expect(rounded.aboutAppSection.paddingHorizontal).not.toBe(initial.aboutAppSection.paddingHorizontal);
   Dimensions.set({ window: { ...dense, fontScale: 1.3 }, screen: { ...dense, fontScale: 1.3 } });
   expect(createSettingsStyles(Colors.light, 320, 640)).toBe(rounded);
 });

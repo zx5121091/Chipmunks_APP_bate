@@ -3,6 +3,7 @@ import { TouchableOpacity } from 'react-native';
 import { CommonActions, TabRouter } from 'expo-router/build/react-navigation/routers';
 import { Colors } from '@/constants/theme';
 import { useTheme } from '@/hooks/useTheme';
+import { mainTabRouter } from '@/utils/mainTabRouter';
 import { WarehouseBottomNavigation, type WarehouseBottomNavigationProps } from '../WarehouseBottomNavigation';
 
 jest.mock('@/hooks/useTheme', () => ({ useTheme: jest.fn() }));
@@ -22,7 +23,8 @@ describe('main tab navigation', () => {
   });
 
   const createNavigator = async () => {
-    const router = TabRouter({ initialRouteName: 'index', backBehavior: 'history' });
+    const original = TabRouter({ initialRouteName: 'index', backBehavior: 'history' });
+    const router = { ...original, ...mainTabRouter(original) };
     const config = {
       routeNames: ['index', 'document-management', 'label-reprint', 'settings'],
       routeParamList: {},

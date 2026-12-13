@@ -1,15 +1,14 @@
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { useMemo, useRef, useState } from 'react';
 import { Keyboard, ScrollView, Text, View } from 'react-native';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon, getIconInk } from '@/components/AppIcon';
 import { AppPressable } from '@/components/AppPressable';
 import { Screen } from '@/components/Screen';
-import { UiAssetIcon } from '@/components/UiAssetIcon';
 import { UiInput, UiPageHeader } from '@/components/UiRedesign';
 import { useHardwareBack } from '@/hooks/useHardwareBack';
 import { useSafeRouter } from '@/hooks/useSafeRouter';
 import { useTheme } from '@/hooks/useTheme';
-import { Spacing } from '@/constants/theme';
+import { ModuleColors, Spacing, type Theme } from '@/constants/theme';
 import {
   HELP_CATEGORIES,
   HELP_QUICK_STARTS,
@@ -19,6 +18,18 @@ import {
   type HelpTopic,
 } from './content';
 import { createStyles } from './styles';
+
+function topicIconColor(icon: HelpTopic['icon'], theme: Theme) {
+  const colors = theme.isDark ? ModuleColors.dark : ModuleColors.light;
+  switch (icon) {
+    case 'outboundScan': return colors.outbound;
+    case 'inboundScan': return colors.inbound;
+    case 'inventoryCount': return colors.inventory;
+    case 'materialBinding': return colors.materials;
+    case 'warningState': return theme.warning;
+    default: return theme.accent;
+  }
+}
 
 export default function HelpScreen() {
   const { theme, isDark } = useTheme();
@@ -80,7 +91,7 @@ export default function HelpScreen() {
             <Text style={styles.articleTitle}>{article.title}</Text>
             <Text style={styles.summary}>{article.summary}</Text>
           </View>
-          <Feather
+          <AppIcon
             name={expanded ? 'chevron-up' : 'chevron-down'}
             size={18}
             color={theme.textMuted}
@@ -138,7 +149,7 @@ export default function HelpScreen() {
               scrollTop();
             }}
             onSubmitEditing={() => Keyboard.dismiss()}
-            leftElement={<Feather name="search" size={18} color={theme.textMuted} />}
+            leftElement={<AppIcon name="search" size={18} color={theme.textMuted} />}
             rightElement={
               query ? (
                 <AppPressable
@@ -152,7 +163,7 @@ export default function HelpScreen() {
                     scrollTop();
                   }}
                 >
-                  <Feather name="x" size={18} color={theme.textMuted} />
+                  <AppIcon name="x" size={18} color={theme.textMuted} />
                 </AppPressable>
               ) : undefined
             }
@@ -175,7 +186,7 @@ export default function HelpScreen() {
               results.map((result) => renderArticle(result.article, result.topic, true))
             ) : (
               <View style={styles.empty}>
-                <Feather name="search" size={28} color={theme.textMuted} />
+                <AppIcon name="search" size={28} color={theme.textMuted} />
                 <Text style={styles.sectionTitle}>没有找到相关说明</Text>
                 <Text style={styles.emptyText}>
                   试试更短的词，如“入库”“配对”“数量”，或清空搜索按功能查找。
@@ -222,7 +233,7 @@ export default function HelpScreen() {
                     }
                   >
                     <Text style={styles.quickText}>{quick.title}</Text>
-                    <Feather name="arrow-up-right" size={15} color={theme.primary} />
+                    <AppIcon name="arrow-up-right" size={15} color={theme.primary} />
                   </AppPressable>
                 ))}
               </View>
@@ -258,13 +269,13 @@ export default function HelpScreen() {
                 onPress={() => openTopic(item)}
               >
                 <View style={styles.topicIcon}>
-                  <UiAssetIcon name={item.icon} size={28} />
+                  <AppIcon name={item.icon} size={28} color={topicIconColor(item.icon, theme)} ink={getIconInk(theme)} />
                 </View>
                 <View style={styles.rowText}>
                   <Text style={styles.topicTitle}>{item.title}</Text>
                   <Text style={styles.summary}>{item.summary}</Text>
                 </View>
-                <Feather name="chevron-right" size={18} color={theme.textMuted} />
+                <AppIcon name="chevron-right" size={18} color={theme.textMuted} />
               </AppPressable>
             ))}
             <Text style={styles.footer}>

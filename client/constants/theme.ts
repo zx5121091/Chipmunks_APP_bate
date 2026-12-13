@@ -1,5 +1,5 @@
 import { Dimensions } from 'react-native';
-import { scaleControlSize, rf, getDeviceInfo } from '@/utils/responsive';
+import { scaleControlSize, rf, getDeviceInfo, MIN_TOUCH_TARGET } from '@/utils/responsive';
 
 import {
   LightColors,
@@ -8,6 +8,7 @@ import {
   withAlpha,
   StatusBgColors,
   StatusBorderColors,
+  statusText,
 } from '@/resources/colors';
 
 export {
@@ -18,6 +19,8 @@ export {
   StatusBgColors,
   StatusBorderColors,
 };
+
+export const getStatusTextColors = (theme: Theme) => theme.isDark ? statusText.dark : statusText.light;
 
 // 保持向后兼容：直接使用资源中的颜色值
 export const Colors = {
@@ -346,9 +349,9 @@ export const Typography = responsiveTokens(getTypography);
 // 公共业务组件的稳定尺寸和排版。页面组件应优先引用这里，避免另起一套字号与高度。
 export const AppComponentTokens = {
   size: {
-    buttonHeight: 44,
-    buttonHeightCompact: 44,
-    buttonHeightCompactSmall: 44,
+    buttonHeight: MIN_TOUCH_TARGET,
+    buttonHeightCompact: MIN_TOUCH_TARGET,
+    buttonHeightCompactSmall: MIN_TOUCH_TARGET,
     inputHeight: 52,
     inputHeightSmall: 48,
     scanBoxHeight: 52,
@@ -365,7 +368,7 @@ export const AppComponentTokens = {
     get formLabel() { return Typography.formLabel; },
     get input() { return Typography.small; },
     get tag() { return Typography.labelSmall; },
-    get title() { return Typography.smallMedium; },
+    get title() { return Typography.title; },
     get subtitle() { return Typography.caption; },
   },
 } as const;

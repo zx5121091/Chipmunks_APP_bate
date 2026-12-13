@@ -6,6 +6,8 @@ import { fetchCurrentStockByInventoryCode, type CurrentStockQueryResult } from '
 import { clearStockQuerySession } from '@/utils/stockQuerySession';
 
 const mockRouter = { back: jest.fn() };
+const mockToast = jest.fn();
+jest.mock('@/utils/toast', () => ({ useToast: () => ({ showToast: mockToast, ToastContainer: () => null }) }));
 let mockFocusCallback: () => (() => void) | void;
 let mockFocusCleanup: (() => void) | void;
 jest.mock('expo-router', () => ({ useFocusEffect: (callback: () => (() => void) | void) => require('react').useEffect(() => {
@@ -56,7 +58,7 @@ const reenterStockQuery = async () => {
 };
 const selectAccount = async (label: string) => {
   const button = root.root.findAllByType('AccountButton' as never)
-    .find(node => node.props.children?.props?.children === label);
+    .find(node => node.props.accessibilityLabel === label);
   expect(button).toBeDefined();
   await act(async () => { button!.props.onPress(); });
 };
@@ -113,6 +115,18 @@ afterEach(async () => {
   await act(async () => { root.unmount(); });
   jest.useRealTimers();
 });
+it('confirms only an actual account change and preserves current input on reselect', async () => {
+  await act(async () => { input().props.onChangeText('SAMPLE'); });
+  await selectAccount('上海花栗鼠');
+  expect(input().props.value).toBe('SAMPLE');
+  expect(mockToast).not.toHaveBeenCalled();
+  await selectAccount('无锡笃能');
+  expect(input().props.value).toBe('');
+  expect(mockToast).toHaveBeenCalledWith('已切换到 无锡笃能', 'success');
+  await selectAccount('无锡笃能');
+  expect(mockToast).toHaveBeenCalledTimes(1);
+});
+
 it('waits for the shared quiet period when Enter is absent', async () => {
   await act(async () => { input().props.onChangeText('MODEL/10/FAST'); });
   await act(async () => { await jest.advanceTimersByTimeAsync(499); });

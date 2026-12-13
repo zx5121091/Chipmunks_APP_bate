@@ -3,7 +3,7 @@ import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { memo } from 'react';
 import { Text, View } from 'react-native';
 import { UiSwitch } from '@/components/UiSwitch';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { useTheme } from '@/hooks/useTheme';
 import { FIELD_LABELS, type QRCodeRule, type QRCodeRuleFolder } from '@/utils/database';
 import { isIgnoredRuleField, type RuleConditionMode } from '@/utils/ruleConditions';
@@ -112,7 +112,7 @@ export const RuleListItem = memo(function RuleListItem({
         </View>
         <TouchableOpacity accessibilityRole="button" accessibilityLabel={`管理规则${rule.name}`}
           style={styles.ruleMore} onPress={() => onMore(rule)}>
-          <Feather name="more-horizontal" size={20} color={theme.textSecondary} />
+          <AppIcon name="more-horizontal" size={20} color={theme.textSecondary} />
         </TouchableOpacity>
       </View>
   );
@@ -125,9 +125,9 @@ export const RuleFolderCard = memo(function RuleFolderCard({ folder, count, onOp
   const styles = useResponsiveStyles(theme, createStyles);
   return <TouchableOpacity accessibilityRole="button" accessibilityLabel={`打开文件夹${folder.name}`}
     onPress={() => onOpen(folder.id)} style={styles.folderCard}>
-    <Feather name="folder" size={22} color={theme.primary} />
+    <AppIcon name="folder" size={22} color={theme.primary} />
     <Text style={styles.folderName} numberOfLines={1}>{folder.name}</Text>
     <Text style={styles.folderCount}>{count} 条规则</Text>
-    <Feather name="chevron-right" size={18} color={theme.textMuted} />
+    <AppIcon name="chevron-right" size={18} color={theme.textMuted} />
   </TouchableOpacity>;
 });

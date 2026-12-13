@@ -2,12 +2,13 @@ import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { createElement, useEffect, useState } from 'react';
 import { ActivityIndicator, AppState, Linking, Platform, StyleSheet, Text, View } from 'react-native';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 import { Screen } from '@/components/Screen';
 import { UiPageHeader } from '@/components/UiRedesign';
-import { BorderRadius, Spacing, Typography, type Theme } from '@/constants/theme';
+import { Spacing, Typography, type Theme } from '@/constants/theme';
+import { getUiPrimaryLight, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { PRIVACY_POLICY_URL } from '@/constants/version';
 import { useSafeRouter } from '@/hooks/useSafeRouter';
 import { useTheme } from '@/hooks/useTheme';
@@ -44,7 +45,7 @@ export default function PrivacyPolicyScreen() {
 
   const errorContent = (
     <View style={styles.messageContainer}>
-      <Feather name="wifi-off" size={28} color={theme.textMuted} />
+      <AppIcon name="wifi-off" size={28} color={theme.textMuted} />
       <Text style={styles.messageTitle}>隐私政策加载失败</Text>
       <Text style={styles.messageText}>请检查网络后重试</Text>
       <TouchableOpacity
@@ -54,7 +55,7 @@ export default function PrivacyPolicyScreen() {
         accessibilityRole="button"
         accessibilityLabel="重新加载隐私政策"
       >
-        <Feather name="refresh-cw" size={16} color={theme.buttonPrimaryText} />
+        <AppIcon name="refresh-cw" size={16} color={theme.buttonPrimaryText} />
         <Text style={styles.retryText}>重新加载</Text>
       </TouchableOpacity>
     </View>
@@ -160,8 +161,9 @@ const createStyles = (theme: Theme) =>
       gap: Spacing.xs,
       marginTop: Spacing.xs,
       paddingHorizontal: Spacing.lg,
-      borderRadius: BorderRadius.sm,
+      borderRadius: UI_REDESIGN_TOKENS.radius.control,
       backgroundColor: theme.primary,
+      ...getUiPrimaryLight(theme),
     },
     retryText: {
       ...Typography.smallMedium,

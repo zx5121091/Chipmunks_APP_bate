@@ -6,8 +6,9 @@ import React, { useState, useCallback, useEffect, useRef, useMemo } from 'react'
 import { View, Text, Platform, FlatList, type TextInput } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import { useConfirmedRouteExit } from '@/hooks/useConfirmedRouteExit';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { useTheme } from '@/hooks/useTheme';
+import { MIN_TOUCH_TARGET } from '@/utils/responsive';
 import { Spacing, Typography, type Theme } from '@/constants/theme';
 import { Screen } from '@/components/Screen';
 import { AppModalActions } from '@/components/AppModalActions';
@@ -19,11 +20,10 @@ import { AppEmptyState } from '@/components/AppEmptyState';
 import { AggregatedRecordItem } from '@/components/AggregatedRecordItem';
 import {
   UiPageHeader,
-  UiSafeBottomBar,
-  UiToolbarButton,
   UiWorkflowSummary,
 } from '@/components/UiRedesign';
 import { WarehouseScanInput, type WarehouseScanInputHandle } from '@/components/WarehouseScanInput';
+import { notifyAccountSwitch, WarehouseAccountRow, WarehouseWorkActions, WarehouseWorkHeader, WarehouseWorkPanel } from '@/components/WarehouseWorkPanel';
 import { useCustomAlert } from '@/components/CustomAlert';
 import { createStyles } from './styles';
 import { useSafeRouter } from '@/hooks/useSafeRouter';
@@ -164,7 +164,7 @@ const getDraftScopeKey = (accountKey: ErpAccountKey, warehouseId: string): strin
 const createQuantityModalStyles = (theme: Theme) => ({
   modalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.45)',
+    backgroundColor: theme.overlay,
     justifyContent: 'center' as const,
     alignItems: 'center' as const,
     paddingHorizontal: Spacing.md,
@@ -178,7 +178,7 @@ const createQuantityModalStyles = (theme: Theme) => ({
   quantityActions: {
     marginTop: 0,
   },
-  quantityInput: { minHeight: 44 },
+  quantityInput: { minHeight: MIN_TOUCH_TARGET },
   quantityError: { ...Typography.formHint, color: theme.error, marginTop: Spacing.xs },
 });
 
@@ -798,13 +798,7 @@ export default function InventoryScreen() {
         setQuantityModalVisible(false);
         scanQueueRef.current = [];
 
-        if (!isErpAccountAvailable(nextAccount)) {
-          showToast(`${nextAccount.name}账套暂未开放`, 'warning');
-        } else if (nextRecords.length > 0) {
-          showToast(`已切换到 ${nextAccount.name}，恢复 ${nextRecords.length} 条暂存`, 'success');
-        } else {
-          showToast(`已切换到 ${nextAccount.name}`, 'success');
-        }
+        notifyAccountSwitch(showToast, nextAccount, nextRecords.length);
       } catch (error) {
         if (!isCurrent()) return;
         logger.error('[盘点] 切换账套失败:', error);
@@ -1577,7 +1571,7 @@ export default function InventoryScreen() {
               实际: {actualQuantity}
               {isAdjusted ? ' (已调整)' : ''}
             </Text>
-            <Feather name="edit-3" size={12} color={theme.accent} />
+            <AppIcon name="edit-3" size={12} color={theme.accent} />
           </View>
         </TouchableOpacity>
       );
@@ -1653,7 +1647,7 @@ export default function InventoryScreen() {
       safeAreaEdges={['top', 'left', 'right']}
     >
       <View style={styles.container}>
-        <View style={styles.topPanel}>
+        <WarehouseWorkHeader>
           <UiPageHeader
             title="库存盘点"
             onBack={requestBack}
@@ -1663,37 +1657,13 @@ export default function InventoryScreen() {
           />
 
           <UiWorkflowSummary items={workflowSummaryItems} />
-        </View>
+        </WarehouseWorkHeader>
 
-        <View style={styles.accountPanel}>
-          {ERP_ACCOUNTS.map((account) => {
-            const active = selectedAccount.key === account.key;
-            const available = isErpAccountAvailable(account);
-            const disabled = !draftReady || saving || switchingAccount;
-
-            return (
-              <TouchableOpacity
-                key={account.key}
-                style={[styles.accountButton, active && styles.accountButtonActive]}
-                activeOpacity={0.86}
-                accessibilityRole="button"
-                accessibilityState={{ selected: active, disabled }}
-                disabled={disabled}
-                onPress={() => {
-                  void handleAccountChange(account);
-                }}
-              >
-                <Text
-                  style={[styles.accountButtonText, active && styles.accountButtonTextActive]}
-                  numberOfLines={1}
-                  adjustsFontSizeToFit
-                >
-                  {account.name}{available ? '' : '（未开放）'}
-                </Text>
-              </TouchableOpacity>
-            );
-          })}
-        </View>
+        <WarehouseAccountRow
+          selected={selectedAccount}
+          busy={!draftReady || saving || switchingAccount}
+          onChange={handleAccountChange}
+        />
 
         {/* 扫码输入 */}
         <WarehouseScanInput
@@ -1748,11 +1718,7 @@ export default function InventoryScreen() {
         />
 
         {/* 物料列表 */}
-        <View style={styles.listSection}>
-          <View style={styles.listHeader}>
-            <Text style={styles.listTitle}>扫描记录</Text>
-            <Text style={styles.listCount}>{modelCountLabel}</Text>
-          </View>
+        <WarehouseWorkPanel title="扫描记录" count={modelCountLabel}>
           <FlatList
             style={styles.list}
             contentContainerStyle={
@@ -1772,31 +1738,25 @@ export default function InventoryScreen() {
 
           {/* 操作按钮 */}
           {totalDraftCount > 0 && (
-            <UiSafeBottomBar style={styles.actionBar}>
-              <View style={styles.clearBtn}>
-                <UiToolbarButton
-                  label="清空盘点"
-                  icon="trash-2"
-                  variant="secondary"
-                  disabled={saving || switchingAccount || scanRecords.length === 0}
-                  onPress={handleClearRecords}
-                  style={styles.actionButton}
-                />
-              </View>
-              <View style={styles.submitBtn}>
-                <UiToolbarButton
-                  label="完成盘点"
-                  icon="check-circle"
-                  variant="primary"
-                  loading={saving}
-                  onPress={handleSaveInventory}
-                  disabled={saving || switchingAccount}
-                  style={styles.actionButton}
-                />
-              </View>
-            </UiSafeBottomBar>
+            <WarehouseWorkActions
+              clear={{
+                label: '清空盘点',
+                icon: 'trash-2',
+                variant: 'secondary',
+                disabled: saving || switchingAccount || scanRecords.length === 0,
+                onPress: handleClearRecords,
+              }}
+              submit={{
+                label: '完成盘点',
+                icon: 'check-circle',
+                variant: 'primary',
+                loading: saving,
+                onPress: handleSaveInventory,
+                disabled: saving || switchingAccount,
+              }}
+            />
           )}
-        </View>
+        </WarehouseWorkPanel>
 
         {/* 实盘数量修改弹窗 */}
         <Modal

@@ -1,9 +1,11 @@
-import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
+import { UiInput } from '@/components/UiInput';
+import { UiPageHeader, UiToolbarButton } from '@/components/UiRedesign';
+import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { AppModal as Modal } from '@/components/AppModal';
 import { useState, useCallback } from 'react';
-import { View, Text, ScrollView, TextInput } from 'react-native';
+import { View, Text, ScrollView } from 'react-native';
 import { useFocusEffect } from 'expo-router';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { useTheme } from '@/hooks/useTheme';
 import { Screen } from '@/components/Screen';
 import { AnimatedButton } from '@/components/AnimatedButton';
@@ -30,7 +32,7 @@ import {
 
 export default function WarehouseManagementScreen() {
   const { theme, isDark } = useTheme();
-  const styles = createStyles(theme);
+  const styles = useResponsiveStyles(theme, createStyles);
   const router = useSafeRouter();
   const alert = useCustomAlert();
   const showLoadError = alert.showError;
@@ -206,21 +208,14 @@ export default function WarehouseManagementScreen() {
         contentContainerStyle={styles.scrollContent}
       >
         {/* 头部 */}
-        <View style={styles.header}>
-          <TouchableOpacity style={styles.backButton} activeOpacity={0.86} onPress={() => router.back()} accessibilityLabel="返回上一页">
-            <Feather name="arrow-left" size={20} color={theme.textPrimary} />
-          </TouchableOpacity>
-          <View style={styles.headerContent}>
-            <Text style={styles.title}>仓库档案</Text>
-          </View>
-        </View>
+        <UiPageHeader title="仓库档案" backLabel="返回上一页" onBack={() => router.back()} style={styles.header} />
 
         {/* 仓库列表 */}
         {warehouses.length > 0 ? (
           warehouses.map((warehouse, index) => (
             <View key={warehouse.id} style={styles.warehouseCard}>
               <View style={styles.warehouseHeader}>
-                <View style={styles.warehouseInfo}>
+                <View style={[styles.warehouseInfo, warehouse.is_default && styles.defaultWarehouseInfo]}>
                   <View style={{ flexDirection: 'row', alignItems: 'center' }}>
                     <Text style={styles.warehouseName}>{warehouse.name}</Text>
                     {warehouse.is_default && (
@@ -235,6 +230,7 @@ export default function WarehouseManagementScreen() {
                 </View>
                 <View style={styles.warehouseActions}>
                   <AnimatedButton
+                    accessibilityLabel={`上移${warehouse.name}`}
                     containerStyle={styles.actionButtonWrap}
                     style={[
                       styles.actionButton,
@@ -245,9 +241,10 @@ export default function WarehouseManagementScreen() {
                     disabled={index === 0}
                     onPress={() => handleMoveWarehouse(index, -1)}
                   >
-                    <Feather name="arrow-up" size={16} color={theme.textMuted} />
+                    <View style={styles.actionIcon}><AppIcon name="arrow-up" size={16} color={theme.textMuted} /></View>
                   </AnimatedButton>
                   <AnimatedButton
+                    accessibilityLabel={`下移${warehouse.name}`}
                     containerStyle={styles.actionButtonWrap}
                     style={[
                       styles.actionButton,
@@ -258,36 +255,39 @@ export default function WarehouseManagementScreen() {
                     disabled={index === warehouses.length - 1}
                     onPress={() => handleMoveWarehouse(index, 1)}
                   >
-                    <Feather name="arrow-down" size={16} color={theme.textMuted} />
+                    <View style={styles.actionIcon}><AppIcon name="arrow-down" size={16} color={theme.textMuted} /></View>
                   </AnimatedButton>
                   {!warehouse.is_default && (
                     <AnimatedButton
+                      accessibilityLabel={`设为默认仓库：${warehouse.name}`}
                       containerStyle={styles.actionButtonWrap}
                       style={styles.actionButton}
                       activeScale={0.92}
                       activeOpacity={0.86}
                       onPress={() => handleSetDefault(warehouse)}
                     >
-                      <Feather name="star" size={18} color={theme.textMuted} />
+                      <View style={styles.actionIcon}><AppIcon name="star" size={18} color={theme.textMuted} /></View>
                     </AnimatedButton>
                   )}
                   <AnimatedButton
+                    accessibilityLabel={`编辑${warehouse.name}`}
                     containerStyle={styles.actionButtonWrap}
                     style={styles.actionButton}
                     activeScale={0.92}
                     activeOpacity={0.86}
                     onPress={() => handleOpenModal(warehouse)}
                   >
-                    <Feather name="edit-2" size={18} color={theme.textMuted} />
+                    <View style={styles.actionIcon}><AppIcon name="edit-2" size={18} color={theme.textMuted} /></View>
                   </AnimatedButton>
                   <AnimatedButton
+                    accessibilityLabel={`删除${warehouse.name}`}
                     containerStyle={styles.actionButtonWrap}
                     style={styles.actionButton}
                     activeScale={0.92}
                     activeOpacity={0.86}
                     onPress={() => handleDelete(warehouse)}
                   >
-                    <Feather name="trash-2" size={18} color={theme.error} />
+                    <View style={styles.actionIcon}><AppIcon name="trash-2" size={18} color={theme.error} /></View>
                   </AnimatedButton>
                 </View>
               </View>
@@ -303,15 +303,13 @@ export default function WarehouseManagementScreen() {
         )}
 
         {/* 添加仓库按钮 */}
-        <AnimatedButton
+        <UiToolbarButton
+          label="新增仓库"
+          variant="primary"
           containerStyle={styles.addButtonWrap}
           style={styles.addButton}
-          activeScale={0.96}
-          activeOpacity={0.9}
           onPress={() => handleOpenModal()}
-        >
-          <Text style={styles.addButtonText}>新增仓库</Text>
-        </AnimatedButton>
+        />
       </ScrollView>
 
       {/* 添加/编辑弹窗 */}
@@ -343,8 +341,7 @@ export default function WarehouseManagementScreen() {
               }
             >
               <AppFormField label="仓库名称（中文4字/英文4字符）" required>
-                <TextInput
-                  style={styles.input}
+                <UiInput
                   value={formData.name}
                   onChangeText={(text) => {
                     setFormData({ ...formData, name: text });
@@ -356,8 +353,7 @@ export default function WarehouseManagementScreen() {
               </AppFormField>
 
               <AppFormField label="仓库描述">
-                <TextInput
-                  style={styles.input}
+                <UiInput
                   value={formData.description}
                   onChangeText={(text) => setFormData({ ...formData, description: text })}
                   placeholder="可选，用于备注仓库信息"

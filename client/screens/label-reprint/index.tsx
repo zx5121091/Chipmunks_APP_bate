@@ -5,13 +5,13 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Keyboard, ScrollView, Text, View, useWindowDimensions, type TextInput } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect } from 'expo-router';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalViewport } from '@/components/AppModalViewport';
 import { IntegerInput } from '@/components/IntegerInput';
 import { CustomAlert, type AlertButtonType } from '@/components/CustomAlert';
 import { Screen } from '@/components/Screen';
-import { UiToolbarButton } from '@/components/UiRedesign';
+import { UiTabHeader, UiToolbarButton } from '@/components/UiRedesign';
 import { WarehouseScanInput, type WarehouseScanInputHandle } from '@/components/WarehouseScanInput';
 import { useTheme } from '@/hooks/useTheme';
 import { Spacing } from '@/constants/theme';
@@ -754,26 +754,26 @@ export default function LabelReprintScreen() {
       safeAreaEdges={['top', 'left', 'right']} disableAutoScroll>
       <View style={styles.container}>
         <View style={styles.header}>
-          <Text style={styles.title}>标签打印</Text>
+          <UiTabHeader title="标签打印" />
           <View style={styles.headerActions}>
-            <UiToolbarButton label="新建标签" accessibilityLabel="新建内部标签" icon="plus"
+            <UiToolbarButton label="新建标签" accessibilityLabel="新建内部标签" icon="plus" primary={!relabelMode && !quantityMode}
               compact disabled={quantityMode || relabelMode || processing} containerStyle={styles.headerActionSlot}
               style={[styles.boundedAction, styles.headerButton]} onPress={openInternalForm} />
             <UiToolbarButton label="改标打印" accessibilityLabel={relabelMode ? '退出改标打印' : '改标打印'} icon="edit" primary={relabelMode}
               compact disabled={quantityMode || processing} containerStyle={styles.headerActionSlot}
               style={[styles.boundedAction, styles.headerButton]} onPress={toggleRelabel} />
-            <UiToolbarButton label={quantityMode ? '取消修改' : '修改数量'}
+            <UiToolbarButton label={quantityMode ? '取消修改' : '修改数量'} primary={quantityMode}
               icon={quantityMode ? 'x' : 'edit-3'}
               compact disabled={relabelMode || processing} containerStyle={styles.headerActionSlot} style={[styles.boundedAction, styles.headerButton]}
               onPress={toggleQuantityMode} />
             <UiToolbarButton label="…" accessibilityLabel="打印任务"
               compact disabled={quantityMode || processing}
               containerStyle={styles.moreSlot} style={[styles.boundedAction, styles.headerButton]} onPress={() => {
-              clearScannerInput();
+                clearScannerInput();
                 void refreshJobs();
-              modalOpenRef.current = true;
-              setShowTasks(true);
-            }} />
+                modalOpenRef.current = true;
+                setShowTasks(true);
+              }} />
           </View>
         </View>
         <View style={styles.scanArea}>
@@ -801,7 +801,7 @@ export default function LabelReprintScreen() {
             {'created' in latest ? renderRelabelReceipt(latest) : renderTaskReceipt(latest)}
           </> : (
             <View style={styles.empty}>
-              <Feather name="maximize" size={30} color={theme.textMuted} />
+              <AppIcon name="maximize" size={30} color={theme.textMuted} />
               <Text style={styles.emptyTitle}>等待扫码</Text>
               <Text style={styles.emptyDescription}>扫描原标签二维码，即可补打</Text>
             </View>

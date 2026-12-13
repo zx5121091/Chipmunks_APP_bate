@@ -1,9 +1,11 @@
+import { UiInput } from '@/components/UiInput';
 import { MotionContent } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
+import { UiPageHeader } from '@/components/UiRedesign';
 import { useCallback, useMemo, useRef, useState } from 'react';
-import { FlatList, Text, TextInput, View, ScrollView } from 'react-native';
+import { FlatList, Text, View, ScrollView } from 'react-native';
 import { useFocusEffect } from 'expo-router';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { AppEmptyState } from '@/components/AppEmptyState';
 import { AppModalActions } from '@/components/AppModalActions';
 import { Screen } from '@/components/Screen';
@@ -206,7 +208,7 @@ export default function OutboundOrderRulesScreen() {
     if (!activeParseResult.summary) {
       return (
         <View style={styles.errorHint}>
-          <Feather name="alert-circle" size={15} color={theme.error} />
+          <AppIcon name="alert-circle" size={15} color={theme.error} />
           <Text style={styles.errorHintText}>{activeParseResult.error}</Text>
         </View>
       );
@@ -254,7 +256,7 @@ export default function OutboundOrderRulesScreen() {
     <View>
       <View style={styles.configCard}>
         <View style={styles.configIcon}>
-          <Feather name="sliders" size={16} color={theme.primary} />
+          <AppIcon name="sliders" size={16} color={theme.primary} />
         </View>
         <Text style={styles.configSubtitle}>
           每个仓库可保存一个真实出库单号样例。实际出库时使用 ERP 单据上的仓库。
@@ -283,7 +285,7 @@ export default function OutboundOrderRulesScreen() {
           onPress={() => openWarehouseEditor(item)}
         >
           <View style={[styles.warehouseIcon, configured && styles.warehouseIconConfigured]}>
-            <Feather
+            <AppIcon
               name={configured ? 'link' : 'box'}
               size={16}
               color={configured ? theme.buttonPrimaryText : theme.textSecondary}
@@ -304,7 +306,7 @@ export default function OutboundOrderRulesScreen() {
               {configured ? rule.sample : '点按设置订单号样例'}
             </Text>
           </View>
-          <Feather name="chevron-right" size={16} color={theme.textMuted} />
+          <AppIcon name="chevron-right" size={16} color={theme.textMuted} />
         </TouchableOpacity>
       );
     },
@@ -333,17 +335,7 @@ export default function OutboundOrderRulesScreen() {
     return (
       <MotionContent contentKey={activeWarehouse ? 'editor' : 'list'} direction="fade" style={{ flex: 1 }}><Screen disableAutoScroll backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
         <View style={styles.editorScreen}>
-          <View style={styles.header}>
-            <TouchableOpacity
-              accessibilityLabel="返回仓库规则列表"
-              style={styles.backButton}
-              activeOpacity={0.86}
-              onPress={closeWarehouseEditor}
-            >
-              <Feather name="arrow-left" size={20} color={theme.textPrimary} />
-            </TouchableOpacity>
-            <Text style={styles.title}>编辑订单号样例</Text>
-          </View>
+          <UiPageHeader title="编辑订单号样例" backLabel="返回仓库规则列表" onBack={closeWarehouseEditor} />
 
           <ScrollView keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag"
             testID="outbound-order-rule-editor-scroll"
@@ -357,7 +349,7 @@ export default function OutboundOrderRulesScreen() {
             <View style={styles.editorInfoCard}>
               <View style={styles.editorInfoTopRow}>
                 <View style={styles.editorBadge}>
-                  <Feather name="box" size={18} color={theme.primary} />
+                  <AppIcon name="box" size={18} color={theme.primary} />
                 </View>
                 <View style={styles.editorTitleWrap}>
                   <Text style={styles.editorTitle}>{activeWarehouse.name}</Text>
@@ -370,18 +362,16 @@ export default function OutboundOrderRulesScreen() {
 
             <View style={styles.editorInputCard}>
               <Text style={styles.editorInputLabel}>订单号样例</Text>
-              <View style={styles.editorInputWrap}>
-                <TextInput
-                  style={styles.editorInput}
-                  value={activeSampleText}
-                  onChangeText={setActiveSampleText}
-                  placeholder="例如 IO-2000-01-01-01"
-                  placeholderTextColor={theme.textMuted}
-                  autoCapitalize="characters"
-                  autoCorrect={false}
-                  editable={!saving}
-                />
-              </View>
+              <UiInput
+                containerStyle={styles.editorInputWrap}
+                value={activeSampleText}
+                onChangeText={setActiveSampleText}
+                placeholder="例如 IO-2000-01-01-01"
+                placeholderTextColor={theme.textMuted}
+                autoCapitalize="characters"
+                autoCorrect={false}
+                editable={!saving}
+              />
               <Text style={styles.editorHint}>
                 填写本仓的一张真实出库单号，保存时会连接 ERP 核对账套和仓库。
               </Text>
@@ -407,17 +397,7 @@ export default function OutboundOrderRulesScreen() {
   return (
     <MotionContent contentKey={activeWarehouse ? 'editor' : 'list'} direction="fade" style={{ flex: 1 }}><Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
       <View style={styles.container}>
-        <View style={styles.header}>
-          <TouchableOpacity
-            accessibilityLabel="返回设置"
-            style={styles.backButton}
-            activeOpacity={0.86}
-            onPress={() => router.back()}
-          >
-            <Feather name="arrow-left" size={20} color={theme.textPrimary} />
-          </TouchableOpacity>
-          <Text style={styles.title}>出库单号规则</Text>
-        </View>
+        <UiPageHeader title="出库单号规则" backLabel="返回设置" onBack={() => router.back()} />
 
         <FlatList
           data={warehouses}

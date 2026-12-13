@@ -1,18 +1,16 @@
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
-import React from 'react';
 import { Text, View } from 'react-native';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon, type AppIconName } from '@/components/AppIcon';
 import { useTheme } from '@/hooks/useTheme';
 import { BorderWidth, Spacing, Typography } from '@/constants/theme';
-import { UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
-import { withAlpha } from '@/utils/colors';
+import { getUiActionColors, getUiPrimaryLight, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { MIN_TOUCH_TARGET } from '@/utils/responsive';
 import { MotionSelection } from '@/components/AppMotion';
 
 interface AppSegmentedOption<T extends string> {
   value: T;
   label: string;
-  icon?: React.ComponentProps<typeof Feather>['name'];
+  icon?: AppIconName;
 }
 
 interface AppSegmentedOptionsProps<T extends string> {
@@ -33,52 +31,50 @@ export function AppSegmentedOptions<T extends string>({
       style={{
         flexDirection: 'row',
         gap: Spacing.xs,
-        padding: 4,
-        borderRadius: UI_REDESIGN_TOKENS.radius.card,
-        backgroundColor: theme.backgroundTertiary,
-        borderWidth: BorderWidth.normal,
-        borderColor: theme.border,
       }}
     >
       {options.map((option) => {
         const active = option.value === value;
+        const { color, ...surface } = getUiActionColors(theme, active ? 'primary' : 'secondary');
 
         return (
           <TouchableOpacity
             key={option.value}
             style={{
               flex: 1,
+              minWidth: 0,
               minHeight: MIN_TOUCH_TARGET,
-              paddingHorizontal: Spacing.sm,
+              paddingHorizontal: Spacing.xs,
               paddingVertical: Spacing.sm - 1,
               borderRadius: UI_REDESIGN_TOKENS.radius.control,
               alignItems: 'center',
               justifyContent: 'center',
               flexDirection: 'row',
               gap: 6,
-              borderWidth: BorderWidth.normal,
-              borderColor: 'transparent',
+              borderWidth: BorderWidth.thin,
+              ...surface,
             }}
             activeOpacity={0.86}
             accessibilityRole="button"
             accessibilityState={{ selected: active }}
             onPress={() => onChange(option.value)}
           >
-            <MotionSelection selected={active} style={{ backgroundColor: theme.backgroundElevated,
-              borderRadius: UI_REDESIGN_TOKENS.radius.control, borderWidth: BorderWidth.normal,
-              borderColor: withAlpha(theme.primary, 0.26) }} />
+            <MotionSelection selected={active} style={[
+              { borderRadius: UI_REDESIGN_TOKENS.radius.control, borderWidth: BorderWidth.thin, borderColor: theme.primary },
+              getUiPrimaryLight(theme),
+            ]} />
             {option.icon ? (
-              <Feather
+              <AppIcon
                 name={option.icon}
                 size={15}
-                color={active ? theme.primary : theme.textSecondary}
+                color={color}
               />
             ) : null}
             <Text
               style={{
                 ...Typography.captionMedium,
                 fontWeight: active ? '700' : '600',
-                color: active ? theme.primary : theme.textPrimary,
+                color, flexShrink: 1, textAlign: 'center',
               }}
             >
               {option.label}

@@ -2,23 +2,24 @@ import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { MotionChevron } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import React from 'react';
-import { ActivityIndicator, Platform, Pressable, type ScaledSize, StyleProp, StyleSheet, Text, TextInput, TextInputProps, TextStyle, View, ViewStyle } from 'react-native';
-import { Feather } from '@expo/vector-icons';
+import { ActivityIndicator, Platform, Pressable, type ScaledSize, StyleProp, StyleSheet, Text, TextStyle, View, ViewStyle } from 'react-native';
+import { AppIcon, getIconInk, type AppIconName } from '@/components/AppIcon';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AnimatedButton } from '@/components/AnimatedButton';
-import { UiAssetIcon, type UiAssetIconName } from '@/components/UiAssetIcon';
 import { UiSwitchVisual } from '@/components/UiSwitch';
 import { useTheme } from '@/hooks/useTheme';
 import { BorderWidth, Spacing, Typography, type Theme } from '@/constants/theme';
 import {
+  getUiActionColors,
+  getUiPrimaryLight,
   getUiRedesignIconBackground,
-  getUiRedesignShadow,
+  getUiSurface,
+  type UiButtonVariant,
   UI_REDESIGN_TOKENS,
 } from '@/constants/uiRedesign';
-import { rf } from '@/utils/responsive';
+import { MIN_TOUCH_TARGET, rf } from '@/utils/responsive';
 
-type IconName = keyof typeof Feather.glyphMap;
-type UiButtonVariant = 'primary' | 'secondary' | 'success' | 'warning' | 'danger' | 'text';
+type IconName = AppIconName;
 type UiButtonSize = 'default' | 'compact';
 
 interface UiListSectionProps {
@@ -53,7 +54,6 @@ interface UiToolbarButtonProps {
   accessibilityLabel?: string;
   label: string;
   icon?: IconName;
-  assetIcon?: UiAssetIconName;
   color?: string;
   variant?: UiButtonVariant;
   size?: UiButtonSize;
@@ -76,13 +76,6 @@ interface UiTagProps {
   style?: StyleProp<ViewStyle>;
 }
 
-interface UiInputProps extends TextInputProps {
-  leftElement?: React.ReactNode;
-  rightElement?: React.ReactNode;
-  active?: boolean;
-  containerStyle?: StyleProp<ViewStyle>;
-}
-
 interface UiWorkflowSummaryItem {
   key: string;
   label: string;
@@ -97,8 +90,14 @@ interface UiWorkflowSummaryProps {
   style?: StyleProp<ViewStyle>;
 }
 
-interface UiPageHeaderProps {
+interface UiTabHeaderProps {
   title: string;
+  subtitle?: string;
+  right?: React.ReactNode;
+  style?: StyleProp<ViewStyle>;
+}
+
+interface UiPageHeaderProps extends UiTabHeaderProps {
   onBack: () => void;
   backLabel?: string;
   backIcon?: IconName;
@@ -107,7 +106,6 @@ interface UiPageHeaderProps {
   rightDisabled?: boolean;
   rightLoading?: boolean;
   onRightPress?: () => void;
-  style?: StyleProp<ViewStyle>;
 }
 
 export function UiListSection({ children, style }: UiListSectionProps) {
@@ -131,8 +129,24 @@ export function UiSafeBottomBar({ children, style }: UiSafeBottomBarProps) {
   );
 }
 
+export function UiTabHeader({ title, subtitle, right, style }: UiTabHeaderProps) {
+  const { theme } = useTheme();
+  const styles = useResponsiveStyles(theme, getMenuStyles);
+  return (
+    <View style={[styles.tabHeader, style]}>
+      <View style={styles.textBlock}>
+        <Text accessibilityRole="header" style={styles.tabTitle}>{title}</Text>
+        {subtitle ? <Text style={styles.headerSubtitle}>{subtitle}</Text> : null}
+      </View>
+      {right}
+    </View>
+  );
+}
+
 export function UiPageHeader({
   title,
+  subtitle,
+  right,
   onBack,
   backLabel = '返回',
   backIcon = 'arrow-left',
@@ -149,22 +163,26 @@ export function UiPageHeader({
   return (
     <View style={[styles.pageHeader, style]}>
       <TouchableOpacity
-        style={styles.pageHeaderAction}
+        style={styles.headerTarget}
         activeOpacity={0.86}
         onPress={onBack}
         accessibilityRole="button"
         accessibilityLabel={backLabel}
       >
-        <Feather name={backIcon} size={20} color={theme.textPrimary} />
+        <View style={styles.pageHeaderAction}>
+          <AppIcon name={backIcon} size={20} color={theme.textPrimary} />
+        </View>
       </TouchableOpacity>
 
-      <Text style={styles.pageHeaderTitle} numberOfLines={1}>
-        {title}
-      </Text>
+      <View style={styles.textBlock}>
+        <Text accessibilityRole="header" style={[styles.pageHeaderTitle, subtitle && styles.withSubtitle]}
+          numberOfLines={2}>{title}</Text>
+        {subtitle ? <Text style={styles.headerSubtitle}>{subtitle}</Text> : null}
+      </View>
 
-      {rightIcon && onRightPress ? (
+      {right ?? (rightIcon && onRightPress ? (
         <TouchableOpacity
-          style={[styles.pageHeaderAction, (rightDisabled || rightLoading) && styles.itemDisabled]}
+          style={[styles.headerTarget, (rightDisabled || rightLoading) && styles.itemDisabled]}
           activeOpacity={0.86}
           disabled={rightDisabled || rightLoading}
           onPress={onRightPress}
@@ -172,15 +190,15 @@ export function UiPageHeader({
           accessibilityLabel={rightLabel || title}
           accessibilityState={{ disabled: Boolean(rightDisabled || rightLoading), busy: rightLoading }}
         >
-          {rightLoading ? (
-            <ActivityIndicator size="small" color={theme.textPrimary} />
-          ) : (
-            <Feather name={rightIcon} size={19} color={theme.textPrimary} />
-          )}
+          <View style={styles.pageHeaderAction}>
+            {rightLoading ? (
+              <ActivityIndicator size="small" color={theme.textPrimary} />
+            ) : (
+              <AppIcon name={rightIcon} size={19} color={theme.textPrimary} />
+            )}
+          </View>
         </TouchableOpacity>
-      ) : (
-        <View style={styles.pageHeaderActionSpacer} />
-      )}
+      ) : subtitle ? null : <View style={styles.headerTarget} />)}
     </View>
   );
 }
@@ -227,7 +245,7 @@ export function UiListItem({
         {loading ? (
           <ActivityIndicator size="small" color={color} />
         ) : (
-          <Feather name={icon} size={compact ? 15 : 18} color={color} />
+          <AppIcon name={icon} size={compact ? 19 : 22} color={color} ink={getIconInk(theme)} />
         )}
       </View>
 
@@ -250,7 +268,7 @@ export function UiListItem({
       {isSwitch ? (
         <UiSwitchVisual value={switchValue} />
       ) : rightText ? (
-        <Text style={[styles.rightText, { color }]} numberOfLines={1}>
+        <Text style={[styles.rightText, { color, backgroundColor: getUiRedesignIconBackground(theme, color) }]} numberOfLines={1}>
           {rightText}
         </Text>
       ) : (
@@ -277,7 +295,6 @@ export function UiToolbarButton({
   label,
   accessibilityLabel,
   icon,
-  assetIcon,
   color,
   variant,
   size = 'default',
@@ -296,23 +313,7 @@ export function UiToolbarButton({
   const resolvedVariant: UiButtonVariant =
     variant ?? (danger ? 'danger' : primary ? 'primary' : 'secondary');
   const isCompact = compact || size === 'compact';
-  const variantColor =
-    color ||
-    {
-      primary: theme.accent,
-      secondary: theme.accent,
-      success: theme.success,
-      warning: theme.warning,
-      danger: theme.error,
-      text: theme.accent,
-    }[resolvedVariant];
-  const isFilled =
-    resolvedVariant === 'primary' ||
-    resolvedVariant === 'success' ||
-    resolvedVariant === 'warning' ||
-    resolvedVariant === 'danger';
-  const isText = resolvedVariant === 'text';
-  const contentColor = isFilled ? theme.buttonPrimaryText : variantColor;
+  const { color: contentColor, ...surface } = getUiActionColors(theme, resolvedVariant, disabled && !loading, color);
   const iconSize = isCompact ? 14 : 16;
 
   return (
@@ -322,28 +323,20 @@ export function UiToolbarButton({
       style={[
         styles.toolbarButton,
         isCompact ? styles.toolbarButtonCompact : styles.toolbarButtonDefault,
-        {
-          backgroundColor: isFilled
-            ? variantColor
-            : isText
-              ? 'transparent'
-              : theme.backgroundDefault,
-          borderColor: isText ? 'transparent' : variantColor,
-        },
-        disabled && styles.itemDisabled,
+        surface,
+        resolvedVariant === 'primary' && !color && !disabled && getUiPrimaryLight(theme),
         style,
       ]}
       onPress={onPress}
-      disabled={disabled || loading}
+      disabled={Boolean(disabled || loading)}
+      busy={loading}
       activeScale={0.985}
       activeOpacity={0.9}
     >
       {loading ? (
         <ActivityIndicator size="small" color={contentColor} />
-      ) : assetIcon ? (
-        <UiAssetIcon name={assetIcon} size={isCompact ? 15 : 17} />
       ) : icon ? (
-        <Feather name={icon} size={iconSize} color={contentColor} />
+        <AppIcon name={icon} size={iconSize} color={contentColor} />
       ) : null}
       <Text
         style={[
@@ -378,7 +371,7 @@ export function UiTag({ label, color, icon, tone = 'soft', style }: UiTagProps) 
         style,
       ]}
     >
-      {icon ? <Feather name={icon} size={11} color={isSolid ? theme.white : color} /> : null}
+      {icon ? <AppIcon name={icon} size={11} color={isSolid ? theme.white : color} /> : null}
       <Text style={[styles.tagText, { color: isSolid ? theme.white : color }]} numberOfLines={1}>
         {label}
       </Text>
@@ -386,30 +379,7 @@ export function UiTag({ label, color, icon, tone = 'soft', style }: UiTagProps) 
   );
 }
 
-export function UiInput({
-  leftElement,
-  rightElement,
-  active,
-  containerStyle,
-  style,
-  placeholderTextColor,
-  ...props
-}: UiInputProps) {
-  const { theme } = useTheme();
-  const styles = useResponsiveStyles(theme, createStyles);
-
-  return (
-    <View style={[styles.inputShell, active && styles.inputShellActive, containerStyle]}>
-      {leftElement}
-      <TextInput
-        style={[styles.input, style]}
-        placeholderTextColor={placeholderTextColor || theme.textMuted}
-        {...props}
-      />
-      {rightElement}
-    </View>
-  );
-}
+export { UiInput } from '@/components/UiInput';
 
 export function UiWorkflowSummary({ items, style }: UiWorkflowSummaryProps) {
   const { theme } = useTheme();
@@ -429,7 +399,7 @@ export function UiWorkflowSummary({ items, style }: UiWorkflowSummaryProps) {
                 {item.value}
               </Text>
               {item.onPress ? (
-                <Feather name="chevron-right" size={14} color={theme.textMuted} />
+                <AppIcon name="chevron-right" size={14} color={theme.textMuted} />
               ) : null}
             </View>
           </>
@@ -439,7 +409,7 @@ export function UiWorkflowSummary({ items, style }: UiWorkflowSummaryProps) {
           return (
             <AnimatedButton
               key={item.key}
-              style={[styles.workflowItem, !isLast && styles.workflowItemSeparated]}
+              style={[styles.workflowItem, styles.interactiveRow, !isLast && styles.workflowItemSeparated]}
               onPress={item.onPress}
               activeScale={0.985}
               activeOpacity={0.9}
@@ -464,13 +434,25 @@ const createStyles = (theme: Theme) =>
     section: {
       gap: UI_REDESIGN_TOKENS.spacing.sectionGap,
     },
+    tabHeader: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: Spacing.sm,
+    },
+    tabTitle: { ...Typography.h3, color: theme.textPrimary },
+    headerSubtitle: { ...Typography.caption, color: theme.textSecondary },
     pageHeader: {
       minHeight: 50,
       flexDirection: 'row',
       alignItems: 'center',
-      paddingHorizontal: UI_REDESIGN_TOKENS.spacing.pageX,
-      paddingVertical: Spacing.xs,
-      gap: Spacing.sm,
+      paddingHorizontal: UI_REDESIGN_TOKENS.spacing.pageX - 5,
+      gap: Spacing.xs,
+    },
+    headerTarget: {
+      width: MIN_TOUCH_TARGET,
+      height: MIN_TOUCH_TARGET,
+      alignItems: 'center',
+      justifyContent: 'center',
     },
     pageHeaderAction: {
       width: 38,
@@ -482,15 +464,11 @@ const createStyles = (theme: Theme) =>
       borderWidth: UI_REDESIGN_TOKENS.border.thin,
       borderColor: theme.borderLight,
     },
-    pageHeaderActionSpacer: {
-      width: 38,
-      height: 38,
-    },
+    withSubtitle: { textAlign: 'left' },
     pageHeaderTitle: {
-      flex: 1,
       minWidth: 0,
       ...UI_REDESIGN_TOKENS.typography.title,
-      fontWeight: '800',
+      fontWeight: '700',
       color: theme.textPrimary,
       textAlign: 'center',
       includeFontPadding: false,
@@ -502,11 +480,7 @@ const createStyles = (theme: Theme) =>
       gap: Spacing.sm,
       paddingHorizontal: UI_REDESIGN_TOKENS.spacing.itemX,
       paddingVertical: UI_REDESIGN_TOKENS.spacing.itemY,
-      borderRadius: UI_REDESIGN_TOKENS.radius.card,
-      backgroundColor: theme.backgroundDefault,
-      borderWidth: UI_REDESIGN_TOKENS.border.width,
-      borderColor: theme.border,
-      ...getUiRedesignShadow(theme),
+      ...getUiSurface(theme),
     },
     itemCompact: {
       minHeight: 52,
@@ -569,48 +543,20 @@ const createStyles = (theme: Theme) =>
       fontWeight: '800',
       includeFontPadding: false,
     },
-    inputShell: {
-      minHeight: UI_REDESIGN_TOKENS.size.inputHeight,
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: Spacing.xs,
-      paddingHorizontal: Spacing.sm,
-      borderRadius: UI_REDESIGN_TOKENS.radius.card,
-      backgroundColor: theme.backgroundDefault,
-      borderWidth: UI_REDESIGN_TOKENS.border.width,
-      borderColor: theme.border,
-      ...getUiRedesignShadow(theme),
-    },
-    inputShellActive: {
-      borderColor: theme.primary,
-      backgroundColor: getUiRedesignIconBackground(theme, theme.primary),
-    },
-    input: {
-      flex: 1,
-      minWidth: 0,
-      paddingVertical: 0,
-      ...UI_REDESIGN_TOKENS.typography.input,
-      color: theme.textPrimary,
-    },
     workflowSummary: {
       marginHorizontal: UI_REDESIGN_TOKENS.spacing.pageX,
-      marginBottom: 0,
-      overflow: 'hidden',
-      borderRadius: UI_REDESIGN_TOKENS.radius.card,
-      backgroundColor: theme.backgroundDefault,
-      borderWidth: UI_REDESIGN_TOKENS.border.thin,
-      borderColor: theme.borderLight,
-      ...getUiRedesignShadow(theme),
+      borderTopWidth: UI_REDESIGN_TOKENS.border.thin,
+      borderTopColor: theme.borderLight,
     },
+    interactiveRow: { minHeight: MIN_TOUCH_TARGET },
     workflowItem: {
-      minHeight: 34,
+      minHeight: 32,
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'space-between',
-      paddingHorizontal: Spacing.md,
+      paddingHorizontal: 0,
       paddingVertical: 1,
       gap: Spacing.md,
-      backgroundColor: theme.backgroundDefault,
     },
     workflowItemSeparated: {
       borderBottomWidth: UI_REDESIGN_TOKENS.border.thin,
@@ -657,8 +603,8 @@ const createStyles = (theme: Theme) =>
       minWidth: 0,
     },
     title: {
-      fontSize: rf(14),
-      lineHeight: rf(20),
+      fontSize: rf(15),
+      lineHeight: rf(21),
       fontWeight: '700',
       color: theme.textPrimary,
     },
@@ -667,8 +613,8 @@ const createStyles = (theme: Theme) =>
     },
     subtitle: {
       marginTop: 2,
-      fontSize: rf(11),
-      lineHeight: rf(15),
+      fontSize: rf(12),
+      lineHeight: rf(16),
       color: theme.textMuted,
     },
     metaText: {
@@ -678,7 +624,11 @@ const createStyles = (theme: Theme) =>
       fontWeight: '700',
     },
     rightText: {
-      maxWidth: 72,
+      maxWidth: 88,
+      paddingHorizontal: Spacing.xs,
+      paddingVertical: 3,
+      borderRadius: UI_REDESIGN_TOKENS.radius.control,
+      overflow: 'hidden',
       fontSize: rf(12),
       fontWeight: '700',
       flexShrink: 0,

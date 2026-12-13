@@ -1,16 +1,18 @@
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { useOverlayActivity } from '@/hooks/useOverlayActivity';
-import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ComponentProps, type Ref } from 'react';
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from 'react';
 import { useIsFocused } from 'expo-router/react-navigation';
 import { ActivityIndicator, AppState, Platform, StyleSheet, TextInput, View, type NativeSyntheticEvent, type TextInputSubmitEditingEventData, type TextInputProps, type ViewProps } from 'react-native';
-import { Feather } from '@expo/vector-icons';
-import { BorderRadius, BorderWidth, Spacing, Typography } from '@/constants/theme';
+import { AppIcon, type AppIconName } from '@/components/AppIcon';
+import { BorderWidth, Spacing, Typography } from '@/constants/theme';
+import { getUiPrimaryLight, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
+import { MIN_TOUCH_TARGET } from '@/utils/responsive';
 import { useTheme } from '@/hooks/useTheme';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { WARNING_FEEDBACK_DURATION_MS } from '@/utils/feedbackTiming';
 
-type FeatherIconName = ComponentProps<typeof Feather>['name'];
 const ANDROID_FOCUS_RETRY_MS = 160;
+const webScanField = Platform.OS === 'web' ? { dataSet: { warehouseScan: 'true' } } : undefined;
 
 export interface WarehouseScanInputHandle {
   focus: (delay?: number) => void;
@@ -30,7 +32,7 @@ export interface WarehouseScanInputProps extends TextInputProps {
   /** Reset visual feedback when the active document, warehouse, or account changes. */
   rejectionScope?: string;
   containerProps?: ViewProps;
-  actionIcon?: FeatherIconName;
+  actionIcon?: AppIconName;
   actionLabel: string;
   actionDisabled?: boolean;
   actionLoading?: boolean;
@@ -221,6 +223,7 @@ export function WarehouseScanInput({
   return (
     <View
       {...containerProps}
+      {...webScanField}
       style={[
         styles.container,
         {
@@ -314,11 +317,7 @@ export function WarehouseScanInput({
         }}
       />
       <TouchableOpacity
-        style={[
-          styles.actionButton,
-          { backgroundColor: theme.primary },
-          disabled && styles.actionButtonDisabled,
-        ]}
+        style={styles.actionTarget}
         activeOpacity={0.86}
         accessibilityRole="button"
         accessibilityLabel={actionLabel}
@@ -329,11 +328,16 @@ export function WarehouseScanInput({
           focusScanner();
         }}
       >
-        {actionLoading || processing ? (
-          <ActivityIndicator size="small" color={theme.buttonPrimaryText} />
-        ) : (
-          <Feather name={actionIcon} size={19} color={theme.buttonPrimaryText} />
-        )}
+        <View style={[
+          styles.actionButton, { backgroundColor: theme.primary },
+          !disabled && getUiPrimaryLight(theme), disabled && styles.actionButtonDisabled,
+        ]}>
+          {actionLoading || processing ? (
+            <ActivityIndicator size="small" color={theme.buttonPrimaryText} />
+          ) : (
+            <AppIcon name={actionIcon} size={19} color={theme.buttonPrimaryText} />
+          )}
+        </View>
       </TouchableOpacity>
       {rejection && (
         <View
@@ -352,12 +356,12 @@ const createStyles = () => StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: Spacing.xs,
-    marginHorizontal: Spacing.sm,
+    marginHorizontal: UI_REDESIGN_TOKENS.spacing.pageX,
     marginVertical: Spacing.sm,
     paddingLeft: Spacing.md,
-    paddingRight: 4,
-    paddingVertical: 4,
-    borderRadius: BorderRadius.lg,
+    paddingRight: 1,
+    paddingVertical: 1,
+    borderRadius: UI_REDESIGN_TOKENS.radius.card,
     borderWidth: BorderWidth.normal,
     flexShrink: 0,
   },
@@ -367,7 +371,7 @@ const createStyles = () => StyleSheet.create({
     right: -BorderWidth.normal,
     bottom: -BorderWidth.normal,
     left: -BorderWidth.normal,
-    borderRadius: BorderRadius.lg,
+    borderRadius: UI_REDESIGN_TOKENS.radius.card,
     borderWidth: Math.max(2, BorderWidth.thick),
   },
   input: {
@@ -377,12 +381,18 @@ const createStyles = () => StyleSheet.create({
     ...Typography.smallMedium,
     includeFontPadding: false,
   },
-  actionButton: {
-    width: 40,
-    height: 40,
+  actionTarget: {
+    width: MIN_TOUCH_TARGET,
+    height: MIN_TOUCH_TARGET,
     alignItems: 'center',
     justifyContent: 'center',
-    borderRadius: BorderRadius.md,
+  },
+  actionButton: {
+    width: 42,
+    height: 42,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: UI_REDESIGN_TOKENS.radius.control,
   },
   actionButtonDisabled: {
     opacity: 0.48,

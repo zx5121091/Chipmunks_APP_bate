@@ -2,7 +2,7 @@ import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import type { Tabs } from 'expo-router';
 import { Animated, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon, getIconInk } from '@/components/AppIcon';
 import { BorderRadius, BorderWidth, Typography } from '@/constants/theme';
 import { useTheme } from '@/hooks/useTheme';
 import { APP_MOTION } from '@/constants/motion';
@@ -49,7 +49,7 @@ export function WarehouseBottomNavigation({ state, navigation, insets }: Warehou
       paddingRight: (isCompact ? 12 : 16) + insets.right,
       paddingTop: 5,
       paddingBottom: (isCompact ? 6 : 8) + insets.bottom,
-      borderTopWidth: BorderWidth.normal,
+      borderTopWidth: BorderWidth.thin,
       borderTopColor: theme.border,
       backgroundColor: theme.backgroundDefault,
     },
@@ -92,7 +92,7 @@ export function WarehouseBottomNavigation({ state, navigation, insets }: Warehou
             accessibilityRole="tab" accessibilityLabel={item.label}
             accessibilityState={{ selected }}>
             <TabIndicator style={styles.indicator} color={theme.primary} selected={selected} />
-            <Feather name={item.icon} size={19} color={color} />
+            <AppIcon name={item.icon} size={21} color={color} ink={selected ? getIconInk(theme) : undefined} />
             <Text style={[styles.label, { color, fontWeight: selected ? '800' : '600' }]}>{item.label}</Text>
           </TouchableOpacity>
         );

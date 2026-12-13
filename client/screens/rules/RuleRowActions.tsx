@@ -1,6 +1,6 @@
 import { Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { AppPressable } from '@/components/AppPressable';
 import { AppModal } from '@/components/AppModal';
 import { AppModalViewport } from '@/components/AppModalViewport';
@@ -32,7 +32,7 @@ export function RuleRowActions({ visible, title, detail, options, onClose, onPre
             style={{ minHeight: 48, paddingVertical: Spacing.sm, flexDirection: 'row', alignItems: 'center', gap: Spacing.sm,
               borderBottomWidth: 1, borderBottomColor: theme.border, opacity: option.disabled ? 0.5 : 1 }}>
             <Text style={{ ...Typography.smallMedium, color: option.danger ? theme.error : theme.textPrimary, flex: 1 }}>{option.label}</Text>
-            {option.selected && <Feather name="check" size={18} color={theme.primary} />}
+            {option.selected && <AppIcon name="check" size={18} color={theme.primary} />}
           </AppPressable>)}
         </View>
       </AppModalCard>

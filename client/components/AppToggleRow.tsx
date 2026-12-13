@@ -1,7 +1,7 @@
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 
 import { Text, View } from 'react-native';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { useTheme } from '@/hooks/useTheme';
 import { BorderWidth, Spacing, Typography } from '@/constants/theme';
 import { UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
@@ -47,7 +47,7 @@ export function AppToggleRow({ title, description, checked, onPress }: AppToggle
           alignItems: 'center',
         }}
       >
-        {checked ? <Feather name="check" size={13} color={theme.buttonPrimaryText} /> : null}
+        {checked ? <AppIcon name="check" size={13} color={theme.buttonPrimaryText} /> : null}
       </View>
 
       <View style={{ flex: 1, paddingTop: 1 }}>

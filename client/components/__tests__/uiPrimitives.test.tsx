@@ -2,6 +2,11 @@ import TestRenderer, { act } from 'react-test-renderer';
 import { ActivityIndicator, Dimensions, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { useTheme } from '@/hooks/useTheme';
 import { Colors, Typography } from '@/constants/theme';
+import { UI_REDESIGN_TOKENS, getUiActionColors, getUiPrimaryLight, getUiSurface } from '@/constants/uiRedesign';
+import { MIN_TOUCH_TARGET } from '@/utils/responsive';
+import { AppModalActions } from '../AppModalActions';
+import { WarehouseChoice } from '../WarehouseChoice';
+import { AppPressable } from '../AppPressable';
 import { AppFormField } from '../AppFormField';
 import { AppPillToast } from '../AppPillToast';
 import { CustomAlert } from '../CustomAlert';
@@ -67,7 +72,8 @@ describe('shared UI visual contracts', () => {
       const wide = StyleSheet.flatten(button.props.style);
       expect(wide.paddingHorizontal).toBeGreaterThanOrEqual(narrow);
       expect(wide.paddingHorizontal).toBeLessThanOrEqual(16);
-      expect(wide.height).toBe(44);
+      expect(wide.height).toBe(MIN_TOUCH_TARGET);
+      expect(wide.minHeight).toBeGreaterThanOrEqual(48);
       expect(button.props.containerStyle).toBe(outer);
       expect(root!.root.findAllByType(Text).some(node => node.props.children === '确认另建并打印')).toBe(true);
       await act(async () => { resize(320, 640); });
@@ -75,6 +81,68 @@ describe('shared UI visual contracts', () => {
     } finally {
       if (root) await act(async () => { root!.unmount(); });
       Dimensions.set({ window: originalWindow, screen: originalScreen });
+    }
+  });
+
+  it.each(['light', 'dark'] as const)('shares action hierarchy across choices, toolbar and dialog in %s', async scheme => {
+    setTheme(scheme);
+    const theme = Colors[scheme];
+    const press = jest.fn();
+    let root: TestRenderer.ReactTestRenderer | undefined;
+    try {
+      await act(async () => {
+        root = TestRenderer.create(<>
+          <UiToolbarButton compact label="打印" primary onPress={press} />
+          <AppModalActions primaryLabel="提交" onPrimaryPress={press} secondaryLabel="取消" onSecondaryPress={press} />
+          <WarehouseChoice selected label="上海花栗鼠" role="radio" onPress={press} />
+          <WarehouseChoice selected={false} label="无锡笃能" disabled onPress={press} />
+          <WarehouseChoice selected label="上海花栗鼠" busy onPress={press} />
+        </>);
+      });
+      const [toolbar, cancel, submit, selected, unavailable, switching] = root!.root.findAllByType(AppPressable);
+      const style = (node: TestRenderer.ReactTestInstance) => StyleSheet.flatten(node.props.style);
+      for (const node of [toolbar, cancel, submit, selected, unavailable]) {
+        expect(style(node).minHeight).toBeGreaterThanOrEqual(48);
+        expect(style(node).borderRadius).toBe(UI_REDESIGN_TOKENS.radius.control);
+      }
+      for (const node of [toolbar, submit, selected]) {
+        expect(style(node).backgroundColor).toBe(theme.primary);
+      }
+      expect(style(cancel).backgroundColor).toBe(theme.backgroundDefault);
+      expect(style(unavailable).backgroundColor).toBe(theme.backgroundInset);
+      expect(unavailable.props.disabled).toBe(true);
+      expect(switching.props.disabled).toBe(true);
+      expect(style(switching)).toEqual(style(selected));
+      expect(selected.props.accessibilityState.checked).toBe(true);
+      expect(getUiActionColors(theme, 'danger').backgroundColor).toBe(theme.error);
+      expect(getUiActionColors(theme, 'text').color).toBe(theme.accent);
+      if (scheme === 'dark') expect(getUiPrimaryLight(theme)).toBeUndefined();
+    } finally {
+      if (root) await act(async () => root!.unmount());
+    }
+  });
+
+  it('keeps header hit areas stable and recomputes card geometry on resize', async () => {
+    const original = { window: Dimensions.get('window'), screen: Dimensions.get('screen') };
+    let root: TestRenderer.ReactTestRenderer | undefined;
+    try {
+      await act(async () => {
+        root = TestRenderer.create(<>
+          <UiPageHeader title="出库订单" subtitle="查询订单和出库记录" onBack={jest.fn()} />
+          <UiListItem title="同步助手" icon="monitor" color={Colors.light.primary} onPress={jest.fn()} />
+        </>);
+      });
+      for (const [width, fontScale] of [[320, 1.3], [349, 1], [360, 1.3], [600, 1], [768, 1], [1024, 1.3], [320, 1]]) {
+        const viewport = { width, height: 640, scale: 1, fontScale };
+        await act(async () => { Dimensions.set({ window: viewport, screen: viewport }); });
+        const header = root!.root.findByType(UiPageHeader).findByType(AppPressable);
+        expect(StyleSheet.flatten(header.props.style)).toMatchObject({ width: 48, height: 48 });
+        const item = root!.root.findByType(AnimatedButton);
+        expect(StyleSheet.flatten(item.props.style)).toMatchObject(getUiSurface(Colors.light));
+      }
+    } finally {
+      if (root) await act(async () => root!.unmount());
+      Dimensions.set(original);
     }
   });
 

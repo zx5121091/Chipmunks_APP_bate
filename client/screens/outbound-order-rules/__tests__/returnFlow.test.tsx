@@ -18,9 +18,19 @@ jest.mock('expo-router', () => ({
   useFocusEffect: (callback: () => (() => void) | void) => require('react').useEffect(callback, [callback]),
 }));
 jest.mock('@/hooks/useSafeRouter', () => ({ useSafeRouter: () => mockRouter }));
-jest.mock('@/hooks/useTheme', () => ({ useTheme: () => ({ theme: {}, isDark: false }) }));
+jest.mock('@/hooks/useTheme', () => ({
+  useTheme: () => ({ theme: require('@/constants/theme').Colors.light, isDark: false }),
+}));
 jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0 }) }));
-jest.mock('../styles', () => ({ createStyles: () => ({}) }));
+it.each(['light', 'dark'] as const)('keeps a solid surface under configured cards with Android elevation in %s mode', mode => {
+  const { createStyles } = jest.requireActual('../styles');
+  const { Colors } = jest.requireActual('@/constants/theme');
+  const theme = Colors[mode];
+  const styles = createStyles(theme);
+  const card = { ...styles.warehouseCard, ...styles.warehouseCardConfigured };
+  expect(card.backgroundColor).toBe(theme.backgroundDefault);
+  expect(styles.warehouseIconConfigured.backgroundColor).toBe(theme.success);
+});
 jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
 jest.mock('@/components/AppEmptyState', () => ({ AppEmptyState: 'Empty' }));
 jest.mock('@/components/AppModalActions', () => ({ AppModalActions: 'Actions' }));

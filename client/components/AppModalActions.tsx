@@ -2,7 +2,8 @@ import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 
 import { StyleProp, Text, View, ViewStyle } from 'react-native';
 import { useTheme } from '@/hooks/useTheme';
-import { BorderRadius, BorderWidth, Spacing, Typography } from '@/constants/theme';
+import { BorderWidth, Spacing, Typography } from '@/constants/theme';
+import { getUiActionColors, getUiPrimaryLight, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { MIN_TOUCH_TARGET } from '@/utils/responsive';
 import { feedbackCancel, feedbackConfirm } from '@/utils/feedback';
 
@@ -30,22 +31,14 @@ export function AppModalActions({
   containerStyle,
 }: AppModalActionsProps) {
   const { theme } = useTheme();
-  const secondaryColors =
-    secondaryVariant === 'danger'
-      ? {
-          backgroundColor: theme.error,
-          borderColor: theme.error,
-          textColor: theme.buttonPrimaryText,
-        }
-      : {
-          backgroundColor: theme.backgroundTertiary,
-          borderColor: theme.border,
-          textColor: theme.textSecondary,
-        };
-  const primaryColors =
-    primaryVariant === 'danger'
-      ? { backgroundColor: theme.error, textColor: theme.buttonPrimaryText }
-      : { backgroundColor: theme.primary, textColor: theme.buttonPrimaryText };
+  const { color: secondaryColor, ...secondarySurface } = getUiActionColors(theme, secondaryVariant, secondaryDisabled);
+  const { color: primaryColor, ...primarySurface } = getUiActionColors(theme, primaryVariant, primaryDisabled);
+  const buttonStyle: ViewStyle = {
+    flex: 1, minWidth: 0, minHeight: MIN_TOUCH_TARGET,
+    borderRadius: UI_REDESIGN_TOKENS.radius.control, borderWidth: BorderWidth.thin,
+    alignItems: 'center', justifyContent: 'center',
+    paddingHorizontal: Spacing.sm, paddingVertical: Spacing.xs,
+  };
 
   return (
     <View
@@ -62,18 +55,7 @@ export function AppModalActions({
     >
       {secondaryLabel ? (
         <TouchableOpacity
-          style={{
-            flex: 1,
-            minHeight: MIN_TOUCH_TARGET,
-            borderRadius: BorderRadius.md,
-            borderWidth: BorderWidth.normal,
-            borderColor: secondaryColors.borderColor,
-            backgroundColor: secondaryColors.backgroundColor,
-            alignItems: 'center',
-            justifyContent: 'center',
-            paddingHorizontal: Spacing.md,
-            opacity: secondaryDisabled ? 0.55 : 1,
-          }}
+          style={[buttonStyle, secondarySurface]}
           activeOpacity={0.86}
           accessibilityRole="button"
           accessibilityState={{ disabled: secondaryDisabled }}
@@ -83,28 +65,14 @@ export function AppModalActions({
             onSecondaryPress?.();
           }}
         >
-          <Text style={{ ...Typography.bodyMedium, color: secondaryColors.textColor }}>
+          <Text style={{ ...Typography.bodyMedium, color: secondaryColor, textAlign: 'center' }}>
             {secondaryLabel}
           </Text>
         </TouchableOpacity>
       ) : null}
 
       <TouchableOpacity
-        style={{
-          flex: 1,
-          minHeight: MIN_TOUCH_TARGET,
-          borderRadius: BorderRadius.md,
-          backgroundColor: primaryDisabled ? theme.textMuted : primaryColors.backgroundColor,
-          alignItems: 'center',
-          justifyContent: 'center',
-          paddingHorizontal: Spacing.md,
-          opacity: primaryDisabled ? 0.65 : 1,
-          shadowColor: primaryColors.backgroundColor,
-          shadowOffset: { width: 0, height: 6 },
-          shadowOpacity: primaryDisabled ? 0 : theme.isDark ? 0.16 : 0.18,
-          shadowRadius: 10,
-          elevation: primaryDisabled ? 0 : 2,
-        }}
+        style={[buttonStyle, primarySurface, primaryVariant === 'primary' && !primaryDisabled && getUiPrimaryLight(theme)]}
         activeOpacity={0.86}
         accessibilityRole="button"
         accessibilityState={{ disabled: primaryDisabled }}
@@ -114,7 +82,7 @@ export function AppModalActions({
           onPrimaryPress();
         }}
       >
-        <Text style={{ ...Typography.dialogAction, color: primaryColors.textColor }}>
+        <Text style={{ ...Typography.dialogAction, color: primaryColor, textAlign: 'center' }}>
           {primaryLabel}
         </Text>
       </TouchableOpacity>

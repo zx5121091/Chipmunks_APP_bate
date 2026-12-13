@@ -40,7 +40,7 @@
       --overlay: #fbfcfe;
       --overlay-foreground: var(--foreground);
 
-      --muted: #72839a;
+      --muted: #526881;
 
       --default: #f5f8fb;
       --default-foreground: #10233b;
@@ -76,10 +76,9 @@
 
       /* Shadows */
       --surface-shadow:
-        0 10px 30px 0 rgba(16, 35, 59, 0.08), 0 4px 12px 0 rgba(16, 35, 59, 0.06),
-        0 1px 0 0 rgba(255, 255, 255, 0.65) inset;
+        0 1px 2px rgba(21, 58, 95, 0.04), 0 4px 9px rgba(23, 58, 94, 0.05);
       --overlay-shadow:
-        0 20px 48px 0 rgba(16, 35, 59, 0.18), 0 8px 18px 0 rgba(16, 35, 59, 0.12);
+        0 9px 20px rgba(12, 30, 55, 0.19), 0 2px 4px rgba(11, 32, 53, 0.11);
       --field-shadow:
         0 4px 10px 0 rgba(16, 35, 59, 0.05);
     }
@@ -266,4 +265,14 @@
   --radius-2xl: calc(var(--radius) * 2); /* 1rem (16px) */
   --radius-3xl: calc(var(--radius) * 3); /* 1.5rem (24px) */
   --radius-4xl: calc(var(--radius) * 4); /* 2rem (32px) */
+}
+
+/* Web 扫码框的焦点环沿外框绘制，保留键盘提示和扫码按钮自己的焦点。 */
+[data-warehouse-scan]:has(> input:focus) {
+  outline: 2px solid var(--focus, #2f6fdd);
+  outline-offset: -2px;
+}
+
+[data-warehouse-scan]:has(> input:focus) > input {
+  outline: none;
 }

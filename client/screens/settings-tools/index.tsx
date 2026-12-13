@@ -1,12 +1,15 @@
+import { UiInput } from '@/components/UiInput';
 import { MotionChevron } from '@/components/AppMotion';
 import { MotionCollapse, MotionContent } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { ActivityIndicator, AppState, Keyboard, Linking, Platform, StyleSheet, Text, TextInput, View, ScrollView } from 'react-native';
+import { ActivityIndicator, AppState, Keyboard, Linking, Platform, StyleSheet, Text, View, ScrollView } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import * as IntentLauncher from 'expo-intent-launcher';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { Screen } from '@/components/Screen';
+import { UiPageHeader, UiToolbarButton } from '@/components/UiRedesign';
+import { getUiSurface, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { IntegerInput } from '@/components/IntegerInput';
 import { useTheme } from '@/hooks/useTheme';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
@@ -15,7 +18,7 @@ import { getSyncConnectionSnapshot, subscribeSyncConnection, refreshSyncConnecti
 import { getSyncConfigError, normalizeSyncConfig } from '@/utils/heartbeat';
 import { NETWORK_CONFIG, type SyncConfig } from '@/constants/config';
 import { describeBackupDiagnostic, readBackupDiagnostic } from '@/utils/backupDiagnostic';
-import { BorderRadius, Spacing, Typography } from '@/constants/theme';
+import { Spacing, Typography, type Theme } from '@/constants/theme';
 import { WarehouseScanInput, type WarehouseScanInputHandle } from '@/components/WarehouseScanInput';
 import { SyncPairingCamera } from '@/components/SyncPairingCamera';
 import { parseSyncPairingCode, verifySyncPairingConnection } from '@/utils/syncPairing';
@@ -208,19 +211,16 @@ export default function SettingsToolsScreen() {
   return <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'} disableAutoScroll>
     <MotionContent contentKey={camera ? 'camera' : mode} direction="fade" style={{ flex: 1 }}>
     {camera ? <SyncPairingCamera onClose={() => setCamera(false)} onError={() => { setCamera(false); setError('无法启动相机，请使用 PDA 扫描头，或检查系统相机权限'); }} onScan={raw => { setCamera(false); scan(raw); }} /> : <>
-    <View style={[styles.header, { borderBottomColor: theme.border }]}>
-      <TouchableOpacity style={styles.back} accessibilityRole="button" accessibilityLabel="返回设置" onPress={() => {
-        if (router.canGoBack()) router.back(); else router.replace('/settings');
-      }}><Feather name="arrow-left" size={22} color={theme.textPrimary} /></TouchableOpacity>
-      <Text style={[styles.title, textStyle]}>{title}</Text>
-    </View>
+    <UiPageHeader title={title} backLabel="返回设置" onBack={() => {
+      if (router.canGoBack()) router.back(); else router.replace('/settings');
+    }} />
     <ScrollView ref={scrollRef} keyboardDismissMode="on-drag" contentContainerStyle={[{ flexGrow: 1 }, styles.content, mode === 'nas' && styles.nasContent]} keyboardShouldPersistTaps="handled">
       {mode !== 'nas' && !!error && <Text accessibilityRole="alert" style={[styles.paragraph, { color: theme.error }]}>{error}</Text>}
       {mode === 'sync' && <View ref={connectionCard} onLayout={({ nativeEvent }) => { cardOffset.current = nativeEvent.layout.y; }}
-        style={[styles.connectionCard, { backgroundColor: theme.backgroundElevated, borderColor: theme.border }]}>
+        style={styles.connectionCard}>
         <View style={[styles.connectionHeading, { borderBottomColor: theme.border }]}>
           <View style={[styles.connectionIcon, { backgroundColor: theme.backgroundTertiary }]}>
-            <Feather name="monitor" size={22} color={theme.primary} />
+            <AppIcon name="monitor" size={22} color={theme.primary} />
           </View>
           <View style={{ flex: 1 }}>
             <Text style={[styles.label, textStyle]}>电脑连接</Text>
@@ -232,6 +232,7 @@ export default function SettingsToolsScreen() {
         </View>
         <Text style={[styles.connectionNote, mutedStyle]}>点击电脑同步助手的服务地址，打开连接二维码。手机与电脑需在同一网络。</Text>
         <WarehouseScanInput inputRef={scanRef} accessibilityLabel="扫描电脑连接二维码" placeholder="扫描电脑连接二维码"
+          containerProps={{ style: styles.connectionScanner }}
           value={scanText} onChangeText={scanChanged} onSubmitEditing={event => { if (event.nativeEvent.text.trim()) scan(event.nativeEvent.text); }}
           active={mode === 'sync' && !manual && !camera} autoFocus={!manual && !camera} processing={busy} editable={ready}
           actionIcon="camera" actionDisabled={!ready} actionLabel="使用相机扫描连接码" onActionPress={() => { clearScanTimer(); setScanText(''); scanRef.current?.clear(); setCamera(true); }} />
@@ -246,8 +247,8 @@ export default function SettingsToolsScreen() {
         <View style={styles.addressRow}>
           <View style={styles.ipField}>
             <Text style={[styles.label, mutedStyle]}>电脑 IP</Text>
-            <TextInput accessibilityLabel="电脑 IP"
-              style={[styles.input, { color: theme.textPrimary, borderColor: theme.border, backgroundColor: theme.backgroundDefault }]}
+            <UiInput accessibilityLabel="电脑 IP"
+              containerStyle={styles.input}
               value={config.ip} editable={ready && !busy} autoCapitalize="none" autoCorrect={false}
               placeholder="192.168.1.100" placeholderTextColor={theme.textMuted}
               onChangeText={value => change('ip', value)} />
@@ -262,8 +263,8 @@ export default function SettingsToolsScreen() {
         {manualError?.at === 'fields' && inlineError}
         <View style={styles.field}>
           <Text style={[styles.label, mutedStyle]}>配对密钥（选填）</Text>
-          <TextInput accessibilityLabel="配对密钥" secureTextEntry
-            style={[styles.input, { color: theme.textPrimary, borderColor: theme.border, backgroundColor: theme.backgroundDefault }]}
+          <UiInput accessibilityLabel="配对密钥" secureTextEntry
+            containerStyle={styles.input}
             value={config.pairingKey || ''} editable={ready && !busy} autoCapitalize="none" autoCorrect={false}
             placeholder="电脑开启配对时填写" placeholderTextColor={theme.textMuted} maxLength={128}
             onChangeText={value => change('pairingKey', value)} />
@@ -313,34 +314,26 @@ export default function SettingsToolsScreen() {
   </Screen>;
 }
 function ActionButton({ label, onPress, disabled = false }: { label: string; onPress: () => void; disabled?: boolean }) {
-  const { theme } = useTheme();
-  const styles = useResponsiveStyles(theme, createStyles);
-  return <TouchableOpacity accessibilityRole="button" onPress={onPress} disabled={disabled}
-    style={[styles.button, { backgroundColor: theme.primary, opacity: disabled ? 0.5 : 1 }]}>
-    <Text style={[styles.buttonText, { color: theme.buttonPrimaryText }]}>{label}</Text>
-  </TouchableOpacity>;
+  return <UiToolbarButton primary label={label} onPress={onPress} disabled={disabled}
+    containerStyle={{ marginVertical: Spacing.md }} />;
 }
-const createStyles = () => StyleSheet.create({
-  header: { flexDirection: 'row', alignItems: 'center', padding: Spacing.sm, borderBottomWidth: StyleSheet.hairlineWidth },
-  back: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center', marginRight: 8 },
-  title: { ...Typography.h4, flexShrink: 1 },
-  content: { padding: Spacing.md, paddingBottom: 40, width: '100%', maxWidth: 640, alignSelf: 'center' },
+const createStyles = (theme: Theme) => StyleSheet.create({
+  content: { paddingHorizontal: UI_REDESIGN_TOKENS.spacing.pageX, paddingTop: Spacing.sm, paddingBottom: 40, width: '100%', maxWidth: 640, alignSelf: 'center' },
   nasContent: { maxWidth: 448, minWidth: 0 },
   status: { ...Typography.h4, marginBottom: 8 },
   paragraph: { ...Typography.small, lineHeight: 22, marginBottom: 16 },
-  connectionCard: { borderWidth: 1, borderRadius: BorderRadius.xl, padding: 16 },
-  connectionHeading: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingBottom: 16, marginBottom: 20, borderBottomWidth: StyleSheet.hairlineWidth },
-  connectionIcon: { width: 42, height: 42, borderRadius: BorderRadius.md, alignItems: 'center', justifyContent: 'center' },
+  connectionCard: { ...getUiSurface(theme), padding: Spacing.md },
+  connectionScanner: { marginHorizontal: 0 },
+  connectionHeading: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, paddingBottom: Spacing.md, marginBottom: Spacing.md, borderBottomWidth: StyleSheet.hairlineWidth },
+  connectionIcon: { width: 38, height: 38, borderRadius: UI_REDESIGN_TOKENS.radius.card, alignItems: 'center', justifyContent: 'center' },
   connectionNote: { ...Typography.caption, lineHeight: 19, marginTop: 3 },
   addressRow: { flexDirection: 'row', gap: 10, marginBottom: 18 },
   ipField: { flex: 1, minWidth: 0 }, portField: { width: 78 },
   field: { marginBottom: 4 }, label: { ...Typography.smallMedium },
-  input: { minHeight: 48, borderWidth: 1, borderRadius: BorderRadius.md, padding: 12, marginTop: 8, ...Typography.body },
+  input: { marginTop: 8 },
   portInput: { minHeight: 48, marginTop: 8, paddingHorizontal: Spacing.xs },
-  button: { minHeight: 48, borderRadius: BorderRadius.md, padding: 12, alignItems: 'center', justifyContent: 'center', marginVertical: 12 },
-  buttonText: { ...Typography.smallMedium },
-  disclosure: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', borderWidth: 1, borderRadius: BorderRadius.md, padding: 12, minHeight: 48 },
-  diagnosticCard: { marginTop: Spacing.xs, paddingHorizontal: Spacing.sm, borderWidth: 1, borderRadius: BorderRadius.md },
+  disclosure: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', borderWidth: 1, borderRadius: UI_REDESIGN_TOKENS.radius.control, padding: 12, minHeight: 48, backgroundColor: theme.backgroundDefault },
+  diagnosticCard: { marginTop: Spacing.xs, paddingHorizontal: Spacing.sm, borderWidth: 1, borderRadius: UI_REDESIGN_TOKENS.radius.card },
   diagnosticRow: { flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.sm, paddingVertical: Spacing.xs },
   diagnosticLabel: { ...Typography.captionMedium, width: '35%', maxWidth: 88, minWidth: 0 },
   diagnosticValue: { ...Typography.caption, flex: 1, minWidth: 0, lineHeight: 18 },

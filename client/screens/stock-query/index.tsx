@@ -1,14 +1,14 @@
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { MotionContent } from '@/components/AppMotion';
-import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { useCallback, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, FlatList, Platform, Text, View, type NativeSyntheticEvent, type TextInputSubmitEditingEventData } from 'react-native';
+import { FlatList, Platform, Text, View, type NativeSyntheticEvent, type TextInputSubmitEditingEventData } from 'react-native';
 import { useFocusEffect } from 'expo-router';
-import { Feather } from '@expo/vector-icons';
 import { AppEmptyState } from '@/components/AppEmptyState';
 import { Screen } from '@/components/Screen';
 import { UiPageHeader, UiWorkflowSummary } from '@/components/UiRedesign';
 import { WarehouseScanInput, type WarehouseScanInputHandle } from '@/components/WarehouseScanInput';
+import { useToast } from '@/utils/toast';
+import { notifyAccountSwitch, WarehouseAccountRow, WarehouseWorkError, WarehouseWorkHeader, WarehouseWorkLoading, WarehouseWorkPanel } from '@/components/WarehouseWorkPanel';
 import { useTheme } from '@/hooks/useTheme';
 import { useSafeRouter } from '@/hooks/useSafeRouter';
 import {
@@ -41,13 +41,6 @@ type ParsedStockScan = {
   model: string;
   version: string;
 };
-
-const ACCOUNT_LABELS: Record<ErpAccountConfig['key'], string> = {
-  'wuxi-duneng': '无锡笃能',
-  'shanghai-chipmunk': '上海花栗鼠',
-};
-
-const getAccountLabel = (account: ErpAccountConfig) => ACCOUNT_LABELS[account.key] || account.name;
 
 const formatQueryCompletedAt = (timestamp: string) => {
   const completedAt = new Date(timestamp);
@@ -83,6 +76,7 @@ export default function StockQueryScreen() {
   const { theme, isDark } = useTheme();
   const styles = useResponsiveStyles(theme, createStyles);
   const router = useSafeRouter();
+  const { showToast, ToastContainer } = useToast();
   const inputRef = useRef<WarehouseScanInputHandle>(null);
   const autoSubmitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const screenActiveRef = useRef(false);
@@ -180,7 +174,7 @@ export default function StockQueryScreen() {
       {
         key: 'account',
         label: '账套',
-        value: getAccountLabel(selectedAccount),
+        value: selectedAccount.name,
         icon: 'briefcase' as const,
         color: theme.primary,
       },
@@ -243,7 +237,7 @@ export default function StockQueryScreen() {
         setLastQuery(null);
         clearStockQueryOutcome(account.key);
         if (!isErpAccountAvailable(account)) {
-          throw new Error(`${getAccountLabel(account)}账套暂未开放，暂不能查询库存`);
+          throw new Error(`${account.name}账套暂未开放，暂不能查询库存`);
         }
         const label = internalInput ? await requireActiveInternalLabel(rawContent) : null;
         const parsed = label ? { model: label.inventoryName, version: '' } : await parseStockScan(rawContent, rules);
@@ -341,46 +335,25 @@ export default function StockQueryScreen() {
     void handleQuery(pending.text);
   }, [handleInputChange, handleQuery]);
 
-  const renderAccountButton = useCallback(
-    (account: ErpAccountConfig) => {
-      const active = account.key === selectedAccount.key;
-      const available = isErpAccountAvailable(account);
-      return (
-        <TouchableOpacity
-          key={account.key}
-          style={[styles.accountButton, active && styles.accountButtonActive]}
-          activeOpacity={0.86}
-          disabled={querying}
-          onPress={() => {
-            if (queryingRef.current) return;
-            cancelScanSubmit(autoSubmitTimerRef);
-            inputRef.current?.clear({ discardPendingSubmits: true });
-            liveInputRef.current = '';
-            queryRevisionRef.current = ++inputRevisionRef.current;
-            pendingNativeSubmitTextRef.current = null;
+  const handleAccountChange = useCallback((account: ErpAccountConfig) => {
+    if (queryingRef.current || account.key === selectedAccountRef.current.key) return;
+    cancelScanSubmit(autoSubmitTimerRef);
+    inputRef.current?.clear({ discardPendingSubmits: true });
+    liveInputRef.current = '';
+    queryRevisionRef.current = ++inputRevisionRef.current;
+    pendingNativeSubmitTextRef.current = null;
 
-            selectedAccountRef.current = account;
-            rememberStockQueryAccount(account.key);
-            setSelectedAccount(account);
-            setInputValue('');
-            const outcome = available ? getStockQueryOutcome(account.key) : undefined;
-            setLastQuery(outcome?.result ?? null);
-            setErrorMessage(available ? outcome?.error ?? '' : `${getAccountLabel(account)}账套暂未开放，暂不能查询库存`);
-            focusScannerInput(120);
-          }}
-        >
-          <Text
-            style={[styles.accountButtonText, active && styles.accountButtonTextActive]}
-            numberOfLines={1}
-            adjustsFontSizeToFit
-          >
-            {available ? getAccountLabel(account) : `${getAccountLabel(account)}（未开放）`}
-          </Text>
-        </TouchableOpacity>
-      );
-    },
-    [focusScannerInput, querying, selectedAccount.key, styles]
-  );
+    selectedAccountRef.current = account;
+    rememberStockQueryAccount(account.key);
+    setSelectedAccount(account);
+    setInputValue('');
+    const available = isErpAccountAvailable(account);
+    const outcome = available ? getStockQueryOutcome(account.key) : undefined;
+    setLastQuery(outcome?.result ?? null);
+    setErrorMessage(available ? outcome?.error ?? '' : `${account.name}账套暂未开放，暂不能查询库存`);
+    focusScannerInput(120);
+    notifyAccountSwitch(showToast, account);
+  }, [focusScannerInput, showToast]);
 
   const renderStockRow = useCallback(
     ({ item }: { item: CurrentStockRow }) => (
@@ -413,7 +386,7 @@ export default function StockQueryScreen() {
   return (
     <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
       <View style={styles.container}>
-        <View style={styles.topPanel}>
+        <WarehouseWorkHeader>
           <UiPageHeader
             title="库存查询"
             onBack={() => router.back()}
@@ -423,9 +396,9 @@ export default function StockQueryScreen() {
           />
 
           <UiWorkflowSummary items={workflowSummaryItems} />
-        </View>
+        </WarehouseWorkHeader>
 
-        <View style={styles.accountPanel}>{ERP_ACCOUNTS.map(renderAccountButton)}</View>
+        <WarehouseAccountRow selected={selectedAccount} busy={querying} onChange={handleAccountChange} />
 
         <WarehouseScanInput
           inputRef={inputRef}
@@ -437,7 +410,7 @@ export default function StockQueryScreen() {
               ? '正在查询ERP库存'
               : selectedAccountAvailable
                 ? '库存扫码查询'
-                : `${getAccountLabel(selectedAccount)}账套暂未开放`
+                : `${selectedAccount.name}账套暂未开放`
           }
           value={inputValue}
           onChangeText={handleInputChange}
@@ -447,7 +420,7 @@ export default function StockQueryScreen() {
               ? '正在查询ERP库存...'
               : selectedAccountAvailable
                 ? '扫描物料二维码'
-                : `${getAccountLabel(selectedAccount)}账套暂未开放`
+                : `${selectedAccount.name}账套暂未开放`
           }
           placeholderTextColor={theme.textMuted}
           autoCapitalize="none"
@@ -465,73 +438,70 @@ export default function StockQueryScreen() {
           }}
         />
 
-        <MotionContent contentKey={querying ? 'loading' : errorMessage ? 'error' : lastQuery ? 'result' : 'empty'} direction="fade" style={{ flex: 1 }}><View style={styles.resultSection}>
-          {lastQuery ? (
-            <View style={styles.queryCard}>
-              <View style={styles.queryMain}>
-                <View style={styles.queryFieldRow}>
-                  <Text style={styles.queryLabel}>规格型号</Text>
-                  <Text style={styles.queryValue}>
-                    {lastQuery.specification}
+        <MotionContent contentKey={querying ? 'loading' : errorMessage ? 'error' : lastQuery ? 'result' : 'empty'} direction="fade" style={{ flex: 1 }}>
+          <WarehouseWorkPanel>
+            {lastQuery ? (
+              <View style={styles.queryCard}>
+                <View style={styles.queryMain}>
+                  <View style={styles.queryFieldRow}>
+                    <Text style={styles.queryLabel}>规格型号</Text>
+                    <Text style={styles.queryValue}>
+                      {lastQuery.specification}
+                    </Text>
+                  </View>
+                  <View style={styles.queryFieldRow}>
+                    <Text style={styles.queryLabel}>存货编码</Text>
+                    <Text style={styles.queryValue}>
+                      {lastQuery.inventoryCode}
+                    </Text>
+                  </View>
+                  <View style={styles.queryFieldRow}>
+                    <Text style={styles.queryLabel}>现存量合计</Text>
+                    <Text style={styles.queryValue}>{formatQuantity(stockQuantity)}</Text>
+                  </View>
+                  <Text style={styles.queryTime}>
+                    {`查询完成于 ${formatQueryCompletedAt(lastQuery.queriedAt)}\n查询时可能有约 30 秒缓存延迟`}
                   </Text>
                 </View>
-                <View style={styles.queryFieldRow}>
-                  <Text style={styles.queryLabel}>存货编码</Text>
-                  <Text style={styles.queryValue}>
-                    {lastQuery.inventoryCode}
-                  </Text>
+                <View style={styles.queryBadge}>
+                  <Text style={styles.queryBadgeText}>{stockRows.length} 仓库</Text>
                 </View>
-                <View style={styles.queryFieldRow}>
-                  <Text style={styles.queryLabel}>现存量合计</Text>
-                  <Text style={styles.queryValue}>{formatQuantity(stockQuantity)}</Text>
-                </View>
-                <Text style={styles.queryTime}>
-                  {`查询完成于 ${formatQueryCompletedAt(lastQuery.queriedAt)}\n查询时可能有约 30 秒缓存延迟`}
-                </Text>
               </View>
-              <View style={styles.queryBadge}>
-                <Text style={styles.queryBadgeText}>{stockRows.length} 仓库</Text>
-              </View>
-            </View>
-          ) : null}
+            ) : null}
 
-          {errorMessage ? (
-            <View style={styles.errorCard}>
-              <Feather name="alert-circle" size={18} color={theme.error} />
-              <Text style={styles.errorText}>{errorMessage}</Text>
-            </View>
-          ) : null}
+            {errorMessage ? (
+              <WarehouseWorkError message={errorMessage} placement="panel" />
+            ) : null}
 
-          {querying ? (
-            <View style={styles.loadingCard}>
-              <ActivityIndicator color={theme.primary} />
-              <Text style={styles.loadingText}>正在读取ERP库存...</Text>
-            </View>
-          ) : (
-            <FlatList
-              data={stockRows}
-              keyExtractor={stockKeyExtractor}
-              renderItem={renderStockRow}
-              style={styles.list}
-              contentContainerStyle={
-                !lastQuery && stockRows.length === 0 ? styles.listEmptyContent : styles.listContent
-              }
-              keyboardShouldPersistTaps="handled"
-              removeClippedSubviews={Platform.OS === 'android'}
-              ListEmptyComponent={
-                <AppEmptyState
-                  icon="search"
-                  title={lastQuery ? '当前账套暂无可显示的库存' : '等待查询'}
-                  description={lastQuery
-                    ? '仅显示当前账套现存量大于 0 的仓库'
-                    : '扫描物料二维码后显示现存量'}
-                  compact
-                  style={styles.empty}
-                />
-              }
-            />
-          )}
-        </View></MotionContent>
+            {querying ? (
+              <WarehouseWorkLoading message="正在读取ERP库存..." />
+            ) : (
+              <FlatList
+                data={stockRows}
+                keyExtractor={stockKeyExtractor}
+                renderItem={renderStockRow}
+                style={styles.list}
+                contentContainerStyle={
+                  !lastQuery && stockRows.length === 0 ? styles.listEmptyContent : styles.listContent
+                }
+                keyboardShouldPersistTaps="handled"
+                removeClippedSubviews={Platform.OS === 'android'}
+                ListEmptyComponent={
+                  <AppEmptyState
+                    icon="search"
+                    title={lastQuery ? '当前账套暂无可显示的库存' : '等待查询'}
+                    description={lastQuery
+                      ? '仅显示当前账套现存量大于 0 的仓库'
+                      : '扫描物料二维码后显示现存量'}
+                    compact
+                    style={styles.empty}
+                  />
+                }
+              />
+            )}
+          </WarehouseWorkPanel>
+        </MotionContent>
+        <ToastContainer />
       </View>
     </Screen>
   );

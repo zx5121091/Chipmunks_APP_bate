@@ -2,8 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Keyboard, ScrollView, Text, View, useWindowDimensions, type ViewStyle } from 'react-native';
 import { AppModal } from '@/components/AppModal';
 import { AppModalCard } from '@/components/AppModalCard';
-import { AppPressable } from '@/components/AppPressable';
-import { Feather } from '@expo/vector-icons';
+import { WarehouseChoice } from '@/components/WarehouseChoice';
 import { IntegerInput } from '@/components/IntegerInput';
 import { UiToolbarButton } from '@/components/UiRedesign';
 import { WarehouseScanInput, type WarehouseScanInputHandle } from '@/components/WarehouseScanInput';
@@ -27,17 +26,6 @@ const getQuantity = (value: string) => {
   try { return parseLabelCorrectionQuantity(value); }
   catch { return 0; }
 };
-
-function LabelChoice({ label, selected, disabled, onPress, styles }: {
-  label: string; selected: boolean; disabled: boolean; onPress: () => void; styles: Props['styles'];
-}) {
-  return <AppPressable accessibilityRole="radio" accessibilityLabel={label}
-    aria-checked={selected} accessibilityState={{ checked: selected, disabled }} disabled={disabled} onPress={onPress}
-    style={[styles.labelChoice, selected && styles.labelChoiceSelected, disabled && styles.labelChoiceDisabled]}>
-    {selected && <Feather name="check" size={16} style={styles.labelChoiceSelectedText} />}
-    <Text style={[styles.labelChoiceText, selected && styles.labelChoiceSelectedText]}>{label}</Text>
-  </AppPressable>;
-}
 
 export function InternalLabelForm({ styles, overlayPadding, modalHeight, accountKey, onAccountChange, onClose, onPrint }: Props) {
   const { fontScale } = useWindowDimensions();
@@ -209,9 +197,9 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, account
                   <Text style={styles.model}>ERP 现存量：{Number.isFinite(stock.quantity) ? stock.quantity : '—'}</Text>
                   {stockValid && <>
                     <View style={styles.accountsRow}>
-                      <LabelChoice styles={styles} label="整包建标" selected={!byPackage} disabled={busy}
+                      <WarehouseChoice role="radio" label="整包建标" selected={!byPackage} busy={busy}
                         onPress={() => { setByPackage(false); setExisting(false); setError(''); }} />
-                      <LabelChoice styles={styles} label="按包分配" selected={byPackage} disabled={busy}
+                      <WarehouseChoice role="radio" label="按包分配" selected={byPackage} busy={busy}
                         onPress={() => { setByPackage(true); setExisting(false); setError(''); }} />
                     </View>
                     <Text style={styles.detail}>{canPrint
@@ -221,8 +209,8 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, account
                 </View>}
                 <Text style={styles.formLabel}>ERP 账套</Text>
                 <View style={styles.accountsRow}>
-                  {ERP_ACCOUNTS.map((account) => <LabelChoice key={account.key} styles={styles} label={account.name}
-                    selected={accountKey === account.key} disabled={busy || !isErpAccountAvailable(account)} onPress={() => {
+                  {ERP_ACCOUNTS.map((account) => <WarehouseChoice key={account.key} role="radio" label={account.name}
+                    selected={accountKey === account.key} busy={busy} disabled={!isErpAccountAvailable(account)} onPress={() => {
                       if (account.key === accountKey || queryingRef.current || printingRef.current) return;
                       onAccountChange(account.key);
                       clearQuery();

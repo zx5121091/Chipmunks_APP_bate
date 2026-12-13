@@ -1,6 +1,7 @@
+import { UiInput } from '@/components/UiInput';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import { FlatList, Keyboard, Text, TextInput, View } from 'react-native';
-import { Feather } from '@expo/vector-icons';
+import { FlatList, Keyboard, Text, View } from 'react-native';
+import { AppIcon } from '@/components/AppIcon';
 import { AppPressable } from '@/components/AppPressable';
 import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalFlowActions, createModalFlow } from '@/components/AppModalFlow';
@@ -141,7 +142,7 @@ export function UnassignedSupplierBindings({ closeRef, suppliers, suppliersLoadi
       primary={binding ? { label: saving ? '保存中' : '保存分配', onPress: save } : undefined}
       primaryDisabled={Boolean(binding && (!selectedSupplier || suppliersLoading || suppliersFailed))} />}>
     {binding ? <>
-      <TextInput accessibilityLabel="搜索可分配的供应商" style={styles.input} value={supplierSearch}
+      <UiInput accessibilityLabel="搜索可分配的供应商" value={supplierSearch}
         onChangeText={setSupplierSearch} editable={!saving} placeholder="搜索供应商" placeholderTextColor={theme.textMuted} autoCorrect={false} />
       <FlatList key="supplier-options" testID="unassigned-supplier-options" style={styles.supplierList} data={suppliersLoading || suppliersFailed ? [] : filteredSuppliers}
         scrollEnabled nestedScrollEnabled showsVerticalScrollIndicator keyboardDismissMode="on-drag"
@@ -157,7 +158,7 @@ export function UnassignedSupplierBindings({ closeRef, suppliers, suppliersLoadi
           style={[styles.supplierOption, supplierId === item.id && { backgroundColor: theme.backgroundTertiary }]}
           onPress={() => { if (!savingRef.current) { Keyboard.dismiss(); setSupplierId(item.id); setError(''); } }}>
           <Text style={styles.supplierOptionName}>{item.name}</Text>
-          {supplierId === item.id ? <Feather name="check" size={18} color={theme.primary} /> : null}
+          {supplierId === item.id ? <AppIcon name="check" size={18} color={theme.primary} /> : null}
         </AppPressable>}
         ListEmptyComponent={<View><AppEmptyState compact icon="truck" loading={suppliersLoading}
           title={suppliersLoading ? '正在读取供应商' : suppliersFailed ? '供应商加载失败' : supplierSearch.trim() ? '未找到匹配的供应商' : '暂无供应商'}
@@ -165,8 +166,8 @@ export function UnassignedSupplierBindings({ closeRef, suppliers, suppliersLoadi
           {suppliersFailed ? <UiToolbarButton label="重新加载供应商" compact onPress={() => { void onReloadSuppliers(); }} /> : null}</View>} />
     </> : <>
       <View testID="unassigned-search-tools" style={styles.supplierAddRow}>
-        <TextInput accessibilityLabel="搜索未绑定供应商的物料" value={search} onChangeText={setSearch}
-          style={[styles.input, styles.supplierNameInput]} placeholder="搜索型号、编码、版本号" placeholderTextColor={theme.textMuted}
+        <UiInput accessibilityLabel="搜索未绑定供应商的物料" value={search} onChangeText={setSearch}
+          containerStyle={styles.supplierNameInput} placeholder="搜索型号、编码、版本号" placeholderTextColor={theme.textMuted}
           autoCorrect={false} returnKeyType="search" onSubmitEditing={searchBindings} />
         <View style={styles.supplierAddButtonWrap}><UiToolbarButton label="查询" icon="search" compact
           style={styles.supplierAddButton} onPress={searchBindings} /></View>
@@ -186,7 +187,7 @@ export function UnassignedSupplierBindings({ closeRef, suppliers, suppliersLoadi
             <Text style={styles.unassignedDetail}>存货编码：{item.inventory_code}</Text>
             <Text style={styles.unassignedDetail}>版本号：{getBindingVersions(item).join('、') || '未设置'}</Text>
           </View>
-          <Feather name="chevron-right" size={16} color={theme.textMuted} />
+          <AppIcon name="chevron-right" size={16} color={theme.textMuted} />
         </AppPressable>}
         ListEmptyComponent={<View><AppEmptyState compact icon="layers" loading={loading}
           title={loading ? '正在读取物料' : error ? '物料列表加载失败' : appliedKeyword ? '未找到匹配的物料' : '没有未绑定供应商的物料'} />

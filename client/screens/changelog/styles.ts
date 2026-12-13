@@ -2,34 +2,20 @@ import { StyleSheet } from 'react-native';
 import { withAlpha } from '@/utils/colors';
 import { Spacing, BorderRadius, Theme, BorderWidth } from '@/constants/theme';
 import { rf } from '@/utils/responsive';
+import { UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 
 export const createStyles = (theme: Theme) => {
   return StyleSheet.create({
     container: {
       flex: 1,
-      backgroundColor: theme.backgroundRoot,
     },
     scrollContent: {
-      padding: Spacing.md,
-      paddingBottom: Spacing["4xl"],
+      paddingHorizontal: UI_REDESIGN_TOKENS.spacing.pageX,
+      paddingBottom: Spacing['5xl'],
     },
     header: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      marginBottom: Spacing.lg,
-    },
-    backButton: {
-      padding: Spacing.sm,
-      marginRight: Spacing.sm,
-      minWidth: 44,
-      minHeight: 44,
-      justifyContent: 'center',
-      alignItems: 'center',
-    },
-    title: {
-      fontSize: rf(20),
-      fontWeight: '700',
-      color: theme.textPrimary,
+      marginHorizontal: -UI_REDESIGN_TOKENS.spacing.pageX,
+      marginBottom: Spacing.sm,
     },
     versionBlock: {
       marginBottom: Spacing.xl,

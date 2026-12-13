@@ -53,9 +53,8 @@ jest.mock('react-native-safe-area-context', () => ({
 }));
 jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
 jest.mock('@/components/CustomAlert', () => ({ CustomAlert: 'Alert' }));
-jest.mock('@/components/UiRedesign', () => ({ UiToolbarButton: 'Button' }));
+jest.mock('@/components/UiRedesign', () => ({ UiToolbarButton: 'Button', UiTabHeader: 'TabHeader' }));
 jest.mock('@/components/WarehouseScanInput', () => ({ WarehouseScanInput: 'Scanner' }));
-jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon' }));
 jest.mock('@/utils/labelReprint', () => ({
   preflightRelabel: jest.fn(),
   prepareLabelReprint: jest.fn(), submitLabelReprint: jest.fn(),
@@ -163,7 +162,7 @@ describe('label reprint page visit', () => {
         expect(field.props.value).toBe('123456789012345');
         expect(captionWidth('BOX ID')).toBe(captionWidth('DEVICE'));
         const { fontSize, minHeight } = StyleSheet.flatten(field.props.style);
-        const icon = root.root.findAllByType('Icon' as unknown as React.ElementType).find(node => node.props.name === 'square')!;
+        const icon = root.root.findByProps({ name: 'square' });
         return { fontSize, minHeight, iconSize: icon.props.size };
       };
       const pda = await measure(320, 480);
@@ -439,8 +438,11 @@ describe('label reprint page visit', () => {
     const summary = root.root.findByProps({ testID: 'internal-label-stock-summary' });
     expect(summary.findAllByType(AppPressable)).toEqual([choice('整包建标'), choice('按包分配')]);
     expect(choice('整包建标').props.accessibilityState.checked).toBe(true);
+    expect(choice('整包建标').props['aria-checked']).toBe(true);
     await act(async () => { choice('按包分配').props.onPress(); });
     expect(choice('按包分配').props.accessibilityState.checked).toBe(true);
+    expect(choice('按包分配').props['aria-checked']).toBe(true);
+    expect(choice('整包建标').props['aria-checked']).toBe(false);
     expect(stockScanner().props.autoFocus).toBe(false);
     await act(async () => { stockScanner().props.onPressIn(); });
     expect(stockScanner().props.showSoftInputOnFocus).toBe(true);
@@ -854,8 +856,11 @@ describe('label reprint page visit', () => {
     }
     await assertRealButtonBounds(buttons('新建内部标签')[0].props);
     await assertRealButtonBounds(buttons('修改数量')[0].props);
-    expect(StyleSheet.flatten(buttons('打印任务')[0].props.containerStyle)).toMatchObject({ width: 40 });
+    expect(StyleSheet.flatten(buttons('打印任务')[0].props.containerStyle)).toMatchObject({ width: 48 });
+    expect(buttons('新建内部标签')[0].props.primary).toBe(true);
     await act(async () => { buttons('修改数量')[0].props.onPress(); });
+    expect(buttons('新建内部标签')[0].props.primary).toBe(false);
+    expect(buttons('取消修改')[0].props.primary).toBe(true);
     await scan('TEST-QUANTITY');
     const card = root.root.findByType(AppModalCard);
     const form = card.findByProps({ testID: 'label-quantity-form' });

@@ -18,7 +18,7 @@ jest.mock('@/hooks/useSafeRouter', () => ({
   useSafeRouter: () => ({ back: jest.fn(), push: mockPush }), useSafeSearchParams: () => mockParams,
 }));
 jest.mock('@/hooks/useTheme', () => {
-  const theme = {};
+  const theme = require('@/constants/theme').Colors.light;
   return { useTheme: () => ({ theme, isDark: false }) };
 });
 jest.mock('../styles', () => ({ createStyles: () => ({}) }));

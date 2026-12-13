@@ -721,6 +721,9 @@ it('places the account selector immediately before scanning, after the workflow 
   );
 
   expect(accountButtons).toHaveLength(2);
+  for (const button of accountButtons) {
+    expect(StyleSheet.flatten(button.props.style).minHeight).toBeGreaterThanOrEqual(48);
+  }
   expect(root.root.findAll(node => node === summary || node === input || accountButtons.includes(node)))
     .toEqual([summary, ...accountButtons, input]);
 });
@@ -754,6 +757,7 @@ it.each(['success', 'failure', 'exit'] as const)('keeps the scanner steady and i
   mockScannerClear.mockClear();
   await act(async () => { targetButton.props.onPress(); });
   expect(getExistingInventoryCheckRecordIds).toHaveBeenLastCalledWith(['target-draft']);
+  expect(mockToast).not.toHaveBeenCalledWith(expect.stringContaining('已切换到'), 'success');
   expectSteadyScanner();
   await scan('MODEL/10/DURING-SWITCH');
   await act(async () => { scanner().onActionPress(); await jest.advanceTimersByTimeAsync(600); });
@@ -778,8 +782,13 @@ it.each(['success', 'failure', 'exit'] as const)('keeps the scanner steady and i
   expect(mockScannerClear).toHaveBeenCalledWith({ discardPendingSubmits: true });
   const completed = outcome === 'success';
   expect(records().flatMap((item: { records: unknown[] }) => item.records)).toEqual([completed ? targetRecord : originalRecord]);
-  if (completed) expect(mockScannerFocus).toHaveBeenCalledWith(120);
-  else expect(mockToast).toHaveBeenCalledWith('切换账套失败，当前盘点暂存未改变', 'error');
+  if (completed) {
+    expect(mockScannerFocus).toHaveBeenCalledWith(120);
+    expect(mockToast).toHaveBeenCalledWith('已切换到 无锡笃能，恢复 1 条暂存', 'success');
+  } else {
+    expect(mockToast).toHaveBeenCalledWith('切换账套失败，当前盘点暂存未改变', 'error');
+    expect(mockToast).not.toHaveBeenCalledWith(expect.stringContaining('已切换到'), 'success');
+  }
 
   await scan('MODEL/10/AFTER-SWITCH');
   await act(async () => { await jest.advanceTimersByTimeAsync(1); });

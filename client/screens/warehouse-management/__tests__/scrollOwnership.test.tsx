@@ -48,7 +48,13 @@ it('explains the protected ERP warehouse before opening a delete confirmation', 
     { id: 'erp', name: '无锡仓库', is_default: false }, { id: 'custom', name: '普通仓', is_default: false },
   ]);
   await act(async () => { root = TestRenderer.create(<WarehouseManagementScreen />); });
-  const buttons = root!.root.findAllByType(AnimatedButton).filter(node => node.props.children?.props.name === 'trash-2');
+  const buttons = root!.root.findAllByType(AnimatedButton).filter(node => node.props.accessibilityLabel?.startsWith('删除'));
+  expect(buttons).toHaveLength(2);
+  expect(StyleSheet.flatten(buttons[0].props.containerStyle).width).toBeGreaterThanOrEqual(48);
+  expect(StyleSheet.flatten(buttons[0].props.style).minHeight).toBeGreaterThanOrEqual(48);
+  const icon = StyleSheet.flatten(buttons[0].props.children.props.style);
+  expect(icon.width).toBeLessThan(48);
+  expect(icon.borderRadius).toBe(icon.width / 2);
   await act(async () => { buttons[0].props.onPress(); });
   expect(showWarning).toHaveBeenCalledWith(expect.stringContaining('ERP'));
   expect(showConfirm).not.toHaveBeenCalled();

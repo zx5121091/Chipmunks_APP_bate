@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { Animated, StyleProp, StyleSheet, Text, ViewStyle } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { useTheme } from '@/hooks/useTheme';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { BorderRadius, BorderWidth, Spacing, Typography, withAlpha } from '@/constants/theme';
@@ -84,7 +84,7 @@ export function AppPillToast({ text: inputText, type: inputType = 'success', bot
           },
         ]}
       >
-        <Feather
+        <AppIcon
           name={icon}
           size={rf(16)}
           color={foregroundColor}

@@ -1,9 +1,9 @@
 import { memo, useEffect, useState, type ReactNode } from 'react';
 import { ActivityIndicator, Text, View } from 'react-native';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { DocumentMetadata } from '@/components/DocumentMetadata';
-import type { Theme } from '@/constants/theme';
+import { getStatusTextColors, type Theme } from '@/constants/theme';
 import type { DocumentSyncStatus } from '@/utils/database';
 import type { createStyles } from './styles';
 
@@ -43,7 +43,7 @@ function PendingDisclosureIcon({ theme }: { theme: Theme }) {
     return () => clearTimeout(timer);
   }, []);
   return showSpinner ? <ActivityIndicator size="small" color={theme.primary} /> : (
-    <Feather name="chevron-down" size={20} color={theme.textSecondary} />
+    <AppIcon name="chevron-down" size={20} color={theme.textSecondary} />
   );
 }
 
@@ -52,16 +52,17 @@ function HistoryDocumentContentView<T extends Summary>({
   isExpanded, detailLoading, syncing, resyncDocument, theme, styles, children,
 }: Props<T>) {
   const status = item.sync_status;
-  const syncMeta = status === 'success' ? { label: '已同步', icon: 'check-circle' as const, color: theme.success }
-    : status === 'failed' ? { label: '同步失败', icon: 'alert-circle' as const, color: theme.error }
-      : { label: '待同步', icon: 'clock' as const, color: theme.warning };
+  const textColors = getStatusTextColors(theme);
+  const syncMeta = status === 'success' ? { label: '已同步', icon: 'check-circle' as const, color: theme.success, text: textColors.success }
+    : status === 'failed' ? { label: '同步失败', icon: 'alert-circle' as const, color: theme.error, text: textColors.error }
+      : { label: '待同步', icon: 'clock' as const, color: theme.warning, text: textColors.warning };
   const syncActionLabel = syncing ? '同步中' : status === 'success' || status === 'failed' ? '重新同步' : '同步到电脑';
 
   return (
     <>
       <View style={styles.documentHeader}>
         <View style={styles.documentIcon}>
-          <Feather name={icon} size={18} color={theme.primary} />
+          <AppIcon name={icon} size={18} color={theme.primary} />
         </View>
         <View style={styles.documentTitleRow}>
           <Text style={styles.documentNo} numberOfLines={isExpanded ? undefined : 1}>{number}</Text>
@@ -87,22 +88,22 @@ function HistoryDocumentContentView<T extends Summary>({
             {syncing ? (
               <ActivityIndicator size="small" color={syncMeta.color} />
             ) : (
-              <Feather name={syncMeta.icon} size={12} color={syncMeta.color} />
+              <AppIcon name={syncMeta.icon} size={12} color={syncMeta.color} />
             )}
-            <Text style={[styles.syncInlineText, { color: syncMeta.color }]}>
+            <Text style={[styles.syncInlineText, { color: syncMeta.text }]}>
               {syncActionLabel}
             </Text>
           </TouchableOpacity>
         </View>
         <View style={styles.disclosureIcon}>
           {detailLoading ? <PendingDisclosureIcon theme={theme} /> : (
-            <Feather name={isExpanded ? 'chevron-up' : 'chevron-down'} size={20} color={theme.textSecondary} />
+            <AppIcon name={isExpanded ? 'chevron-up' : 'chevron-down'} size={20} color={theme.textSecondary} />
           )}
         </View>
       </View>
 
       <DocumentMetadata completion={completion} syncLabel={syncMeta.label}
-        syncColor={syncMeta.color} date={date} account={accountLabel} theme={theme} />
+        syncColor={syncMeta.text} date={date} account={accountLabel} theme={theme} />
       <View style={styles.statsRow}>
         <View style={styles.statItem}>
           <Text style={styles.statValue}>{item.model_count}</Text>

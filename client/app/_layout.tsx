@@ -16,7 +16,8 @@ import {
 import { Provider } from '@/components/Provider';
 import { APP_MOTION } from '@/constants/motion';
 import { useAppMotion } from '@/hooks/useAppMotion';
-import { BorderRadius, Spacing, Typography } from '@/constants/theme';
+import { Spacing, Typography } from '@/constants/theme';
+import { getUiActionColors, getUiPrimaryLight, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { logger } from '@/utils/logger';
 import {
   initSoundSetting,
@@ -85,6 +86,7 @@ function DatabaseGateButton({ label, onPress, primary = false }: {
   primary?: boolean;
 }) {
   const { theme } = useTheme();
+  const { color, ...surface } = getUiActionColors(theme, primary ? 'primary' : 'secondary');
   return (
     <TouchableOpacity
       accessibilityRole="button"
@@ -92,10 +94,11 @@ function DatabaseGateButton({ label, onPress, primary = false }: {
       onPress={onPress}
       style={[
         databaseGateStyles.actionButton,
-        primary ? { backgroundColor: theme.primary } : { borderWidth: 1, borderColor: theme.primary },
+        { ...surface, borderWidth: UI_REDESIGN_TOKENS.border.thin, borderRadius: UI_REDESIGN_TOKENS.radius.control },
+        primary && getUiPrimaryLight(theme),
       ]}
     >
-      <Text style={[databaseGateStyles.actionText, { color: primary ? theme.buttonPrimaryText : theme.primary }]}>
+      <Text style={[databaseGateStyles.actionText, { color }]}>
         {label}
       </Text>
     </TouchableOpacity>
@@ -231,7 +234,6 @@ const databaseGateStyles = StyleSheet.create({
   actionButton: {
     alignItems: 'center',
     alignSelf: 'flex-start',
-    borderRadius: BorderRadius.md,
     justifyContent: 'center',
     minHeight: MIN_TOUCH_TARGET,
     paddingHorizontal: Spacing.lg,

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Keyboard, Pressable, ScrollView, Text, TextInput, View, useWindowDimensions } from 'react-native';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppModalHeader } from '@/components/AppModalHeader';
 import { AppModalViewport } from '@/components/AppModalViewport';
@@ -135,7 +135,7 @@ export function RelabelEditor({ draft, busy, error, onClose, onDraftChange, onPr
               setSerial(!serialize);
               onDraftChange();
             }} style={s.toggle}>
-            <Feather name={serialize ? 'check-square' : 'square'} size={s.icon.width} color={theme.textPrimary} />
+            <AppIcon name={serialize ? 'check-square' : 'square'} size={s.icon.width} color={theme.textPrimary} />
             <Text style={s.actionText}>序列化</Text>
           </Pressable>
           {serialize && <View style={s.line}>

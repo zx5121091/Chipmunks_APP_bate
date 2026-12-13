@@ -1,11 +1,13 @@
+import { UiInput } from '@/components/UiInput';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
-import { MotionPresence } from '@/components/AppMotion';
+import { UiPageHeader } from '@/components/UiRedesign';
+import { HistoryScopePicker } from '@/screens/inbound-records/HistoryScope';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { memo, useState, useCallback, useMemo, useRef, useEffect, useLayoutEffect } from 'react';
-import { View, Text, TextInput, ActivityIndicator, FlatList, Platform } from 'react-native';
+import { View, Text, ActivityIndicator, FlatList, Platform } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect } from 'expo-router';
-import { Feather, FontAwesome6 } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import * as Clipboard from 'expo-clipboard';
 import { useTheme } from '@/hooks/useTheme';
 import { useHardwareBack } from '@/hooks/useHardwareBack';
@@ -38,7 +40,7 @@ import { logger } from '@/utils/logger';
 import { buildOrderDetailRows, buildOrderMaterialRows, type OrderHistoryRow, type OrderMaterialRow, type OrderOverviewRow } from './orderListRows';
 
 const ORDER_SEARCH_OPTIONS = [
-  { key: 'order', label: '订单号', icon: 'file-lines', placeholder: '搜索订单号...' },
+  { key: 'order', label: '订单号', icon: 'file-text', placeholder: '搜索订单号...' },
   { key: 'customer', label: '客户', icon: 'user', placeholder: '搜索客户名称...' },
   { key: 'batch', label: '批次', icon: 'barcode', placeholder: '输入完整批次号...' },
   { key: 'trace', label: '追溯码', icon: 'qrcode', placeholder: '搜索追溯码...' },
@@ -74,7 +76,7 @@ const OrderCard = memo(function OrderCard({ order, expanded, hasDetails, loading
       <View style={styles.orderHeader}>
         <View style={styles.orderHeaderLeft}>
           {loading ? <ActivityIndicator size="small" color={primary} /> : (
-            <Feather name={expanded ? 'chevron-down' : 'chevron-right'} size={18} color={textSecondary} />
+            <AppIcon name={expanded ? 'chevron-down' : 'chevron-right'} size={18} color={textSecondary} />
           )}
           <TouchableOpacity style={styles.orderNoTarget} feedback="none"
             accessibilityRole="button" accessibilityLabel={`订单号，${order.order_no}`}
@@ -650,7 +652,7 @@ export default function OrdersScreen() {
               {`追溯码：${traceNo}`}
             </Text>
             <Text style={styles.materialScanQuantity}>{material.operation_type === 'sales_return' ? '实收数量' : '数量'}：{material.quantity || 0}</Text>
-            <Feather name="chevron-right" size={14} color={theme.textMuted} />
+            <AppIcon name="chevron-right" size={14} color={theme.textMuted} />
           </View>
         </TouchableOpacity>
 
@@ -685,7 +687,7 @@ export default function OrdersScreen() {
             <Text style={styles.batchCell}>{batch.batch || '未填写'}</Text>
             <Text style={styles.batchCell}>{batch.productionDate || '未填写'}</Text>
             <Text style={styles.batchQuantity}>{batch.quantity.toLocaleString('zh-CN')}</Text>
-            <Feather name={expanded ? 'chevron-up' : 'chevron-down'} size={16} color={theme.textSecondary} />
+            <AppIcon name={expanded ? 'chevron-up' : 'chevron-down'} size={16} color={theme.textSecondary} />
           </TouchableOpacity>
         </View>
       );
@@ -729,7 +731,7 @@ export default function OrdersScreen() {
             onPress={() => routerRef.current.push('/detail', { id: match.materialId })}>
             <View style={styles.materialScanRow}>
               <Text style={styles.materialIdentity}>{`追溯码：${match.traceNo}`}</Text>
-              <Feather name="chevron-right" size={14} color={theme.textMuted} />
+              <AppIcon name="chevron-right" size={14} color={theme.textMuted} />
             </View>
             <Text style={styles.materialDetails}>{match.model || '未知型号'} · 批次 {match.batch || '-'}</Text>
           </TouchableOpacity>
@@ -761,7 +763,7 @@ export default function OrdersScreen() {
           <View style={styles.orderItem}>
             <View style={styles.orderHeader}>
               <View style={styles.orderHeaderLeft}>
-                <Feather name="file-text" size={18} color={theme.textSecondary} />
+                <AppIcon name="file-text" size={18} color={theme.textSecondary} />
                 <Text style={[styles.orderNo, styles.orderNoTarget]}>
                   {currentOrder.order_no}
                 </Text>
@@ -878,36 +880,28 @@ export default function OrdersScreen() {
     <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
       <View style={styles.container}>
         {/* 头部 */}
-        <View style={styles.header}>
-          <TouchableOpacity
-            style={styles.backButton}
-            activeOpacity={0.86}
-            onPress={() => router.back()} accessibilityLabel="返回上一页"
-          >
-            <Feather name="arrow-left" size={24} color={theme.textPrimary} />
-          </TouchableOpacity>
-          <View style={styles.headerContent}>
-            <Text style={styles.title}>出库订单</Text>
-            <Text style={styles.subtitle}>查询订单和出库记录</Text>
-          </View>
-        </View>
+        <UiPageHeader
+          title="出库订单"
+          subtitle="查询订单和出库记录"
+          backLabel="返回上一页"
+          onBack={() => router.back()}
+          style={styles.header}
+        />
 
         {timeFilter !== 'current' && (
-          <View style={styles.searchContainer}>
-            <Feather name="search" size={18} color={theme.textMuted} style={styles.searchIcon} />
-            <TextInput
-              style={styles.searchInput}
-              placeholder={ORDER_SEARCH_OPTIONS.find(option => option.key === searchType)?.placeholder}
-              placeholderTextColor={theme.textMuted}
-              value={searchText}
-              onChangeText={handleSearchInput}
-            />
-            {searchText.length > 0 && (
+          <UiInput
+            containerStyle={styles.searchContainer}
+            leftElement={<AppIcon name="search" size={18} color={theme.textMuted} />}
+            rightElement={searchText.length > 0 && (
               <TouchableOpacity onPress={() => handleSearchInput('')} style={styles.searchClear}>
-                <Feather name="x" size={16} color={theme.textMuted} />
+                <AppIcon name="x" size={16} color={theme.textMuted} />
               </TouchableOpacity>
             )}
-          </View>
+            placeholder={ORDER_SEARCH_OPTIONS.find(option => option.key === searchType)?.placeholder}
+            placeholderTextColor={theme.textMuted}
+            value={searchText}
+            onChangeText={handleSearchInput}
+          />
         )}
 
         {/* 仓库选择器 + 视图筛选 + 搜索类型 */}
@@ -918,7 +912,7 @@ export default function OrdersScreen() {
               accessibilityRole="button" accessibilityLabel={`选择仓库，当前${currentWarehouse?.name || '未选择'}`}
               onPress={() => setShowWarehousePicker(true)}>
               <Text style={styles.warehouseBtnText} numberOfLines={2}>{currentWarehouse?.name || '选择仓库'}</Text>
-              <Feather name="chevron-down" size={12} color={theme.primary} />
+              <AppIcon name="chevron-down" size={12} color={theme.primary} />
             </TouchableOpacity>
             <View style={styles.timeSegments}>
               {([{ key: 'current', label: '当前' }, { key: 'today', label: '当天' }, { key: 'all', label: '全部' }] as const).map(option => (
@@ -950,7 +944,7 @@ export default function OrdersScreen() {
                     activeOpacity={0.86}
                     onPress={() => handleSearchTypeChange(option.key)}
                   >
-                    <FontAwesome6 name={option.icon} size={12}
+                    <AppIcon name={option.icon} size={12}
                       color={selected ? theme.buttonPrimaryText : theme.textMuted} style={styles.searchTypeBtnIcon} />
                     <Text numberOfLines={1} style={[styles.searchTypeText, selected && styles.searchTypeTextActive]}>
                       {option.label}
@@ -1011,41 +1005,16 @@ export default function OrdersScreen() {
       </View>
 
       {/* 仓库选择器弹窗 */}
-      {<MotionPresence visible={Boolean(showWarehousePicker)} overlay style={{ position: 'absolute', top: 0, bottom: 0, left: 0, right: 0, zIndex: 50 }}>{showWarehousePicker && (
-        <View style={styles.pickerOverlay}>
-          <View style={styles.pickerBox}>
-            <Text style={styles.pickerTitle}>选择仓库</Text>
-            <FlatList
-              data={warehouses}
-              keyExtractor={(wh) => wh.id}
-              style={{ flexShrink: 1 }}
-              renderItem={({ item: wh }) => (
-              <TouchableOpacity
-                key={wh.id}
-                style={[
-                  styles.pickerItem,
-                  currentWarehouse?.id === wh.id && styles.pickerItemActive,
-                ]}
-                activeOpacity={0.86}
-                onPress={() => handleWarehouseChange(wh)}
-              >
-                <Text style={styles.pickerItemText}>{wh.name}</Text>
-                {currentWarehouse?.id === wh.id && (
-                  <FontAwesome6 name="check" size={14} color={theme.primary} />
-                )}
-              </TouchableOpacity>
-            )}
-            />
-            <TouchableOpacity
-              style={styles.pickerClose}
-              activeOpacity={0.86}
-              onPress={() => setShowWarehousePicker(false)}
-            >
-              <Text style={styles.pickerCloseText}>关闭</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      )}</MotionPresence>}
+      <HistoryScopePicker
+        visible={showWarehousePicker}
+        title="选择仓库"
+        data={warehouses}
+        getKey={item => item.id}
+        label={item => item.name}
+        selected={item => currentWarehouse?.id === item.id}
+        onSelect={handleWarehouseChange}
+        onClose={() => setShowWarehousePicker(false)}
+      />
       {alert.AlertComponent}
     </Screen>
   );

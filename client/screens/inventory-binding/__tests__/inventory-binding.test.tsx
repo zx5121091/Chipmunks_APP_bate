@@ -4,7 +4,6 @@ import * as XLSX from 'xlsx';
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
-import { Feather } from '@expo/vector-icons';
 import InventoryBindingScreen from '../index';
 import { AppFormField } from '@/components/AppFormField';
 import { AppModal } from '@/components/AppModal';
@@ -42,7 +41,6 @@ jest.mock('@/components/UiRedesign', () => ({
   UiInput: (props: { leftElement?: import('react').ReactNode; rightElement?: import('react').ReactNode }) =>
     require('react').createElement('Input', props, props.leftElement, props.rightElement),
 }));
-jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon' }));
 jest.mock('@/utils/logger', () => ({ logger: { error: jest.fn() } }));
 jest.mock('@/utils/feedback', () => ({ feedbackClear: jest.fn() }));
 jest.mock('@/components/CustomAlert', () => {
@@ -150,7 +148,7 @@ it('retains the draft across pending searches, displays the latest result and cl
   expect(root.root.findByType(FlatList).props.data).toEqual([latest]);
   expect(root.root.findAllByType(Text).some(text => text.props.children === latest.scan_model)).toBe(true);
   const clear = input.findAllByType(AppPressable).find(button =>
-    button.findAllByType(Feather).some(icon => icon.props.name === 'x'))!;
+    button.props.accessibilityLabel === '清空物料搜索')!;
   await act(async () => { clear.props.onPress(); });
   expect(root.root.findByType(UiInput)).toBe(input);
   expect(input.props.value).toBe('');

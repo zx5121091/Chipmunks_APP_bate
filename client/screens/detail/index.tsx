@@ -1,10 +1,11 @@
+import { UiInput } from '@/components/UiInput';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
-import { UiPageHeader } from '@/components/UiRedesign';
+import { UiPageHeader, UiToolbarButton } from '@/components/UiRedesign';
 import { AppModal as Modal } from '@/components/AppModal';
 import { useState, useCallback, useRef, useMemo } from 'react';
-import { View, Text, ScrollView, TextInput } from 'react-native';
+import { View, Text, ScrollView } from 'react-native';
 import { useFocusEffect } from 'expo-router';
-import { Feather } from '@expo/vector-icons';
+import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import * as Clipboard from 'expo-clipboard';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '@/hooks/useTheme';
@@ -48,7 +49,7 @@ const selectRecordRemarks = (history: MaterialRemarkDTO[], orderNo: string): Mat
 
 export default function DetailScreen() {
   const { theme, isDark } = useTheme();
-  const styles = createStyles(theme);
+  const styles = useResponsiveStyles(theme, createStyles);
   const insets = useSafeAreaInsets();
   const router = useSafeRouter();
   const searchParams = useSafeSearchParams<{ id: string }>();
@@ -315,9 +316,7 @@ ${remarksContent ? `备注: ${remarksContent}\n` : ''}原始内容: ${record.raw
       <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
         <View style={styles.errorContainer}>
           <Text style={styles.errorText}>{error || '记录不存在'}</Text>
-          <TouchableOpacity style={styles.backButton} activeOpacity={0.86} onPress={handleBack} accessibilityLabel="返回上一页">
-            <Text style={styles.backButtonText}>返回</Text>
-          </TouchableOpacity>
+          <UiToolbarButton variant="primary" label="返回" accessibilityLabel="返回上一页" onPress={handleBack} containerStyle={styles.backButton} />
         </View>
       </Screen>
     );
@@ -330,13 +329,13 @@ ${remarksContent ? `备注: ${remarksContent}\n` : ''}原始内容: ${record.raw
         contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + 100 }]}
       >
         {/* 头部 */}
-        <View style={styles.header}>
-          <TouchableOpacity style={styles.headerBack} accessibilityRole="button" accessibilityLabel="返回上一页" onPress={handleBack}>
-            <Feather name="arrow-left" size={22} color={theme.textPrimary} />
-          </TouchableOpacity>
-          <Text style={styles.title}>{record.operation_type === 'sales_return' ? '退货记录详情' : '记录详情'}</Text>
-        </View>
-        
+        <UiPageHeader
+          title={record.operation_type === 'sales_return' ? '退货记录详情' : '记录详情'}
+          onBack={handleBack}
+          backLabel="返回上一页"
+          style={styles.header}
+        />
+
         {/* 基本信息 */}
         <View style={styles.card}>
           <Text style={styles.cardTitle}>基本信息</Text>
@@ -439,22 +438,15 @@ ${remarksContent ? `备注: ${remarksContent}\n` : ''}原始内容: ${record.raw
         
         {/* 操作按钮 */}
         <View style={styles.actionsContainer}>
-          <TouchableOpacity style={styles.button} activeOpacity={0.86} onPress={handleCopy}>
-            <Text style={styles.buttonText}>复制内容</Text>
-          </TouchableOpacity>
+          <UiToolbarButton variant="primary" label="复制内容" onPress={handleCopy} />
           {record.operation_type === 'sales_return' ? (
-            <TouchableOpacity style={styles.secondaryButton} activeOpacity={0.86} onPress={() => {
+            <UiToolbarButton label="补充退货备注" onPress={() => {
               setNotesDraft(record.user_notes || '');
               setNotesSaveError(null);
               setNotesEditorVisible(true);
-            }}>
-              <Text style={styles.secondaryButtonText}>补充退货备注</Text>
-            </TouchableOpacity>
+            }} />
           ) : null}
-          
-          <TouchableOpacity style={styles.secondaryButton} activeOpacity={0.86} onPress={handleBack} accessibilityLabel="返回上一页">
-            <Text style={styles.secondaryButtonText}>返回</Text>
-          </TouchableOpacity>
+          <UiToolbarButton label="返回" accessibilityLabel="返回上一页" onPress={handleBack} />
         </View>
       </ScrollView>
 
@@ -469,7 +461,7 @@ ${remarksContent ? `备注: ${remarksContent}\n` : ''}原始内容: ${record.raw
                 secondaryLabel="关闭" onSecondaryPress={() => setNotesEditorVisible(false)} secondaryDisabled={notesSaving}
                 containerStyle={styles.modalActions} />}>
                 <AppFormField label="补充说明" hint="补充说明可修改，退货来源说明由系统保留。" style={{ marginBottom: 0 }}>
-                  <TextInput style={[styles.formInput, { height: 112, textAlignVertical: 'top' }]}
+                  <UiInput style={{ height: 112 }}
                     value={notesDraft} onChangeText={setNotesDraft} editable={!notesSaving}
                     placeholder="填写本笔退货的补充说明" placeholderTextColor={theme.textMuted} multiline />
                 </AppFormField>

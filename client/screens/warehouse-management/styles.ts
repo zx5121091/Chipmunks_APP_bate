@@ -1,92 +1,50 @@
-import { StyleSheet } from 'react-native';
+import { StyleSheet, type ScaledSize } from 'react-native';
 import { withAlpha } from '@/utils/colors';
-import { Spacing, BorderRadius, Theme, BorderWidth } from '@/constants/theme';
+import { Spacing, BorderRadius, Theme } from '@/constants/theme';
 import { APP_MODAL_MAX_WIDTH } from '@/constants/modal';
-import { UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
-import { rf } from '@/utils/responsive';
+import { getUiSurface, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
+import { MIN_TOUCH_TARGET, rf, scaleControlSize } from '@/utils/responsive';
 
-export const createStyles = (theme: Theme) => {
+export const createStyles = (theme: Theme, { fontScale }: ScaledSize) => {
+  const actionSize = scaleControlSize(32);
+  const nameWidth = Math.ceil(rf(14) * 4 * Math.max(1, fontScale)) + 4;
   return StyleSheet.create({
     container: {
       flex: 1,
     },
     scrollContent: {
       flexGrow: 1,
-      paddingHorizontal: Spacing.md,
-      paddingTop: Spacing.lg,
+      paddingHorizontal: UI_REDESIGN_TOKENS.spacing.pageX,
       paddingBottom: Spacing["4xl"],
     },
     header: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      marginBottom: Spacing.md,
-      padding: Spacing.lg,
-      borderRadius: UI_REDESIGN_TOKENS.radius.card,
-      backgroundColor: theme.backgroundElevated,
-      borderWidth: BorderWidth.normal,
-      borderColor: theme.border,
-      shadowColor: theme.shadowColor,
-      shadowOffset: { width: 0, height: 12 },
-      shadowOpacity: theme.isDark ? 0.2 : 0.08,
-      shadowRadius: 18,
-      elevation: 4,
-    },
-    backButton: {
-      padding: Spacing.sm,
-      marginRight: Spacing.sm,
-      minWidth: 44,
-      minHeight: 44,
-      justifyContent: 'center',
-      alignItems: 'center',
-    },
-    headerContent: {
-      flex: 1,
-    },
-    title: {
-      fontSize: rf(20),
-      fontWeight: '800',
-      color: theme.textPrimary,
-      letterSpacing: -0.5,
-    },
-    subtitle: {
-      fontSize: rf(12),
-      color: theme.textSecondary,
-      marginTop: 2,
-    },
-    sectionHeader: {
-      marginTop: Spacing.lg,
+      marginHorizontal: -UI_REDESIGN_TOKENS.spacing.pageX,
       marginBottom: Spacing.sm,
-    },
-    sectionTitle: {
-      fontSize: rf(12),
-      fontWeight: '600',
-      color: theme.textMuted,
-      textTransform: 'uppercase' as const,
-      letterSpacing: 1,
     },
     // 仓库卡片
     warehouseCard: {
-      backgroundColor: theme.backgroundElevated,
-      borderRadius: UI_REDESIGN_TOKENS.radius.card,
-      padding: Spacing.lg,
+      ...getUiSurface(theme),
+      paddingHorizontal: Spacing.sm,
+      paddingVertical: Spacing.xs,
       marginBottom: Spacing.sm,
-      borderWidth: BorderWidth.normal,
-      borderColor: theme.border,
-      shadowColor: theme.shadowColor,
-      shadowOffset: { width: 0, height: 8 },
-      shadowOpacity: theme.isDark ? 0.18 : 0.06,
-      shadowRadius: 14,
-      elevation: 3,
     },
     warehouseHeader: {
       flexDirection: 'row',
+      flexWrap: 'wrap',
+      gap: Spacing.xs,
       alignItems: 'center',
       justifyContent: 'space-between',
     },
     warehouseInfo: {
-      flex: 1,
+      flexGrow: 1,
+      flexBasis: nameWidth,
+      minWidth: 0,
+    },
+    defaultWarehouseInfo: {
+      flexBasis: nameWidth + MIN_TOUCH_TARGET,
     },
     warehouseName: {
+      flexShrink: 1,
       fontSize: rf(14),
       fontWeight: '600',
       color: theme.textPrimary,
@@ -98,18 +56,24 @@ export const createStyles = (theme: Theme) => {
     },
     warehouseActions: {
       flexDirection: 'row',
+      flexWrap: 'wrap',
+      maxWidth: '100%',
       alignItems: 'center',
-      gap: Spacing.xs,
+      marginLeft: 'auto',
     },
     actionButtonWrap: {
-      width: 30,
-      height: 30,
+      width: MIN_TOUCH_TARGET,
     },
     actionButton: {
-      width: 30,
-      height: 30,
-      minHeight: 30,
-      borderRadius: 15,
+      minHeight: MIN_TOUCH_TARGET,
+      justifyContent: 'center',
+      alignItems: 'center',
+    },
+    // 圆形底只包住图标，外层继续留足 48 dp 可点击范围。
+    actionIcon: {
+      width: actionSize,
+      height: actionSize,
+      borderRadius: actionSize / 2,
       backgroundColor: theme.backgroundTertiary,
       justifyContent: 'center',
       alignItems: 'center',
@@ -131,23 +95,12 @@ export const createStyles = (theme: Theme) => {
     },
     // 添加按钮
     addButton: {
-      backgroundColor: theme.primary,
-      borderRadius: UI_REDESIGN_TOKENS.radius.control,
       paddingHorizontal: Spacing.xl,
-      paddingVertical: Spacing.sm + 2,
-      alignItems: 'center',
-      justifyContent: 'center',
-      minHeight: 44,
       minWidth: 148,
     },
     addButtonWrap: {
       alignSelf: 'center',
       marginTop: Spacing.sm,
-    },
-    addButtonText: {
-      color: theme.buttonPrimaryText,
-      fontSize: rf(13),
-      fontWeight: '700',
     },
     // Modal
     modalOverlay: {
@@ -167,17 +120,6 @@ export const createStyles = (theme: Theme) => {
     },
     modalActions: {
       marginTop: 0,
-    },
-    input: {
-      backgroundColor: theme.backgroundTertiary,
-      borderRadius: UI_REDESIGN_TOKENS.radius.control,
-      paddingHorizontal: Spacing.md,
-      paddingVertical: Spacing.sm + 2,
-      fontSize: rf(14),
-      color: theme.textPrimary,
-      borderWidth: BorderWidth.normal,
-      borderColor: theme.border,
-      minHeight: 46,
     },
     // 空状态
     emptyState: {

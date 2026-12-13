@@ -2,10 +2,10 @@ import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { AppState, Linking, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { useTheme } from '@/hooks/useTheme';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
-import { UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
+import { getUiPrimaryLight, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { getScanGuideSize, isQrInsideScanGuide } from '@/utils/scanGuide';
 
 export function SyncPairingCamera({ onScan, onClose, onError }: { onScan: (value: string) => void; onClose: () => void; onError: () => void }) {
@@ -65,7 +65,7 @@ export function SyncPairingCamera({ onScan, onClose, onError }: { onScan: (value
   const styles = useResponsiveStyles(theme, createStyles);
   return <View style={[styles.container, { backgroundColor: theme.backgroundRoot }]}>
     <TouchableOpacity accessibilityRole="button" accessibilityLabel="关闭相机" onPress={onClose} style={styles.close}>
-      <Feather name="arrow-left" size={22} color={theme.textPrimary} /><Text style={{ color: theme.textPrimary }}>扫描电脑连接二维码</Text>
+      <AppIcon name="arrow-left" size={22} color={theme.textPrimary} /><Text style={{ color: theme.textPrimary }}>扫描电脑连接二维码</Text>
     </TouchableOpacity>
     {permission?.granted ? <View ref={previewRef} testID="sync-camera-preview" style={[styles.preview, { borderColor: theme.border }]}
       onLayout={event => {
@@ -97,7 +97,7 @@ export function SyncPairingCamera({ onScan, onClose, onError }: { onScan: (value
     </View> : <View style={styles.permission}>
         <Text style={{ color: theme.textPrimary }}>使用摄像头扫描连接码需要相机权限，也可以返回使用 PDA 扫描头。</Text>
         {!!permissionError && <Text accessibilityRole="alert" style={{ color: theme.error }}>{permissionError}</Text>}
-        <TouchableOpacity accessibilityRole="button" style={[styles.button, { backgroundColor: theme.primary }]}
+        <TouchableOpacity accessibilityRole="button" style={[styles.button, { backgroundColor: theme.primary }, getUiPrimaryLight(theme)]}
           onPress={enableCamera}>
           <Text style={{ color: theme.buttonPrimaryText }}>{permission?.canAskAgain === false ? '打开权限设置' : '允许使用相机'}</Text>
         </TouchableOpacity>
@@ -107,7 +107,7 @@ export function SyncPairingCamera({ onScan, onClose, onError }: { onScan: (value
 }
 const createStyles = () => StyleSheet.create({
   container: { flex: 1 }, close: { flexDirection: 'row', alignItems: 'center', gap: 12, minHeight: 52, padding: 12 },
-  preview: { flex: 1, marginHorizontal: 16, marginTop: 8, borderWidth: 1, borderRadius: UI_REDESIGN_TOKENS.radius.control, overflow: 'hidden', backgroundColor: '#000000' },
+  preview: { flex: 1, marginHorizontal: UI_REDESIGN_TOKENS.spacing.pageX, marginTop: 8, borderWidth: 1, borderRadius: UI_REDESIGN_TOKENS.radius.card, overflow: 'hidden', backgroundColor: '#000000' },
   overlay: { zIndex: 2 },
   mask: { flex: 1, backgroundColor: 'rgba(0,0,0,0.72)' }, guideRow: { flexDirection: 'row' },
   guide: { borderWidth: 1, borderColor: 'rgba(255,255,255,0.4)' },
@@ -117,6 +117,6 @@ const createStyles = () => StyleSheet.create({
   bottomLeft: { bottom: -1, left: -1, borderBottomWidth: 3, borderLeftWidth: 3 },
   bottomRight: { bottom: -1, right: -1, borderBottomWidth: 3, borderRightWidth: 3 },
   permission: { flex: 1, justifyContent: 'center', padding: 24, gap: 20 },
-  button: { minHeight: 48, padding: 12, alignItems: 'center', justifyContent: 'center', borderRadius: 8 },
+  button: { minHeight: 48, padding: 12, alignItems: 'center', justifyContent: 'center', borderRadius: UI_REDESIGN_TOKENS.radius.control },
   hint: { padding: 16, textAlign: 'center' },
 });

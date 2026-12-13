@@ -2,7 +2,7 @@ import { Dimensions, StyleSheet } from 'react-native';
 import { withAlpha } from '@/utils/colors';
 import { Spacing, BorderRadius, BorderWidth, Theme, Typography } from '@/constants/theme';
 import { APP_MODAL_MAX_WIDTH } from '@/constants/modal';
-import { getUiRedesignShadow, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
+import { UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { MIN_TOUCH_TARGET, rf } from '@/utils/responsive';
 
 export const createStyles = (theme: Theme) => {
@@ -10,179 +10,20 @@ export const createStyles = (theme: Theme) => {
   const isCompactScreen = width <= 390 || height <= 760;
 
   return StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: theme.backgroundRoot,
-  },
-
-  topPanel: {
-    marginHorizontal: isCompactScreen ? 10 : Spacing.sm,
-    marginTop: isCompactScreen ? 10 : Spacing.sm,
-    marginBottom: 0,
-    borderRadius: UI_REDESIGN_TOKENS.radius.card,
-    backgroundColor: theme.backgroundElevated,
-    borderWidth: BorderWidth.normal,
-    borderColor: theme.border,
-    ...getUiRedesignShadow(theme),
-  },
-
-  // Header
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: isCompactScreen ? 10 : Spacing.md,
-    paddingTop: isCompactScreen ? 8 : Spacing.sm,
-    paddingBottom: Spacing.xs,
-    backgroundColor: 'transparent',
-  },
-
-  backButton: {
-    width: 38,
-    height: 38,
-    borderRadius: BorderRadius.full,
-    justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: theme.backgroundTertiary,
-  },
-
-  headerTitle: {
-    ...Typography.title,
-    color: theme.textPrimary,
-    textAlign: 'center',
-    flex: 1,
-  },
-
-  headerMenuButton: {
-    width: 38,
-    height: 38,
-    borderRadius: BorderRadius.full,
-    justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: theme.backgroundTertiary,
-  },
-
-  // 顶栏
-  topBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: isCompactScreen ? 10 : Spacing.md,
-    paddingTop: 0,
-    paddingBottom: Spacing.sm,
-    backgroundColor: 'transparent',
-    gap: Spacing.xs,
-  },
-
-  warehouseBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: Spacing.xs,
-    paddingVertical: Spacing.xs + 2,
-    paddingHorizontal: Spacing.sm,
-    backgroundColor: theme.backgroundDefault,
-    borderRadius: BorderRadius.lg,
-    borderWidth: BorderWidth.thin,
-    borderColor: theme.borderLight,
-    minWidth: 80,
-    minHeight: isCompactScreen ? 42 : 46,
-  },
-
-  warehouseText: {
-    ...Typography.smallMedium,
-    color: theme.textPrimary,
-    maxWidth: 96,
-    flexShrink: 1,
-  },
-
-  statusCard: {
-    flex: 1,
-    paddingVertical: Spacing.xs + 1,
-    paddingHorizontal: Spacing.sm,
-    backgroundColor: theme.backgroundTertiary,
-    borderRadius: BorderRadius.md,
-    minHeight: isCompactScreen ? 44 : 46,
-    justifyContent: 'center',
-    gap: 2,
-  },
-
-  statusCardReady: {
-    backgroundColor: withAlpha(theme.warning, theme.isDark ? 0.18 : 0.12),
-  },
-
-  statusCardComplete: {
-    backgroundColor: withAlpha(theme.success, theme.isDark ? 0.2 : 0.12),
-  },
-
-  orderText: {
-    ...Typography.smallMedium,
-    color: theme.textPrimary,
-    textAlign: 'center',
-    letterSpacing: 0.3,
-  },
-
-  orderTextActive: {
-    color: theme.textPrimary,
-  },
-
-  orderTextComplete: {
-    color: theme.textPrimary,
-  },
-
-  customerText: {
-    ...Typography.caption,
-    color: theme.textMuted,
-    textAlign: 'center',
-  },
-
-  customerTextReady: {
-    color: theme.warning,
-  },
-
-  // 步骤标签（topBar 替代原 statusCard）
-  stepTag: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: Spacing.xs,
-    paddingVertical: Spacing.xs + 2,
-    paddingHorizontal: Spacing.sm,
-    backgroundColor: theme.backgroundDefault,
-    borderRadius: BorderRadius.lg,
-    borderWidth: BorderWidth.thin,
-    borderColor: theme.borderLight,
-    minHeight: isCompactScreen ? 42 : 46,
-  },
-
-  stepTagActive: {
-    backgroundColor: withAlpha(theme.primary, theme.isDark ? 0.2 : 0.12),
-  },
-
-  stepText: {
-    ...Typography.smallMedium,
-    color: theme.textPrimary,
-    textAlign: 'center',
-    flexShrink: 1,
-  },
-
-  stepTextActive: {
-    color: theme.primary,
-    fontWeight: '600',
-  },
+  container: { flex: 1 },
 
   completionBanner: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: Spacing.xs,
-    marginHorizontal: isCompactScreen ? 10 : Spacing.sm,
+    marginHorizontal: UI_REDESIGN_TOKENS.spacing.pageX,
     marginBottom: isCompactScreen ? 6 : Spacing.xs,
     paddingHorizontal: Spacing.sm,
     paddingVertical: Spacing.xs + 2,
-    borderWidth: BorderWidth.normal,
+    borderWidth: UI_REDESIGN_TOKENS.border.thin,
     borderColor: withAlpha(theme.success, 0.36),
-    borderRadius: BorderRadius.md,
+    borderRadius: UI_REDESIGN_TOKENS.radius.control,
     backgroundColor: withAlpha(theme.success, theme.isDark ? 0.18 : 0.1),
   },
 
@@ -191,43 +32,6 @@ export const createStyles = (theme: Theme) => {
     flexShrink: 1,
     color: theme.success,
     textAlign: 'center',
-  },
-
-  // 列表
-  listSection: {
-    flex: 1,
-    marginHorizontal: isCompactScreen ? 10 : Spacing.sm,
-    marginTop: 0,
-    marginBottom: isCompactScreen ? 10 : Spacing.sm,
-    borderRadius: UI_REDESIGN_TOKENS.radius.card,
-    borderWidth: BorderWidth.normal,
-    borderColor: theme.border,
-    backgroundColor: theme.backgroundDefault,
-    overflow: 'hidden',
-    ...getUiRedesignShadow(theme),
-  },
-
-  listHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingHorizontal: isCompactScreen ? Spacing.xs + 2 : Spacing.sm,
-    paddingVertical: isCompactScreen ? Spacing.xs + 2 : Spacing.sm,
-    borderBottomWidth: 1,
-    borderBottomColor: theme.borderLight,
-    gap: Spacing.sm,
-  },
-
-  listTitle: {
-    ...Typography.captionMedium,
-    color: theme.textSecondary,
-  },
-
-  listCount: {
-    ...Typography.captionMedium,
-    color: theme.primary,
-    flexShrink: 1,
-    textAlign: 'right',
   },
 
   list: {
@@ -247,7 +51,7 @@ export const createStyles = (theme: Theme) => {
   itemContainer: {
     marginHorizontal: isCompactScreen ? Spacing.xs : Spacing.sm,
     marginTop: Spacing.xs,
-    borderRadius: BorderRadius.lg,
+    borderRadius: UI_REDESIGN_TOKENS.radius.control,
     backgroundColor: theme.backgroundDefault,
     borderWidth: BorderWidth.thin,
     borderColor: theme.borderLight,
@@ -266,10 +70,12 @@ export const createStyles = (theme: Theme) => {
 
   itemLeft: {
     flex: 1,
+    minWidth: 0,
   },
 
   itemModel: {
     ...Typography.smallMedium,
+    fontWeight: '700',
     color: theme.textPrimary,
   },
 
@@ -285,14 +91,9 @@ export const createStyles = (theme: Theme) => {
 
   itemQty: {
     ...Typography.title,
+    fontVariant: ['tabular-nums'],
     fontWeight: '700',
     color: theme.primary,
-  },
-
-  itemTime: {
-    ...Typography.caption,
-    color: theme.textMuted,
-    marginTop: 1,
   },
 
   // 明细容器
@@ -323,7 +124,7 @@ export const createStyles = (theme: Theme) => {
   erpLineCard: {
     marginHorizontal: isCompactScreen ? Spacing.xs : Spacing.sm,
     marginTop: Spacing.xs,
-    borderRadius: BorderRadius.lg,
+    borderRadius: UI_REDESIGN_TOKENS.radius.control,
     backgroundColor: theme.backgroundDefault,
     borderWidth: BorderWidth.thin,
     borderColor: theme.borderLight,
@@ -439,10 +240,10 @@ export const createStyles = (theme: Theme) => {
     color: theme.textPrimary,
     paddingVertical: Spacing.sm,
     paddingHorizontal: Spacing.md,
-    minHeight: 48,
+    minHeight: MIN_TOUCH_TARGET,
     backgroundColor: theme.backgroundTertiary,
-    borderRadius: BorderRadius.md,
-    borderWidth: BorderWidth.normal,
+    borderRadius: UI_REDESIGN_TOKENS.radius.control,
+    borderWidth: UI_REDESIGN_TOKENS.border.thin,
     borderColor: theme.border,
   },
 
@@ -472,7 +273,7 @@ export const createStyles = (theme: Theme) => {
     minWidth: 0,
     paddingVertical: Spacing.sm,
     paddingHorizontal: Spacing.xs,
-    borderRadius: BorderRadius.md,
+    borderRadius: UI_REDESIGN_TOKENS.radius.control,
     borderWidth: BorderWidth.thin,
     borderColor: theme.borderLight,
     backgroundColor: theme.backgroundTertiary,
@@ -505,11 +306,6 @@ export const createStyles = (theme: Theme) => {
   empty: {
     alignItems: 'center',
     paddingVertical: Spacing.lg,
-  },
-
-  emptyText: {
-    ...Typography.body,
-    color: theme.textMuted,
   },
 
   pickerItem: {

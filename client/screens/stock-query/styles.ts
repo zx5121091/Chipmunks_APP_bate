@@ -1,79 +1,17 @@
 import { StyleSheet, type ScaledSize } from 'react-native';
 import { BorderRadius, BorderWidth, Spacing, Theme, Typography } from '@/constants/theme';
+import { UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { withAlpha } from '@/utils/colors';
 import { rf, scaleControlSize } from '@/utils/responsive';
 
-export const createStyles = (theme: Theme, { width, height, scale, fontScale }: ScaledSize) => {
-  const isCompactScreen = width <= 390 || height <= 760;
+export const createStyles = (theme: Theme, { scale, fontScale }: ScaledSize) => {
   const queryLabelText = Typography.caption;
   // “现存量合计” uses five full-width glyphs. Android rounds font sizes up to physical pixels.
   const queryLabelGlyphWidth = Math.ceil(queryLabelText.fontSize * fontScale * scale) / scale;
   const queryLabelWidth = Math.max(60, Math.ceil(5 * queryLabelGlyphWidth));
 
   return StyleSheet.create({
-    container: {
-      flex: 1,
-      backgroundColor: theme.backgroundRoot,
-    },
-    topPanel: {
-      marginHorizontal: isCompactScreen ? 10 : Spacing.sm,
-      marginTop: isCompactScreen ? 10 : Spacing.sm,
-      borderRadius: BorderRadius.xl,
-      backgroundColor: theme.backgroundElevated,
-      borderWidth: BorderWidth.normal,
-      borderColor: theme.border,
-      shadowColor: theme.shadowColor,
-      shadowOffset: { width: 0, height: 8 },
-      shadowOpacity: theme.isDark ? 0.18 : 0.06,
-      shadowRadius: 14,
-      elevation: 3,
-    },
-    accountPanel: {
-      flexDirection: 'row',
-      gap: Spacing.xs,
-      marginHorizontal: isCompactScreen ? 10 : Spacing.sm,
-      marginTop: Spacing.sm,
-      padding: 4,
-      borderRadius: BorderRadius.lg,
-      backgroundColor: theme.backgroundElevated,
-      borderWidth: BorderWidth.normal,
-      borderColor: theme.border,
-    },
-    accountButton: {
-      flex: 1,
-      minHeight: 38,
-      alignItems: 'center',
-      justifyContent: 'center',
-      borderRadius: BorderRadius.md,
-      backgroundColor: 'transparent',
-    },
-    accountButtonActive: {
-      backgroundColor: theme.primary,
-      shadowColor: theme.shadowColor,
-      shadowOffset: { width: 0, height: 4 },
-      shadowOpacity: theme.isDark ? 0.2 : 0.1,
-      shadowRadius: 8,
-      elevation: 2,
-    },
-    accountButtonText: {
-      ...Typography.captionMedium,
-      color: theme.textSecondary,
-    },
-    accountButtonTextActive: {
-      color: theme.buttonPrimaryText,
-      fontWeight: '800',
-    },
-    resultSection: {
-      flex: 1,
-      marginHorizontal: isCompactScreen ? 10 : Spacing.sm,
-      marginTop: 0,
-      marginBottom: Spacing.sm,
-      borderRadius: BorderRadius.xl,
-      backgroundColor: theme.backgroundElevated,
-      borderWidth: BorderWidth.normal,
-      borderColor: theme.border,
-      overflow: 'hidden',
-    },
+    container: { flex: 1 },
     queryCard: {
       minHeight: 68,
       flexDirection: 'row',
@@ -127,36 +65,6 @@ export const createStyles = (theme: Theme, { width, height, scale, fontScale }: 
       color: theme.primary,
       fontWeight: '800',
     },
-    errorCard: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: Spacing.xs,
-      margin: Spacing.sm,
-      paddingHorizontal: Spacing.md,
-      paddingVertical: Spacing.sm,
-      borderRadius: BorderRadius.lg,
-      backgroundColor: withAlpha(theme.error, theme.isDark ? 0.18 : 0.1),
-      borderWidth: BorderWidth.normal,
-      borderColor: withAlpha(theme.error, theme.isDark ? 0.35 : 0.22),
-    },
-    errorText: {
-      flex: 1,
-      minWidth: 0,
-      flexShrink: 1,
-      ...Typography.captionMedium,
-      color: theme.error,
-    },
-    loadingCard: {
-      flex: 1,
-      alignItems: 'center',
-      justifyContent: 'center',
-      gap: Spacing.sm,
-      padding: Spacing.xl,
-    },
-    loadingText: {
-      ...Typography.captionMedium,
-      color: theme.textSecondary,
-    },
     list: {
       flex: 1,
     },
@@ -173,17 +81,12 @@ export const createStyles = (theme: Theme, { width, height, scale, fontScale }: 
     stockCard: {
       minHeight: scaleControlSize(68),
       justifyContent: 'center',
-      borderRadius: BorderRadius.lg,
+      borderRadius: UI_REDESIGN_TOKENS.radius.control,
       paddingHorizontal: Spacing.md,
       paddingVertical: Spacing.sm,
       backgroundColor: theme.backgroundDefault,
-      borderWidth: BorderWidth.normal,
+      borderWidth: UI_REDESIGN_TOKENS.border.thin,
       borderColor: theme.border,
-      shadowColor: theme.shadowColor,
-      shadowOffset: { width: 0, height: 4 },
-      shadowOpacity: theme.isDark ? 0.16 : 0.05,
-      shadowRadius: 10,
-      elevation: 2,
     },
     stockCardHeader: {
       flexDirection: 'row',
@@ -213,7 +116,8 @@ export const createStyles = (theme: Theme, { width, height, scale, fontScale }: 
       fontSize: rf(20),
       lineHeight: rf(26),
       color: theme.primary,
-      fontWeight: '900',
+      fontWeight: '700',
+      fontVariant: ['tabular-nums'],
     },
     stockQuantityLabel: {
       ...Typography.tiny,

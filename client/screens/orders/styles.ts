@@ -1,9 +1,7 @@
 import { Dimensions, StyleSheet } from 'react-native';
 import { Spacing, BorderRadius, Theme, BorderWidth, Typography } from '@/constants/theme';
-import { APP_MODAL_MAX_WIDTH } from '@/constants/modal';
-import { rf } from '@/utils/responsive';
-import { withAlpha } from '@/utils/colors';
-import { UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
+import { MIN_TOUCH_TARGET, rf } from '@/utils/responsive';
+import { getUiPrimaryLight, getUiSurface, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 
 export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) => {
   const { width, height } = viewport;
@@ -12,75 +10,21 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
   return StyleSheet.create({
     container: {
       flex: 1,
-      backgroundColor: theme.backgroundRoot,
-      padding: isCompactScreen ? 10 : Spacing.sm,
-    },
-    scrollContent: {
-      padding: isCompactScreen ? 10 : Spacing.sm,
-      paddingBottom: isCompactScreen ? 84 : 100,
+      paddingHorizontal: UI_REDESIGN_TOKENS.spacing.pageX,
+      paddingTop: Spacing.xs,
+      paddingBottom: Spacing.sm,
     },
     header: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      marginBottom: Spacing.sm,
-      padding: isCompactScreen ? Spacing.sm : Spacing.md,
-      borderRadius: BorderRadius.xl,
-      backgroundColor: theme.backgroundElevated,
-      borderWidth: BorderWidth.normal,
-      borderColor: theme.border,
-      shadowColor: theme.shadowColor,
-      shadowOffset: { width: 0, height: 8 },
-      shadowOpacity: theme.isDark ? 0.18 : 0.06,
-      shadowRadius: 14,
-      elevation: 3,
-    },
-    backButton: {
-      marginRight: Spacing.sm,
-      width: 42,
-      height: 42,
-      borderRadius: UI_REDESIGN_TOKENS.radius.control,
-      justifyContent: 'center',
-      alignItems: 'center',
-      backgroundColor: theme.backgroundTertiary,
-    },
-    headerContent: {
-      flex: 1,
-      minWidth: 0,
-    },
-    title: {
-      ...Typography.h4,
-      color: theme.textPrimary,
-    },
-    subtitle: {
-      ...Typography.caption,
-      color: theme.textSecondary,
-      marginTop: 1,
+      marginHorizontal: -5,
+      paddingHorizontal: 0,
+      marginBottom: Spacing.xs,
     },
     // 搜索框
-    searchContainer: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      backgroundColor: theme.backgroundElevated,
-      borderRadius: BorderRadius.xl,
-      borderWidth: BorderWidth.normal,
-      borderColor: theme.border,
-      paddingHorizontal: Spacing.sm,
-      marginBottom: isCompactScreen ? Spacing.xs : Spacing.sm,
-      minHeight: 44,
-    },
-    searchIcon: {
-      marginRight: Spacing.xs,
-    },
-    searchInput: {
-      flex: 1,
-      ...Typography.body,
-      color: theme.textPrimary,
-      paddingVertical: Spacing.xs + 2,
-    },
+    searchContainer: { marginBottom: isCompactScreen ? Spacing.xs : Spacing.sm },
     searchClear: {
       padding: Spacing.xs,
-      minWidth: 36,
-      minHeight: 36,
+      minWidth: MIN_TOUCH_TARGET,
+      minHeight: MIN_TOUCH_TARGET,
       alignItems: 'center',
       justifyContent: 'center',
     },
@@ -91,13 +35,10 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       gap: Spacing.xs,
     },
     filterCard: {
+      ...getUiSurface(theme),
       paddingHorizontal: Spacing.sm,
       paddingTop: Spacing.sm,
       marginBottom: Spacing.sm,
-      borderRadius: BorderRadius.xl,
-      backgroundColor: theme.backgroundElevated,
-      borderWidth: BorderWidth.normal,
-      borderColor: theme.border,
     },
     // 三块都从零基准按比例分配，不能给日期/导出单独设置最小宽度：
     // Android Yoga 会先保留这些宽度，再把剩余空间分配给仓库，导致只剩省略号。
@@ -112,9 +53,9 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       paddingHorizontal: 6,
       borderRadius: UI_REDESIGN_TOKENS.radius.control,
       backgroundColor: theme.backgroundDefault,
-      borderWidth: BorderWidth.normal,
+      borderWidth: BorderWidth.thin,
       borderColor: theme.primary,
-      minHeight: 44,
+      minHeight: MIN_TOUCH_TARGET,
     },
     warehouseBtnText: {
       flex: 1,
@@ -134,9 +75,9 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       justifyContent: 'center',
       gap: Spacing.xs,
       paddingHorizontal: 6,
-      minHeight: 44,
+      minHeight: MIN_TOUCH_TARGET,
       borderRadius: UI_REDESIGN_TOKENS.radius.control,
-      borderWidth: BorderWidth.normal,
+      borderWidth: BorderWidth.thin,
       borderColor: theme.border,
       backgroundColor: theme.backgroundDefault,
     },
@@ -144,8 +85,8 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
     exportHistoryText: { fontSize: rf(11), fontWeight: '600', color: theme.textSecondary },
     toolbarRow: { flexDirection: 'row', alignItems: 'center', gap: 5, marginBottom: Spacing.sm },
     timeSegments: { flexBasis: 0, flexGrow: 4.4, flexShrink: 1, minWidth: 0, flexDirection: 'row', borderRadius: UI_REDESIGN_TOKENS.radius.control, backgroundColor: theme.backgroundDefault },
-    timeSegment: { flex: 1, minHeight: 44, minWidth: 0, paddingHorizontal: 2, alignItems: 'center', justifyContent: 'center', borderRadius: UI_REDESIGN_TOKENS.radius.control },
-    timeSegmentActive: { backgroundColor: theme.primary },
+    timeSegment: { flex: 1, minHeight: MIN_TOUCH_TARGET, minWidth: 0, paddingHorizontal: 2, alignItems: 'center', justifyContent: 'center', borderRadius: UI_REDESIGN_TOKENS.radius.control },
+    timeSegmentActive: { backgroundColor: theme.primary, ...getUiPrimaryLight(theme) },
     timeSegmentText: { fontSize: rf(11), color: theme.textSecondary },
     // 搜索类型按钮（统一风格）
     searchTypeBtn: {
@@ -158,15 +99,16 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       paddingHorizontal: isCompactScreen ? 4 : Spacing.xs,
       borderRadius: UI_REDESIGN_TOKENS.radius.control,
       backgroundColor: theme.backgroundDefault,
-      borderWidth: BorderWidth.normal,
+      borderWidth: BorderWidth.thin,
       borderColor: theme.border,
-      minHeight: 40,
+      minHeight: MIN_TOUCH_TARGET,
     },
     searchTypeBtnIcon: {
       marginRight: 2,
     },
     searchTypeBtnActive: {
       backgroundColor: theme.primary,
+      ...getUiPrimaryLight(theme),
       borderColor: theme.primary,
     },
     searchTypeText: {
@@ -205,17 +147,12 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       color: theme.textMuted,
     },
     orderItem: {
-      backgroundColor: theme.backgroundElevated,
-      borderRadius: BorderRadius.xl,
-      borderWidth: BorderWidth.normal,
+      backgroundColor: theme.backgroundDefault,
+      borderRadius: UI_REDESIGN_TOKENS.radius.card,
+      borderWidth: BorderWidth.thin,
       borderColor: theme.border,
       padding: isCompactScreen ? Spacing.sm : Spacing.md,
       marginBottom: Spacing.sm,
-      shadowColor: theme.shadowColor,
-      shadowOffset: { width: 0, height: 8 },
-      shadowOpacity: theme.isDark ? 0.18 : 0.05,
-      shadowRadius: 12,
-      elevation: 2,
     },
     orderHeader: {
       flexDirection: 'row',
@@ -226,6 +163,7 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
     orderNo: {
       ...Typography.smallMedium,
       color: theme.textPrimary,
+      fontWeight: '800',
     },
     orderNoTarget: {
       flex: 1,
@@ -270,8 +208,8 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
     // 物料行共用侧边框，首尾行补齐卡片边线和间距。
     materialsList: {
       backgroundColor: theme.backgroundDefault,
-      borderLeftWidth: BorderWidth.normal,
-      borderRightWidth: BorderWidth.normal,
+      borderLeftWidth: BorderWidth.thin,
+      borderRightWidth: BorderWidth.thin,
       borderColor: theme.border,
       paddingHorizontal: isCompactScreen ? 6 : Spacing.xs,
     },
@@ -279,9 +217,9 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       paddingTop: isCompactScreen ? 6 : Spacing.xs,
     },
     materialsListEnd: {
-      borderBottomLeftRadius: BorderRadius.xl,
-      borderBottomRightRadius: BorderRadius.xl,
-      borderBottomWidth: BorderWidth.normal,
+      borderBottomLeftRadius: UI_REDESIGN_TOKENS.radius.card,
+      borderBottomRightRadius: UI_REDESIGN_TOKENS.radius.card,
+      borderBottomWidth: BorderWidth.thin,
       marginBottom: Spacing.xs,
       paddingBottom: isCompactScreen ? 6 : Spacing.xs,
     },
@@ -290,7 +228,7 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       alignItems: 'center',
     },
     noMaterialsText: {
-      fontSize: rf(12),
+      ...Typography.caption,
       color: theme.textMuted,
     },
     materialItem: {
@@ -305,44 +243,47 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       flex: 1,
     },
     materialScanRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-    materialIdentity: { flex: 1, minWidth: 0, fontSize: rf(11), color: theme.textPrimary },
-    materialScanQuantity: { flexShrink: 0, fontSize: rf(12), fontWeight: '600', color: theme.textPrimary },
+    materialIdentity: { flex: 1, minWidth: 0, ...Typography.formHint, color: theme.textPrimary },
+    materialScanQuantity: { flexShrink: 0, ...Typography.captionMedium, color: theme.textPrimary },
     materialGroup: {
       paddingHorizontal: Spacing.sm,
-      backgroundColor: theme.backgroundElevated,
+      backgroundColor: theme.backgroundDefault,
       borderLeftWidth: 1,
       borderRightWidth: 1,
       borderColor: theme.border,
     },
     materialGroupStart: {
       paddingTop: Spacing.sm,
-      borderTopLeftRadius: BorderRadius.md,
-      borderTopRightRadius: BorderRadius.md,
+      borderTopLeftRadius: UI_REDESIGN_TOKENS.radius.control,
+      borderTopRightRadius: UI_REDESIGN_TOKENS.radius.control,
       borderTopWidth: 1,
     },
     materialGroupEnd: {
       paddingBottom: Spacing.sm,
       marginBottom: Spacing.sm,
-      borderBottomLeftRadius: BorderRadius.md,
-      borderBottomRightRadius: BorderRadius.md,
+      borderBottomLeftRadius: UI_REDESIGN_TOKENS.radius.control,
+      borderBottomRightRadius: UI_REDESIGN_TOKENS.radius.control,
       borderBottomWidth: 1,
     },
-    batchRow: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 44, paddingVertical: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
-    batchCell: { flex: 1, minWidth: 0, fontSize: rf(12), fontWeight: '700', color: theme.textPrimary },
-    batchQuantity: { flex: 0.8, textAlign: 'right', fontSize: rf(14), fontWeight: '700', color: theme.textPrimary },
+    batchRow: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: MIN_TOUCH_TARGET, paddingVertical: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
+    batchCell: { flex: 1, minWidth: 0, ...Typography.captionMedium, fontWeight: '700', color: theme.textPrimary },
+    batchQuantity: {
+      flex: 0.8, textAlign: 'right', ...Typography.bodyMedium, fontWeight: '700',
+      fontVariant: ['tabular-nums'], color: theme.primary,
+    },
     materialModel: {
-      fontSize: rf(12),
+      ...Typography.captionMedium,
       fontWeight: '700',
       color: theme.textPrimary,
       textAlign: 'left',
       marginBottom: 1,
     },
     materialFieldRow: { flexDirection: 'row', alignItems: 'flex-start', marginBottom: 2 },
-    materialFieldLabel: { width: rf(56), fontSize: rf(11), fontWeight: '700', color: theme.textSecondary, textAlign: 'left' },
-    materialFieldValue: { flex: 1, minWidth: 0, fontSize: rf(11), fontWeight: '700', color: theme.textSecondary, textAlign: 'left' },
+    materialFieldLabel: { width: rf(56), ...Typography.formHint, fontWeight: '700', color: theme.textSecondary, textAlign: 'left' },
+    materialFieldValue: { flex: 1, minWidth: 0, ...Typography.formHint, fontWeight: '700', color: theme.textSecondary, textAlign: 'left' },
     materialSummaryRow: { flexDirection: 'row', alignItems: 'baseline', marginBottom: 2 },
     materialDetails: {
-      fontSize: rf(11),
+      ...Typography.formHint,
       fontWeight: '700',
       color: theme.textSecondary,
       textAlign: 'left',
@@ -357,7 +298,7 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       paddingVertical: Spacing.xl,
       backgroundColor: theme.backgroundDefault,
       borderRadius: BorderRadius.sm,
-      borderWidth: BorderWidth.normal,
+      borderWidth: BorderWidth.thin,
       borderColor: theme.border,
     },
     emptyText: {
@@ -373,7 +314,7 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
     },
     emptyActionBtn: {
       marginTop: Spacing.sm,
-      minHeight: 38,
+      minHeight: MIN_TOUCH_TARGET,
       paddingHorizontal: Spacing.lg,
       borderRadius: UI_REDESIGN_TOKENS.radius.control,
       backgroundColor: theme.primary,
@@ -384,59 +325,6 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       ...Typography.captionMedium,
       color: theme.buttonPrimaryText,
       fontWeight: '600',
-    },
-    // 仓库选择器弹窗样式
-    pickerOverlay: {
-      position: 'absolute',
-      top: 0,
-      left: 0,
-      right: 0,
-      bottom: 0,
-      backgroundColor: theme.overlay,
-      justifyContent: 'center',
-      alignItems: 'center',
-      padding: Spacing.md,
-    },
-    pickerBox: {
-      backgroundColor: theme.backgroundDefault,
-      borderRadius: BorderRadius.md,
-      padding: Spacing.md,
-      width: '100%',
-      maxWidth: APP_MODAL_MAX_WIDTH,
-      maxHeight: '80%',
-    },
-    pickerTitle: {
-      fontSize: rf(15),
-      fontWeight: '700',
-      color: theme.textPrimary,
-      marginBottom: Spacing.sm,
-      textAlign: 'center',
-    },
-    pickerItem: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      paddingVertical: Spacing.sm,
-      paddingHorizontal: Spacing.sm,
-      borderRadius: BorderRadius.sm,
-    },
-    pickerItemActive: {
-      backgroundColor: withAlpha(theme.primary, 0.1),
-    },
-    pickerItemText: {
-      fontSize: rf(14),
-      color: theme.textPrimary,
-    },
-    pickerClose: {
-      marginTop: Spacing.sm,
-      paddingVertical: Spacing.sm,
-      alignItems: 'center',
-      borderTopWidth: BorderWidth.normal,
-      borderTopColor: theme.border,
-    },
-    pickerCloseText: {
-      fontSize: rf(14),
-      color: theme.textMuted,
     },
   });
 };

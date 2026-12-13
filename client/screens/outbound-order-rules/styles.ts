@@ -1,47 +1,23 @@
 import { StyleSheet } from 'react-native';
 import { BorderRadius, BorderWidth, Spacing, Theme } from '@/constants/theme';
 import { withAlpha } from '@/utils/colors';
+import { getUiSurface, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { MIN_TOUCH_TARGET, rf, rs, scaleControlSize } from '@/utils/responsive';
 
 export const createStyles = (theme: Theme) =>
   StyleSheet.create({
     container: {
       flex: 1,
-      backgroundColor: theme.backgroundRoot,
     },
     editorScreen: {
       flex: 1,
-      backgroundColor: theme.backgroundRoot,
     },
     editorScroll: {
       flex: 1,
       minHeight: 0,
     },
-    header: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      paddingHorizontal: Spacing.md,
-      paddingVertical: Spacing.sm + 2,
-      backgroundColor: theme.backgroundDefault,
-      borderBottomWidth: BorderWidth.normal,
-      borderBottomColor: theme.border,
-    },
-    backButton: {
-      width: rs(44),
-      height: rs(44),
-      justifyContent: 'center',
-      alignItems: 'center',
-      marginRight: Spacing.sm,
-    },
-    title: {
-      flex: 1,
-      fontSize: rf(20),
-      fontWeight: '800',
-      color: theme.textPrimary,
-      letterSpacing: 0,
-    },
     listContent: {
-      paddingHorizontal: Spacing.md,
+      paddingHorizontal: UI_REDESIGN_TOKENS.spacing.pageX,
       paddingTop: Spacing.sm,
     },
     emptyListContent: {
@@ -53,10 +29,7 @@ export const createStyles = (theme: Theme) =>
       gap: Spacing.sm,
       padding: Spacing.sm,
       marginBottom: Spacing.sm,
-      borderRadius: BorderRadius.lg,
-      backgroundColor: theme.backgroundDefault,
-      borderWidth: BorderWidth.thick,
-      borderColor: theme.border,
+      ...getUiSurface(theme),
     },
     configIcon: {
       width: scaleControlSize(30),
@@ -156,14 +129,12 @@ export const createStyles = (theme: Theme) =>
       minHeight: MIN_TOUCH_TARGET,
       paddingHorizontal: Spacing.sm,
       paddingVertical: Spacing.xs,
-      borderRadius: BorderRadius.lg,
-      backgroundColor: theme.backgroundDefault,
-      borderWidth: BorderWidth.thick,
-      borderColor: theme.border,
+      ...getUiSurface(theme),
     },
     warehouseCardConfigured: {
       borderColor: withAlpha(theme.success, 0.28),
-      backgroundColor: withAlpha(theme.success, 0.05),
+      // Android 的 elevation 会透过半透明卡片底色，绑定状态只用描边和绿色链条区分。
+      backgroundColor: theme.backgroundDefault,
     },
     warehouseIcon: {
       width: scaleControlSize(28),
@@ -217,15 +188,13 @@ export const createStyles = (theme: Theme) =>
       paddingVertical: Spacing['4xl'],
     },
     editorContent: {
-      padding: Spacing.md,
+      paddingHorizontal: UI_REDESIGN_TOKENS.spacing.pageX,
+      paddingTop: Spacing.sm,
       gap: Spacing.sm,
     },
     editorInfoCard: {
       padding: Spacing.md,
-      borderRadius: BorderRadius.xl,
-      backgroundColor: theme.backgroundDefault,
-      borderWidth: BorderWidth.thick,
-      borderColor: theme.border,
+      ...getUiSurface(theme),
     },
     editorInfoTopRow: {
       flexDirection: 'row',
@@ -256,10 +225,7 @@ export const createStyles = (theme: Theme) =>
     },
     editorInputCard: {
       padding: Spacing.md,
-      borderRadius: BorderRadius.xl,
-      backgroundColor: theme.backgroundDefault,
-      borderWidth: BorderWidth.thick,
-      borderColor: theme.border,
+      ...getUiSurface(theme),
     },
     editorInputLabel: {
       fontSize: rf(14),
@@ -267,20 +233,7 @@ export const createStyles = (theme: Theme) =>
       color: theme.textPrimary,
       marginBottom: Spacing.sm,
     },
-    editorInputWrap: {
-      minHeight: rs(52),
-      justifyContent: 'center',
-      paddingHorizontal: Spacing.md,
-      borderRadius: BorderRadius.lg,
-      backgroundColor: theme.backgroundTertiary,
-      borderWidth: BorderWidth.normal,
-      borderColor: theme.border,
-    },
-    editorInput: {
-      fontSize: rf(16),
-      color: theme.textPrimary,
-      paddingVertical: Spacing.sm + 2,
-    },
+    editorInputWrap: { minHeight: UI_REDESIGN_TOKENS.size.inputHeight },
     editorHint: {
       marginTop: Spacing.sm,
       fontSize: rf(12),

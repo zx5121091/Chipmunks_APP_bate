@@ -11,6 +11,7 @@ import { MainTabScene } from '@/components/MainTabScene';
 import { Colors } from '@/constants/theme';
 import { APP_MOTION } from '@/constants/motion';
 import { useAppMotion } from '@/hooks/useAppMotion';
+import { mainTabRouter } from '@/utils/mainTabRouter';
 
 jest.mock('expo-router', () => ({ Tabs: Object.assign(
   (props: { children: React.ReactNode }) => jest.requireActual('react').createElement('TabsHost', props, props.children),
@@ -23,7 +24,7 @@ jest.mock('@/hooks/useAppMotion', () => ({ useAppMotion: jest.fn(() => false) })
 const names = ['index', 'document-management', 'label-reprint', 'settings'];
 function TabNavigator({ children }: { children: ReactNode }) {
   const { state, descriptors, NavigationContent } = useNavigationBuilder(TabRouter, {
-    children, initialRouteName: 'index', backBehavior: 'history',
+    children, initialRouteName: 'index', backBehavior: 'history', UNSTABLE_router: mainTabRouter,
     screenLayout: ({ route, children: content }) => <MainTabScene routeKey={route.key}>{content}</MainTabScene>,
   });
   return <NavigationContent>{state.routes.map(route => <View key={route.key}>{descriptors[route.key].render()}</View>)}</NavigationContent>;
@@ -74,6 +75,9 @@ const go = async (name: string) => { await act(async () => { ref.navigate(name a
 it('disables native whole-scene alpha transitions and detaches inactive screens', async () => {
   await act(async () => { root = TestRenderer.create(<MainTabLayout />); });
   const props = root.root.findByType(ExpoTabs).props;
+  expect(props.initialRouteName).toBe('index');
+  expect(props.backBehavior).toBe('history');
+  expect(props.UNSTABLE_router).toBe(mainTabRouter);
   expect(props.screenOptions.animation).toBe('none');
   expect(props.screenOptions.transitionSpec).toBeUndefined();
   expect(props.screenOptions.sceneStyleInterpolator).toBeUndefined();

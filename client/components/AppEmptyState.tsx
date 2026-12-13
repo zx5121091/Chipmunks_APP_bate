@@ -7,14 +7,14 @@ import {
   View,
   ViewStyle,
 } from 'react-native';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon, getIconInk, type AppIconName } from '@/components/AppIcon';
 import { BorderRadius, BorderWidth, Spacing, Typography } from '@/constants/theme';
 import { useTheme } from '@/hooks/useTheme';
 import { withAlpha } from '@/utils/colors';
 import { MotionContent } from '@/components/AppMotion';
 
 interface AppEmptyStateProps {
-  icon?: keyof typeof Feather.glyphMap;
+  icon?: AppIconName;
   title: string;
   description?: string;
   loading?: boolean;
@@ -31,25 +31,25 @@ export function AppEmptyState({
   style,
 }: AppEmptyStateProps) {
   const { theme } = useTheme();
-  const iconSize = compact ? 24 : 30;
-  const iconWrapSize = compact ? 56 : 72;
+  const iconSize = compact ? 23 : 27;
+  const iconWrapSize = compact ? 50 : 60;
 
   const styles = StyleSheet.create({
     container: {
       alignItems: 'center',
       justifyContent: 'center',
       paddingHorizontal: compact ? Spacing.lg : Spacing.xl,
-      paddingVertical: compact ? Spacing.xl : Spacing['4xl'],
+      paddingVertical: compact ? Spacing.md : Spacing['2xl'],
     },
     iconWrap: {
       width: iconWrapSize,
       height: iconWrapSize,
-      borderRadius: compact ? BorderRadius.lg : BorderRadius.xl,
+      borderRadius: compact ? BorderRadius.md : BorderRadius.lg,
       alignItems: 'center',
       justifyContent: 'center',
       marginBottom: compact ? Spacing.md : Spacing.lg,
-      backgroundColor: withAlpha(theme.primary, compact ? 0.08 : 0.1),
-      borderWidth: BorderWidth.normal,
+      backgroundColor: withAlpha(theme.primary, theme.isDark ? 0.12 : 0.06),
+      borderWidth: BorderWidth.thin,
       borderColor: withAlpha(theme.primary, compact ? 0.12 : 0.16),
     },
     title: {
@@ -73,7 +73,7 @@ export function AppEmptyState({
         {loading ? (
           <ActivityIndicator size="small" color={theme.primary} />
         ) : (
-          <Feather name={icon} size={iconSize} color={theme.primary} />
+          <AppIcon name={icon} size={iconSize} color={theme.primary} ink={getIconInk(theme)} />
         )}
       </MotionContent>
       <Text style={styles.title}>{title}</Text>

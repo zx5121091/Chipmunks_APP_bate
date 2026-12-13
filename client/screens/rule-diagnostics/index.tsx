@@ -1,12 +1,13 @@
+import { UiInput } from '@/components/UiInput';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { MotionCollapse } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FlatList, Keyboard, Platform, StyleSheet, Text, TextInput, View } from 'react-native';
+import { FlatList, Keyboard, Platform, StyleSheet, Text, View } from 'react-native';
 import { useFocusEffect, useNavigation } from 'expo-router';
 import type { NativeStackNavigationProp } from 'expo-router/native-stack';
 import type { ParamListBase } from 'expo-router/react-navigation';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { Screen } from '@/components/Screen';
 import { AppEmptyState } from '@/components/AppEmptyState';
 import { AppSegmentedOptions } from '@/components/AppSegmentedOptions';
@@ -15,7 +16,9 @@ import { RuleOptionPicker } from '@/screens/rules/RuleOptionPicker';
 import { useTheme } from '@/hooks/useTheme';
 import { useAppMotion } from '@/hooks/useAppMotion';
 import { useSafeRouter, useSafeSearchParams } from '@/hooks/useSafeRouter';
-import { BorderRadius, Spacing, Typography, type Theme } from '@/constants/theme';
+import { Spacing, Typography, type Theme } from '@/constants/theme';
+import { getUiSurface, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
+import { MIN_TOUCH_TARGET } from '@/utils/responsive';
 import {
   FIELD_LABELS, getAllInventoryBindings, getAllRules, getInventorySuppliers,
   type InventoryBinding, type InventorySupplier, type QRCodeRule,
@@ -224,9 +227,9 @@ export default function RuleDiagnosticsScreen() {
               <Text style={styles.detail}>扫描或粘贴后点击诊断；样本仅用于本页检查，不保存为出入库、打印或其他业务记录。</Text>
               <TouchableOpacity accessibilityRole="button" accessibilityLabel="选择预期规则" style={styles.select} onPress={() => { Keyboard.dismiss(); setRulePicker(true); }} disabled={loading || !!loadError}>
                 <Text style={styles.selectText}>预期规则：{expectedRuleId ? rulesById.get(expectedRuleId)?.name || '原规则已不存在，请重新选择' : '不指定'}</Text>
-                <Feather name="chevron-down" size={18} color={theme.textMuted} />
+                <AppIcon name="chevron-down" size={18} color={theme.textMuted} />
               </TouchableOpacity>
-              <TextInput accessibilityLabel="诊断二维码内容" multiline value={sample} maxLength={4096} autoCorrect={false} autoCapitalize="none" textAlignVertical="top" placeholder="扫描或粘贴完整二维码" placeholderTextColor={theme.textMuted} style={styles.sampleInput} onChangeText={value => { sampleRef.current = value; setSample(value); setResult(null); setSampleError(''); }} />
+              <UiInput accessibilityLabel="诊断二维码内容" multiline value={sample} maxLength={4096} autoCorrect={false} autoCapitalize="none" textAlignVertical="top" placeholder="扫描或粘贴完整二维码" placeholderTextColor={theme.textMuted} style={styles.sampleInput} onChangeText={value => { sampleRef.current = value; setSample(value); setResult(null); setSampleError(''); }} />
               <View style={styles.actions}>
                 <UiToolbarButton label="诊断样本" icon="search" containerStyle={styles.rowAction} variant="primary" disabled={loading || !!loadError} onPress={runSample} />
                 <UiToolbarButton label="清空" icon="trash-2" containerStyle={styles.rowAction} variant="secondary" onPress={() => { sampleRef.current = ''; setSample(''); setResult(null); setSampleError(''); }} />
@@ -277,22 +280,22 @@ export default function RuleDiagnosticsScreen() {
 
 const createStyles = (theme: Theme) => StyleSheet.create({
   list: { flex: 1 },
-  content: { padding: Spacing.sm, gap: Spacing.sm, paddingBottom: Spacing['2xl'] },
+  content: { paddingHorizontal: UI_REDESIGN_TOKENS.spacing.pageX, paddingTop: Spacing.sm, gap: Spacing.sm, paddingBottom: Spacing['2xl'] },
   sections: { gap: Spacing.sm, marginBottom: Spacing.sm },
-  card: { backgroundColor: theme.backgroundDefault, borderRadius: BorderRadius.lg, borderWidth: 1, borderColor: theme.border, padding: Spacing.md, gap: Spacing.sm },
+  card: { ...getUiSurface(theme), padding: Spacing.md, gap: Spacing.sm },
   title: { ...Typography.bodyMedium, color: theme.textPrimary, fontWeight: '700' },
   detail: { ...Typography.caption, color: theme.textSecondary, lineHeight: 19 },
   summary: { ...Typography.smallMedium, color: theme.textPrimary, lineHeight: 21 },
   problemText: { ...Typography.caption, color: theme.error, lineHeight: 19 },
-  select: { borderWidth: 1, borderColor: theme.border, borderRadius: BorderRadius.md, backgroundColor: theme.backgroundTertiary, flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, padding: Spacing.sm, minHeight: 44 },
+  select: { borderWidth: 1, borderColor: theme.border, borderRadius: UI_REDESIGN_TOKENS.radius.card, backgroundColor: theme.backgroundTertiary, flexDirection: 'row', alignItems: 'center', gap: Spacing.sm, padding: Spacing.sm, minHeight: MIN_TOUCH_TARGET },
   selectText: { ...Typography.small, color: theme.textPrimary, flex: 1 },
-  sampleInput: { ...Typography.small, color: theme.textPrimary, backgroundColor: theme.backgroundTertiary, borderWidth: 1, borderColor: theme.border, borderRadius: BorderRadius.md, minHeight: 100, maxHeight: 180, padding: Spacing.sm },
+  sampleInput: { minHeight: 100, maxHeight: 180 },
   actions: { flexDirection: 'row', gap: Spacing.sm },
   rowAction: { flex: 1, minWidth: 0 },
   fullWidthAction: { width: '100%', minWidth: 0, alignSelf: 'stretch' },
-  smallAction: { minHeight: 44, justifyContent: 'center' },
+  smallAction: { minHeight: MIN_TOUCH_TARGET, justifyContent: 'center' },
   raw: { ...Typography.caption, color: theme.textSecondary, lineHeight: 19 },
-  candidate: { borderWidth: 1, borderColor: theme.borderLight, borderRadius: BorderRadius.md, padding: Spacing.sm, gap: Spacing.xs },
+  candidate: { borderWidth: 1, borderColor: theme.borderLight, borderRadius: UI_REDESIGN_TOKENS.radius.card, padding: Spacing.sm, gap: Spacing.xs },
   fieldRow: { flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.sm },
   fieldLabel: { ...Typography.caption, color: theme.textMuted, width: 68 },
   fieldValue: { ...Typography.caption, color: theme.textPrimary, flex: 1, minWidth: 0, lineHeight: 19 },

@@ -3,8 +3,6 @@ import TestRenderer, { act } from 'react-test-renderer';
 import { Animated, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { MotionCollapse, MotionChevron } from '@/components/AppMotion';
 
-jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon' }));
-
 let root: TestRenderer.ReactTestRenderer | undefined;
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -87,9 +85,8 @@ it.each(['right', 'down'] as const)('switches the %s disclosure indicator immedi
       const indicator = <MotionChevron expanded={expanded} collapsed={collapsed} color="black" />;
       if (root) root.update(indicator); else root = TestRenderer.create(indicator);
     });
-    expect(root!.toJSON()).toMatchObject({ props: {
-      name: collapsed === 'down' ? expanded ? 'chevron-up' : 'chevron-down' : expanded ? 'chevron-down' : 'chevron-right',
-    } });
+    const expected = collapsed === 'down' ? expanded ? 'chevron-up' : 'chevron-down' : expanded ? 'chevron-down' : 'chevron-right';
+    expect(root!.root.findAll(node => node.props.name === expected)).toHaveLength(1);
   }
   expect(Animated.timing).not.toHaveBeenCalled();
 });

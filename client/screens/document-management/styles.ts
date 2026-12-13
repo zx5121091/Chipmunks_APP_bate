@@ -1,45 +1,17 @@
 import { StyleSheet } from 'react-native';
-import { BorderRadius, BorderWidth, Spacing, Theme, Typography } from '@/constants/theme';
-import { withAlpha } from '@/utils/colors';
+import { BorderWidth, Spacing, Theme, Typography } from '@/constants/theme';
+import { getUiSurface, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 
 export const createStyles = (theme: Theme) =>
   StyleSheet.create({
     container: {
       flex: 1,
-      backgroundColor: theme.backgroundRoot,
     },
     scrollContent: {
-      padding: Spacing.md,
+      paddingHorizontal: UI_REDESIGN_TOKENS.spacing.pageX,
+      paddingTop: 10,
       paddingBottom: Spacing.xl,
-    },
-    header: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: Spacing.sm,
-      padding: Spacing.lg,
-      borderRadius: BorderRadius['2xl'],
-      backgroundColor: theme.backgroundElevated,
-      borderWidth: BorderWidth.normal,
-      borderColor: theme.border,
-      shadowColor: theme.shadowColor,
-      shadowOffset: { width: 0, height: 12 },
-      shadowOpacity: theme.isDark ? 0.22 : 0.08,
-      shadowRadius: 18,
-      elevation: 4,
-      marginBottom: Spacing.md,
-    },
-    headerTextBlock: {
-      flex: 1,
-    },
-    title: {
-      ...Typography.h4,
-      color: theme.textPrimary,
-    },
-    subtitle: {
-      marginTop: 4,
-      ...Typography.caption,
-      color: theme.textSecondary,
-      lineHeight: 18,
+      gap: Spacing.md,
     },
     cardList: {
       gap: Spacing.sm,
@@ -48,36 +20,20 @@ export const createStyles = (theme: Theme) =>
       minHeight: 96,
       flexDirection: 'row',
       alignItems: 'center',
-      gap: Spacing.md,
-      padding: Spacing.md,
-      borderRadius: BorderRadius.xl,
-      borderWidth: BorderWidth.normal,
-      borderColor: theme.border,
-      backgroundColor: theme.backgroundElevated,
-      shadowColor: theme.shadowColor,
-      shadowOffset: { width: 0, height: 8 },
-      shadowOpacity: theme.isDark ? 0.18 : 0.06,
-      shadowRadius: 14,
-      elevation: 3,
-    },
-    cardPrimary: {
-      borderColor: withAlpha(theme.primary, theme.isDark ? 0.42 : 0.28),
-      backgroundColor: theme.backgroundElevated,
+      gap: UI_REDESIGN_TOKENS.spacing.pageX,
+      padding: UI_REDESIGN_TOKENS.spacing.pageX,
+      ...getUiSurface(theme),
     },
     cardMuted: {
       opacity: 0.94,
     },
     iconBox: {
-      width: 48,
-      height: 48,
-      borderRadius: BorderRadius.lg,
+      width: 40,
+      height: 40,
+      borderRadius: UI_REDESIGN_TOKENS.radius.card,
       justifyContent: 'center',
       alignItems: 'center',
-      borderWidth: BorderWidth.normal,
-    },
-    iconBoxPrimary: {
-      backgroundColor: withAlpha(theme.primary, theme.isDark ? 0.18 : 0.1),
-      borderColor: withAlpha(theme.primary, theme.isDark ? 0.32 : 0.18),
+      borderWidth: BorderWidth.thin,
     },
     iconBoxMuted: {
       backgroundColor: theme.backgroundTertiary,
@@ -85,6 +41,7 @@ export const createStyles = (theme: Theme) =>
     },
     cardTextBlock: {
       flex: 1,
+      minWidth: 0,
     },
     cardTitleRow: {
       flexDirection: 'row',

@@ -18,7 +18,9 @@ jest.mock('expo-router', () => ({ useFocusEffect: (fn: () => () => void) => requ
 }, [fn]) }));
 jest.mock('@/hooks/useSafeRouter', () => ({ useSafeSearchParams: () => mockParams,
   useSafeRouter: () => ({ back: mockBack, canGoBack: () => true }) }));
-jest.mock('@/hooks/useTheme', () => ({ useTheme: () => ({ theme: {}, isDark: false }) }));
+jest.mock('@/hooks/useTheme', () => ({
+  useTheme: () => ({ theme: require('@/constants/theme').Colors.light, isDark: false }),
+}));
 jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
 jest.mock('@/hooks/useHardwareBack', () => ({ useHardwareBack: jest.fn() }));
 jest.mock('@/components/WarehouseScanInput', () => ({ WarehouseScanInput: 'Scanner' }));

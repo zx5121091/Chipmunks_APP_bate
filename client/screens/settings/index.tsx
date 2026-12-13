@@ -1,4 +1,5 @@
 import { OtaUpdatePanel } from '@/screens/app-updates';
+import { UpdateAction, UpdatePanel } from '@/screens/app-updates/UpdatePanel';
 import { UiPageHeader } from '@/components/UiRedesign';
 import { MotionCollapse } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
@@ -31,7 +32,7 @@ import { createStyles } from './styles';
 import { AnimatedButton } from '@/components/AnimatedButton';
 import { Spacing } from '@/constants/theme';
 import { useSafeRouter } from '@/hooks/useSafeRouter';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon, type AppIconName } from '@/components/AppIcon';
 import { useCustomAlert } from '@/components/CustomAlert';
 import { scaleControlSize } from '@/utils/responsive';
 import {
@@ -959,7 +960,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
         title: '同步助手已连接',
         desc: `电脑端 ${syncTarget} 可接收 Excel 文件`,
         color: theme.success,
-        icon: 'check-circle' as keyof typeof Feather.glyphMap,
+        icon: 'check-circle' as AppIconName,
       };
     }
 
@@ -968,7 +969,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
         title: '正在连接同步助手',
         desc: `正在检测 ${syncTarget}`,
         color: theme.primary,
-        icon: 'loader' as keyof typeof Feather.glyphMap,
+        icon: 'loader' as AppIconName,
       };
     }
 
@@ -977,7 +978,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
         title: '同步助手未连接',
         desc: '正在自动重试，请确认同步助手已启动，且手机和电脑在同一网络',
         color: theme.error,
-        icon: 'alert-circle' as keyof typeof Feather.glyphMap,
+        icon: 'alert-circle' as AppIconName,
       };
     }
 
@@ -985,7 +986,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
       title: '配置本地同步助手',
       desc: '填写电脑 IP 和端口，连接成功后可同步 Excel 到电脑',
       color: theme.textMuted,
-      icon: 'monitor' as keyof typeof Feather.glyphMap,
+      icon: 'monitor' as AppIconName,
     };
   }, [connectionStatus, syncTarget, theme.error, theme.primary, theme.success, theme.textMuted]);
 
@@ -1061,7 +1062,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
     (
       title: string,
       desc: string,
-      iconName: keyof typeof Feather.glyphMap,
+      iconName: AppIconName,
       color: string,
       onPress: () => void,
       disabled?: boolean,
@@ -1088,7 +1089,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
     (
       title: string,
       desc: string,
-      iconName: keyof typeof Feather.glyphMap,
+      iconName: AppIconName,
       color: string,
       value: boolean,
       onValueChange: (value: boolean) => void
@@ -1116,14 +1117,12 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
     >
       {updatesOnly ? <>
         <UiPageHeader title="应用更新" onBack={() => router.back()} />
-        <ScrollView keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" contentContainerStyle={[{ flexGrow: 1 }, { padding: 16 }]}>
-          <View style={{ backgroundColor: theme.backgroundDefault, padding: 18, borderRadius: 16, marginBottom: 16 }}>
-            <Text style={{ color: theme.textPrimary, fontSize: 18, fontWeight: '700' }}>APK 版本</Text>
-            <Text style={{ color: theme.textSecondary, marginVertical: 10 }}>当前安装版本：{APP_VERSION}</Text>
-            {SELF_UPDATE_ENABLED && <AnimatedButton disabled={checkingUpdate || downloading} onPress={checkForUpdate} style={{ backgroundColor: theme.primary, padding: 14, borderRadius: 12, alignItems: 'center' }}>
-              <Text style={{ color: theme.buttonPrimaryText }}>{checkingUpdate ? '检查中…' : '检查 APK 更新'}</Text>
-            </AnimatedButton>}
-          </View>
+        <ScrollView keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" contentContainerStyle={[{ flexGrow: 1 }, styles.scrollContent, styles.settingsOverview]}>
+          <UpdatePanel title="APK 版本">
+            <Text style={{ color: theme.textSecondary, marginTop: 8 }}>当前安装版本：{APP_VERSION}</Text>
+            {SELF_UPDATE_ENABLED && <UpdateAction disabled={checkingUpdate || downloading} onPress={checkForUpdate}
+              label={checkingUpdate ? '检查中…' : '检查 APK 更新'} />}
+          </UpdatePanel>
           <OtaUpdatePanel />
         </ScrollView>
       </> :       <ScrollView ref={settingsScroll} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag"
@@ -1308,7 +1307,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
             {/* App图标和名称 */}
             <View style={styles.aboutAppSection}>
               <View style={styles.aboutLogo}>
-                <Feather name="package" size={scaleControlSize(16)} color={theme.primary} />
+                <AppIcon name="package" size={scaleControlSize(16)} color={theme.primary} />
               </View>
               <Text style={styles.aboutAppName}>{APP_NAME}</Text>
               <View style={styles.aboutVersionBadge}>
@@ -1326,7 +1325,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
                 onPress={() => Linking.openURL(COMPANY_WEBSITE)}
               >
                 <View style={styles.aboutDetailIconWrapper}>
-                  <Feather name="briefcase" size={scaleControlSize(14)} color={theme.textSecondary} />
+                  <AppIcon name="briefcase" size={scaleControlSize(14)} color={theme.textSecondary} />
                 </View>
                 <Text style={styles.aboutDetailLabel} numberOfLines={1}>
                   公司
@@ -1335,13 +1334,13 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
                   <Text style={styles.aboutDetailValue} numberOfLines={1}>
                     {COMPANY_NAME}
                   </Text>
-                  <Feather name="external-link" size={scaleControlSize(12)} color={theme.textMuted} />
+                  <AppIcon name="external-link" size={scaleControlSize(12)} color={theme.textMuted} />
                 </View>
               </AnimatedButton>
 
               <View style={styles.aboutDetailRow}>
                 <View style={styles.aboutDetailIconWrapper}>
-                  <Feather name="user" size={scaleControlSize(14)} color={theme.textSecondary} />
+                  <AppIcon name="user" size={scaleControlSize(14)} color={theme.textSecondary} />
                 </View>
                 <Text style={styles.aboutDetailLabel} numberOfLines={1}>
                   作者
@@ -1362,7 +1361,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
                 onPress={() => Linking.openURL(ICP_FILING_URL)}
               >
                 <View style={styles.aboutDetailIconWrapper}>
-                  <Feather name="shield" size={scaleControlSize(14)} color={theme.textSecondary} />
+                  <AppIcon name="shield" size={scaleControlSize(14)} color={theme.textSecondary} />
                 </View>
                 <Text style={styles.aboutDetailLabel} numberOfLines={1}>
                   备案号
@@ -1371,7 +1370,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
                   <Text style={styles.aboutDetailValue} numberOfLines={1}>
                     {ICP_FILING_NUMBER}
                   </Text>
-                  <Feather name="external-link" size={scaleControlSize(12)} color={theme.textMuted} />
+                  <AppIcon name="external-link" size={scaleControlSize(12)} color={theme.textMuted} />
                 </View>
               </AnimatedButton>
 
@@ -1381,7 +1380,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
                 onPress={() => router.push('/privacy-policy')}
               >
                 <View style={styles.aboutDetailIconWrapper}>
-                  <Feather name="lock" size={scaleControlSize(14)} color={theme.textSecondary} />
+                  <AppIcon name="lock" size={scaleControlSize(14)} color={theme.textSecondary} />
                 </View>
                 <Text style={styles.aboutDetailLabel} numberOfLines={1}>
                   隐私政策
@@ -1390,7 +1389,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
                   <Text style={styles.aboutDetailValue} numberOfLines={1}>
                     查看
                   </Text>
-                  <Feather name="chevron-right" size={scaleControlSize(12)} color={theme.textMuted} />
+                  <AppIcon name="chevron-right" size={scaleControlSize(12)} color={theme.textMuted} />
                 </View>
               </AnimatedButton>
             </View>
@@ -1404,14 +1403,14 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
                 activeOpacity={0.86}
                 onPress={() => router.push('/help')}
               >
-                <Feather
+                <AppIcon
                   name="book-open"
                   size={scaleControlSize(14)}
                   color={theme.textMuted}
                   style={styles.helpIconWrapper}
                 />
                 <Text style={styles.helpText}>使用说明</Text>
-                <Feather name="chevron-right" size={scaleControlSize(14)} color={theme.textMuted} />
+                <AppIcon name="chevron-right" size={scaleControlSize(14)} color={theme.textMuted} />
               </TouchableOpacity>
 
               <TouchableOpacity
@@ -1419,14 +1418,14 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
                 activeOpacity={0.86}
                 onPress={() => router.push('/changelog')}
               >
-                <Feather
+                <AppIcon
                   name="clock"
                   size={scaleControlSize(14)}
                   color={theme.textMuted}
                   style={styles.changelogIconWrapper}
                 />
                 <Text style={styles.changelogText}>更新日志</Text>
-                <Feather name="chevron-right" size={scaleControlSize(14)} color={theme.textMuted} />
+                <AppIcon name="chevron-right" size={scaleControlSize(14)} color={theme.textMuted} />
               </TouchableOpacity>
             </View>
           </View>
@@ -1490,12 +1489,12 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
             }
           >
             <View style={styles.restartModalIcon}>
-              <Feather name="refresh-cw" size={48} color={theme.accent} />
+              <AppIcon name="refresh-cw" size={48} color={theme.accent} />
             </View>
 
             <View style={styles.restartModalWarningContainer}>
               <View style={styles.restartModalWarningTitleRow}>
-                <Feather name="alert-triangle" size={18} color={theme.warning} />
+                <AppIcon name="alert-triangle" size={18} color={theme.warning} />
                 <Text style={styles.restartModalWarning}>必须重启应用才能继续使用</Text>
               </View>
               <Text style={styles.restartModalWarningSub}>未重启可能导致数据错乱</Text>

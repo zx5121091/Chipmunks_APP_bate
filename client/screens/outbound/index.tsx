@@ -1,3 +1,4 @@
+import { UiInput } from '@/components/UiInput';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { useScannerSession } from '@/hooks/useScannerSession';
 import { MotionChevron } from '@/components/AppMotion';
@@ -6,7 +7,7 @@ import { MotionPresence } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { AppModal as Modal } from '@/components/AppModal';
 import { memo, type ReactElement, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
-import { View, Text, FlatList, TextInput, Platform, ScrollView, BackHandler } from 'react-native';
+import { View, Text, FlatList, Platform, ScrollView, BackHandler } from 'react-native';
 import { useFocusEffect, useNavigation } from 'expo-router';
 import { useConfirmedRouteExit } from '@/hooks/useConfirmedRouteExit';
 import { workDraftStorage as AsyncStorage } from '@/utils/workDraftIsolation';
@@ -34,6 +35,7 @@ import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalViewport } from '@/components/AppModalViewport';
 import { UiPageHeader, UiWorkflowSummary, UiToolbarButton } from '@/components/UiRedesign';
 import { WarehouseScanInput, type WarehouseScanInputHandle } from '@/components/WarehouseScanInput';
+import { WarehouseWorkHeader, WarehouseWorkPanel } from '@/components/WarehouseWorkPanel';
 import { WarehouseConnectionStatus, type WarehouseErpStatus } from '@/components/WarehouseConnectionStatus';
 import { useCustomAlert } from '@/components/CustomAlert';
 import { createStyles } from './styles';
@@ -72,7 +74,7 @@ import {
 import { scanQueue, getRecoveryMaterialId, type QueueItem, type QueueItemParsedPayload } from '@/utils/scanQueue';
 import { STORAGE_KEYS } from '@/constants/config';
 import { useSafeRouter } from '@/hooks/useSafeRouter';
-import { Feather, FontAwesome6 } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import {
   feedbackSuccess,
   feedbackError,
@@ -3664,7 +3666,7 @@ export default function PDAScanScreen() {
   return (
     <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
       <View style={styles.container}>
-        <View style={styles.topPanel}>
+        <WarehouseWorkHeader>
           <UiPageHeader
             title={isSalesReturn ? '销售退货验收' : '出库扫描'}
             onBack={requestBack}
@@ -3698,7 +3700,7 @@ export default function PDAScanScreen() {
             erpStatus={erpStatus}
             verifiedUntil={currentVerification ? currentVerification.receivedAt + OUTBOUND_VERIFICATION_TTL_MS : undefined}
           />
-        </View>
+        </WarehouseWorkHeader>
 
         {/* 扫码输入 */}
         <WarehouseScanInput
@@ -3734,7 +3736,7 @@ export default function PDAScanScreen() {
 
         {isErpOrderComplete ? (
           <View style={styles.completionBanner}>
-            <Feather name="check-circle" size={18} color={theme.success} />
+            <AppIcon name="check-circle" size={18} color={theme.success} />
             <Text style={styles.completionBannerText}>
               {isSalesReturn ? '本单退货已全部收齐，已收物料可再次出库' : '本单物料已全部扫完，请扫描下一张出库单'}
             </Text>
@@ -3742,17 +3744,14 @@ export default function PDAScanScreen() {
         ) : null}
 
         {/* 物料列表 */}
-        <View style={styles.listSection}>
-          <View style={styles.listHeader}>
-            <Text style={styles.listTitle}>本单物料</Text>
-            <Text style={styles.listCount}>
-              {erpVoucher
-                ? isSalesReturn
-                  ? `${erpLineProgressItems.length} 明细 / ${aggregateTotals.totalQuantity.toLocaleString()}/${erpRequiredTotal.toLocaleString()} PCS`
-                  : `${erpLineProgressItems.length.toLocaleString()} 条明细 / 已扫 ${scanRecords.length.toLocaleString()} 包`
-                : `${aggregateTotals.modelCount} 型号 / ${aggregateTotals.totalQuantity.toLocaleString()} PCS`}
-            </Text>
-          </View>
+        <WarehouseWorkPanel
+          title="本单物料"
+          count={erpVoucher
+            ? isSalesReturn
+              ? `${erpLineProgressItems.length} 明细 / ${aggregateTotals.totalQuantity.toLocaleString()}/${erpRequiredTotal.toLocaleString()} PCS`
+              : `${erpLineProgressItems.length.toLocaleString()} 条明细 / 已扫 ${scanRecords.length.toLocaleString()} 包`
+            : `${aggregateTotals.modelCount} 型号 / ${aggregateTotals.totalQuantity.toLocaleString()} PCS`}
+        >
           {erpVoucher ? (
             <FlatList
               data={erpLineProgressItems}
@@ -3788,7 +3787,7 @@ export default function PDAScanScreen() {
               ListEmptyComponent={recordListEmpty}
             />
           )}
-        </View>
+        </WarehouseWorkPanel>
 
         {<Modal transparent visible={Boolean(showLegacyReview) && (true)} animationType="fade" onRequestClose={() => setShowLegacyReview(false)}>{showLegacyReview ? <>
             <AppModalViewport style={styles.modalOverlay}>
@@ -3909,7 +3908,7 @@ export default function PDAScanScreen() {
                   >
                     <Text style={styles.pickerItemText}>{wh.name}</Text>
                     {currentWarehouse?.id === wh.id && (
-                      <FontAwesome6 name="check" size={14} color={theme.primary} />
+                      <AppIcon name="check" size={14} color={theme.primary} />
                     )}
                   </TouchableOpacity>
                 ))}
@@ -4002,8 +4001,8 @@ export default function PDAScanScreen() {
                 </AppFormField>
 
                 <AppFormField label="备注" style={{ marginBottom: 0 }}>
-                  <TextInput
-                    style={[styles.unpackTextInput, styles.unpackNotesInput]}
+                  <UiInput
+                    style={styles.unpackNotesInput}
                     placeholder="可填写拆包原因"
                     placeholderTextColor={theme.textMuted}
                     value={outboundUnpackNotes}

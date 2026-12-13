@@ -31,22 +31,8 @@ jest.mock('@/components/Provider', () => ({
   Provider: ({ children }: { children: import('react').ReactNode }) => children,
 }));
 jest.mock('@/hooks/useTheme', () => ({
-  useTheme: () => ({
-    theme: {
-      backgroundRoot: '#ffffff',
-      primary: '#0066cc',
-      textPrimary: '#111111',
-      textSecondary: '#555555',
-      buttonPrimaryText: '#ffffff',
-    },
-  }),
+  useTheme: () => ({ theme: require('@/constants/theme').Colors.light }),
 }));
-jest.mock('@/constants/theme', () => ({
-  BorderRadius: { md: 8 },
-  Spacing: { sm: 8, lg: 16, xl: 24 },
-  Typography: { bodyMedium: {}, h4: {}, small: {}, smallMedium: {} },
-}));
-jest.mock('@/utils/responsive', () => ({ MIN_TOUCH_TARGET: 48 }));
 jest.mock('@/utils/database', () => ({
   initDatabase: jest.fn(),
   importDatabaseFile: jest.fn(),

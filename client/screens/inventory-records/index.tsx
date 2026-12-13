@@ -1,12 +1,13 @@
 import { useDocumentDetails } from '@/hooks/useDocumentDetails';
 import { receiptWarning, recordAcceptedDocument, repairAcceptedDocument } from '@/utils/documentSyncReceipt';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
-import { MotionPresence } from '@/components/AppMotion';
+import { UiPageHeader } from '@/components/UiRedesign';
+import { HistoryScopeBar, HistoryScopePicker } from '@/screens/inbound-records/HistoryScope';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, RefreshControl, Text, View } from 'react-native';
 import { useFocusEffect } from 'expo-router';
-import { Feather, FontAwesome6 } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { AppEmptyState } from '@/components/AppEmptyState';
 import { AppPillToast, AppPillToastType } from '@/components/AppPillToast';
 import { Screen } from '@/components/Screen';
@@ -468,33 +469,6 @@ export default function InventoryRecordsScreen() {
     });
   }, []);
 
-  const renderAccountPickerItem = useCallback(({ item }: { item: ErpAccountConfig | null }) => {
-    const account = item;
-    const isAll = account === null;
-    const key = account?.key || null;
-    const active = selectedAccountKey === key;
-    return (
-      <TouchableOpacity
-        key={account?.key || 'all'}
-        style={[styles.pickerItem, active && styles.pickerItemActive]}
-        activeOpacity={0.86}
-        onPress={() => handleAccountSelect(key)}
-      >
-        <View style={styles.pickerItemLeft}>
-          <FontAwesome6
-            name={isAll ? 'layer-group' : 'building'}
-            size={14}
-            color={active ? theme.primary : theme.textSecondary}
-          />
-          <Text style={[styles.pickerItemText, active && styles.pickerItemTextActive]}>
-            {isAll ? '全部账套' : account.name}
-          </Text>
-        </View>
-        {active ? <FontAwesome6 name="check" size={14} color={theme.primary} /> : null}
-      </TouchableOpacity>
-    );
-  }, [handleAccountSelect, selectedAccountKey, styles, theme.primary, theme.textSecondary]);
-
   const renderDetail = useCallback((
     record: InventoryCheckRecord,
     document: InventoryCheckDocumentSummary
@@ -555,7 +529,7 @@ export default function InventoryRecordsScreen() {
                 <Text style={styles.detailQtyUnit}>实盘</Text>
               </View>
             </View>
-            <Feather name={expanded ? "chevron-up" : "chevron-down"} size={18} color={theme.textSecondary} />
+            <AppIcon name={expanded ? "chevron-up" : "chevron-down"} size={18} color={theme.textSecondary} />
           </TouchableOpacity>
       </View>
     </View>
@@ -661,73 +635,33 @@ export default function InventoryRecordsScreen() {
   return (
     <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
       <View style={styles.container}>
-        <View style={[styles.header, { paddingTop: 10 }]}>
-          <TouchableOpacity
-            style={styles.backButton}
-            activeOpacity={0.86}
-            onPress={() => router.back()} accessibilityLabel="返回上一页"
-          >
-            <Feather name="arrow-left" size={20} color={theme.textPrimary} />
-          </TouchableOpacity>
-          <View style={styles.headerTextBlock}>
-            <Text style={styles.title}>盘点记录</Text>
-            <Text style={styles.subtitle}>按盘点单查看明细，长按可删除本机记录</Text>
-          </View>
-        </View>
-
-        <View style={styles.filterCard}>
-          <View style={styles.filterTitleRow}>
-            <TouchableOpacity
-              style={styles.warehouseSelectButton}
-              activeOpacity={0.86}
-              onPress={() => setShowAccountPicker(true)}
-            >
-              <View style={styles.warehouseIconBox}>
-                <FontAwesome6
-                  name={selectedAccountKey ? 'building' : 'layer-group'}
-                  size={14}
-                  color={theme.primary}
-                />
-              </View>
-              <View style={styles.warehouseSelectTextBlock}>
-                <Text style={styles.filterLabel}>当前范围</Text>
-                <Text style={styles.filterTitle} numberOfLines={1} ellipsizeMode="tail">
-                  {selectedAccountName}
-                </Text>
-              </View>
-              <Feather name="chevron-down" size={18} color={theme.textMuted} />
-            </TouchableOpacity>
-            <View style={styles.filterSummary}>
-              <Text style={styles.filterSummaryValue}>{totalInfo.documentCount}</Text>
-              <Text style={styles.filterSummaryLabel}>单据</Text>
-            </View>
-          </View>
-
-        </View>
+        <UiPageHeader
+          title="盘点记录"
+          subtitle="按盘点单查看明细，长按可删除本机记录"
+          backLabel="返回上一页"
+          onBack={() => router.back()}
+          style={styles.header}
+        />
+        <HistoryScopeBar
+          icon={selectedAccountKey ? 'building' : 'layers'}
+          name={selectedAccountName}
+          count={totalInfo.documentCount}
+          onOpen={() => setShowAccountPicker(true)}
+        />
 
         {historyList}
 
-        {<MotionPresence visible={Boolean(showAccountPicker)} overlay style={{ position: 'absolute', top: 0, bottom: 0, left: 0, right: 0, zIndex: 50 }}>{showAccountPicker ? (
-          <View style={styles.pickerOverlay}>
-            <View style={styles.pickerBox}>
-              <Text style={styles.pickerTitle}>选择账套</Text>
-              <FlatList
-                data={[null, ...ERP_ACCOUNTS] as (ErpAccountConfig | null)[]}
-                keyExtractor={(item) => item?.key || 'all'}
-                renderItem={renderAccountPickerItem}
-                showsVerticalScrollIndicator={false}
-                contentContainerStyle={styles.pickerList}
-              />
-              <TouchableOpacity
-                style={styles.pickerClose}
-                activeOpacity={0.86}
-                onPress={() => setShowAccountPicker(false)}
-              >
-                <Text style={styles.pickerCloseText}>关闭</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        ) : null}</MotionPresence>}
+        <HistoryScopePicker<ErpAccountConfig | null>
+          visible={showAccountPicker}
+          title="选择账套"
+          data={showAccountPicker ? [null, ...ERP_ACCOUNTS] : []}
+          getKey={item => item?.key || 'all'}
+          label={item => item ? item.name : '全部账套'}
+          icon={item => item ? 'building' : 'layers'}
+          selected={item => selectedAccountKey === (item?.key || null)}
+          onSelect={item => handleAccountSelect(item?.key || null)}
+          onClose={() => setShowAccountPicker(false)}
+        />
 
         <AppPillToast text={notice?.text || ''} type={notice?.type || 'success'} visible={Boolean(notice)} bottom={28} />
       </View>

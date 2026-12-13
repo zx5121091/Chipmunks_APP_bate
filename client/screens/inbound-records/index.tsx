@@ -1,12 +1,13 @@
 import { useDocumentDetails } from '@/hooks/useDocumentDetails';
 import { receiptWarning, recordAcceptedDocument, repairAcceptedDocument } from '@/utils/documentSyncReceipt';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
-import { MotionPresence } from '@/components/AppMotion';
+import { UiPageHeader } from '@/components/UiRedesign';
+import { HistoryScopeBar, HistoryScopePicker } from '@/screens/inbound-records/HistoryScope';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, RefreshControl, Text, View } from 'react-native';
 import { useFocusEffect } from 'expo-router';
-import { Feather, FontAwesome6 } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { AppEmptyState } from '@/components/AppEmptyState';
 import { AppPillToast, AppPillToastType } from '@/components/AppPillToast';
 import { Screen } from '@/components/Screen';
@@ -460,33 +461,6 @@ export default function InboundRecordsScreen() {
     });
   }, []);
 
-  const renderWarehousePickerItem = useCallback(({ item }: { item: Warehouse | null }) => {
-    const warehouse = item;
-    const isAll = warehouse === null;
-    const id = warehouse?.id || null;
-    const active = selectedWarehouseId === id;
-    return (
-      <TouchableOpacity
-        key={warehouse?.id || 'all'}
-        style={[styles.pickerItem, active && styles.pickerItemActive]}
-        activeOpacity={0.86}
-        onPress={() => handleWarehouseSelect(id)}
-      >
-        <View style={styles.pickerItemLeft}>
-          <FontAwesome6
-            name={isAll ? 'layer-group' : 'warehouse'}
-            size={14}
-            color={active ? theme.primary : theme.textSecondary}
-          />
-          <Text style={[styles.pickerItemText, active && styles.pickerItemTextActive]}>
-            {isAll ? '全部仓库' : warehouse.name}
-          </Text>
-        </View>
-        {active ? <FontAwesome6 name="check" size={14} color={theme.primary} /> : null}
-      </TouchableOpacity>
-    );
-  }, [handleWarehouseSelect, selectedWarehouseId, styles, theme.primary, theme.textSecondary]);
-
   const renderDetail = useCallback((
     record: InboundRecord,
     document: InboundDocumentSummary
@@ -547,7 +521,7 @@ export default function InboundRecordsScreen() {
                 <Text style={styles.detailQtyUnit}>PCS</Text>
               </View>
             </View>
-            <Feather name={expanded ? "chevron-up" : "chevron-down"} size={18} color={theme.textSecondary} />
+            <AppIcon name={expanded ? "chevron-up" : "chevron-down"} size={18} color={theme.textSecondary} />
           </TouchableOpacity>
       </View>
     </View>
@@ -658,73 +632,33 @@ export default function InboundRecordsScreen() {
   return (
     <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
       <View style={styles.container}>
-        <View style={[styles.header, { paddingTop: 10 }]}>
-          <TouchableOpacity
-            style={styles.backButton}
-            activeOpacity={0.86}
-            onPress={() => router.back()} accessibilityLabel="返回上一页"
-          >
-            <Feather name="arrow-left" size={20} color={theme.textPrimary} />
-          </TouchableOpacity>
-          <View style={styles.headerTextBlock}>
-            <Text style={styles.title}>入库记录</Text>
-            <Text style={styles.subtitle}>按入库单查看明细，长按可删除本机记录</Text>
-          </View>
-        </View>
-
-        <View style={styles.filterCard}>
-          <View style={styles.filterTitleRow}>
-            <TouchableOpacity
-              style={styles.warehouseSelectButton}
-              activeOpacity={0.86}
-              onPress={() => setShowWarehousePicker(true)}
-            >
-              <View style={styles.warehouseIconBox}>
-                <FontAwesome6
-                  name={selectedWarehouseId ? 'warehouse' : 'layer-group'}
-                  size={14}
-                  color={theme.primary}
-                />
-              </View>
-              <View style={styles.warehouseSelectTextBlock}>
-                <Text style={styles.filterLabel}>当前范围</Text>
-                <Text style={styles.filterTitle} numberOfLines={1} ellipsizeMode="tail">
-                  {selectedWarehouseName}
-                </Text>
-              </View>
-              <Feather name="chevron-down" size={18} color={theme.textMuted} />
-            </TouchableOpacity>
-            <View style={styles.filterSummary}>
-              <Text style={styles.filterSummaryValue}>{totalInfo.documentCount}</Text>
-              <Text style={styles.filterSummaryLabel}>单据</Text>
-            </View>
-          </View>
-
-        </View>
+        <UiPageHeader
+          title="入库记录"
+          subtitle="按入库单查看明细，长按可删除本机记录"
+          backLabel="返回上一页"
+          onBack={() => router.back()}
+          style={styles.header}
+        />
+        <HistoryScopeBar
+          icon={selectedWarehouseId ? 'warehouse' : 'layers'}
+          name={selectedWarehouseName}
+          count={totalInfo.documentCount}
+          onOpen={() => setShowWarehousePicker(true)}
+        />
 
         {historyList}
 
-        {<MotionPresence visible={Boolean(showWarehousePicker)} overlay style={{ position: 'absolute', top: 0, bottom: 0, left: 0, right: 0, zIndex: 50 }}>{showWarehousePicker ? (
-          <View style={styles.pickerOverlay}>
-            <View style={styles.pickerBox}>
-              <Text style={styles.pickerTitle}>选择仓库</Text>
-              <FlatList
-                data={[null, ...warehouses] as (Warehouse | null)[]}
-                keyExtractor={(item) => item?.id || 'all'}
-                renderItem={renderWarehousePickerItem}
-                showsVerticalScrollIndicator={false}
-                contentContainerStyle={styles.pickerList}
-              />
-              <TouchableOpacity
-                style={styles.pickerClose}
-                activeOpacity={0.86}
-                onPress={() => setShowWarehousePicker(false)}
-              >
-                <Text style={styles.pickerCloseText}>关闭</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        ) : null}</MotionPresence>}
+        <HistoryScopePicker<Warehouse | null>
+          visible={showWarehousePicker}
+          title="选择仓库"
+          data={showWarehousePicker ? [null, ...warehouses] : []}
+          getKey={item => item?.id || 'all'}
+          label={item => item ? item.name : '全部仓库'}
+          icon={item => item ? 'warehouse' : 'layers'}
+          selected={item => selectedWarehouseId === (item?.id || null)}
+          onSelect={item => handleWarehouseSelect(item?.id || null)}
+          onClose={() => setShowWarehousePicker(false)}
+        />
 
         <AppPillToast text={notice?.text || ''} type={notice?.type || 'success'} visible={Boolean(notice)} bottom={28} />
       </View>

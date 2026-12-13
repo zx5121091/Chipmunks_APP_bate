@@ -10,6 +10,8 @@ import { UiPageHeader, UiWorkflowSummary } from '@/components/UiRedesign';
 let mockFocusCallback: (() => void | (() => void)) | undefined;
 let mockFocusCleanup: (() => void) | undefined;
 const mockRouter = { back: jest.fn(), push: jest.fn() };
+const mockToast = jest.fn();
+jest.mock('@/utils/toast', () => ({ useToast: () => ({ showToast: mockToast, ToastContainer: () => null }) }));
 jest.mock('@react-native-async-storage/async-storage', () =>
   jest.requireActual('@react-native-async-storage/async-storage/jest/async-storage-mock'));
 jest.mock('expo-router', () => ({
@@ -93,6 +95,15 @@ const switchAccount = async () => {
     node.findAllByType(Text).some(label => label.props.children === accountB.name));
   await act(async () => { button!.props.onPress(); });
 };
+
+it('confirms the new purchase account only once even if the same button is pressed again', async () => {
+  await mount();
+  expect(mockToast).not.toHaveBeenCalled();
+  await switchAccount();
+  await switchAccount();
+  expect(mockToast).toHaveBeenCalledTimes(1);
+  expect(mockToast).toHaveBeenCalledWith(`已切换到 ${accountB.name}`, 'success');
+});
 
 beforeEach(() => {
   jest.useFakeTimers();

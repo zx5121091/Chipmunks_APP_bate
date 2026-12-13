@@ -12,6 +12,7 @@ import {
   useNavigationBuilder,
 } from 'expo-router/react-navigation';
 import { WarehouseBottomNavigation } from '@/components/WarehouseBottomNavigation';
+import { mainTabRouter } from '@/utils/mainTabRouter';
 import { useSafeRouter, useSafeSearchParams } from '../useSafeRouter';
 import { useConfirmedRouteExit } from '../useConfirmedRouteExit';
 
@@ -48,7 +49,7 @@ function LocalStackNavigator({ children, initialRouteName }: NavigatorProps) {
 }
 function LocalTabNavigator({ children }: NavigatorProps) {
   const { state, navigation, descriptors, NavigationContent } = useNavigationBuilder(TabRouter, {
-    children, initialRouteName: 'index', backBehavior: 'history',
+    children, initialRouteName: 'index', backBehavior: 'history', UNSTABLE_router: mainTabRouter,
   });
   return <NavigationContent>
     {state.routes.map(route => <View key={route.key}>{descriptors[route.key].render()}</View>)}
@@ -126,6 +127,22 @@ it.each(['page', 'stack'])('pops just the guarded scan route after a single conf
   await act(async () => { confirm(); confirm(); });
   expect(ref.getRootState().routes.map(route => route.name)).toEqual(['main', 'detail']);
   expect(requestExit).toHaveBeenCalledTimes(1);
+});
+
+it('ends the D6 back sequence at Home after explicitly revisiting it from Documents', async () => {
+  const mainKey = ref.getRootState().routes[0].key;
+  await press('单据');
+  await press('工作台');
+  expect(focusedTab()).toBe('index');
+  expect(ref.canGoBack()).toBe(false);
+  await press('标签打印');
+  await press('设置');
+  await act(async () => { ref.goBack(); });
+  expect(focusedTab()).toBe('label-reprint');
+  await act(async () => { ref.goBack(); });
+  expect(focusedTab()).toBe('index');
+  expect(ref.canGoBack()).toBe(false);
+  expect(ref.getRootState().routes[0].key).toBe(mainKey);
 });
 
 it('returns from a child stack to Documents, then follows the real tab visit history', async () => {

@@ -2,9 +2,10 @@ import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { AppModal as Modal } from '@/components/AppModal';
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { View, Text, ScrollView, useWindowDimensions } from 'react-native';
-import { FontAwesome6 } from '@expo/vector-icons';
+import { AppIcon, getIconInk } from '@/components/AppIcon';
 import { useTheme } from '@/hooks/useTheme';
-import { Spacing, BorderRadius, BorderWidth, Typography } from '@/constants/theme';
+import { Spacing, BorderWidth, Typography } from '@/constants/theme';
+import { getUiActionColors, getUiModalShadow, getUiPrimaryLight, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { APP_MODAL_MAX_WIDTH, getAppModalWidth } from '@/constants/modal';
 import { withAlpha } from '@/utils/colors';
 import { AppPillToast, AppPillToastType } from './AppPillToast';
@@ -55,25 +56,25 @@ export function CustomAlert({
         };
       case 'warning':
         return {
-          name: 'triangle-exclamation' as const,
+          name: 'alert-triangle' as const,
           color: theme.warning,
           bgColor: withAlpha(theme.warning, 0.12),
         };
       case 'error':
         return {
-          name: 'xmark' as const,
+          name: 'x' as const,
           color: theme.error,
           bgColor: withAlpha(theme.error, 0.12),
         };
       case 'info':
         return {
-          name: 'circle-info' as const,
+          name: 'info' as const,
           color: theme.info,
           bgColor: withAlpha(theme.info, 0.12),
         };
       case 'question':
         return {
-          name: 'circle-question' as const,
+          name: 'help-circle' as const,
           color: theme.primary,
           bgColor: withAlpha(theme.purple, 0.12),
         };
@@ -113,16 +114,12 @@ export function CustomAlert({
         <MotionSurface style={{
           width: modalWidth,
           maxWidth: APP_MODAL_MAX_WIDTH,
-          borderRadius: BorderRadius.md,
+          borderRadius: UI_REDESIGN_TOKENS.radius.modal,
           padding: Spacing['2xl'],
           backgroundColor: theme.backgroundElevated,
           borderWidth: BorderWidth.normal,
           borderColor: theme.border,
-          shadowColor: theme.shadowColor,
-          shadowOffset: { width: 0, height: 4 },
-          shadowOpacity: theme.isDark ? 0.24 : 0.14,
-          shadowRadius: 18,
-          elevation: 10,
+          ...getUiModalShadow(theme),
         }}>
           {/* 图标 */}
           {iconConfig && (
@@ -138,8 +135,9 @@ export function CustomAlert({
               borderWidth: BorderWidth.normal,
               borderColor: withAlpha(iconConfig.color, 0.16),
             }}>
-              <FontAwesome6
+              <AppIcon
                 name={iconConfig.name}
+                ink={getIconInk(theme)}
                 size={24}
                 color={iconConfig.color}
               />
@@ -183,6 +181,8 @@ export function CustomAlert({
             {buttons.map((button, index) => {
               const isDestructive = button.style === 'destructive';
               const isCancel = button.style === 'cancel';
+              const variant = isDestructive ? 'danger' : isCancel ? 'secondary' : 'primary';
+              const { color, ...surface } = getUiActionColors(theme, variant);
               
               return (
                 <TouchableOpacity
@@ -190,25 +190,21 @@ export function CustomAlert({
                   style={{
                     flex: buttons.length <= 2 ? 1 : undefined,
                     width: buttons.length > 2 ? '100%' : undefined,
-                    paddingVertical: Spacing.md,
-                    borderRadius: BorderRadius.sm,
+                    paddingVertical: Spacing.sm,
+                    borderRadius: UI_REDESIGN_TOKENS.radius.control,
                     alignItems: 'center',
                     justifyContent: 'center',
                     minHeight: 50,
-                    backgroundColor: isDestructive 
-                      ? theme.error 
-                      : isCancel 
-                        ? theme.backgroundTertiary 
-                        : theme.primary,
-                    borderWidth: isCancel ? BorderWidth.normal : 0,
-                    borderColor: isCancel ? theme.border : 'transparent',
+                    ...surface,
+                    borderWidth: BorderWidth.thin,
+                    ...(variant === 'primary' ? getUiPrimaryLight(theme) : undefined),
                   }}
                   onPress={() => handleButtonPress(button)}
                   activeOpacity={0.86}
                 >
                   <Text style={{
                     ...Typography.dialogAction,
-                    color: isCancel ? theme.textPrimary : theme.buttonPrimaryText,
+                    color, textAlign: 'center',
                   }}>
                     {button.text}
                   </Text>

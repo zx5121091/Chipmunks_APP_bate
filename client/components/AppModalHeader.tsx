@@ -1,10 +1,9 @@
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 
 import { Text, View } from 'react-native';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { useTheme } from '@/hooks/useTheme';
-import { BorderRadius, BorderWidth, Spacing, Typography } from '@/constants/theme';
-import { withAlpha } from '@/utils/colors';
+import { Spacing, Typography } from '@/constants/theme';
 import { MIN_TOUCH_TARGET } from '@/utils/responsive';
 
 interface AppModalHeaderProps {
@@ -24,7 +23,7 @@ export function AppModalHeader({ title, subtitle, compact, onClose }: AppModalHe
         alignItems: compact ? 'center' : 'flex-start',
         justifyContent: 'space-between',
         gap: Spacing.sm,
-        marginBottom: compact ? 0 : Spacing.md,
+        marginBottom: compact ? 0 : Spacing.xs,
       }}
     >
       <View style={{ flex: 1 }}>
@@ -47,19 +46,15 @@ export function AppModalHeader({ title, subtitle, compact, onClose }: AppModalHe
           style={{
             width: MIN_TOUCH_TARGET,
             height: MIN_TOUCH_TARGET,
-            borderRadius: BorderRadius.full,
             alignItems: 'center',
             justifyContent: 'center',
-            backgroundColor: theme.backgroundTertiary,
-            borderWidth: BorderWidth.normal,
-            borderColor: withAlpha(theme.textMuted, 0.12),
           }}
           activeOpacity={0.86}
           accessibilityLabel="关闭"
           accessibilityRole="button"
           onPress={onClose}
         >
-          <Feather name="x" size={18} color={theme.textMuted} />
+          <AppIcon name="x" size={20} color={theme.textSecondary} />
         </TouchableOpacity>
       ) : null}
     </View>

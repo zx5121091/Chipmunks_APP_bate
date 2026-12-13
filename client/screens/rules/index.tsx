@@ -1,10 +1,11 @@
+import { UiInput } from '@/components/UiInput';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { MotionContent } from '@/components/AppMotion';
 import { APP_MOTION } from '@/constants/motion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { AppModal as Modal } from '@/components/AppModal';
 import { useState, useCallback, useRef, useMemo, useEffect, type ElementRef } from 'react';
-import { View, Text, FlatList, ActivityIndicator, TextInput, AppState, Keyboard, ScrollView, Platform, UIManager, findNodeHandle, type NativeScrollEvent, type NativeSyntheticEvent } from 'react-native';
+import { View, Text, FlatList, ActivityIndicator, type TextInput, AppState, Keyboard, ScrollView, Platform, UIManager, findNodeHandle, type NativeScrollEvent, type NativeSyntheticEvent } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect, useNavigation } from 'expo-router';
 import { usePreventRemove } from 'expo-router/react-navigation';
@@ -36,6 +37,7 @@ import {
 } from '@/utils/database';
 import { useTheme } from '@/hooks/useTheme';
 import { Screen } from '@/components/Screen';
+import { UiPageHeader, UiToolbarButton } from '@/components/UiRedesign';
 import { AppEmptyState } from '@/components/AppEmptyState';
 import { AppModalHeader } from '@/components/AppModalHeader';
 import { AppModalActions } from '@/components/AppModalActions';
@@ -46,7 +48,7 @@ import { Spacing } from '@/constants/theme';
 import { rf } from '@/utils/responsive';
 import { useSafeRouter, useSafeSearchParams } from '@/hooks/useSafeRouter';
 import { useHardwareBack } from '@/hooks/useHardwareBack';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { useCustomAlert } from '@/components/CustomAlert';
 import { useToast } from '@/utils/toast';
 import { decodeRuleTerminator, displayRuleTerminator } from '@/utils/ruleTerminator';
@@ -1286,7 +1288,7 @@ export default function RulesScreen() {
           activeOpacity={0.86}
           onPress={() => setMatchConditions(previous => previous.filter((_, itemIndex) => itemIndex !== index))}
         >
-          <Feather name="trash-2" size={17} color={theme.error} />
+          <AppIcon name="trash-2" size={17} color={theme.error} />
         </TouchableOpacity>
       </View>
     );
@@ -1357,11 +1359,11 @@ export default function RulesScreen() {
               <Text style={[styles.inputLabel, ruleNameError && styles.validationText]}>
                 规则名称 *
               </Text>
-              <TextInput
+              <UiInput
                 accessibilityLabel="规则名称"
                 accessibilityHint={ruleNameError ?? undefined}
                 ref={ruleNameInputRef}
-                style={[styles.textInput, ruleNameError && styles.invalidInput]}
+                invalid={!!ruleNameError}
                 placeholder="如：极海半导体"
                 placeholderTextColor={theme.textMuted}
                 value={ruleName}
@@ -1387,7 +1389,7 @@ export default function RulesScreen() {
                 <Text style={[styles.fieldSelectText, { flex: 1, flexShrink: 1 }]} numberOfLines={1}>
                   {folders.find(folder => folder.id === draftFolderId)?.name ?? '未分组'}
                 </Text>
-                <Feather name="chevron-down" size={18} color={theme.textSecondary} />
+                <AppIcon name="chevron-down" size={18} color={theme.textSecondary} />
               </TouchableOpacity>
 
               <Text style={styles.inputLabel}>规则供应商（可选）</Text>
@@ -1401,7 +1403,7 @@ export default function RulesScreen() {
                 <Text style={[styles.fieldSelectText, { flex: 1, flexShrink: 1 }]}>
                   {supplierId ? supplierName : supplierName ? `${supplierName}（历史备注，未关联）` : '请选择供应商，或保留通用规则'}
                 </Text>
-                <Feather name="chevron-down" size={18} color={theme.textSecondary} />
+                <AppIcon name="chevron-down" size={18} color={theme.textSecondary} />
               </TouchableOpacity>
               <Text style={styles.conditionHint}>
                 {supplierName && !supplierId
@@ -1457,7 +1459,7 @@ export default function RulesScreen() {
                   style={styles.settingsRow}
                   onPress={() => openSection(item.section)}
                 >
-                  <Feather name={item.icon} size={18} color={theme.textSecondary} />
+                  <AppIcon name={item.icon} size={18} color={theme.textSecondary} />
                   <View style={{ flex: 1, gap: 4 }}>
                     <Text style={styles.settingsTitle}>{EDITOR_SECTIONS[item.section]}</Text>
                     <Text
@@ -1469,7 +1471,7 @@ export default function RulesScreen() {
                       {item.value}
                     </Text>
                   </View>
-                  <Feather name="chevron-right" size={18} color={theme.textMuted} />
+                  <AppIcon name="chevron-right" size={18} color={theme.textMuted} />
                 </TouchableOpacity>
               ))}
             </>
@@ -1492,7 +1494,7 @@ export default function RulesScreen() {
                     style={styles.settingsRow}
                     onPress={() => setPackagingFields(previous => checked ? previous.filter(item => item !== field) : [...previous, field])}
                   >
-                    <Feather name={checked ? 'check-square' : 'square'} size={18} color={theme.textSecondary} />
+                    <AppIcon name={checked ? 'check-square' : 'square'} size={18} color={theme.textSecondary} />
                     <Text style={styles.settingsTitle}>{getFieldDisplayName(field)}</Text>
                   </TouchableOpacity>
                 );
@@ -1593,8 +1595,8 @@ export default function RulesScreen() {
 
               {/* 自定义分隔符输入框 */}
               {ruleSeparator === 'custom' && (
-                <TextInput
-                  style={[styles.textInput, { marginTop: Spacing.sm }]}
+                <UiInput
+                  containerStyle={{ marginTop: Spacing.sm }}
                   placeholder="请输入自定义分隔符"
                   placeholderTextColor={theme.textMuted}
                   value={customSeparator}
@@ -1622,8 +1624,7 @@ export default function RulesScreen() {
                     >
                       左符号
                     </Text>
-                    <TextInput
-                      style={styles.textInput}
+                    <UiInput
                       placeholder="如 { ( ["
                       placeholderTextColor={theme.textMuted}
                       value={customLeftBracket}
@@ -1640,8 +1641,7 @@ export default function RulesScreen() {
                     >
                       右符号
                     </Text>
-                    <TextInput
-                      style={styles.textInput}
+                    <UiInput
                       placeholder="如 } ) ]"
                       placeholderTextColor={theme.textMuted}
                       value={customRightBracket}
@@ -1672,9 +1672,8 @@ export default function RulesScreen() {
                 {terminatorMode === 'custom' && (
                   <View style={styles.terminatorDetails}>
                     <Text style={styles.terminatorLabel}>结束符内容</Text>
-                    <TextInput
+                    <UiInput
                       accessibilityLabel="规则结束符"
-                      style={styles.textInput}
                       placeholder="例如 ; 或 END"
                       placeholderTextColor={theme.textMuted}
                       value={ruleTerminator}
@@ -1757,7 +1756,7 @@ export default function RulesScreen() {
                   setSelectedFields((fields) => [...fields, nextIgnoredRuleField(fields)])
                 }
               >
-                <Feather name="plus" size={18} color={theme.primary} />
+                <AppIcon name="plus" size={18} color={theme.primary} />
                 <Text style={{ color: theme.primary }}>添加忽略段</Text>
               </TouchableOpacity>
 
@@ -1779,7 +1778,7 @@ export default function RulesScreen() {
                             style={styles.fieldAction}
                             onPress={() => moveFieldUp(index)}
                           >
-                            <Feather
+                            <AppIcon
                               name="arrow-up"
                               size={17}
                               color={index === 0 ? theme.textMuted : theme.primary}
@@ -1792,7 +1791,7 @@ export default function RulesScreen() {
                             style={styles.fieldAction}
                             onPress={() => moveFieldDown(index)}
                           >
-                            <Feather name="arrow-down" size={17} color={theme.primary} />
+                            <AppIcon name="arrow-down" size={17} color={theme.primary} />
                           </TouchableOpacity>
                           <TouchableOpacity
                             accessibilityRole="button"
@@ -1800,7 +1799,7 @@ export default function RulesScreen() {
                             style={styles.fieldAction}
                             onPress={() => toggleField(fieldKey)}
                           >
-                            <Feather name="x" size={17} color={theme.textSecondary} />
+                            <AppIcon name="x" size={17} color={theme.textSecondary} />
                           </TouchableOpacity>
                         </View>
                       </View>
@@ -1821,9 +1820,8 @@ export default function RulesScreen() {
                   <Text style={styles.inputLabel}>
                     第{index + 1}段 · {getFieldDisplayName(field)}
                   </Text>
-                  <TextInput
+                  <UiInput
                     accessibilityLabel={`第${index + 1}段前缀`}
-                    style={styles.textInput}
                     placeholder="未设置"
                     placeholderTextColor={theme.textMuted}
                     autoCapitalize="none"
@@ -1853,7 +1851,7 @@ export default function RulesScreen() {
                     onPress={() => setConditionPicker('logic')}
                   >
                     <Text style={styles.fieldSelectText}>{CONDITION_MODE_LABELS[conditionMode]}</Text>
-                    <Feather name="chevron-down" size={16} color={theme.textSecondary} />
+                    <AppIcon name="chevron-down" size={16} color={theme.textSecondary} />
                   </TouchableOpacity>
                 </View>
                 <Text style={styles.conditionHint}>{CONDITION_MODE_HINTS[conditionMode]}</Text>
@@ -1893,7 +1891,7 @@ export default function RulesScreen() {
                             onPress={() => setConditionPicker('group')}
                           >
                             <Text style={styles.fieldSelectText}>{newConditionGroup === 'all' ? '必须组（全部满足）' : '任选组（至少一项）'}</Text>
-                            <Feather name="chevron-down" size={16} color={theme.textSecondary} />
+                            <AppIcon name="chevron-down" size={16} color={theme.textSecondary} />
                           </TouchableOpacity>
                         </View>
                       )}
@@ -1924,29 +1922,29 @@ export default function RulesScreen() {
                           <Text style={styles.conditionLabel}>
                             {CONDITION_OPERATORS[newConditionOperator]}
                           </Text>
-                          <Feather name="chevron-down" size={14} color={theme.textSecondary} />
+                          <AppIcon name="chevron-down" size={14} color={theme.textSecondary} />
                         </TouchableOpacity>
                       </View>
-                      <View style={styles.conditionInputRow}>
-                        <Text style={styles.inputRowLabel}>关键字</Text>
-                        <TextInput
-                          accessibilityLabel="识别条件关键字"
-                          style={styles.conditionKeywordInput}
-                          placeholder="请输入"
-                          placeholderTextColor={theme.textMuted}
-                          value={newConditionKeyword}
-                          onChangeText={setNewConditionKeyword}
-                        />
-                        <TouchableOpacity
-                          style={styles.addConditionBtn}
-                          accessibilityRole="button"
-                          accessibilityLabel="添加识别条件"
-                          activeOpacity={0.86}
-                          onPress={handleAddMatchCondition}
-                        >
-                          <Feather name="plus" size={20} color={theme.buttonPrimaryText} />
-                        </TouchableOpacity>
-                      </View>
+                      <UiInput
+                        accessibilityLabel="识别条件关键字"
+                        containerStyle={styles.conditionInputRow}
+                        leftElement={<Text style={styles.inputRowLabel}>关键字</Text>}
+                        rightElement={
+                          <TouchableOpacity
+                            style={styles.addConditionBtn}
+                            accessibilityRole="button"
+                            accessibilityLabel="添加识别条件"
+                            activeOpacity={0.86}
+                            onPress={handleAddMatchCondition}
+                          >
+                            <AppIcon name="plus" size={20} color={theme.buttonPrimaryText} />
+                          </TouchableOpacity>
+                        }
+                        placeholder="请输入"
+                        placeholderTextColor={theme.textMuted}
+                        value={newConditionKeyword}
+                        onChangeText={setNewConditionKeyword}
+                      />
                     </>
                   ) : (
                     <Text style={styles.noFieldsHint}>请先选择字段</Text>
@@ -2035,63 +2033,51 @@ export default function RulesScreen() {
     <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'} disableAutoScroll>
       <View style={styles.container}>
         {/* 头部 */}
-        <View style={styles.header}>
-          {sortMode ? (
-            <TouchableOpacity
-              accessibilityRole="button"
+        {sortMode ? (
+          <View style={styles.header}>
+            <UiToolbarButton
               accessibilityLabel="取消排序"
-              style={[styles.headerAction, sortSaving && styles.actionDisabled]}
-              activeOpacity={0.86}
+              label="取消"
+              variant="text"
+              color={theme.textSecondary}
+              style={styles.headerAction}
               onPress={cancelSort}
               disabled={sortSaving}
-              accessibilityState={{ disabled: sortSaving }}
-            >
-              <Text style={styles.headerActionText}>取消</Text>
-            </TouchableOpacity>
-          ) : (
-            <TouchableOpacity
-              style={styles.backButton}
-              activeOpacity={0.86}
-              onPress={() => currentFolderId ? openFolder(null) : router.back()}
-              accessibilityLabel={currentFolderId ? '返回规则列表' : '返回上一页'}
-            >
-              <Feather name="arrow-left" size={20} color={theme.textPrimary} />
-            </TouchableOpacity>
-          )}
-          <View style={styles.headerContent}>
-            <Text style={styles.title} numberOfLines={1}>{sortMode ? '调整顺序' : currentFolder?.name ?? '解析规则'}</Text>
-          </View>
-          {sortMode ? (
-            <TouchableOpacity
-              accessibilityRole="button"
+            />
+            <Text accessibilityRole="header" style={styles.title} numberOfLines={1}>调整顺序</Text>
+            <UiToolbarButton
               accessibilityLabel="完成排序"
-              style={[styles.addButton, (sortSaving || draggingId !== null) && styles.actionDisabled]}
-              activeOpacity={0.86}
+              label={sortSaving ? '保存中' : '完成'}
+              variant="primary"
+              style={styles.headerAction}
               onPress={confirmSort}
-              disabled={sortSaving || draggingId !== null}
-              accessibilityState={{ disabled: sortSaving || draggingId !== null, busy: sortSaving }}
-            >
-              <Text style={styles.addButtonText}>{sortSaving ? '保存中' : '完成'}</Text>
-            </TouchableOpacity>
-          ) : (
-            <>
-            <TouchableOpacity accessibilityRole="button" accessibilityLabel="管理解析规则"
-              onPress={() => setManagerVisible(true)} style={styles.manageButton}>
-              <Feather name="more-horizontal" size={22} color={theme.textPrimary} />
-            </TouchableOpacity>
-            <TouchableOpacity
-              accessibilityRole="button"
-              accessibilityLabel="新增解析规则"
-              style={styles.addButton}
-              activeOpacity={0.86}
-              onPress={handleAddRule}
-            >
-              <Feather name="plus" size={18} color={theme.buttonPrimaryText} />
-              <Text style={styles.addButtonText}>新增</Text>
-            </TouchableOpacity>
-            </>
-          )}
-        </View>
+              disabled={draggingId !== null}
+              loading={sortSaving}
+            />
+          </View>
+        ) : (
+          <UiPageHeader
+            title={currentFolder?.name ?? '解析规则'}
+            onBack={() => currentFolderId ? openFolder(null) : router.back()}
+            backLabel={currentFolderId ? '返回规则列表' : '返回上一页'}
+            right={(
+              <View style={styles.headerActions}>
+                <TouchableOpacity accessibilityRole="button" accessibilityLabel="管理解析规则"
+                  onPress={() => setManagerVisible(true)} style={styles.manageButton}>
+                  <AppIcon name="more-horizontal" size={22} color={theme.textPrimary} />
+                </TouchableOpacity>
+                <UiToolbarButton
+                  accessibilityLabel="新增解析规则"
+                  label="新增"
+                  icon="plus"
+                  variant="primary"
+                  style={styles.headerAction}
+                  onPress={handleAddRule}
+                />
+              </View>
+            )}
+          />
+        )}
 
         {/* 普通浏览只挂载可视批次；排序时保留完整布局及原拖动算法。 */}
         <MotionContent contentKey={currentFolderId ?? '__root__'} direction={folderDirection} style={{ flex: 1 }}>
@@ -2132,7 +2118,7 @@ export default function RulesScreen() {
                       <View style={styles.ruleContent}><RuleCardContent rule={rule} styles={styles} /></View>
                       <GestureDetector gesture={getDragGesture(id)}><View
                         accessibilityLabel={`拖动排序${rule.name}`} style={styles.dragHandle}>
-                        <Feather name="menu" size={20} color={isDragging ? theme.primary : theme.textMuted} />
+                        <AppIcon name="menu" size={20} color={isDragging ? theme.primary : theme.textMuted} />
                       </View></GestureDetector>
                     </Animated.View>
                 );

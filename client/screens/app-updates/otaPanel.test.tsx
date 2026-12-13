@@ -22,7 +22,9 @@ jest.mock('@/utils/otaUpdate', () => ({
   downloadOtaUpdate: jest.fn(async () => 'latest'),
   updateNotes: () => 'new fix',
 }));
-jest.mock('@/hooks/useTheme', () => ({ useTheme: () => ({ theme: {} }) }));
+jest.mock('@/hooks/useTheme', () => ({
+  useTheme: () => ({ theme: require('@/constants/theme').Colors.light }),
+}));
 jest.mock('@/components/AnimatedButton', () => ({ AnimatedButton: (props: object) => require('react').createElement(require('react-native').Pressable, props) }));
 
 beforeEach(() => { jest.clearAllMocks(); jest.mocked(Updates.useUpdates).mockReturnValue({ isUpdatePending: false } as never); jest.mocked(lockForOtaApply).mockImplementation(() => jest.fn()); });

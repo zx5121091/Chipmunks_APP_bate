@@ -15,11 +15,10 @@ import { AppEmptyState } from '@/components/AppEmptyState';
 import { AggregatedRecordItem } from '@/components/AggregatedRecordItem';
 import {
   UiPageHeader,
-  UiSafeBottomBar,
-  UiToolbarButton,
   UiWorkflowSummary,
 } from '@/components/UiRedesign';
 import { WarehouseScanInput, type WarehouseScanInputHandle } from '@/components/WarehouseScanInput';
+import { WarehouseWorkActions, WarehouseWorkHeader, WarehouseWorkPanel } from '@/components/WarehouseWorkPanel';
 import { WarehouseConnectionStatus } from '@/components/WarehouseConnectionStatus';
 import { createStyles } from './styles';
 import { useCustomAlert } from '@/components/CustomAlert';
@@ -52,7 +51,7 @@ import { isQRCode, recoverConfirmedScannerContent, shouldWaitForQRCodeContinuati
 import { buildPackageKey, packageFieldValue, packageKeysMatch } from '@/utils/packageRecognition';
 import { parseQuantity } from '@/utils/quantity';
 
-import { FontAwesome6 } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import {
   feedbackSuccess,
   feedbackError,
@@ -2039,8 +2038,8 @@ export default function InboundScreen() {
           activeOpacity={0.86}
           onPress={() => toggleConfirm(key)}
         >
-          <FontAwesome6
-            name={isConfirmed ? 'square-check' : 'square'}
+          <AppIcon
+            name={isConfirmed ? 'check-square' : 'square'}
             size={18}
             color={isConfirmed ? theme.success : theme.textMuted}
           />
@@ -2155,7 +2154,7 @@ export default function InboundScreen() {
       safeAreaEdges={['top', 'left', 'right']}
     >
       <View style={styles.container}>
-        <View style={styles.topPanel}>
+        <WarehouseWorkHeader>
           <UiPageHeader
             title="入库扫描"
             onBack={requestBack}
@@ -2170,7 +2169,7 @@ export default function InboundScreen() {
 
           <UiWorkflowSummary items={workflowSummaryItems} />
           <WarehouseConnectionStatus erpStatus={erpStatus} />
-        </View>
+        </WarehouseWorkHeader>
 
         {/* 扫码输入 */}
         <WarehouseScanInput
@@ -2218,17 +2217,14 @@ export default function InboundScreen() {
         />
 
         {/* 物料列表 */}
-        <View style={styles.listSection}>
-          <View style={styles.listHeader}>
-            <Text style={styles.listTitle}>{erpVoucher ? '本单物料' : '待入库记录'}</Text>
-            <Text style={styles.listCount}>
-              {erpVoucher
-                ? `${erpCompletedLineCount}/${erpLineProgressItems.length} 完成`
-                : `${aggregatedRecords.length} 型号 / ${totalQuantity} PCS${
-                    confirmedCount > 0 ? ` / 已确认 ${confirmedCount}` : ''
-                  }`}
-            </Text>
-          </View>
+        <WarehouseWorkPanel
+          title={erpVoucher ? '本单物料' : '待入库记录'}
+          count={erpVoucher
+            ? `${erpCompletedLineCount}/${erpLineProgressItems.length} 完成`
+            : `${aggregatedRecords.length} 型号 / ${totalQuantity} PCS${
+                confirmedCount > 0 ? ` / 已确认 ${confirmedCount}` : ''
+              }`}
+        >
           {erpVoucher ? (
             <FlatList
               style={styles.list}
@@ -2264,32 +2260,27 @@ export default function InboundScreen() {
 
           {/* 操作按钮 */}
           {scanRecords.length > 0 && (
-            <UiSafeBottomBar style={styles.actionBar}>
-              <View style={styles.clearBtn}>
-                <UiToolbarButton
-                  label={Str.btnClear}
-                  icon="trash-2"
-                  variant="secondary"
-                  disabled={saving || !draftReady || hasPausedScans}
-                  onPress={handleClearRecords}
-                  style={styles.actionButton}
-                />
-              </View>
-              <View style={styles.submitBtn}>
-                <UiToolbarButton
-                  label={inboundSaveLabel}
-                  icon="check-circle"
-                  variant="success"
-                  color={theme.success}
-                  onPress={requestSaveInbound}
-                  disabled={saving || !inboundReadyToSave}
-                  loading={saving}
-                  style={styles.actionButton}
-                />
-              </View>
-            </UiSafeBottomBar>
+            <WarehouseWorkActions
+              wideSubmit
+              clear={{
+                label: Str.btnClear,
+                icon: 'trash-2',
+                variant: 'secondary',
+                disabled: saving || !draftReady || hasPausedScans,
+                onPress: handleClearRecords,
+              }}
+              submit={{
+                label: inboundSaveLabel,
+                icon: 'check-circle',
+                variant: 'success',
+                color: theme.success,
+                onPress: requestSaveInbound,
+                disabled: saving || !inboundReadyToSave,
+                loading: saving,
+              }}
+            />
           )}
-        </View>
+        </WarehouseWorkPanel>
 
         {alert.AlertComponent}
         <ToastContainer />

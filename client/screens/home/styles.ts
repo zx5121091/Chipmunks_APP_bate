@@ -1,23 +1,25 @@
-import { StyleSheet } from 'react-native';
+import { StyleSheet, type ScaledSize } from 'react-native';
 import {
   BorderRadius,
   BorderWidth,
   Theme,
   Typography,
 } from '@/constants/theme';
-import { rf } from '@/utils/responsive';
+import { getUiSurface, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 
-export const createStyles = (theme: Theme, screenWidth: number, screenHeight: number) => {
+export const createStyles = (theme: Theme, { width: screenWidth, height: screenHeight, fontScale }: ScaledSize) => {
   const isCompact = screenWidth <= 390 || screenHeight <= 760;
   const isSmall = screenWidth <= 360 || screenHeight <= 680;
   const isLarge = screenWidth >= 430 || screenHeight >= 850;
-  const horizontalPadding = isCompact ? 12 : 16;
-  const cardHeight = isSmall ? 102 : isLarge ? 120 : 110;
+  // 短窗口和小屏放大字号时，优先给最近三条单据留空间。
+  const compactOperations = screenHeight < 550 || (isSmall && fontScale > 1);
+  const operationIconSize = compactOperations ? 36 : 40;
+  const operationIconBox = operationIconSize + 8;
+  const smallCardHeight = compactOperations ? 98 : 106;
 
-  return StyleSheet.create({
+  const styles = StyleSheet.create({
     container: {
       flex: 1,
-      backgroundColor: theme.backgroundRoot,
     },
     scroll: {
       flex: 1,
@@ -25,27 +27,9 @@ export const createStyles = (theme: Theme, screenWidth: number, screenHeight: nu
     content: {
       flexGrow: 1,
       gap: isSmall ? 10 : 14,
-      paddingHorizontal: horizontalPadding,
+      paddingHorizontal: UI_REDESIGN_TOKENS.spacing.pageX,
       paddingTop: isCompact ? 10 : 14,
       paddingBottom: isCompact ? 12 : 16,
-    },
-    header: {
-      minHeight: isSmall ? 43 : 50,
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      gap: 12,
-    },
-    appName: {
-      ...Typography.h3,
-      color: theme.textPrimary,
-      fontWeight: '800',
-      lineHeight: rf(25),
-    },
-    todayText: {
-      ...Typography.caption,
-      color: theme.textSecondary,
-      marginTop: 1,
     },
     headerStatus: {
       minHeight: 27,
@@ -53,7 +37,7 @@ export const createStyles = (theme: Theme, screenWidth: number, screenHeight: nu
       alignItems: 'center',
       gap: 6,
       paddingHorizontal: 9,
-      borderRadius: BorderRadius.sm,
+      borderRadius: UI_REDESIGN_TOKENS.radius.control,
       borderWidth: BorderWidth.thin,
       borderColor: theme.border,
       backgroundColor: theme.backgroundDefault,
@@ -65,7 +49,7 @@ export const createStyles = (theme: Theme, screenWidth: number, screenHeight: nu
       backgroundColor: theme.success,
     },
     headerStatusText: {
-      ...Typography.tiny,
+      ...Typography.captionMedium,
       color: theme.textSecondary,
       fontWeight: '700',
     },
@@ -80,13 +64,9 @@ export const createStyles = (theme: Theme, screenWidth: number, screenHeight: nu
       gap: 10,
     },
     sectionTitle: {
-      ...Typography.smallMedium,
+      ...Typography.bodyMedium,
       color: theme.textPrimary,
       fontWeight: '800',
-    },
-    sectionHint: {
-      ...Typography.tiny,
-      color: theme.textMuted,
     },
     sectionAction: {
       minHeight: 28,
@@ -109,56 +89,59 @@ export const createStyles = (theme: Theme, screenWidth: number, screenHeight: nu
       flexBasis: '46%',
       flexGrow: 1,
       minWidth: 0,
-      minHeight: cardHeight,
-      justifyContent: 'space-between',
-      padding: isSmall ? 10 : 12,
-      borderRadius: BorderRadius.sm,
-      borderWidth: BorderWidth.normal,
-      borderColor: theme.border,
-      backgroundColor: theme.backgroundDefault,
-    },
-    operationTopRow: {
-      flexDirection: 'row',
-      alignItems: 'flex-start',
-      justifyContent: 'space-between',
-      gap: 8,
+      minHeight: isSmall ? smallCardHeight : isLarge ? 120 : 110,
+      alignItems: 'center',
+      justifyContent: 'center',
+      paddingHorizontal: isSmall ? 8 : 12,
+      paddingVertical: isSmall ? 4 : 8,
+      ...getUiSurface(theme),
     },
     operationIcon: {
-      width: isSmall ? 40 : 46,
-      height: isSmall ? 40 : 46,
+      width: operationIconBox,
+      height: operationIconBox,
       alignItems: 'center',
       justifyContent: 'center',
-      borderRadius: BorderRadius.sm,
+      borderRadius: UI_REDESIGN_TOKENS.radius.card,
+    },
+    // 角标仅占图标右侧的留白，数量变化不会挤偏图文。
+    badgeSlot: {
+      position: 'absolute',
+      top: 6,
+      right: 6,
+      left: '50%',
+      marginLeft: operationIconBox / 2 + 3,
+      alignItems: 'flex-end',
     },
     operationBadge: {
-      minWidth: 23,
-      minHeight: 23,
+      maxWidth: '100%',
+      minWidth: 22,
+      minHeight: 22,
       alignItems: 'center',
       justifyContent: 'center',
-      paddingHorizontal: 6,
+      paddingHorizontal: 4,
       borderRadius: BorderRadius.full,
     },
     operationBadgeText: {
-      ...Typography.tiny,
+      ...Typography.captionMedium,
+      maxWidth: '100%',
       fontWeight: '800',
     },
     operationTitle: {
       ...Typography.bodyMedium,
+      textAlign: 'center',
       color: theme.textPrimary,
       fontWeight: '800',
       marginTop: isSmall ? 3 : 5,
     },
     operationStatus: {
       ...Typography.caption,
+      maxWidth: '100%',
+      textAlign: 'center',
       color: theme.textSecondary,
       marginTop: 1,
     },
     recentList: {
-      overflow: 'hidden',
-      borderRadius: BorderRadius.sm,
-      borderWidth: BorderWidth.normal,
-      borderColor: theme.border,
-      backgroundColor: theme.backgroundDefault,
+      ...getUiSurface(theme),
     },
     recentRow: {
       minHeight: isSmall ? 50 : isLarge ? 60 : 55,
@@ -188,18 +171,21 @@ export const createStyles = (theme: Theme, screenWidth: number, screenHeight: nu
       gap: 7,
     },
     recentNo: {
-      ...Typography.captionMedium,
+      ...Typography.formLabel,
       flexShrink: 1,
       color: theme.textPrimary,
       fontWeight: '800',
     },
     recentType: {
-      ...Typography.tiny,
+      ...Typography.formHint,
+      paddingHorizontal: 4,
+      borderRadius: BorderRadius.xs,
+      overflow: 'hidden',
       flexShrink: 0,
       fontWeight: '800',
     },
     recentMeta: {
-      ...Typography.tiny,
+      ...Typography.caption,
       color: theme.textSecondary,
       marginTop: 2,
     },
@@ -225,4 +211,5 @@ export const createStyles = (theme: Theme, screenWidth: number, screenHeight: nu
       marginTop: 2,
     },
   });
+  return { styles, operationIconSize };
 };

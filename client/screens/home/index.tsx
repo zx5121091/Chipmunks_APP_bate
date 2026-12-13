@@ -1,10 +1,11 @@
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
-import React, { useCallback, useMemo, useState } from 'react';
-import { ScrollView, Text, View, useWindowDimensions } from 'react-native';
+import { useCallback, useState } from 'react';
+import { ScrollView, Text, View } from 'react-native';
 import { useFocusEffect } from 'expo-router';
-import { Feather } from '@expo/vector-icons';
 import { Screen } from '@/components/Screen';
-import { UiAssetIcon, type UiAssetIconName } from '@/components/UiAssetIcon';
+import { AppIcon, type AppIconName, getIconInk } from '@/components/AppIcon';
+import { UiTabHeader } from '@/components/UiRedesign';
+import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { WarehouseGuide, shouldShowWarehouseGuide } from '@/components/WarehouseGuide';
 import { useCustomAlert } from '@/components/CustomAlert';
 import { ModuleColors } from '@/constants/theme';
@@ -29,13 +30,10 @@ import { formatDateTime } from '@/utils/time';
 import { withAlpha } from '@/utils/colors';
 import { createStyles } from './styles';
 
-type FeatherIconName = React.ComponentProps<typeof Feather>['name'];
-
 interface OperationItem {
   badge?: string;
   color: string;
-  featherIcon?: FeatherIconName;
-  icon?: UiAssetIconName;
+  icon: AppIconName;
   id: 'outbound' | 'inbound' | 'inventory' | 'stock';
   route: string;
   status: string;
@@ -64,21 +62,13 @@ export default function HomeScreen() {
   const { theme, isDark } = useTheme();
   const router = useSafeRouter();
   const alert = useCustomAlert();
-  const { width: screenWidth, height: screenHeight } = useWindowDimensions();
-  const styles = useMemo(
-    () => createStyles(theme, screenWidth, screenHeight),
-    [screenHeight, screenWidth, theme]
-  );
+  const { styles, operationIconSize } = useResponsiveStyles(theme, createStyles);
 
   const [showWarehouseGuide, setShowWarehouseGuide] = useState(false);
   const [workspace, setWorkspace] = useState<HomeWorkspaceSnapshot>(EMPTY_WORKSPACE);
   const [recentDocuments, setRecentDocuments] = useState<RecentDocumentSummary[]>([]);
 
   const moduleColors = theme.isDark ? ModuleColors.dark : ModuleColors.light;
-  const visibleRecentDocuments =
-    screenWidth <= 360 || screenHeight <= 680
-      ? recentDocuments.slice(0, 2)
-      : recentDocuments.slice(0, 3);
 
   const navigateToRoute = useCallback(
     (route?: string, params?: Record<string, unknown>) => {
@@ -174,7 +164,7 @@ export default function HomeScreen() {
     },
     {
       color: moduleColors.materials,
-      featherIcon: 'search',
+      icon: 'stockQuery',
       id: 'stock',
       route: '/stock-query',
       status: '按型号或存货编码查询',
@@ -225,86 +215,45 @@ export default function HomeScreen() {
           contentContainerStyle={styles.content}
           showsVerticalScrollIndicator={false}
         >
-          <View style={styles.header}>
-            <View>
-              <Text style={styles.appName}>掌上仓库</Text>
-              <Text style={styles.todayText}>{getTodayLabel()}</Text>
-            </View>
+          <UiTabHeader title="掌上仓库" subtitle={getTodayLabel()} right={
             <View style={styles.headerStatus}>
               <View style={styles.headerStatusDot} />
               <Text style={styles.headerStatusText}>
                 {pendingReceiptCount > 0 ? `待办 ${pendingReceiptCount}` : '工作台'}
               </Text>
             </View>
-          </View>
+          } />
 
-          <View style={styles.section}>
-            <View style={styles.sectionHeading}>
-              <Text style={styles.sectionTitle}>仓库作业</Text>
-              <Text style={styles.sectionHint}>选择作业开始</Text>
-            </View>
-            <View style={styles.operationGrid}>
-              {operations.map((operation) => (
-                <TouchableOpacity
-                  key={operation.id}
-                  style={styles.operationCard}
-                  activeOpacity={0.86}
-                  onPress={() => navigateToRoute(operation.route)}
-                  accessibilityRole="button"
-                  accessibilityLabel={operation.title}
-                >
-                  <View style={styles.operationTopRow}>
-                    <View
-                      style={[
-                        styles.operationIcon,
-                        {
-                          backgroundColor: withAlpha(
-                            operation.color,
-                            isDark ? 0.18 : 0.1
-                          ),
-                        },
-                      ]}
-                    >
-                      {operation.featherIcon ? (
-                        <Feather
-                          name={operation.featherIcon}
-                          size={screenWidth <= 360 || screenHeight <= 680 ? 23 : 26}
-                          color={operation.color}
-                        />
-                      ) : operation.icon ? (
-                        <UiAssetIcon
-                          name={operation.icon}
-                          size={screenWidth <= 360 || screenHeight <= 680 ? 33 : 38}
-                        />
-                      ) : null}
+          <View style={styles.operationGrid}>
+            {operations.map((operation) => (
+              <TouchableOpacity
+                key={operation.id}
+                style={styles.operationCard}
+                activeOpacity={0.86}
+                onPress={() => navigateToRoute(operation.route)}
+                accessibilityRole="button"
+                accessibilityLabel={operation.title}
+              >
+                <View style={[styles.operationIcon, { backgroundColor: withAlpha(operation.color, 0.16) }]}>
+                  <AppIcon name={operation.icon} size={operationIconSize} strokeWidth={1.5}
+                    color={operation.color} ink={getIconInk(theme)} />
+                </View>
+                {operation.badge && (
+                  <View style={styles.badgeSlot}>
+                    <View style={[styles.operationBadge, { backgroundColor: withAlpha(operation.color, isDark ? 0.22 : 0.12) }]}>
+                      <Text style={[styles.operationBadgeText, { color: operation.color }]}
+                        numberOfLines={1} adjustsFontSizeToFit>
+                        {operation.badge}
+                      </Text>
                     </View>
-                    {operation.badge ? (
-                      <View
-                        style={[
-                          styles.operationBadge,
-                          {
-                            backgroundColor: withAlpha(
-                              operation.color,
-                              isDark ? 0.22 : 0.12
-                            ),
-                          },
-                        ]}
-                      >
-                        <Text style={[styles.operationBadgeText, { color: operation.color }]}>
-                          {operation.badge}
-                        </Text>
-                      </View>
-                    ) : (
-                      <Feather name="arrow-up-right" size={16} color={operation.color} />
-                    )}
                   </View>
-                  <Text style={styles.operationTitle}>{operation.title}</Text>
-                  <Text style={styles.operationStatus} numberOfLines={1}>
-                    {operation.status}
-                  </Text>
-                </TouchableOpacity>
-              ))}
-            </View>
+                )}
+                <Text style={styles.operationTitle}>{operation.title}</Text>
+                <Text style={styles.operationStatus} numberOfLines={1}>
+                  {operation.status}
+                </Text>
+              </TouchableOpacity>
+            ))}
           </View>
 
           <View style={styles.section}>
@@ -312,19 +261,20 @@ export default function HomeScreen() {
               <Text style={styles.sectionTitle}>最近单据</Text>
               <TouchableOpacity
                 style={styles.sectionAction}
+                hitSlop={{ top: 10, bottom: 10, left: 4, right: 4 }}
                 activeOpacity={0.86}
                 onPress={() => navigateToRoute('/document-management')}
                 accessibilityRole="button"
                 accessibilityLabel="查看全部单据"
               >
                 <Text style={styles.sectionActionText}>全部</Text>
-                <Feather name="chevron-right" size={15} color={theme.primary} />
+                <AppIcon name="chevron-right" size={15} color={theme.primary} />
               </TouchableOpacity>
             </View>
 
             <View style={styles.recentList}>
-              {visibleRecentDocuments.length > 0 ? (
-                visibleRecentDocuments.map((document, index) => {
+              {recentDocuments.length > 0 ? (
+                recentDocuments.map((document, index) => {
                   const color =
                     document.type === 'outbound'
                       ? moduleColors.outbound
@@ -352,14 +302,14 @@ export default function HomeScreen() {
                           <Text style={styles.recentNo} numberOfLines={1}>
                             {document.document_no}
                           </Text>
-                          <Text style={[styles.recentType, { color }]}>{label}</Text>
+                          <Text style={[styles.recentType, { color, backgroundColor: withAlpha(color, isDark ? 0.18 : 0.08) }]}>{label}</Text>
                         </View>
                         <Text style={styles.recentMeta} numberOfLines={1}>
                           {document.subject || document.warehouse_name || '仓库单据'} ·{' '}
                           {formatDateTime(document.created_at)}
                         </Text>
                       </View>
-                      <Feather name="chevron-right" size={17} color={theme.textMuted} />
+                      <AppIcon name="chevron-right" size={17} color={theme.textSecondary} />
                     </TouchableOpacity>
                   );
                 })
@@ -373,7 +323,7 @@ export default function HomeScreen() {
                     <Text style={styles.recentEmptyTitle}>暂无最近单据</Text>
                     <Text style={styles.recentEmptySubtitle}>完成作业后会显示在这里</Text>
                   </View>
-                  <Feather name="chevron-right" size={17} color={theme.textMuted} />
+                  <AppIcon name="chevron-right" size={17} color={theme.textSecondary} />
                 </TouchableOpacity>
               )}
             </View>

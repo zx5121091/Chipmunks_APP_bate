@@ -1,14 +1,13 @@
 import { StyleSheet } from 'react-native';
 import { type Theme, Spacing } from '@/constants/theme';
-import { UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
+import { getUiPrimaryLight, getUiSurface, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { withAlpha } from '@/utils/colors';
-import { rf } from '@/utils/responsive';
+import { rf, MIN_TOUCH_TARGET } from '@/utils/responsive';
 
 export const createStyles = (theme: Theme) =>
   StyleSheet.create({
     container: { flex: 1 },
     headerShell: {
-      backgroundColor: theme.backgroundRoot,
       borderBottomWidth: 1,
       borderBottomColor: theme.borderLight,
     },
@@ -19,7 +18,7 @@ export const createStyles = (theme: Theme) =>
       paddingHorizontal: UI_REDESIGN_TOKENS.spacing.pageX,
       paddingBottom: Spacing.sm,
     },
-    clearButton: { minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' },
+    clearButton: { minWidth: MIN_TOUCH_TARGET, minHeight: MIN_TOUCH_TARGET, alignItems: 'center', justifyContent: 'center' },
     content: {
       padding: UI_REDESIGN_TOKENS.spacing.pageX,
       width: '100%',
@@ -28,10 +27,7 @@ export const createStyles = (theme: Theme) =>
     },
     intro: {
       padding: Spacing.md,
-      backgroundColor: theme.backgroundDefault,
-      borderRadius: UI_REDESIGN_TOKENS.radius.card,
-      borderWidth: 1,
-      borderColor: theme.border,
+      ...getUiSurface(theme),
     },
     introTitle: {
       color: theme.textPrimary,
@@ -44,7 +40,7 @@ export const createStyles = (theme: Theme) =>
     quickButton: {
       flexBasis: '46%',
       flexGrow: 1,
-      minHeight: 46,
+      minHeight: MIN_TOUCH_TARGET,
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'space-between',
@@ -63,7 +59,7 @@ export const createStyles = (theme: Theme) =>
     },
     categories: { flexDirection: 'row', flexWrap: 'wrap', gap: 7, marginTop: Spacing.md },
     category: {
-      minHeight: 44,
+      minHeight: MIN_TOUCH_TARGET,
       justifyContent: 'center',
       paddingHorizontal: 12,
       paddingVertical: 9,
@@ -72,7 +68,7 @@ export const createStyles = (theme: Theme) =>
       borderColor: theme.border,
       borderRadius: UI_REDESIGN_TOKENS.radius.control,
     },
-    categoryActive: { backgroundColor: theme.primary, borderColor: theme.primary },
+    categoryActive: { backgroundColor: theme.primary, borderColor: theme.primary, ...getUiPrimaryLight(theme) },
     categoryText: {
       color: theme.textSecondary,
       fontSize: rf(12),
@@ -94,10 +90,7 @@ export const createStyles = (theme: Theme) =>
       padding: Spacing.md,
       minHeight: 78,
       marginBottom: Spacing.sm,
-      backgroundColor: theme.backgroundDefault,
-      borderWidth: 1,
-      borderColor: theme.border,
-      borderRadius: UI_REDESIGN_TOKENS.radius.card,
+      ...getUiSurface(theme),
     },
     topicIcon: {
       width: 38,
@@ -115,10 +108,7 @@ export const createStyles = (theme: Theme) =>
     },
     summary: { color: theme.textSecondary, fontSize: rf(12), lineHeight: rf(19), marginTop: 4 },
     articleCard: {
-      backgroundColor: theme.backgroundDefault,
-      borderWidth: 1,
-      borderColor: theme.border,
-      borderRadius: UI_REDESIGN_TOKENS.radius.card,
+      ...getUiSurface(theme),
       marginBottom: Spacing.sm,
     },
     articleHeader: {

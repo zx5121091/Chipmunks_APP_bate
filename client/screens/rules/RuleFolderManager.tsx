@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, Keyboard, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon, type AppIconName } from '@/components/AppIcon';
 import { AppModal as Modal } from '@/components/AppModal';
 import { AppPressable } from '@/components/AppPressable';
 import { AppModalFlowActions, createModalFlow, useModalSteps } from '@/components/AppModalFlow';
@@ -167,11 +167,11 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
     if (busyRef.current) return;
     setSelectedIds(ids => ids.includes(id) ? ids.filter(value => value !== id) : [...ids, id]);
   };
-  const iconButton = (icon: keyof typeof Feather.glyphMap, label: string, onPress: () => void, disabled = false) => (
+  const iconButton = (icon: AppIconName, label: string, onPress: () => void, disabled = false) => (
     <AppPressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled: disabled || busy }}
       disabled={disabled || busy} onPress={onPress}
       style={[styles.iconButton, icon !== 'more-horizontal' && styles.sortIconButton, (disabled || busy) && styles.disabled]}>
-      <Feather name={icon} size={18} color={theme.textSecondary} />
+      <AppIcon name={icon} size={18} color={theme.textSecondary} />
     </AppPressable>
   );
   const titles: Record<Page, string> = {
@@ -212,7 +212,7 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
   const folderIdentity = (folder: QRCodeRuleFolder) => (
     <>
       <View style={styles.rowIconSlot}>
-        <Feather name="folder" size={18} color={theme.primary} />
+        <AppIcon name="folder" size={18} color={theme.primary} />
       </View>
       <Text numberOfLines={2} style={styles.folderName}>{folder.name}</Text>
       <Text style={styles.count}>{countFor(folder.id)} 条</Text>
@@ -273,7 +273,7 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
       accessibilityState={{ checked: allSelected, disabled: busy || ungroupedIds.length === 0 }}
       disabled={busy || ungroupedIds.length === 0} onPress={() => setSelectedIds(allSelected ? [] : ungroupedIds)}
       style={styles.selectRow}>
-      <Feather name={allSelected ? 'check-square' : 'square'} size={20} color={theme.primary} />
+      <AppIcon name={allSelected ? 'check-square' : 'square'} size={20} color={theme.primary} />
       <Text style={[styles.rowTitle, styles.ruleText]}>全选</Text><Text style={styles.count}>已选 {selectedCount} 条</Text>
     </AppPressable></View>}
     ListEmptyComponent={<Text style={styles.empty}>暂无未分组规则</Text>}
@@ -281,7 +281,7 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
       accessibilityState={{ checked: selectedSet.has(item.id), disabled: busy }} disabled={busy}
       onPress={() => toggleRule(item.id)} style={styles.selectRow}>
       <View style={styles.rowIconSlot}>
-        <Feather name={selectedSet.has(item.id) ? 'check-square' : 'square'} size={20} color={theme.primary} />
+        <AppIcon name={selectedSet.has(item.id) ? 'check-square' : 'square'} size={20} color={theme.primary} />
       </View>
       <Text numberOfLines={2} style={[styles.rowTitle, styles.ruleText]}>{item.name}</Text>
     </AppPressable>} />;
@@ -293,7 +293,7 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
       accessibilityState={{ checked: targetId === item.id, disabled: busy }} disabled={busy}
       onPress={() => { setTargetId(item.id); setError(''); }} style={styles.selectRow}>
       <View style={styles.rowIconSlot}>
-        <Feather name={targetId === item.id ? 'check-circle' : 'circle'} size={20} color={theme.primary} />
+        <AppIcon name={targetId === item.id ? 'check-circle' : 'circle'} size={20} color={theme.primary} />
       </View>
       <Text numberOfLines={2} style={[styles.rowTitle, styles.ruleText]}>{item.name}</Text>
     </AppPressable>} />;

@@ -1,4 +1,4 @@
-import type { UiAssetIconName } from '@/components/UiAssetIcon';
+import type { AppIconName } from '@/constants/iconGlyphs';
 
 export type HelpCategory = 'daily' | 'setup' | 'trouble';
 
@@ -16,7 +16,7 @@ export interface HelpTopic {
   title: string;
   summary: string;
   category: HelpCategory;
-  icon: UiAssetIconName;
+  icon: AppIconName;
   articles: HelpArticle[];
 }
 

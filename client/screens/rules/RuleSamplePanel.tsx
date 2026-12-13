@@ -1,7 +1,8 @@
+import { UiInput } from '@/components/UiInput';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { useMemo, useState } from 'react';
-import { Keyboard, StyleSheet, Text, TextInput, View } from 'react-native';
-import { Feather } from '@expo/vector-icons';
+import { Keyboard, StyleSheet, Text, View } from 'react-native';
+import { AppIcon } from '@/components/AppIcon';
 import {
   analyzeQRCodeRuleDetection,
   AVAILABLE_FIELDS,
@@ -15,7 +16,9 @@ import { useTheme } from '@/hooks/useTheme';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { RuleOptionPicker } from './RuleOptionPicker';
 import { useModalSteps } from '@/components/AppModalFlow';
-import { Typography } from '@/constants/theme';
+import { Typography, type Theme } from '@/constants/theme';
+import { getUiPrimaryLight, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
+import { MIN_TOUCH_TARGET } from '@/utils/responsive';
 
 const inspectSample = (sample: string, rule: QRCodeRule) => {
   const inspection = inspectQRCodeRule(sample, rule);
@@ -90,23 +93,22 @@ export function RuleSamplePanel({ sample, onSampleChange, rule, rules, configura
         <Text style={[styles.title, { color: theme.textPrimary }]}>扫码样本</Text>
         <TouchableOpacity accessibilityRole="button" accessibilityLabel="清空样本" disabled={!sample}
           onPress={() => onSampleChange('')} style={styles.iconButton}>
-          <Feather name="trash-2" size={18} color={sample ? theme.primary : theme.textMuted} />
+          <AppIcon name="trash-2" size={18} color={sample ? theme.primary : theme.textMuted} />
         </TouchableOpacity>
       </View>
-      <TextInput accessibilityLabel="扫码样本内容" multiline autoCapitalize="none" autoCorrect={false}
+      <UiInput accessibilityLabel="扫码样本内容" multiline autoCapitalize="none" autoCorrect={false}
         placeholder="扫描或粘贴原始内容" placeholderTextColor={theme.textMuted} value={sample}
         onChangeText={onSampleChange} maxLength={4096} textAlignVertical="top"
-        style={[styles.sample, { color: theme.textPrimary, borderColor: theme.border, backgroundColor: theme.backgroundDefault }]} />
+        style={styles.sample} />
       {!sample && structuralMatches.length > 0 && <View style={styles.noticeRow}>
-        <Feather name="info" size={15} color={theme.textSecondary} />
+        <AppIcon name="info" size={15} color={theme.textSecondary} />
         <Text style={[Typography.caption, { flex: 1, color: theme.textSecondary }]}>发现相同分隔符和段数的规则：{structuralMatches.map(item => item.name).join('、')}。录入扫码样本后会按真实优先级验证。</Text>
       </View>}
       {!!sample && <>
         <TouchableOpacity accessibilityRole="button" accessibilityLabel="拆分并逐段分配"
           disabled={!!configurationError || (!suggestions.length && !canMap)} onPress={startMapping}
-          style={[styles.assignButton, { backgroundColor: theme.primary,
-            opacity: configurationError || (!suggestions.length && !canMap) ? 0.4 : 1 }]}>
-          <Feather name="list" size={18} color={theme.buttonPrimaryText} />
+          style={[styles.assignButton, { opacity: configurationError || (!suggestions.length && !canMap) ? 0.4 : 1 }]}>
+          <AppIcon name="list" size={18} color={theme.buttonPrimaryText} />
           <Text style={[Typography.smallMedium, { color: theme.buttonPrimaryText }]}>拆分并逐段分配</Text>
         </TouchableOpacity>
           <Text style={[Typography.caption, { color: theme.textSecondary }]}>
@@ -116,7 +118,7 @@ export function RuleSamplePanel({ sample, onSampleChange, rule, rules, configura
         {inspection && <>
           <View style={[styles.heading, { marginTop: 12 }]}>
             <Text style={[styles.title, { color: theme.textPrimary }]}>拆分结果 · {inspection.parts.length}段</Text>
-            {inspection.matched && <Feather accessibilityLabel="匹配通过" name="check-circle" size={18} color={theme.success} />}
+            {inspection.matched && <AppIcon accessibilityLabel="匹配通过" name="check-circle" size={18} color={theme.success} />}
           </View>
           {segmentCount < 2 && <Text style={{ color: theme.error }}>当前分隔符未拆出多段，请确认分隔符</Text>}
           {rule.fieldOrder.length === 0
@@ -145,7 +147,7 @@ export function RuleSamplePanel({ sample, onSampleChange, rule, rules, configura
                     disabled={!canMap || index >= segmentCount}
                     onPress={() => { Keyboard.dismiss(); setContinuousMapping(false); steps.push(index); }} style={styles.mapping}>
                     <Text style={[Typography.smallMedium, { color: theme.primary, flexShrink: 1 }]}>{field ? fieldLabel(field) : '选择字段'}</Text>
-                    <Feather name="chevron-down" size={16} color={theme.primary} />
+                    <AppIcon name="chevron-down" size={16} color={theme.primary} />
                   </TouchableOpacity>
               </View>;
             })}
@@ -185,14 +187,18 @@ export function RuleSamplePanel({ sample, onSampleChange, rule, rules, configura
   );
 }
 
-const createStyles = () => StyleSheet.create({
+const createStyles = (theme: Theme) => StyleSheet.create({
   section: { marginTop: 12, gap: 8 },
   heading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
   noticeRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 6 },
   title: { ...Typography.smallMedium },
-  sample: { ...Typography.small, minHeight: 88, maxHeight: 160, padding: 12, borderWidth: 1, borderRadius: 8 },
+  sample: { minHeight: 88, maxHeight: 160 },
   row: { minHeight: 64, flexDirection: 'row', alignItems: 'center', paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, gap: 12 },
-  mapping: { minHeight: 44, width: 104, flexDirection: 'row', justifyContent: 'flex-end', alignItems: 'center', gap: 4 },
-  iconButton: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
-  assignButton: { minHeight: 44, borderRadius: 8, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
+  mapping: { minHeight: MIN_TOUCH_TARGET, width: 104, flexDirection: 'row', justifyContent: 'flex-end', alignItems: 'center', gap: 4 },
+  iconButton: { width: MIN_TOUCH_TARGET, height: MIN_TOUCH_TARGET, alignItems: 'center', justifyContent: 'center' },
+  assignButton: {
+    minHeight: MIN_TOUCH_TARGET, borderRadius: UI_REDESIGN_TOKENS.radius.control,
+    backgroundColor: theme.primary, ...getUiPrimaryLight(theme),
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8,
+  },
 });

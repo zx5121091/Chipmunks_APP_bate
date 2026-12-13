@@ -1,6 +1,6 @@
 import { memo, useState } from 'react';
 import { Text } from 'react-native';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { AppPressable } from '@/components/AppPressable';
 import { UiInput } from '@/components/UiRedesign';
 import type { Theme } from '@/constants/theme';
@@ -28,7 +28,7 @@ export const BindingSearchInput = memo(function BindingSearchInput({ styles, the
             activeOpacity={0.86}
             onPress={() => router.back()} accessibilityLabel="返回上一页"
           >
-            <Feather name="arrow-left" size={18} color={theme.textPrimary} />
+            <AppIcon name="arrow-left" size={18} color={theme.textPrimary} />
           </AppPressable>
         </>
       }
@@ -37,17 +37,19 @@ export const BindingSearchInput = memo(function BindingSearchInput({ styles, the
           {searchInput ? (
             <AppPressable
               style={styles.searchIconBtn}
+              accessibilityLabel="清空物料搜索"
               activeOpacity={0.86}
               onPress={() => {
                 setSearchInput('');
                 void onClear();
               }}
             >
-              <Feather name="x" size={15} color={theme.textMuted} />
+              <AppIcon name="x" size={15} color={theme.textMuted} />
             </AppPressable>
           ) : null}
           <AppPressable
             style={styles.searchSubmitPill}
+            accessibilityLabel="搜索物料绑定"
             activeOpacity={0.86}
             onPress={() => {
               void onSubmit(searchInput);
@@ -57,7 +59,6 @@ export const BindingSearchInput = memo(function BindingSearchInput({ styles, the
           </AppPressable>
         </>
       }
-      style={styles.searchInput}
       value={searchInput}
       onChangeText={setSearchInput}
       placeholder="型号/编码/版本/供应商"

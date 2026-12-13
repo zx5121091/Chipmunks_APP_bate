@@ -1,5 +1,5 @@
 import TestRenderer, { act } from 'react-test-renderer';
-import { AppState, BackHandler, FlatList, Modal, ScrollView, Text, TextInput, TouchableOpacity, UIManager } from 'react-native';
+import { AppState, BackHandler, FlatList, Modal, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, UIManager } from 'react-native';
 import { usePreventRemove } from 'expo-router/react-navigation';
 import { Gesture, GestureDetector, PointerType, State } from 'react-native-gesture-handler';
 import RulesScreen from '../index';
@@ -137,6 +137,7 @@ it('returns to the first row after adding a rule while preserving the existing l
     ]);
     return 'new';
   });
+  expect(StyleSheet.flatten(button('新增解析规则').props.style).minHeight).toBeGreaterThanOrEqual(48);
   await press('新增解析规则');
   await input('规则名称', 'New top rule');
   await act(async () => { sample().props.onAssign(0, 'model', 2); });
@@ -158,8 +159,10 @@ it('unlocks scrolling on cancelled drag and app backgrounding', async () => {
   const list = () => root.root.findAllByType(ScrollView)[0];
   await act(async () => { gesture.handlers.onStart?.(panEvent); });
   expect(list().props.scrollEnabled).toBe(false);
+  expect(button('完成排序').props.disabled).toBe(true);
   await act(async () => { gesture.handlers.onFinalize?.({ ...panEvent, state: State.CANCELLED }, false); });
   expect(list().props.scrollEnabled).toBe(true);
+  expect(button('完成排序').props.disabled).toBe(false);
   await act(async () => { gesture.handlers.onStart?.(panEvent); });
   await act(async () => { onAppState?.('background'); });
   expect(list().props.scrollEnabled).toBe(true);
@@ -176,11 +179,13 @@ it('saves only once while pending and lets the user retry after a failed save', 
   }));
   await press('完成排序');
   expect(button('完成排序').props.disabled).toBe(true);
+  expect(button('完成排序').props.accessibilityState.busy).toBe(true);
   expect(button('取消排序').props.disabled).toBe(true);
   await press('完成排序');
   expect(database.setRulesDisplayOrder).toHaveBeenCalledTimes(1);
   await act(async () => { rejectSave(new Error('保存失败')); });
   expect(button('完成排序').props.disabled).toBe(false);
+  expect(button('完成排序').props.accessibilityState.busy).toBe(false);
   jest.mocked(database.setRulesDisplayOrder).mockResolvedValueOnce();
   await press('完成排序');
   expect(database.setRulesDisplayOrder).toHaveBeenCalledTimes(2);

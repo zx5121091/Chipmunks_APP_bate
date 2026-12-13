@@ -24,7 +24,7 @@ const textSecondary = {
 } as const;
 
 const textMuted = {
-  light: '#72839A',
+  light: '#526881',
   dark: '#94A3B8',
 } as const;
 
@@ -55,6 +55,12 @@ const warning = {
   dark: '#E0A14C',
 } as const;
 
+// 小字在浅色标签底和深色卡片上需要独立的前景色。图标、边框和底色仍使用原来的状态色。
+export const statusText = {
+  light: { warning: '#885000', success: '#11674D', error: '#AA3037' },
+  dark: { warning: '#FFBE66', success: '#5FD9AC', error: '#FF9191' },
+} as const;
+
 const info = {
   light: '#2F6FDD',
   dark: '#63A1FF',
@@ -75,6 +81,13 @@ const cyan = {
 const backgroundRoot = {
   light: '#EEF3F8',
   dark: '#07111D',
+} as const;
+
+// Keep the solid colours as fallbacks when background images are unavailable.
+export const warehouseLight = {
+  pageTop: '#E5EEF7',
+  actionTop: '#21486F',
+  controlBorder: '#BFCEDF',
 } as const;
 
 const backgroundDefault = {
@@ -189,7 +202,7 @@ export const LightColors = {
   black: '#000000',
   transparent: 'transparent',
   overlay: {
-    light: 'rgba(11, 23, 37, 0.18)',
+    light: 'rgba(12, 33, 58, 0.28)',
     dark: 'rgba(2, 8, 16, 0.72)',
     extraLight: 'rgba(11, 23, 37, 0.1)',
   },

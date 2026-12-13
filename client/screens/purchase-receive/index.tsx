@@ -7,11 +7,13 @@ import { cancelScanSubmit, scheduleScanSubmit } from '@/utils/scannerInput';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, AppState, FlatList, Platform, RefreshControl, Text, View } from 'react-native';
 import { useFocusEffect } from 'expo-router';
-import { Feather } from '@expo/vector-icons';
+import { AppIcon } from '@/components/AppIcon';
 import { AppEmptyState } from '@/components/AppEmptyState';
 import { Screen } from '@/components/Screen';
 import { UiPageHeader, UiWorkflowSummary } from '@/components/UiRedesign';
 import { WarehouseScanInput, type WarehouseScanInputHandle } from '@/components/WarehouseScanInput';
+import { useToast } from '@/utils/toast';
+import { notifyAccountSwitch, WarehouseAccountRow, WarehouseWorkError, WarehouseWorkHeader, WarehouseWorkLoading, WarehouseWorkPanel } from '@/components/WarehouseWorkPanel';
 import { useSafeRouter } from '@/hooks/useSafeRouter';
 import { useTheme } from '@/hooks/useTheme';
 import { getInboundDocumentSummaries } from '@/utils/database';
@@ -60,6 +62,7 @@ export default function PurchaseReceiveScreen() {
   const { theme, isDark } = useTheme();
   const styles = useResponsiveStyles(theme, createStyles);
   const router = useSafeRouter();
+  const { showToast, ToastContainer } = useToast();
   const requestIdRef = useRef(0);
   const completionRequestIdRef = useRef(0);
   const statusRequestIdRef = useRef(0);
@@ -396,7 +399,8 @@ export default function PurchaseReceiveScreen() {
     setDetails({});
     setDetailLoadedAt({});
     setManualVoucherCode('');
-  }, [selectedAccount.key]);
+    notifyAccountSwitch(showToast, account);
+  }, [selectedAccount.key, showToast]);
 
   const handleRefresh = useCallback(() => {
     void loadPendingList(selectedAccount, { forceRefresh: true });
@@ -654,7 +658,7 @@ export default function PurchaseReceiveScreen() {
               </Text>
             </View>
             {completed ? (
-              <Feather name="check-circle" size={20} color={theme.success} />
+              <AppIcon name="check-circle" size={20} color={theme.success} />
             ) : (
               <MotionChevron expanded={Boolean(expanded)} collapsed="down" size={19} color={theme.textMuted} />
             )}
@@ -662,7 +666,7 @@ export default function PurchaseReceiveScreen() {
 
           {completed ? (
             <View style={styles.completedNotice}>
-              <Feather name="check" size={16} color={theme.success} />
+              <AppIcon name="check" size={16} color={theme.success} />
               <Text style={styles.completedNoticeText}>本地已完成扫码，等待ERP审核</Text>
             </View>
           ) : <MotionCollapse open={Boolean(expanded)}>{expanded ? (
@@ -695,7 +699,7 @@ export default function PurchaseReceiveScreen() {
                       void handleStartScan(item);
                     }}
                   >
-                    <Feather name="maximize" size={18} color={theme.buttonPrimaryText} />
+                    <AppIcon name="maximize" size={18} color={theme.buttonPrimaryText} />
                     <Text style={styles.startButtonText}>{partial ? '继续扫码入库' : '开始扫码入库'}</Text>
                   </TouchableOpacity>
                 </>
@@ -736,7 +740,7 @@ export default function PurchaseReceiveScreen() {
   return (
     <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
       <View style={styles.container}>
-        <View style={styles.topPanel}>
+        <WarehouseWorkHeader>
           <UiPageHeader
             title="采购入库"
             onBack={() => router.back()}
@@ -749,30 +753,9 @@ export default function PurchaseReceiveScreen() {
             }}
           />
           <UiWorkflowSummary items={workflowSummaryItems} />
-        </View>
+        </WarehouseWorkHeader>
 
-        <View style={styles.accountPanel}>
-          {ERP_ACCOUNTS.map((account) => {
-            const active = account.key === selectedAccount.key;
-            const available = isErpAccountAvailable(account);
-            return (
-              <TouchableOpacity
-                key={account.key}
-                style={[styles.accountButton, active && styles.accountButtonActive]}
-                activeOpacity={0.86}
-                onPress={() => handleAccountPress(account)}
-              >
-                <Text
-                  style={[styles.accountButtonText, active && styles.accountButtonTextActive]}
-                  numberOfLines={1}
-                  adjustsFontSizeToFit
-                >
-                  {available ? account.name : `${account.name}（未开放）`}
-                </Text>
-              </TouchableOpacity>
-            );
-          })}
-        </View>
+        <WarehouseAccountRow selected={selectedAccount} onChange={handleAccountPress} />
 
         <WarehouseScanInput
           inputRef={scannerRef}
@@ -802,26 +785,17 @@ export default function PurchaseReceiveScreen() {
         />
 
         {errorMessage ? (
-          <View style={styles.errorCard}>
-            <Feather name="alert-circle" size={18} color={theme.error} />
-            <Text style={styles.errorText}>{errorMessage}</Text>
-          </View>
+          <WarehouseWorkError message={errorMessage} placement="standalone" />
         ) : null}
 
-        <View style={styles.listSection}>
-          <View style={styles.listHeader}>
-            <Text style={styles.listTitle}>采购入库单</Text>
-            {updatedAt ? <Text style={styles.listCount}>
-              {listError ? '上次 ' : ''}
-              {pendingItems.length} 待入
-              {completedItems.length > 0 ? ` · ${completedItems.length} 已入` : ''}
-            </Text> : null}
-          </View>
+        <WarehouseWorkPanel
+          title="采购入库单"
+          count={updatedAt
+            ? `${listError ? '上次 ' : ''}${pendingItems.length} 待入${completedItems.length > 0 ? ` · ${completedItems.length} 已入` : ''}`
+            : undefined}
+        >
           {<MotionContent contentKey={loading} direction="fade" style={{ flex: 1 }}>{loading ? (
-            <View style={styles.loadingState}>
-              <ActivityIndicator color={theme.primary} />
-              <Text style={styles.loadingText}>正在读取ERP未审单据...</Text>
-            </View>
+            <WarehouseWorkLoading message="正在读取ERP未审单据..." />
           ) : (
             <FlatList
               data={displayItems}
@@ -844,10 +818,7 @@ export default function PurchaseReceiveScreen() {
               keyboardShouldPersistTaps="handled"
               removeClippedSubviews={Platform.OS === 'android'}
               ListHeaderComponent={listError && updatedAt ? (
-                <View style={styles.errorCard} accessibilityRole="alert">
-                  <Feather name="alert-circle" size={18} color={theme.error} />
-                  <Text style={styles.errorText}>刷新失败，显示上次查询结果。{listError.message}</Text>
-                </View>
+                <WarehouseWorkError placement="list" message={`刷新失败，显示上次查询结果。${listError.message}`} />
               ) : null}
               ListEmptyComponent={
                 <AppEmptyState
@@ -860,7 +831,8 @@ export default function PurchaseReceiveScreen() {
               }
             />
           )}</MotionContent>}
-        </View>
+        </WarehouseWorkPanel>
+        <ToastContainer />
       </View>
     </Screen>
   );

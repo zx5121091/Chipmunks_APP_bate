@@ -1,43 +1,30 @@
 import { StyleSheet } from 'react-native';
 import { BorderRadius, BorderWidth, Spacing, Typography, type Theme } from '@/constants/theme';
+import { getUiSurface, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { MIN_TOUCH_TARGET } from '@/utils/responsive';
 
 export const createStyles = (theme: Theme) => StyleSheet.create({
   container: { flex: 1 },
   header: {
-    gap: Spacing.sm, paddingHorizontal: Spacing.md, paddingVertical: Spacing.sm,
-    backgroundColor: theme.backgroundElevated,
-    borderBottomWidth: BorderWidth.normal, borderBottomColor: theme.border,
+    gap: Spacing.sm, paddingHorizontal: UI_REDESIGN_TOKENS.spacing.pageX, paddingTop: 10,
   },
-  title: { ...Typography.h3, color: theme.textPrimary, fontWeight: '700' },
   headerActions: { flexDirection: 'row', gap: Spacing.xs },
   // AnimatedButton owns an outer View: constrain that View, not only its touch target.
   headerActionSlot: { flex: 1, flexBasis: 0, minWidth: 0 },
-  moreSlot: { width: 40, flexShrink: 0 },
+  moreSlot: { width: MIN_TOUCH_TARGET, flexShrink: 0 },
   boundedAction: { width: '100%', minWidth: 0 },
-  headerButton: { flexDirection: 'row', gap: 3, paddingHorizontal: 3, minHeight: 38 },
+  headerButton: { flexDirection: 'row', gap: 2, paddingHorizontal: 1, minHeight: MIN_TOUCH_TARGET },
   accountsRow: { flexDirection: 'row', width: '100%', gap: Spacing.xs },
   labelSummary: { gap: Spacing.xs },
-  labelChoice: {
-    flex: 1, minWidth: 0, minHeight: MIN_TOUCH_TARGET, flexDirection: 'row', gap: Spacing.xs,
-    alignItems: 'center', justifyContent: 'center', paddingHorizontal: Spacing.xs, paddingVertical: Spacing.xs,
-    borderWidth: BorderWidth.normal, borderRadius: BorderRadius.sm, borderColor: theme.primary,
-    backgroundColor: theme.backgroundDefault,
-  },
-  labelChoiceSelected: { backgroundColor: theme.primary },
-  labelChoiceText: { ...Typography.smallMedium, color: theme.primary, textAlign: 'center', flexShrink: 1 },
-  labelChoiceSelectedText: { color: theme.buttonPrimaryText },
-  labelChoiceDisabled: { opacity: 0.5 },
-  scanArea: { paddingTop: Spacing.xs },
-  hint: { ...Typography.tiny, color: theme.textMuted, marginHorizontal: Spacing.md },
+  scanArea: { flexShrink: 0 },
+  hint: { ...Typography.caption, color: theme.textMuted, marginHorizontal: UI_REDESIGN_TOKENS.spacing.pageX },
   modeHint: { color: theme.primary, fontWeight: '600' },
-  feedback: { ...Typography.small, marginHorizontal: Spacing.md, marginTop: Spacing.sm, minHeight: 22 },
+  feedback: { ...Typography.small, marginHorizontal: UI_REDESIGN_TOKENS.spacing.pageX, minHeight: 22 },
   scroll: { flex: 1 },
-  content: { padding: Spacing.sm, paddingBottom: Spacing.lg, flexGrow: 1 },
+  content: { paddingHorizontal: UI_REDESIGN_TOKENS.spacing.pageX, paddingBottom: Spacing.lg, flexGrow: 1 },
   sectionTitle: { ...Typography.smallMedium, color: theme.textPrimary, fontWeight: '700', marginBottom: Spacing.sm },
   card: {
-    padding: Spacing.md, borderRadius: BorderRadius.sm, borderWidth: BorderWidth.normal,
-    borderColor: theme.border, backgroundColor: theme.backgroundElevated, gap: Spacing.xs,
+    ...getUiSurface(theme), padding: Spacing.sm, gap: Spacing.xs,
   },
   model: { ...Typography.bodyMedium, color: theme.textPrimary, fontWeight: '700', flexShrink: 1 },
   quantity: { ...Typography.smallMedium, color: theme.textPrimary },
@@ -52,7 +39,7 @@ export const createStyles = (theme: Theme) => StyleSheet.create({
   modalBody: { minHeight: 0, flexShrink: 1 },
   taskScroll: { flex: 1, minHeight: 0 },
   taskList: { gap: Spacing.xs },
-  taskCard: { paddingHorizontal: Spacing.sm, paddingVertical: Spacing.xs },
+  taskCard: { paddingHorizontal: Spacing.sm, paddingVertical: Spacing.xs, elevation: 0, shadowOpacity: 0 },
   taskRow: { flexDirection: 'row', alignItems: 'baseline', gap: Spacing.sm },
   taskText: { flex: 1, minWidth: 0 },
   taskStatus: { maxWidth: '48%', textAlign: 'right', flexShrink: 1 },
@@ -96,7 +83,7 @@ export function createRelabelStyles(theme: Theme, width: number, fontScale: numb
     editor: { width: '100%', maxWidth: RELABEL_MAX_WIDTH, height: '100%', maxHeight: 720, minHeight: 0, gap },
     card: {
       flex: 1, minHeight: 0, overflow: 'hidden', backgroundColor: theme.backgroundElevated,
-      borderColor: theme.border, borderWidth: BorderWidth.normal, borderRadius: BorderRadius.md,
+      borderColor: theme.border, borderWidth: BorderWidth.thin, borderRadius: UI_REDESIGN_TOKENS.radius.modal,
     },
     header: { flexShrink: 0, paddingHorizontal: size(9), paddingVertical: gap },
     grid: { gap, paddingHorizontal: size(6), paddingBottom: size(8) },
@@ -115,7 +102,7 @@ export function createRelabelStyles(theme: Theme, width: number, fontScale: numb
     error: { fontSize: size(13), lineHeight: size(18), color: theme.error },
     footer: {
       flexShrink: 0, zIndex: 1, gap: 2, paddingVertical: gap, paddingHorizontal: size(6),
-      borderWidth: BorderWidth.normal, borderColor: theme.border, borderRadius: BorderRadius.md,
+      borderWidth: BorderWidth.thin, borderColor: theme.border, borderRadius: UI_REDESIGN_TOKENS.radius.card,
       backgroundColor: theme.backgroundElevated,
     },
     actions: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap },
@@ -124,6 +111,6 @@ export function createRelabelStyles(theme: Theme, width: number, fontScale: numb
     actionText: { fontSize: size(14), lineHeight: size(19), color: theme.textPrimary, fontWeight: '600' },
     count: { ...input, width: Math.max(size(40), valueFont * fontScale * 1.5 + size(14)), textAlign: 'center' },
     printSlot: { flexGrow: 1, flexShrink: 1, flexBasis: size(76) * Math.max(1, fontScale), minWidth: 0 },
-    printButton: { height: controlHeight, minHeight: controlHeight },
+    printButton: { minHeight: Math.max(controlHeight, MIN_TOUCH_TARGET) },
   });
 }

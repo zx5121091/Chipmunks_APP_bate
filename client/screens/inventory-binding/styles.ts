@@ -1,8 +1,9 @@
 import { Dimensions, StyleSheet } from 'react-native';
 import { withAlpha } from '@/utils/colors';
-import { Spacing, BorderRadius, BorderWidth, Theme } from '@/constants/theme';
+import { Spacing, BorderWidth, Theme } from '@/constants/theme';
+import { getUiPrimaryLight, getUiRedesignShadow, getUiSurface, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { APP_MODAL_MAX_WIDTH } from '@/constants/modal';
-import { rf } from '@/utils/responsive';
+import { MIN_TOUCH_TARGET, rf } from '@/utils/responsive';
 
 export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) => {
   const { width, height } = viewport;
@@ -11,7 +12,7 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
   return StyleSheet.create({
     container: {
       flex: 1,
-      paddingHorizontal: isCompactScreen ? 10 : Spacing.sm,
+      paddingHorizontal: UI_REDESIGN_TOKENS.spacing.pageX,
       paddingTop: isCompactScreen ? 10 : Spacing.sm,
     },
     scrollContent: {
@@ -24,9 +25,9 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       flexGrow: 1,
     },
     backButton: {
-      width: 34,
-      height: 34,
-      borderRadius: BorderRadius.md,
+      width: MIN_TOUCH_TARGET,
+      height: MIN_TOUCH_TARGET,
+      borderRadius: UI_REDESIGN_TOKENS.radius.control,
       justifyContent: 'center',
       alignItems: 'center',
       backgroundColor: theme.backgroundTertiary,
@@ -65,43 +66,26 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       flex: 1,
     },
     searchBar: {
-      minHeight: isCompactScreen ? 48 : 52,
-      flexDirection: 'row',
-      alignItems: 'center',
+      ...getUiRedesignShadow(theme),
       gap: isCompactScreen ? 6 : Spacing.xs,
-      paddingLeft: 6,
-      paddingRight: 6,
-      borderWidth: 1,
-      borderColor: theme.border,
-      borderRadius: BorderRadius.lg,
-      backgroundColor: theme.backgroundDefault,
-      shadowColor: theme.shadowColor,
-      shadowOffset: { width: 0, height: 4 },
-      shadowOpacity: theme.isDark ? 0.12 : 0.03,
-      shadowRadius: 10,
-      elevation: 2,
-    },
-    searchInput: {
-      flex: 1,
-      minWidth: 0,
-      paddingVertical: 0,
-      fontSize: rf(14),
-      color: theme.textPrimary,
+      paddingHorizontal: 4,
+      paddingVertical: 4,
     },
     searchIconBtn: {
-      width: 30,
-      height: 30,
-      borderRadius: BorderRadius.md,
+      width: 32,
+      height: MIN_TOUCH_TARGET,
+      borderRadius: UI_REDESIGN_TOKENS.radius.control,
       alignItems: 'center',
       justifyContent: 'center',
       backgroundColor: theme.backgroundTertiary,
     },
     searchSubmitPill: {
-      height: isCompactScreen ? 34 : 36,
+      minHeight: MIN_TOUCH_TARGET,
       minWidth: isCompactScreen ? 54 : 60,
       paddingHorizontal: isCompactScreen ? Spacing.sm : Spacing.md,
-      borderRadius: BorderRadius.full,
+      borderRadius: UI_REDESIGN_TOKENS.radius.control,
       backgroundColor: theme.primary,
+      ...getUiPrimaryLight(theme),
       alignItems: 'center',
       justifyContent: 'center',
     },
@@ -129,8 +113,7 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       marginBottom: isCompactScreen ? Spacing.md : Spacing.lg,
       paddingHorizontal: isCompactScreen ? Spacing.xs : Spacing.sm,
       paddingVertical: isCompactScreen ? 6 : Spacing.xs,
-      backgroundColor: theme.backgroundDefault,
-      borderRadius: BorderRadius.lg,
+      ...getUiSurface(theme),
     },
     paginationBtnWrap: {
       width: isCompactScreen ? 76 : 92,
@@ -139,11 +122,12 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
     },
     paginationBtn: {
       minWidth: 0,
+      minHeight: MIN_TOUCH_TARGET,
       justifyContent: 'center',
       alignItems: 'center',
       paddingVertical: isCompactScreen ? Spacing.xs + 2 : Spacing.sm + 2,
       paddingHorizontal: isCompactScreen ? Spacing.sm : Spacing.md,
-      borderRadius: BorderRadius.md,
+      borderRadius: UI_REDESIGN_TOKENS.radius.control,
       backgroundColor: theme.backgroundTertiary,
     },
     paginationBtnDisabled: {
@@ -179,14 +163,9 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
     bindingCard: {
       overflow: 'hidden',
       backgroundColor: theme.backgroundDefault,
-      borderRadius: BorderRadius.lg,
-      borderWidth: BorderWidth.normal,
+      borderRadius: UI_REDESIGN_TOKENS.radius.card,
+      borderWidth: BorderWidth.thin,
       borderColor: theme.border,
-      shadowColor: theme.shadowColor,
-      shadowOffset: { width: 0, height: 4 },
-      shadowOpacity: theme.isDark ? 0.12 : 0.03,
-      shadowRadius: 10,
-      elevation: 2,
     },
     bindingHeaderRow: {
       minHeight: isCompactScreen ? 48 : 52,
@@ -242,9 +221,9 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
     },
     actionBtn: {
       minWidth: isCompactScreen ? 56 : 64,
-      minHeight: isCompactScreen ? 32 : 34,
+      minHeight: MIN_TOUCH_TARGET,
       paddingHorizontal: Spacing.sm,
-      borderRadius: BorderRadius.md,
+      borderRadius: UI_REDESIGN_TOKENS.radius.control,
       justifyContent: 'center',
       alignItems: 'center',
       backgroundColor: theme.backgroundTertiary,
@@ -267,8 +246,7 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
     emptyState: {
       alignItems: 'center',
       paddingVertical: isCompactScreen ? Spacing.xl : Spacing['2xl'],
-      backgroundColor: theme.backgroundDefault,
-      borderRadius: BorderRadius.lg,
+      ...getUiSurface(theme),
     },
     emptyTitle: {
       fontSize: rf(14),
@@ -311,14 +289,14 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
     },
     input: {
       backgroundColor: theme.backgroundTertiary,
-      borderRadius: BorderRadius.lg,
+      borderRadius: UI_REDESIGN_TOKENS.radius.card,
       paddingHorizontal: Spacing.md,
       paddingVertical: Spacing.sm,
       fontSize: rf(14),
       color: theme.textPrimary,
       borderWidth: BorderWidth.normal,
       borderColor: theme.border,
-      minHeight: 44,
+      minHeight: MIN_TOUCH_TARGET,
     },
     versionInputs: {
       gap: Spacing.xs,
@@ -333,10 +311,10 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       minWidth: 0,
     },
     versionAction: {
-      width: 44,
-      height: 44,
+      width: MIN_TOUCH_TARGET,
+      height: MIN_TOUCH_TARGET,
       flexShrink: 0,
-      borderRadius: BorderRadius.lg,
+      borderRadius: UI_REDESIGN_TOKENS.radius.control,
       borderWidth: BorderWidth.normal,
       borderColor: theme.border,
       backgroundColor: theme.backgroundTertiary,
@@ -383,7 +361,7 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
     },
     supplierAddButton: {
       width: '100%',
-      minHeight: 44,
+      minHeight: MIN_TOUCH_TARGET,
       paddingHorizontal: 6,
     },
     supplierHint: {
@@ -417,8 +395,8 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       color: theme.textPrimary,
     },
     supplierDelete: {
-      width: 44,
-      height: 44,
+      width: MIN_TOUCH_TARGET,
+      height: MIN_TOUCH_TARGET,
       alignItems: 'center',
       justifyContent: 'center',
     },
@@ -432,7 +410,7 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       gap: Spacing.xs,
       paddingHorizontal: Spacing.sm,
       paddingVertical: Spacing.xs,
-      borderRadius: BorderRadius.md,
+      borderRadius: UI_REDESIGN_TOKENS.radius.control,
       borderWidth: BorderWidth.thin,
       borderColor: theme.border,
       backgroundColor: theme.backgroundTertiary,

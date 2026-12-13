@@ -12,16 +12,17 @@ interface AnimatedButtonProps {
   containerStyle?: StyleProp<ViewStyle>;
   textStyle?: StyleProp<TextStyle>;
   disabled?: boolean;
+  busy?: boolean;
   activeScale?: number;
   activeOpacity?: number;
 }
 
-export function AnimatedButton({ onPress, children, style, containerStyle, textStyle, accessibilityLabel, disabled = false,
+export function AnimatedButton({ onPress, children, style, containerStyle, textStyle, accessibilityLabel, disabled = false, busy,
   activeScale = APP_MOTION.buttonScale, activeOpacity = 0.86 }: AnimatedButtonProps) {
   return <Animated.View style={containerStyle}>
     <AppPressable style={[{ width: '100%', minHeight: MIN_TOUCH_TARGET }, style]}
       onPress={onPress} motionScale={activeScale} activeOpacity={activeOpacity}
-      accessibilityRole="button" accessibilityLabel={accessibilityLabel} accessibilityState={{ disabled }} disabled={disabled}>
+      accessibilityRole="button" accessibilityLabel={accessibilityLabel} accessibilityState={{ disabled, busy }} disabled={disabled}>
       {typeof children === 'string' ? <Text style={textStyle}>{children}</Text> : children}
     </AppPressable>
   </Animated.View>;
