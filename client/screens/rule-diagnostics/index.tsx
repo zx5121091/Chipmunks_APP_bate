@@ -185,7 +185,7 @@ export default function RuleDiagnosticsScreen() {
             <Text selectable style={styles.fieldValue}>{value}</Text>
           </View>
         ))}
-        {candidate.quantityValid === false ? <Text style={styles.problemText}>数量不是有效的正整数，业务扫码不能录入。</Text> : null}
+        {candidate.businessIssue ? <Text style={styles.problemText}>{candidate.businessIssue}</Text> : null}
         <Text style={styles.detail}>{BINDING_LABELS[candidate.bindingMatch]}{candidate.binding ? ` · ${candidate.binding.inventory_code}` : ''}</Text>
         <Text style={candidate.supplierStatus === 'mismatch' ? styles.problemText : styles.detail}>{SUPPLIER_LABELS[candidate.supplierStatus]}</Text>
         {candidate.supplierStatus === 'mismatch' ? <Text style={styles.problemText}>选中此规则时，业务扫码会因供应商不一致而拦截，请先核对配置。</Text> : null}
@@ -193,7 +193,7 @@ export default function RuleDiagnosticsScreen() {
         <Text style={styles.detail}>规则供应商：{candidate.ruleSupplierName || '未关联'}{`\n`}物料供应商：{candidate.materialSupplierName || '未设置或未找到物料'}</Text>
         {candidate.priorityExplanation.map((text, index) => <Text key={index} style={styles.detail}>{text}</Text>)}
       </> : null}
-      <UiToolbarButton label={`编辑 ${candidate.ruleName}`} icon="edit-2" containerStyle={styles.fullWidthAction} variant="secondary" disabled={loading || !!loadError} onPress={() => editRule(candidate.ruleId)} />
+      {rulesById.has(candidate.ruleId) ? <UiToolbarButton label={`编辑 ${candidate.ruleName}`} icon="edit-2" containerStyle={styles.fullWidthAction} variant="secondary" disabled={loading || !!loadError} onPress={() => editRule(candidate.ruleId)} /> : null}
     </View>
   );
 
@@ -244,8 +244,8 @@ export default function RuleDiagnosticsScreen() {
             {result ? <View style={styles.card}>
               <Text style={styles.title}>本次样本结果</Text>
               <Text accessibilityRole="alert" style={styles.summary}>{result.summary}</Text>
-              <Text style={styles.detail}>实际选择：{result.selectedRuleId ? rulesById.get(result.selectedRuleId)?.name || result.selectedRuleId : result.conflictingRuleIds.length ? '存在同优先级冲突，未选择规则' : '未匹配到规则'}</Text>
-              {expectedRuleId ? <Text style={result.expectedStatus === 'matched' ? styles.detail : styles.problemText}>预期核对：{({ 'not-set': '未指定', matched: '与预期一致', different: '实际选择了其他规则', conflict: '同优先级冲突', unmatched: '预期规则未被选中' })[result.expectedStatus]}</Text> : null}
+              <Text style={styles.detail}>实际选择：{result.selectedRuleId ? candidates.find(candidate => candidate.selected)?.ruleName || result.selectedRuleId : result.conflictingRuleIds.length ? '规则冲突，未选择规则' : '未选用供应商规则'}</Text>
+              {expectedRuleId ? <Text style={result.expectedStatus === 'matched' ? styles.detail : styles.problemText}>预期核对：{({ 'not-set': '未指定', matched: '与预期一致', different: '实际选择了其他规则', conflict: '规则冲突', unmatched: '预期规则未被选中' })[result.expectedStatus]}</Text> : null}
               {result.priorityExplanation.map((text, index) => <Text key={index} style={styles.detail}>{text}</Text>)}
               <Text style={styles.detail}>已检查全部启用规则；下面按实际选中、预期、其他匹配、未匹配的顺序展示各规则解析结果。</Text>
               <Text style={styles.detail}>“实际选择”指解析规则选择。业务保存还会核对供应商、ERP 在单、数量和追溯码等信息。</Text>

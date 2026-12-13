@@ -19,6 +19,17 @@ const baseRule: QRCodeRule = {
 };
 
 describe('rule conflict diagnosis', () => {
+  it('shows both quantities when a calendar day is also interpreted as the quantity', async () => {
+    const alternate = { ...baseRule, id: 'long', name: '五段', fieldOrder: ['model', 'batch', 'package', 'quantity', 'traceNo'] };
+    const date = { ...baseRule, fieldOrder: ['model', 'productionDate', 'quantity'] };
+    const diagnostic = await buildRuleConflictDiagnostic('ABC/2026/07/11/3000', [date, alternate],
+      { lookupInventoryCode: async () => null });
+    const text = formatRuleConflictDiagnostic(diagnostic!);
+    expect(text).toContain('数量：11');
+    expect(text).toContain('数量：3000');
+    expect(text).toContain('本次未录入');
+  });
+
   it('only diagnoses candidates that are truly tied by normal rule priority', async () => {
     const ruleB: QRCodeRule = {
       ...baseRule,

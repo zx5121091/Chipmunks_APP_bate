@@ -1,4 +1,4 @@
-/** 扫码内容识别和解析。解析规则统一使用 database.ts 中的方法。 */
+/** 扫码入口只判断是否交给规则引擎，不根据样本推荐自动选择业务规则。 */
 
 import { 
   detectRule, 
@@ -7,8 +7,11 @@ import {
   type QRCodeRule,
 } from './database';
 import { isInternalLabelInput, parseInternalLabel } from './internalLabelCode';
+import { getBracketPairFromSeparator, matchesBracketPair, QR_BRACKET_PAIRS } from './qrSeparators';
+import { suggestRuleSeparators } from './ruleConditions';
+import { stripRuleTerminator } from './ruleTerminator';
 
-const isCompleteInternalLabel = (content: string): boolean => {
+export const isCompleteInternalLabel = (content: string): boolean => {
   if (!isInternalLabelInput(content)) return false;
   try {
     parseInternalLabel(content);
@@ -39,14 +42,6 @@ const COMMON_SEPARATORS = [
   '\x1E',
 ];
 
-/** 支持连续括号字段，例如 {型号}{数量}。 */
-const BRACKET_PAIRS: Record<string, string> = {
-  '{': '}',
-  '(': ')',
-  '[': ']',
-  '<': '>',
-};
-
 /** URL 中的双斜线不能当成字段分隔符。 */
 const isURL = (content: string): boolean => {
   const lower = content.toLowerCase();
@@ -58,17 +53,10 @@ const isURL = (content: string): boolean => {
   );
 };
 
-/** 识别 {字段}{字段} 这类连续括号格式，并返回左括号。 */
-const detectBracketFormat = (content: string): string | null => {
-  for (const leftBracket of Object.keys(BRACKET_PAIRS)) {
-    const rightBracket = BRACKET_PAIRS[leftBracket];
-    const separator = rightBracket + leftBracket; // 如 }{ 或 )(
-    if (content.startsWith(leftBracket) && content.includes(separator)) {
-      return leftBracket;
-    }
-  }
-  return null;
-};
+// 保留旧的半包判断，末尾可能还有扫描头附加的结束符。
+const bracketPairs = QR_BRACKET_PAIRS.map(getBracketPairFromSeparator);
+const detectBracketFormat = (content: string) =>
+  bracketPairs.find(pair => pair && content.startsWith(pair.left) && content.includes(pair.right + pair.left));
 
 /** 识别 +-、+=、:- 等双字符分隔符。 */
 const detectCustomSeparator = (content: string): string | null => {
@@ -133,7 +121,7 @@ export const recoverConfirmedScannerContent = (
 /** 根据括号、常用分隔符和用户配置判断扫码内容是否需要解析。 */
 export const isQRCode = (
   content: string,
-  rules: readonly { separator: string }[] = []
+  rules: readonly Pick<QRCodeRule, 'separator' | 'terminator'>[] = []
 ): boolean => {
   if (!content || content.trim().length === 0) {
     return false;
@@ -157,8 +145,21 @@ export const isQRCode = (
     return true;
   }
 
-  // 空格或单字符分隔符以用户配置为准。
-  return rules.some(rule => Boolean(rule.separator) && trimmed.includes(rule.separator));
+  if (rules.some(rule => {
+    if (!rule.separator) return false;
+    if (trimmed.includes(rule.separator)) return true;
+    // 保存的是左右符号，原文中出现的却是上一段的右符号紧接下一段的左符号。
+    const pair = getBracketPairFromSeparator(rule.separator);
+    if (!pair || !trimmed.startsWith(pair.left)) return false;
+    const terminator = rule.terminator === rule.separator ? undefined : rule.terminator;
+    return matchesBracketPair(stripRuleTerminator(content, terminator).content, pair.left, pair.right);
+  })) return true;
+
+  // 未建规则的新码仅送去提示未匹配。型号常见标点、空格和单个符号不放宽。
+  if (!/[^\p{L}\p{N}\s._+=-]/u.test(trimmed)) return false;
+  return suggestRuleSeparators(trimmed).some(({ value, fieldCount }) =>
+    fieldCount >= 3 && /[^\s._+=-]/u.test(value) &&
+    trimmed.split(value).filter(part => part.trim()).length >= 3);
 };
 
 /** 扫码内容解析结果。 */
@@ -234,9 +235,9 @@ export const parseQRCodeSync = (
   let fields: string[] = [];
 
   // 先识别连续括号格式。
-  const bracketLeft = detectBracketFormat(trimmedContent);
-  if (bracketLeft) {
-    const rightBracket = BRACKET_PAIRS[bracketLeft];
+  const bracket = detectBracketFormat(trimmedContent);
+  if (bracket) {
+    const { left: bracketLeft, right: rightBracket } = bracket;
     separator = bracketLeft + rightBracket;
     let str = trimmedContent;
     if (str.startsWith(bracketLeft)) str = str.slice(1);

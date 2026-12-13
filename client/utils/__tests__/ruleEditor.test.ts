@@ -3,7 +3,7 @@ jest.mock('@react-native-async-storage/async-storage', () =>
 
 import { analyzeQRCodeRuleDetection, detectRule, inspectQRCodeRule, parseWithRule, type QRCodeRule } from '../database';
 import { parseQuantity } from '../quantity';
-import { displayRuleSeparator, matchesRuleCondition, nextIgnoredRuleField, RULE_SEPARATOR_PRESETS,
+import { displayRuleSeparator, matchesRuleCondition, nextIgnoredRuleField, RULE_SEPARATOR_PRESETS, suggestOptionalRuleFieldPrefix,
   visualizeScanCharacters, suggestRuleFieldPrefix, suggestRuleSeparators, type ConditionOperator } from '../ruleConditions';
 
 const rule: QRCodeRule = {
@@ -56,6 +56,48 @@ describe('rule editor diagnostics', () => {
     const raw = ['A', 'LOT', '100'].map(part => pair[0] + part + pair[1]).join('');
     expect(suggestRuleSeparators(raw).map(item => item.value)).toEqual([pair]);
     expect(suggestRuleSeparators(raw, [pair[1]])[0]).toMatchObject({ value: pair, fieldCount: 3 });
+  });
+
+  it.each(['【】', '（）', '《》', '«»', '「」', '『』', '［］', '｛｝', '〈〉'])('recommends both sides of %s', pair => {
+    const raw = ['ABC123', '3000', 'LOTA'].map(part => pair[0] + part + pair[1]).join('');
+    expect(suggestRuleSeparators(raw).map(item => item.value)).toEqual([pair]);
+    expect(suggestRuleSeparators(raw, [pair[1], pair])[0]).toMatchObject({ value: pair, fieldCount: 3 });
+    expect(inspectQRCodeRule(raw, { ...rule, separator: pair }).parts).toEqual(['ABC123', '3000', 'LOTA']);
+  });
+
+  it('recognizes a configured custom wrapper even when it is not a preset', () => {
+    expect(suggestRuleSeparators('⟦ABC⟧⟦LOT⟧⟦100⟧', ['⟦⟧'])[0]).toMatchObject({ value: '⟦⟧', fieldCount: 3 });
+  });
+
+  it.each([
+    ['B 810411G01000101 MOT3114G PDFN5*6 ZYA.C 5000 20261022 0005', ' ', 8],
+    ['B  810411G01000101 MOT3114G PDFN5*6 ZYA.C 5000 20261022 0005', ' ', 9],
+    ['P/N:LTA8292XS8/R8,PKG:SOIC-8L,QTY:4000,D/C:J-L14,LOT:231012PJ,DATE:17-04-2023', ',', 6],
+    ['BOYA MICROELECTRONICS/\r\nPART NO.:BY25Q128ESSIG(R)/\r\nPACKAGE:SOP8-208MIL/\r\nQUANTITY:4000/\r\nLOT ID:AP5G751/\r\nDATE CODE:2620/Track ID:\r\nTP260619006-00100/MSL3', '/', 8],
+    ['ICW3667B/ICW3667B 2626/SOP7L/8000PCS/WW20260429009-01/2026/07/11 SN', '/', 6],
+    ['ABC@2026/07/11@3000', '@', 3],
+    ['P/N:ABC/LOT:B1/QTY:3000', '/', 3],
+    ['M/AB / LOT / 3000', ' / ', 3],
+  ] as const)('puts real field boundaries ahead of embedded punctuation for %s', (raw, value, fieldCount) => {
+    expect(suggestRuleSeparators(raw, ['/', '-', ' ', '*', '\r\n'])[0]).toMatchObject({ value, fieldCount });
+  });
+
+  it.each(['@@', '::', '@_@'])('offers the repeated sequence %s and keeps the single-character alternative', value => {
+    const raw = ['ABC', 'LOT', '3000', ''].join(value);
+    const suggestions = suggestRuleSeparators(raw);
+    expect(suggestions[0]).toMatchObject({ value, fieldCount: 3 });
+    expect(suggestions.some(item => item.value === value[0] && item.fieldCount > 3)).toBe(true);
+  });
+
+  it.each(['-', '_', '+', '='])('allows %s as a fallback when repeated with a quantity', value => {
+    expect(suggestRuleSeparators(['ABC', 'LOT', '3000'].join(value))[0]).toMatchObject({ value, fieldCount: 3 });
+    expect(suggestRuleSeparators(['ABC', 'LOT', '3000'].join(value) + ';B;1000')[0].value).toBe(';');
+  });
+
+  it.each(['\x1F', '\u00a0', '\u3000', '\u200b'])('keeps hidden separator %j as the exact original character', value => {
+    const [suggestion] = suggestRuleSeparators(['ABC', 'LOT', '3000'].join(value));
+    expect(suggestion).toMatchObject({ value, fieldCount: 3 });
+    expect(suggestion.label).toMatch(/【.+】/);
   });
 
   it('ranks repeated field boundaries ahead of embedded punctuation without changing configured rules', () => {
@@ -116,6 +158,9 @@ describe('rule editor diagnostics', () => {
     expect(suggestRuleFieldPrefix('D/C:S-O5D', ',')).toBe('D/C:');
     expect(suggestRuleFieldPrefix('LTC8836XS8/R8', ',')).toBe('');
     expect(suggestRuleFieldPrefix('CUSTOM<>VALUE', '/')).toBe('CUSTOM<>');
+    expect(suggestRuleFieldPrefix('Track ID:\r\nTP260619006-00100', '/')).toBe('Track ID:');
+    expect(suggestRuleFieldPrefix('QTY=3000', ';')).toBe('QTY=');
+    expect(suggestOptionalRuleFieldPrefix('QTY:3000', ';')).toBe('');
     expect(suggestRuleFieldPrefix('IC:555', ':')).toBe('');
 
     const prefixed = {
@@ -133,6 +178,18 @@ describe('rule editor diagnostics', () => {
       ...prefixed,
       separator: ';',
     }).standardFields).toEqual({ model: 'QM4051PW', quantity: '8000 PCS' });
+  });
+
+  it('keeps uncertain prefixes out of automatic assignment without changing saved prefixes', () => {
+    const raw = 'PA+12;SOP(EP)8;3000';
+    expect(suggestRuleFieldPrefix('PA+12', ';')).toBe('');
+    expect(suggestRuleFieldPrefix('SOP(EP)8', ';')).toBe('');
+    expect(suggestOptionalRuleFieldPrefix('PA+12', ';')).toBe('PA+');
+    expect(suggestOptionalRuleFieldPrefix('SOP(EP)8', ';')).toBe('SOP(EP)');
+    const saved = { ...rule, fieldOrder: ['model', 'package', 'quantity'], separator: ';' };
+    expect(parseWithRule(raw, saved).standardFields).toEqual({ model: 'PA+12', package: 'SOP(EP)8', quantity: '3000' });
+    expect(parseWithRule(raw, { ...saved, fieldPrefixes: { model: 'PA+', package: 'SOP(EP)' } }).standardFields)
+      .toEqual({ model: '12', package: '8', quantity: '3000' });
   });
   it.each<[ConditionOperator | undefined, string, boolean]>([
     [undefined, 'XPO-123', true], ['contains', 'XPO-123', true],

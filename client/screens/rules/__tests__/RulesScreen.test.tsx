@@ -361,6 +361,60 @@ it('automatically fills recognized prefixes while assigning sample fields', asyn
   expect(sample().props.rule.fieldPrefixes).toEqual({ model: 'PART NO.:', quantity: 'QTY:' });
 });
 
+it('keeps uncertain model and package prefixes intact when assigning and saving', async () => {
+  const raw = 'PA+12;SOP(EP)8;3000';
+  await press('新增解析规则');
+  await input('规则名称', '保留型号和封装');
+  await act(async () => { sample().props.onSeparatorSelect(';'); sample().props.onSampleChange(raw); });
+  for (const [index, field] of ['model', 'package', 'quantity'].entries()) {
+    await act(async () => { sample().props.onAssign(index, field, 3, raw.split(';')[index]); });
+  }
+  expect(sample().props.rule.fieldPrefixes).toEqual({});
+  await act(async () => { await root.root.findByType(AppModalActions).props.onPrimaryPress(); });
+  const saved = jest.mocked(database.addRule).mock.calls[0][0];
+  await editSavedRule({ ...saved, id: 'preserved', created_at: '', updated_at: '' });
+  expect(database.parseWithRule(raw, sample().props.rule).standardFields).toEqual({
+    model: 'PA+12', package: 'SOP(EP)8', quantity: '3000',
+  });
+  expect(database.inspectQRCodeRule('PB+12;SOIC(EP)8;3000', sample().props.rule).matched).toBe(true);
+});
+
+it.each([' / ', ' :: '])('shows and saves all characters of a custom separator %j', async separator => {
+  const raw = ['M/AB', 'LOT', '3000'].join(separator);
+  await press('新增解析规则');
+  await input('规则名称', '空格复合分隔符');
+  await press('分隔符与结束符');
+  await press('分隔符：自定义');
+  await input('自定义分隔符', separator);
+  const visible = separator.replace(/ /g, '【空格】');
+  expect(root.root.findAllByType(Text).some(node => Array.isArray(node.props.children) &&
+    node.props.children.join('') === `实际分隔符：${visible}`)).toBe(true);
+  await finishSection();
+  await act(async () => { sample().props.onSampleChange(raw); });
+  for (const [index, field] of ['model', 'batch', 'quantity'].entries()) {
+    await act(async () => { sample().props.onAssign(index, field, 3, raw.split(separator)[index]); });
+  }
+  expect(sample().props.rule.separator).toBe(separator);
+  await act(async () => { await root.root.findByType(AppModalActions).props.onPrimaryPress(); });
+  const saved = jest.mocked(database.addRule).mock.calls[0][0];
+  expect(saved.separator).toBe(separator);
+  await editSavedRule({ ...saved, id: 'space', created_at: '', updated_at: '' });
+  expect(sample().props.rule.separator).toBe(separator);
+  expect(database.inspectQRCodeRule(raw, sample().props.rule)).toMatchObject({
+    matched: true, values: ['M/AB', 'LOT', '3000'],
+  });
+});
+
+it('continues to save rules without quantity for stock queries', async () => {
+  await press('新增解析规则');
+  await input('规则名称', '查库存');
+  await act(async () => { sample().props.onSampleChange('ABC/LOT'); });
+  await act(async () => { sample().props.onAssign(0, 'model', 2, 'ABC'); });
+  await act(async () => { sample().props.onAssign(1, 'batch', 2, 'LOT'); });
+  await act(async () => { await root.root.findByType(AppModalActions).props.onPrimaryPress(); });
+  expect(database.addRule).toHaveBeenCalledWith(expect.objectContaining({ fieldOrder: ['model', 'batch'] }));
+});
+
 it.each([
   ['{}', '{…}', '{MODEL}{100}'],
   ['\t', '制表符', 'MODEL\t100'],

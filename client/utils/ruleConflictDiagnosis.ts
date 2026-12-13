@@ -5,6 +5,7 @@ import {
   parseWithRule,
   type QRCodeRule,
 } from './database';
+import { parseQuantity } from './quantity';
 
 const MAX_DIAGNOSTIC_CANDIDATES = 8;
 
@@ -12,6 +13,7 @@ export interface RuleConflictCandidateDiagnostic {
   ruleId: string;
   ruleName: string;
   model: string;
+  quantity?: number;
   version: string;
   inventoryCode: string | null;
   bindingConflict?: true;
@@ -31,7 +33,7 @@ export interface RuleConflictDiagnosticOptions {
 }
 
 /**
- * 只读地展示真正同优先级规则的解析结果。
+ * 只读展示并列规则及不同字段解释造成的冲突。
  * 不选择规则、不修改规则，也不把诊断结果写入任何业务记录。
  */
 export const buildRuleConflictDiagnostic = async (
@@ -44,8 +46,12 @@ export const buildRuleConflictDiagnostic = async (
 
   const candidates = analysis.conflictingRules.slice(0, MAX_DIAGNOSTIC_CANDIDATES);
   const lookupInventoryCode = options.lookupInventoryCode ?? getExactInventoryCodeByModelVersion;
-  const diagnostics = await Promise.all(candidates.map(async (rule) => {
-    const { standardFields } = parseWithRule(content, rule);
+  const fields = candidates.map(rule => parseWithRule(content, rule).standardFields);
+  const quantities = fields.map(item => parseQuantity(item.quantity));
+  const showQuantities = new Set(quantities.filter(value => value !== null)).size > 1;
+  const diagnostics = await Promise.all(candidates.map(async (rule, index) => {
+    const standardFields = fields[index];
+    const quantity = quantities[index];
     const rawModel = standardFields.model || '';
     const rawVersion = standardFields.version || '';
     const model = (options.normalizeModel?.(rawModel) ?? rawModel).trim();
@@ -65,6 +71,7 @@ export const buildRuleConflictDiagnostic = async (
       ruleId: rule.id,
       ruleName: rule.name,
       model,
+      ...(showQuantities && quantity !== null ? { quantity } : {}),
       version,
       inventoryCode,
       ...(bindingConflict ? { bindingConflict } : {}),
@@ -88,6 +95,7 @@ export const formatRuleConflictDiagnostic = (
     const lines = [
       `• ${candidate.ruleName}`,
       `  型号：${candidate.model || '未解析'}`,
+      ...(candidate.quantity !== undefined ? [`  数量：${candidate.quantity}`] : []),
       `  版本：${candidate.version || '-'}`,
       `  精确绑定：${candidate.bindingConflict ? '存在冲突，请核对物料绑定' : candidate.inventoryCode || '未找到'}`,
     ];
@@ -100,7 +108,7 @@ export const formatRuleConflictDiagnostic = (
   });
 
   if (diagnostic.hiddenCandidateCount > 0) {
-    details.push(`另有 ${diagnostic.hiddenCandidateCount} 条同优先级候选未展开。`);
+    details.push(`另有 ${diagnostic.hiddenCandidateCount} 条冲突规则未展开。`);
   }
 
   return [

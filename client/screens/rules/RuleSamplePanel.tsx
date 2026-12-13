@@ -10,8 +10,13 @@ import {
   inspectQRCodeRule,
   type QRCodeRule,
 } from '@/utils/database';
-import { isIgnoredRuleField, suggestRuleFieldPrefix, suggestRuleSeparators } from '@/utils/ruleConditions';
-import { parseQuantity } from '@/utils/quantity';
+import {
+  isIgnoredRuleField,
+  suggestOptionalRuleFieldPrefix,
+  suggestRuleFieldPrefix,
+  suggestRuleSeparators,
+} from '@/utils/ruleConditions';
+import { getRuleBusinessIssue } from '@/utils/qrRuleEngine';
 import { useTheme } from '@/hooks/useTheme';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { RuleOptionPicker } from './RuleOptionPicker';
@@ -65,12 +70,11 @@ export function RuleSamplePanel({ sample, onSampleChange, rule, rules, configura
   const selectedOtherRule = detection?.selectedRule && detection.selectedRule.id !== rule.id
     ? detection.selectedRule
     : null;
-  const isAutomaticallyDistinguished = Boolean(
-    detection?.selectedRule?.id === rule.id && otherMatchedRules.length > 0 && conflictingRuleNames.length === 0
-  );
+  const businessIssue = inspection?.matched ? getRuleBusinessIssue(sample, rule, inspection.values) : null;
+  const samplePassed = inspection?.matched && !businessIssue && !selectedOtherRule && !conflictingRuleNames.length;
+  const isAutomaticallyDistinguished = samplePassed && detection?.selectedRule?.id === rule.id && otherMatchedRules.length > 0;
   const quantityIndex = rule.fieldOrder.indexOf('quantity');
-  const badQuantity = inspection && quantityIndex >= 0 && parseQuantity(inspection.values[quantityIndex]) === null;
-  const quantityPrefixSuggestion = inspection && quantityIndex >= 0
+  const quantityPrefixSuggestion = businessIssue && inspection && quantityIndex >= 0 && !rule.fieldPrefixes?.quantity?.trim()
     ? suggestRuleFieldPrefix(inspection.parts[quantityIndex] ?? '', rule.separator)
     : '';
   const choices = AVAILABLE_FIELDS.map(field => ({ value: field, label: fieldLabel(field) }))
@@ -122,7 +126,7 @@ export function RuleSamplePanel({ sample, onSampleChange, rule, rules, configura
             <Text style={[styles.title, { color: theme.textPrimary }]}>
               {awaitingSeparator ? '分隔符待确认' : `拆分结果 · ${inspection.parts.length}段`}
             </Text>
-            {inspection.matched && <AppIcon accessibilityLabel="匹配通过" name="check-circle" size={18} color={theme.success} />}
+            {samplePassed && <AppIcon accessibilityLabel="匹配通过" name="check-circle" size={18} color={theme.success} />}
           </View>
           {segmentCount < 2 && !awaitingSeparator && <Text style={{ color: theme.error }}>当前分隔符未拆出多段，请确认分隔符</Text>}
           {rule.fieldOrder.length === 0
@@ -130,23 +134,29 @@ export function RuleSamplePanel({ sample, onSampleChange, rule, rules, configura
                 {awaitingSeparator ? '点「拆分并逐段分配」确认分隔符' : '字段尚未分配'}
               </Text>
             : inspection.errors.length > 0 && <Text style={[Typography.caption, { color: theme.error }]}>{inspection.errors[0]}</Text>}
-          {rule.fieldOrder.length > 0 && !rule.fieldOrder.includes('model') && <Text style={{ color: theme.error }}>型号字段尚未分配</Text>}
-          {badQuantity && <Text style={{ color: theme.error }}>
-            {quantityPrefixSuggestion && !rule.fieldPrefixes?.quantity?.trim()
-              ? `数量段检测到候选前缀“${quantityPrefixSuggestion}”，请在字段前缀中确认；未去除前缀时业务扫码无法入账`
-              : '数量不是有效的正整数，业务扫码将无法入账'}
+          {businessIssue && <Text style={[Typography.caption, { color: theme.warning }]}>
+            格式匹配 · {businessIssue}
+          </Text>}
+          {!!quantityPrefixSuggestion && <Text style={[Typography.caption, { color: theme.textSecondary }]}>
+            请在「字段前缀」中确认数量前缀“{quantityPrefixSuggestion}”
           </Text>}
           {Math.max(inspection.parts.length, rule.fieldOrder.length) > 128
             ? <Text style={{ color: theme.error }}>段数超过128，请检查分隔符或缩短样本</Text>
             : Array.from({ length: Math.max(inspection.parts.length, rule.fieldOrder.length) }, (_, index) => {
               const field = rule.fieldOrder[index];
               const configuredPrefix = field ? rule.fieldPrefixes?.[field]?.trim() : '';
+              const optionalPrefix = field && !isIgnoredRuleField(field) && !configuredPrefix
+                ? suggestOptionalRuleFieldPrefix(inspection.parts[index] ?? '', rule.separator)
+                : '';
               return <View key={index} style={[styles.row, { borderColor: theme.border }]}> 
                 <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
                   <Text style={[Typography.caption, { color: theme.textMuted }]}>第{index + 1}段</Text>
                   <Text selectable style={[Typography.small, { color: theme.textPrimary }]}>{inspection.parts[index] === undefined ? '【缺少此段】' : inspection.parts[index] || '【空字段】'}</Text>
                   {inspection.values[index] !== inspection.parts[index] && <Text style={[Typography.caption, { color: theme.textSecondary }]}>
                     已去除前缀“{configuredPrefix}”：{inspection.values[index] || '【空字段】'}
+                  </Text>}
+                  {!!optionalPrefix && <Text style={[Typography.caption, { color: theme.textSecondary }]}>
+                    已保留“{optionalPrefix}”，如需去除请设置字段前缀
                   </Text>}
                 </View>
                   <TouchableOpacity accessibilityRole="button" accessibilityLabel={`设置第${index + 1}段字段`}
@@ -158,7 +168,11 @@ export function RuleSamplePanel({ sample, onSampleChange, rule, rules, configura
               </View>;
             })}
         </>}
-        {conflictingRuleNames.length > 0 && <Text style={[Typography.caption, { color: theme.error }]}>当前样本与 {conflictingRuleNames.join('、')} 优先级相同，扫码无法自动区分。</Text>}
+        {conflictingRuleNames.length > 0 && <Text style={[Typography.caption, { color: theme.error }]}>
+          {detection?.conflictReason === 'different-values'
+            ? `规则冲突，型号或数量不同。请核对 ${conflictingRuleNames.join('、')}。`
+            : `当前样本也匹配 ${conflictingRuleNames.join('、')}，扫码无法自动区分。`}
+        </Text>}
         {!conflictingRuleNames.length && selectedOtherRule && <Text style={[Typography.caption, { color: theme.warning }]}>当前样本会优先使用“{selectedOtherRule.name}”，本规则不会处理该样本。</Text>}
         {isAutomaticallyDistinguished && <Text style={[Typography.caption, { color: theme.success }]}>已与 {otherMatchedRules.map(other => other.name).join('、')} 自动区分，扫码会优先使用本规则。</Text>}
       </>}

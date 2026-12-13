@@ -1,7 +1,7 @@
+import type { InventoryBinding, QRCodeRule } from './database';
 import {
-  analyzeQRCodeRuleDetection, inspectQRCodeRule, parseWithRule,
-  type InventoryBinding, type QRCodeRule,
-} from './database';
+  analyzeQRCodeRuleDetection, getRuleBusinessIssue, hasDongweiBinding, inspectQRCodeRule, parseWithRule,
+} from './qrRuleEngine';
 import {
   evaluateRuleConditions, isConditionOperator, isRuleConditionGroup, isRuleConditionMode,
   matchesRuleCondition, type RuleConditionInput,
@@ -10,6 +10,9 @@ import { migrateLegacyRuleFields } from './legacyRuleFields';
 import { parseQuantity } from './quantity';
 import { stripRuleTerminator } from './ruleTerminator';
 import { bindingMatchesVersion, getBindingVersions } from './bindingVersions';
+import { isCompleteInternalLabel, isQRCode } from './qrcodeParser';
+import { isInternalLabelInput } from './internalLabelCode';
+import { createDongweiSixFallbackRule, DONGWEI_SUPPLIER } from './dongweiLabel';
 
 export interface RuleDiagnosticIssue {
   id: string;
@@ -28,6 +31,7 @@ export interface RuleSampleCandidate {
   reasons: string[];
   fields: Record<string, string>;
   quantityValid: boolean | null;
+  businessIssue?: string | null;
   bindingMatch: 'exact' | 'generic' | 'none' | 'ambiguous';
   binding: InventoryBinding | null;
   ruleSupplierName: string | null;
@@ -205,13 +209,12 @@ interface PriorityFacts {
   fieldCount: number;
 }
 
-const priorityFacts = (content: string, rule: QRCodeRule): PriorityFacts => {
-  const inspection = inspectQRCodeRule(content, rule);
+const priorityFacts = (content: string, rule: QRCodeRule, inspection = inspectQRCodeRule(content, rule)): PriorityFacts => {
   return {
     conditioned: conditionsOf(rule).length > 0,
     // Facts are compared only for matched rules, where every configured prefix passed inspection.
     prefixCount: prefixPositions(rule).filter(Boolean).length,
-    specificity: evaluateRuleConditions(inspection.parts, conditionsOf(rule), rule.conditionMode ?? 'all').specificity,
+    specificity: inspection.specificity,
     terminatorLength: stripRuleTerminator(content, rule.terminator).matched ? (rule.terminator?.length ?? 0) : 0,
     separatorLength: Array.from(rule.separator).length,
     fieldCount: rule.fieldOrder.length,
@@ -228,7 +231,17 @@ const winningReason = (winner: PriorityFacts, other: PriorityFacts): string => {
   return '识别优先级相同，无法自动区分';
 };
 
-/** Uses exactly the business engine's winner. Supplier evidence never silently selects another rule. */
+const scanEntryIssue = (content: string, active: readonly QRCodeRule[]): string | null => {
+  if (!content.trim()) return '请扫描或粘贴二维码样本';
+  if (isInternalLabelInput(content)) {
+    return isCompleteInternalLabel(content)
+      ? '内部标签。出库、盘点和查询会核对内部包装登记。'
+      : '内部标签格式无效。HLS~ 是保留前缀，出库、盘点和查询不会套用供应商规则。';
+  }
+  return isQRCode(content, active) ? null : '扫码入口会忽略此内容，请检查分隔符和启用状态。';
+};
+
+/** Simulate the scan entry and selection against the same in-memory snapshot as the binding checks. */
 export const analyzeRuleSample = (
   content: string,
   originalRules: readonly QRCodeRule[],
@@ -238,9 +251,10 @@ export const analyzeRuleSample = (
 ): RuleSampleAnalysis => {
   const rules = originalRules.map(migrateLegacyRuleFields);
   const active = rules.filter(rule => rule.isActive);
-  const analysis = analyzeQRCodeRuleDetection(content, active);
-  const selectedRuleId = analysis.selectedRule?.id ?? null;
+  const entryIssue = scanEntryIssue(content, active);
+  const analysis = analyzeQRCodeRuleDetection(content, entryIssue ? [] : active);
   const conflictingRuleIds = analysis.conflictingRules.map(rule => rule.id);
+  const differentValues = analysis.conflictReason === 'different-values';
   const consideredIds = new Set(analysis.consideredRules.map(rule => rule.id));
   const suppliersById = new Map(suppliers.map(supplier => [supplier.id, supplier.name]));
   const suppliersByName = new Map(suppliers.map(supplier => [key(supplier.name), supplier.name]));
@@ -251,9 +265,30 @@ export const analyzeRuleSample = (
     rows.push(binding);
     bindingsByModel.set(modelKey, rows);
   }
-  const winnerFacts = analysis.selectedRule ? priorityFacts(content, analysis.selectedRule) : null;
+  const fallback = !entryIssue && !analysis.selectedRule && !conflictingRuleIds.length
+    ? createDongweiSixFallbackRule(content) : null;
+  let selectedRule = analysis.selectedRule;
+  if (fallback) {
+    const fields = parseWithRule(content, fallback).standardFields;
+    if (hasDongweiBinding(bindingsByModel.get(key(fields.model)) ?? [], fields.version)) {
+      selectedRule = fallback;
+      consideredIds.add(fallback.id);
+      rules.push(fallback);
+    }
+  }
+  const selectedRuleId = selectedRule?.id ?? null;
+  const winnerFacts = selectedRule ? priorityFacts(content, selectedRule) : null;
+  const priorityExplanation = entryIssue ? [] : [
+    '启用规则优先，列表排序和供应商归属不改变优先级。',
+    '满足识别条件的候选优先，再比较命中前缀数、有效条件约束数、实际命中结束符、分隔符长度和段数。型号或数量有歧义时会提示冲突。',
+  ];
+  if (fallback) priorityExplanation.push(selectedRule
+    ? '未匹配自定义规则。物料绑定符合东微六段格式，使用内置规则。'
+    : '东微六段格式需要匹配唯一的东微存货编码，请核对型号、版本和供应商。');
   const candidates = rules.map((rule): RuleSampleCandidate => {
     const inspection = inspectQRCodeRule(content, rule);
+    const businessIssue = inspection.matched && !entryIssue
+      ? getRuleBusinessIssue(content, rule, inspection.values) : null;
     const reasons = [...inspection.errors];
     if (!inspection.matched && validConditions(rule)) {
       const failedIndexes = new Set(conditionsOf(rule)
@@ -276,27 +311,33 @@ export const analyzeRuleSample = (
     const supplierId = (rule as QRCodeRule & { supplierId?: string }).supplierId;
     // supplierName was historically free-form notes, not a verified association.
     // Only the formal supplierId can provide membership evidence.
-    const ruleSupplierName = supplierId ? suppliersById.get(supplierId) ?? null : null;
+    const ruleSupplierName = rule === fallback ? DONGWEI_SUPPLIER : supplierId ? suppliersById.get(supplierId) ?? null : null;
     const materialSupplierName = binding?.supplier?.trim()
       ? suppliersByName.get(key(binding.supplier)) ?? binding.supplier.trim() : null;
-    const supplierStatus: RuleSampleCandidate['supplierStatus'] = !supplierId ? 'unlinked'
+    const supplierStatus: RuleSampleCandidate['supplierStatus'] = !supplierId && rule !== fallback ? 'unlinked'
       : !inspection.matched || !binding || !materialSupplierName || !ruleSupplierName ? 'unknown'
         : key(ruleSupplierName) === key(materialSupplierName) ? 'consistent' : 'mismatch';
     const explanations: string[] = [];
     if (!rule.isActive) explanations.push('规则已停用，不参与实际扫码识别');
     else if (!inspection.matched) explanations.push('未通过格式或识别条件检查，不参与优先级比较');
+    else if (entryIssue) explanations.push('仅显示格式匹配结果');
     else {
-      const facts = priorityFacts(content, rule);
+      const facts = priorityFacts(content, rule, inspection);
       explanations.push(`识别条件${facts.conditioned ? `有效约束 ${facts.specificity} 项` : '未设置'}；命中前缀 ${facts.prefixCount} 个；实际命中结束符 ${facts.terminatorLength} 字符；分隔符 ${facts.separatorLength} 字符；${facts.fieldCount} 段`);
       if (selectedRuleId === rule.id) explanations.push('本样本实际使用此规则');
-      else if (conflictingRuleIds.includes(rule.id)) explanations.push('与最高优先级候选并列，实际扫码会提示规则冲突');
-      else if (winnerFacts) explanations.push(`未被选中：${analysis.selectedRule!.name}${winningReason(winnerFacts, facts)}`);
+      else if (conflictingRuleIds.includes(rule.id)) explanations.push(differentValues
+        ? '多条规则解析出的型号或数量不同，扫码时会拦截' : '与最高优先级候选并列，实际扫码会提示规则冲突');
+      else if (selectedRule && winnerFacts) {
+        const reason = businessIssue && !consideredIds.has(rule.id) ? businessIssue : winningReason(winnerFacts, facts);
+        explanations.push(`未被选中：${reason}`);
+        priorityExplanation.push(`${selectedRule.name} 优先于 ${rule.name}：${reason}。`);
+      }
       else if (!consideredIds.has(rule.id)) explanations.push('另有满足识别条件的候选，此普通候选不进入最终比较');
       else explanations.push('低于发生冲突的最高优先级候选');
     }
     return {
       ruleId: rule.id, ruleName: rule.name, isActive: rule.isActive,
-      matched: inspection.matched, reasons, fields,
+      matched: inspection.matched, reasons, fields, businessIssue,
       quantityValid: fields.quantity === undefined ? null : parseQuantity(fields.quantity) !== null,
       bindingMatch, binding, ruleSupplierName, materialSupplierName, supplierStatus,
       priorityExplanation: explanations,
@@ -306,18 +347,10 @@ export const analyzeRuleSample = (
   const expectedStatus: RuleSampleAnalysis['expectedStatus'] = !expectedRuleId ? 'not-set'
     : conflictingRuleIds.length ? 'conflict' : !selectedRuleId ? 'unmatched'
       : selectedRuleId === expectedRuleId ? 'matched' : 'different';
-  const summary = !content.trim() ? '请扫描或粘贴二维码样本'
+  const selectedIssue = candidates.find(candidate => candidate.selected)?.businessIssue;
+  const summary = entryIssue ?? (differentValues ? '规则冲突，解析出的型号或数量不同，请核对规则。'
     : conflictingRuleIds.length ? `同一优先级匹配 ${conflictingRuleIds.length} 条规则，实际扫码会提示冲突`
-      : analysis.selectedRule ? `实际命中：${analysis.selectedRule.name}` : '没有启用规则能够识别此样本';
-  const priorityExplanation = [
-    '仅启用规则参与实际选择；列表排序和供应商归属不改变识别优先级。',
-    '满足识别条件的候选优先，再比较命中前缀数、有效条件约束数、实际命中结束符、分隔符长度和段数；最高优先级并列则提示冲突。',
-  ];
-  if (analysis.selectedRule && analysis.matchedRules.length > 1) {
-    for (const other of analysis.matchedRules) {
-      if (other.id !== analysis.selectedRule.id) priorityExplanation.push(
-        `${analysis.selectedRule.name} 优先于 ${other.name}：${winningReason(winnerFacts!, priorityFacts(content, other))}。`);
-    }
-  }
+      : selectedIssue ? `格式匹配，${selectedIssue}`
+        : selectedRule ? `实际命中：${selectedRule.name}` : '没有启用规则能够识别此样本');
   return { selectedRuleId, conflictingRuleIds, expectedStatus, summary, priorityExplanation, candidates };
 };

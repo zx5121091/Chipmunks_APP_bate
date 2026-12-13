@@ -5,6 +5,7 @@ jest.mock('../logger', () => ({ logger: { log: jest.fn(), warn: jest.fn(), error
 import { analyzeRuleSample, diagnoseRuleConfiguration } from '../ruleDiagnostics';
 import { analyzeQRCodeRuleDetection, type InventoryBinding, type QRCodeRule } from '../database';
 import type { RuleConditionInput } from '../ruleConditions';
+import { DONGWEI_SIX_RULE_ID, DONGWEI_SUPPLIER } from '../dongweiLabel';
 
 const rule = (id = 'a', updates: Partial<QRCodeRule> & { supplierId?: string } = {}): QRCodeRule => ({
   id, name: `规则 ${id}`, description: '', separator: '/', fieldOrder: ['model', 'batch', 'quantity'],
@@ -71,6 +72,7 @@ describe('static rule diagnosis', () => {
     const second = rule('b', { fieldOrder: ['model', 'quantity', 'batch'], matchConditions: [sf] });
     expect(diagnoseRuleConfiguration([first, second])).toEqual([expect.objectContaining({ kind: 'field-order-overlap', severity: 'warning' })]);
     expect(analyzeRuleSample(sample, [first, second], [], []).conflictingRuleIds).toHaveLength(2);
+    expect(analyzeRuleSample('SF1234/120/100', [first, second], [], []).conflictingRuleIds).toHaveLength(2);
   });
 
   it('does not confuse conditions on different raw positions with mutually exclusive conditions', () => {
@@ -188,6 +190,78 @@ describe('static rule diagnosis', () => {
 });
 
 describe('real sample diagnosis', () => {
+  it('explains when an invalid quantity disqualifies a competing rule', () => {
+    const raw = 'ICW3667B/ICW3667B 2626/SOP7L/8000PCS/WW20260429009-01/2026/07/11 SN';
+    const first = rule('icw', { fieldOrder: ['model', 'version', 'package', 'quantity', 'batch', 'productionDate'] });
+    const second = rule('apm', { fieldOrder: ['model', 'batch', 'package', 'version', 'quantity', 'productionDate', 'traceNo', 'sourceNo'] });
+    const result = analyzeRuleSample(raw, [first, second], [], []);
+    expect(result.selectedRuleId).toBe('icw');
+    expect(result.candidates[0].fields.quantity).toBe('8000PCS');
+    expect(result.candidates[1]).toMatchObject({ matched: true, considered: false, quantityValid: false });
+    expect(result.priorityExplanation.join('')).toContain('数量');
+  });
+
+  it('reports the scan entry decision even when a disabled or reserved pattern can be split', () => {
+    const fullWidth = rule('a', { separator: '【】' });
+    expect(analyzeRuleSample('【ABC】【LOT】【3000】', [fullWidth], [], []).selectedRuleId).toBe('a');
+    const filtered = analyzeRuleSample('MODEL-LOT-100', [rule('a', { separator: '-', isActive: false })], [], []);
+    expect(filtered.selectedRuleId).toBeNull();
+    expect(filtered.summary).toContain('扫码入口');
+    const reserved = analyzeRuleSample('HLS~ABC123~3000', [rule('a', { separator: '~' })], [], [], 'a');
+    expect(reserved.summary).toContain('HLS~');
+    expect(reserved.expectedStatus).toBe('unmatched');
+    expect(reserved.candidates[0]).toMatchObject({ matched: true, selected: false, considered: false });
+    const internal = analyzeRuleSample('HLS~#~IC123~#~200~#~ABC123ABC123~#~1', [], [], []);
+    expect(internal.summary).toContain('内部包装登记');
+    expect(internal.selectedRuleId).toBeNull();
+  });
+
+  it.each([
+    ['/LOT/3000', ['model', 'batch', 'quantity'], '型号'],
+    ['SF1234/LOT/3,000PCS', ['model', 'batch', 'quantity'], '数量'],
+    ['SF1234/LOT', ['model', 'batch'], '数量'],
+  ] as const)('shows format and business validity separately for %s', (raw, fieldOrder, issue) => {
+    const result = analyzeRuleSample(raw, [rule('a', { fieldOrder: [...fieldOrder] })], [], []);
+    expect(result.candidates[0].matched).toBe(true);
+    expect(result.candidates[0].businessIssue).toContain(issue);
+    expect(result.summary).toContain(issue);
+    expect(result.selectedRuleId).toBe('a');
+  });
+
+  it('does not call conflicting calendar interpretations a tie in field count', () => {
+    const result = analyzeRuleSample('ABC/2026/07/11/3000', [
+      rule('date', { fieldOrder: ['model', 'productionDate', 'quantity'] }),
+      rule('long', { fieldOrder: ['model', 'batch', 'package', 'quantity', 'traceNo'] }),
+    ], [], []);
+    expect(result.conflictingRuleIds).toHaveLength(2);
+    expect(result.selectedRuleId).toBeNull();
+    expect(result.summary).toContain('型号或数量');
+    expect(result.candidates.map(item => item.fields.quantity)).toEqual(['3000', '11']);
+  });
+
+  it('only shows the built-in six-field rule after configured rules fail and supplier bindings agree', () => {
+    const raw = 'SFS10R03UGNF;SFS10R03UGN;PDFN5*6;75FAFL-444401;5000;G23HD03N';
+    const dongwei = binding('dc', {
+      scan_model: 'SFS10R03UGNF', version: 'SFS10R03UGN', supplier: DONGWEI_SUPPLIER,
+    });
+    const custom = rule('user', {
+      separator: ';', fieldOrder: ['model', 'version', 'package', 'batch', 'quantity', 'productionDate'],
+    });
+    const match = analyzeRuleSample(raw, [], [dongwei], []);
+    expect(match.selectedRuleId).toBe(DONGWEI_SIX_RULE_ID);
+    expect(match.candidates[0]).toMatchObject({
+      selected: true, considered: true, supplierStatus: 'consistent', fields: { quantity: '5000' },
+    });
+    expect(analyzeRuleSample(raw, [custom], [dongwei], []).selectedRuleId).toBe('user');
+    const conflict = analyzeRuleSample(raw, [custom, { ...custom, id: 'duplicate' }], [dongwei], []);
+    expect(conflict.selectedRuleId).toBeNull();
+    expect(conflict.conflictingRuleIds).toHaveLength(2);
+    for (const bindings of [[], [{ ...dongwei, supplier: '其他厂商' }], [{ ...dongwei, version: 'V2' }],
+      [{ ...dongwei, scan_model: 'OTHER' }], [dongwei, { ...dongwei, inventory_code: 'OTHER' }]]) {
+      expect(analyzeRuleSample(raw, [], bindings, []).selectedRuleId).toBeNull();
+    }
+  });
+
   it('uses the business engine winner and explains why a conditional candidate wins', () => {
     const rules = [rule('a'), rule('b', { matchConditions: [sf] })];
     const result = analyzeRuleSample(sample, rules, [], [], 'a');

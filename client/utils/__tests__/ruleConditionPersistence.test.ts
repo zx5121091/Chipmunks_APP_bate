@@ -94,6 +94,28 @@ it('restores an old backup with missing mode and missing operator as AND/contain
   await expect(database.detectRule('XSF1234/200', [restored])).resolves.toBeNull();
 });
 
+it('retains spaced separators and existing prefix mappings through reopen and configuration restore', async () => {
+  const spaced = await database.addRule({ name: 'Padded slash', description: '', separator: ' / ',
+    fieldOrder: ['model', 'batch', 'quantity'], isActive: true });
+  const split = await database.addRule({ name: 'Original split P/N', description: '', separator: '/',
+    fieldOrder: ['ignore:1', 'model', 'productionDate', 'quantity'], fieldPrefixes: { model: 'N:' }, isActive: true });
+  const original = await database.exportBackupData();
+  await database.updateRule(spaced, { separator: '/' });
+  expect((await database.importBackupData(original)).success).toBe(true);
+  await database.reinitializeDatabase();
+  const restored = (await database.getRuleById(spaced))!;
+  const legacy = (await database.getRuleById(split))!;
+  expect(restored.separator).toBe(' / ');
+  expect(legacy.fieldPrefixes).toEqual({ model: 'N:' });
+  for (const [code, expected, model] of [
+    ['M/AB / LOT / 3000', restored, 'M/AB'],
+    ['P/N:ABC/2026/07/11/3000', legacy, 'ABC'],
+  ] as const) {
+    await expect(database.detectRule(code, [restored, legacy])).resolves.toEqual(expected);
+    expect(database.parseWithRule(code, expected).standardFields).toMatchObject({ model, quantity: '3000' });
+  }
+});
+
 it('rejects invalid updates and backups before changing existing rule data', async () => {
   const before = (await database.getRuleById('legacy'))!;
   await expect(database.updateRule('legacy', { conditionMode: 'invalid' as never })).rejects.toThrow('逻辑无效');

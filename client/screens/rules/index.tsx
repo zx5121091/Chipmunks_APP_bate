@@ -281,7 +281,7 @@ export default function RulesScreen() {
   };
   const finalEditorSeparator =
     ruleSeparator === 'custom'
-      ? (customSeparator === editingRule?.separator ? customSeparator : customSeparator.trim())
+      ? customSeparator
       : ruleSeparator === 'special'
         ? customLeftBracket.trim() + customRightBracket.trim()
         : ruleSeparator;
@@ -664,7 +664,9 @@ export default function RulesScreen() {
           setSaving(false);
           alert.showAlert(
             '规则冲突',
-            `当前样本与 ${conflictNames.join('、')} 优先级相同，扫码无法自动区分。请补充字段前缀、识别条件或结束符。`,
+            analysis.conflictReason === 'different-values'
+              ? `${conflictNames.join('、')} 解析出的型号或数量不同。请核对字段位置或补充识别条件。`
+              : `当前样本匹配 ${conflictNames.join('、')}，扫码无法自动区分。请补充字段前缀、识别条件或结束符。`,
             [
               { text: '返回检查', style: 'cancel' },
               {
@@ -1529,14 +1531,20 @@ export default function RulesScreen() {
 
               {/* 自定义分隔符输入框 */}
               {ruleSeparator === 'custom' && (
-                <UiInput
-                  containerStyle={{ marginTop: Spacing.sm }}
-                  placeholder="请输入自定义分隔符"
-                  placeholderTextColor={theme.textMuted}
-                  value={customSeparator}
-                  onChangeText={setCustomSeparator}
-                  maxLength={3}
-                />
+                <View style={{ marginTop: Spacing.sm, gap: Spacing.xs }}>
+                  <UiInput
+                    accessibilityLabel="自定义分隔符"
+                    placeholder="请输入自定义分隔符"
+                    placeholderTextColor={theme.textMuted}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    value={customSeparator}
+                    onChangeText={setCustomSeparator}
+                  />
+                  {customSeparator !== displayRuleSeparator(customSeparator) && (
+                    <Text style={styles.ruleSeparator}>实际分隔符：{displayRuleSeparator(customSeparator)}</Text>
+                  )}
+                </View>
               )}
 
               {/* 特殊分隔符输入框 */}

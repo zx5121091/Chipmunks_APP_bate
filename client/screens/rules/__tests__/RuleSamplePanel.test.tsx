@@ -51,6 +51,52 @@ const choose = async (value: string) => {
 beforeEach(() => { Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true }); });
 afterEach(async () => { if (root) await act(async () => { root.unmount(); }); jest.restoreAllMocks(); });
 
+const renderedText = () => root.root.findAllByType(Text)
+  .map(node => Array.isArray(node.props.children) ? node.props.children.join('') : node.props.children)
+  .join('\n');
+const passed = () => root.root.findAllByProps({ accessibilityLabel: '匹配通过' }).length > 0;
+
+it.each([
+  [';3000', ['model', 'quantity'], '型号为空'],
+  ['ABC;3,000PCS', ['model', 'quantity'], '数量不是有效的正整数'],
+  ['ABC;QTY:3000', ['model', 'quantity'], '确认数量前缀“QTY:”'],
+  ['ABC;LOT', ['model', 'batch'], '仅可用于查询'],
+  ['LOT;3000', ['batch', 'quantity'], '型号字段尚未分配'],
+  ['HLS~ABC;3000', ['model', 'quantity'], '内部标签保留前缀'],
+] as const)('shows a business warning instead of a pass when %s only matches the structure', async (sample, fields, issue) => {
+  const initial = { ...base, separator: ';', fieldOrder: [...fields] };
+  await act(async () => { root = TestRenderer.create(<Harness sample={sample} initial={initial} />); });
+  expect(renderedText()).toContain('格式匹配');
+  expect(renderedText()).toContain(issue);
+  expect(passed()).toBe(false);
+});
+
+it('accepts a configured quantity prefix and keeps unconfirmed model text', async () => {
+  const initial = { ...base, separator: ';', fieldOrder: ['model', 'package', 'quantity'], fieldPrefixes: { quantity: 'QTY:' } };
+  await act(async () => { root = TestRenderer.create(<Harness sample="PA+12;SOP(EP)8;QTY:3000" initial={initial} />); });
+  expect(renderedText()).toContain('已保留“PA+”');
+  expect(renderedText()).toContain('已保留“SOP(EP)”');
+  expect(renderedText()).not.toContain('确认数量前缀');
+  expect(passed()).toBe(true);
+});
+
+it('hides the success check when another matching rule prevents automatic selection', async () => {
+  const initial = { ...base, fieldOrder: ['model', 'batch', 'quantity'] };
+  const existing = { ...initial, id: 'another', name: '其他规则', fieldOrder: ['model', 'package', 'quantity'] };
+  await act(async () => { root = TestRenderer.create(<Harness sample="ABC/LOT/3000" initial={initial} rules={[existing]} />); });
+  expect(renderedText()).toContain('扫码无法自动区分');
+  expect(passed()).toBe(false);
+});
+
+it('warns when a different layout reads the day of a date as quantity', async () => {
+  const initial = { ...base, fieldOrder: ['model', 'productionDate', 'quantity'] };
+  const existing = { ...base, id: 'long', name: '五段规则', fieldOrder: ['model', 'batch', 'package', 'quantity', 'traceNo'] };
+  await act(async () => { root = TestRenderer.create(<Harness sample="ABC/2026/07/11/3000" initial={initial} rules={[existing]} />); });
+  expect(renderedText()).toContain('型号或数量不同');
+  expect(renderedText()).toContain('五段规则');
+  expect(passed()).toBe(false);
+});
+
 it('confirms the separator then assigns every segment continuously without using the lower field selector', async () => {
   const dismiss = jest.spyOn(Keyboard, 'dismiss');
   const sample = 'MODEL;LOT;PKG;V1;100;2026-09-17;TRACE;BOX;unused;unused2';

@@ -132,6 +132,29 @@ it('shows a clean configuration result when no problem or risk remains', async (
   expect(rendered()).not.toContain('维护提示');
 });
 
+it('distinguishes a structural match from a missing business field', async () => {
+  jest.mocked(analyzeRuleSample).mockReturnValueOnce({
+    ...result, candidates: [{ ...result.candidates[0], businessIssue: '型号为空，无法核对物料' }],
+  });
+  await typeSample('/3000');
+  await pressTool('诊断样本');
+  expect(rendered()).toContain('型号为空，无法核对物料');
+});
+
+it('shows the built-in fallback name without offering a nonexistent editor', async () => {
+  const ruleId = 'builtin-dongwei-six-without-box';
+  const ruleName = '东微（六段无箱号）';
+  jest.mocked(analyzeRuleSample).mockReturnValueOnce({
+    ...result, selectedRuleId: ruleId, summary: '内置规则',
+    candidates: [{ ...result.candidates[0], ruleId, ruleName }],
+  });
+  await typeSample('ABC;V1;SOP;LOT;3000;2612');
+  await pressTool('诊断样本');
+  expect(rendered()).toContain('实际选择：东微（六段无箱号）');
+  expect(rendered()).not.toContain(ruleId);
+  expect(root.root.findAllByType(UiToolbarButton).some(item => item.props.label === '编辑 ' + ruleName)).toBe(false);
+});
+
 it('validates the original sample without normalizing hidden characters and shows supplier evidence', async () => {
   const sample = 'APM1/100\r\n';
   await typeSample(sample);
