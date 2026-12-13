@@ -167,7 +167,7 @@ export default function HomeScreen() {
       icon: 'stockQuery',
       id: 'stock',
       route: '/stock-query',
-      status: '按型号或存货编码查询',
+      status: '扫物料码或存货编码',
       title: '库存查询',
     },
   ];

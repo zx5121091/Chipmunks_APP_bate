@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { getConfig } = require('expo/config');
+const { writeSplashWindow } = require('../plugins/withWarehouseAndroid');
 const prebuild = require.resolve('@expo/prebuild-config/package.json', {
   paths: [require.resolve('expo-splash-screen/package.json')],
 });
@@ -117,6 +118,24 @@ async function checkLauncher(root, native, temporary, exp) {
   }
 }
 
+// Android masks the centre drawable to a 192 dp circle. Keep the company
+// artwork and the approved Chinese lettering together through the exit fade.
+async function composeSplashLogo(root) {
+  const brand = await Jimp.read(path.join(root, 'assets/images/splash-universal.png'));
+  const name = await Jimp.read(path.join(root, 'assets/images/splash-name.png'));
+  assert.deepEqual([brand.bitmap.width, brand.bitmap.height], [2048, 2048]);
+  assert.deepEqual([name.bitmap.width, name.bitmap.height], [2098, 749]);
+  removeWhiteMatte(brand);
+  const unit = 12; // pixels per dp in the 176 dp Expo source
+  const logo = new Jimp(176 * unit, 176 * unit, 0x00000000);
+  // Trim source padding only. The blue scan corners are part of the title.
+  brand.crop(256, 256, 1536, 1536);
+  name.crop(48, 125, 2000, 500).resize(100 * unit, 25 * unit);
+  logo.composite(brand, 24 * unit, 2 * unit);
+  logo.composite(name, 38 * unit, 138 * unit);
+  return logo;
+}
+
 async function main() {
   const root = path.resolve(__dirname, '..');
   process.chdir(root);
@@ -148,8 +167,7 @@ async function main() {
   }
 
   if (process.argv.includes('--generate')) {
-    const logo = await Jimp.read(path.join(root, 'assets/images/splash-universal.png'));
-    removeWhiteMatte(logo);
+    const logo = await composeSplashLogo(root);
     await logo.writeAsync(path.join(root, splash.image));
     const darkLogo = logo.clone();
     const darkPixels = darkLogo.bitmap.data;
@@ -187,6 +205,8 @@ async function main() {
       assert.equal(bitmap.bitmap.width, size);
       assert.equal(bitmap.bitmap.height, size);
       let colored = 0;
+      const titleInk = [0, 0, 0, 0];
+      let gapInk = 0;
       for (let y = 0; y < size; y++) {
         for (let x = 0; x < size; x++) {
           const pixel = bitmap.getPixelColor(x, y);
@@ -197,12 +217,19 @@ async function main() {
             alpha * Math.abs(((pixel >>> shift) & 255) - ((background >>> shift) & 255))));
           if (difference > 2) {
             colored++;
+            if (y >= 186 * scale && y < 192 * scale) gapInk++;
+            if (y >= 194 * scale && difference > 24) {
+              const column = Math.floor((x / scale - 94) / 25);
+              if (column >= 0 && column < 4) titleInk[column]++;
+            }
             // Android 12 can mask the icon to a 192dp circle inside its 288dp canvas.
             assert.ok(Math.hypot(x - size / 2, y - size / 2) < 96 * scale, `${mode}/${density}: logo would be clipped`);
           }
         }
       }
       assert.ok(colored > size * size * 0.02, `${mode}/${density}: blank launch image`);
+      assert.equal(gapInk, 0, `${mode}/${density}: title overlaps CHIPMUNKS`);
+      assert.ok(titleInk.every(area => area > 75 * scale * scale), `${mode}/${density}: incomplete 掌上仓库`);
     }
   }
   const styles = fs.readFileSync(path.join(native, 'values/styles.xml'), 'utf8');
@@ -210,12 +237,24 @@ async function main() {
   assert.match(styles, /name="android:windowLightNavigationBar">@bool\/splashscreen_light_bars/);
   assert.match(styles, /name="windowSplashScreenAnimatedIcon">@drawable\/splashscreen_logo/);
   const launchTheme = styles.slice(styles.indexOf('<style name="Theme.App.SplashScreen"'));
-  assert.doesNotMatch(launchTheme, /name="android:windowBackground"/, 'Preserve Android 11 inherited logo layer, not a plain color');
+  assert.match(launchTheme, /name="android:windowBackground">@drawable\/warehouse_splash_window/);
+  assert.match(launchTheme, /name="android:windowSplashScreenBrandingImage">@drawable\/warehouse_splash_version/);
+  const appGradle = fs.readFileSync(path.join(root, 'android/app/build.gradle'), 'utf8');
+  assert.match(appGradle, /apply from: new File\(projectRoot, "plugins\/warehouse-splash\.gradle"\)/);
+  assert.match(appGradle, /versionName warehouseVersion\.version\.toString\(\)/);
+  const versionTask = fs.readFileSync(path.join(root, 'plugins/warehouse-splash.gradle'), 'utf8');
+  assert.match(versionTask, /variant\.outputs\.first\(\)\.versionName/);
 
   // Verify Expo prebuild generates the same density/theme images as the checked-in native project.
   const prefix = path.join(os.tmpdir(), 'chipmunks-launch-');
   const temporary = fs.mkdtempSync(prefix);
   try {
+    writeSplashWindow(path.join(temporary, 'android'));
+    const windowXml = 'drawable/warehouse_splash_window.xml';
+    const readWindow = res => fs.readFileSync(path.join(res, windowXml), 'utf8').trim().replace(/\r\n/g, '\n');
+    assert.equal(readWindow(native), readWindow(path.join(temporary, 'android/app/src/main/res')));
+    assert.match(readWindow(native), /@drawable\/splashscreen_logo" android:gravity="center"/);
+    assert.match(readWindow(native), /@drawable\/warehouse_splash_version" android:gravity="center_horizontal\|bottom"/);
     for (const config of [splash, splash.dark]) {
       const destination = path.join(temporary, config.image);
       fs.mkdirSync(path.dirname(destination), { recursive: true });
@@ -235,7 +274,7 @@ async function main() {
     assert.ok(path.resolve(temporary).startsWith(prefix));
     fs.rmSync(temporary, { recursive: true, force: true });
   }
-  console.log('PASS: adaptive launcher and wordmark in 66dp safe circle; 5 densities; 10 light/dark splash resources; Android 12 safe area; Expo/native parity; ARM64 only');
+  console.log('PASS: adaptive launcher; 10 light/dark splash resources with Chinese wordmark; Android 11 and 12+ version wiring; safe areas; Expo/native parity; ARM64 only');
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

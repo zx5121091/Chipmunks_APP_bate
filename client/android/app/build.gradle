@@ -3,6 +3,7 @@ apply plugin: "org.jetbrains.kotlin.android"
 apply plugin: "com.facebook.react"
 
 def projectRoot = rootDir.getAbsoluteFile().getParentFile().getAbsolutePath()
+apply from: new File(projectRoot, "plugins/warehouse-splash.gradle")
 
 /**
  * This is the configuration block to customize your React Native Android app.

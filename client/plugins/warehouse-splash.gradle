@@ -1,0 +1,51 @@
+import java.awt.Color
+import java.awt.Font
+import java.awt.RenderingHints
+import java.awt.image.BufferedImage
+import javax.imageio.ImageIO
+
+// A system starting window can show a drawable, but cannot run JS or inflate a
+// TextView. Render the APK's actual versionName at build time, before packaging.
+abstract class WarehouseSplashVersion extends DefaultTask {
+    @Input abstract Property<String> getVersionLabel()
+    @OutputDirectory abstract DirectoryProperty getOutputRes()
+
+    @TaskAction
+    void render() {
+        def label = versionLabel.get()
+        for (boolean night : [false, true]) {
+            def folder = outputRes.dir(night ? "drawable-night-xxxhdpi" : "drawable-xxxhdpi").get().asFile
+            folder.mkdirs()
+            // Android's bottom branding area is 200 x 80 dp. Keep glyphs near
+            // the bottom since the system adds its own navigation bar margin.
+            def image = new BufferedImage(800, 320, BufferedImage.TYPE_INT_ARGB)
+            def g = image.createGraphics()
+            try {
+                g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+                g.font = new Font(Font.SANS_SERIF, Font.PLAIN, 56)
+                int width = g.fontMetrics.stringWidth(label)
+                if (width > 512) {
+                    g.font = g.font.deriveFont((float) (56 * 512 / width))
+                    width = g.fontMetrics.stringWidth(label)
+                }
+                int left = (800 - width).intdiv(2)
+                g.color = new Color(night ? 0xa2b4ce : 0x637891)
+                g.drawString(label, left, 268)
+                g.color = new Color(night ? 0x405571 : 0xb5cada)
+                g.fillRect(left - 132, 246, 88, 3)
+                g.fillRect(left + width + 44, 246, 88, 3)
+            } finally {
+                g.dispose()
+            }
+            ImageIO.write(image, "png", new File(folder, "warehouse_splash_version.png"))
+        }
+    }
+}
+
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def apkVersion = variant.outputs.first().versionName
+    def renderVersion = tasks.register("generate${variant.name.capitalize()}WarehouseSplash", WarehouseSplashVersion) {
+        versionLabel.set(apkVersion)
+    }
+    variant.sources.res.addGeneratedSourceDirectory(renderVersion, { it.outputRes })
+}

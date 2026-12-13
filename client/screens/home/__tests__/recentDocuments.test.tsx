@@ -113,6 +113,7 @@ describe('home recent document navigation', () => {
     expect(text).not.toContain('仓库作业');
     expect(text).not.toContain('选择作业开始');
     expect(text).toContain('待办 123');
+    expect(text).toContain('扫物料码或存货编码');
     const cards = root!.root.findAllByType(AppPressable);
     const flatten = ReactNative.StyleSheet.flatten;
     for (const [title, icon, route] of [

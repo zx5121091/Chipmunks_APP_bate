@@ -59,6 +59,13 @@ const formatQuantity = (value: number | null) => {
 const STOCK_QUERY_AUTO_SUBMIT_DEBOUNCE_MS = 150;
 const EMPTY_STOCK_ROWS: CurrentStockRow[] = [];
 
+// 仅库存查询允许整串存货编码直查。中段至少有一位数字，不从包装码中截取，也不放行普通数字条码。
+const getDirectInventoryCode = (content: string): string | null => {
+  const code = content.trim();
+  const match = /^[a-z]+\.([a-z0-9]{7,8})\.\d{2}$/i.exec(code);
+  return match && /\d/.test(match[1]) ? code.toUpperCase() : null;
+};
+
 const parseStockScan = async (content: string, rules: readonly QRCodeRule[]): Promise<ParsedStockScan> => {
   const rule = await detectRule(content, rules);
 
@@ -227,10 +234,12 @@ export default function StockQueryScreen() {
       };
 
       try {
+        const directCode = getDirectInventoryCode(rawContent);
         const internalInput = isInternalLabelInput(rawContent);
-        const rules = internalInput ? [] : await prepareActiveRules();
+        const rules = directCode || internalInput ? [] : await prepareActiveRules();
         // An ignored scan must not take ownership from a valid query in flight.
-        if (!isCurrentScope() || queryRevisionRef.current >= revision || !isQRCode(rawContent, rules)) return;
+        if (!isCurrentScope() || queryRevisionRef.current >= revision) return;
+        if (!directCode && !isQRCode(rawContent, rules)) return;
         queryRevisionRef.current = revision;
         queryingRef.current = true;
         setQuerying(true);
@@ -241,23 +250,20 @@ export default function StockQueryScreen() {
           throw new Error(`${account.name}账套暂未开放，暂不能查询库存`);
         }
         const label = internalInput ? await requireActiveInternalLabel(rawContent) : null;
-        const parsed = label ? { model: label.inventoryName, version: '' } : await parseStockScan(rawContent, rules);
-        if (!isCurrent()) return;
-        const model = parsed.model.trim();
-
-        if (!model) {
-          throw new Error('未识别到型号');
-        }
-
-        const inventoryCode = label?.inventoryCode ?? await getInventoryCodeByModel(model, parsed.version);
-        if (!isCurrent()) return;
-
+        let inventoryCode = directCode;
         if (!inventoryCode) {
-          presentError(
-            `未找到物料绑定：${model}${parsed.version ? ` / ${parsed.version}` : ''}`
-          );
-          void feedbackNotBound();
-          return;
+          const parsed = label ? { model: label.inventoryName, version: '' } : await parseStockScan(rawContent, rules);
+          if (!isCurrent()) return;
+          const model = parsed.model.trim();
+          if (!model) throw new Error('未识别到型号');
+
+          inventoryCode = label?.inventoryCode ?? await getInventoryCodeByModel(model, parsed.version);
+          if (!isCurrent()) return;
+          if (!inventoryCode) {
+            presentError(`未找到物料绑定：${model}${parsed.version ? ` / ${parsed.version}` : ''}`);
+            void feedbackNotBound();
+            return;
+          }
         }
 
         const result = await fetchCurrentStockByInventoryCode(account, inventoryCode);
@@ -302,7 +308,8 @@ export default function StockQueryScreen() {
     if (pendingNativeSubmitTextRef.current !== text) pendingNativeSubmitTextRef.current = null;
     liveInputRef.current = text;
     setInputValue(text);
-    if (!sanitizeStructuredScannerInput(text)) return;
+    const content = sanitizeStructuredScannerInput(text);
+    if (!content) return;
 
     const isCurrent = () => screenActiveRef.current
       && inputRevisionRef.current === revision
@@ -313,10 +320,10 @@ export default function StockQueryScreen() {
       isConfirmed: () => pendingNativeSubmitTextRef.current === text,
       isCurrent,
       shouldWaitForMore: async () => {
-        if (pendingNativeSubmitTextRef.current === text) return false;
+        if (pendingNativeSubmitTextRef.current === text || getDirectInventoryCode(content)) return false;
         const rules = await prepareActiveRules();
         if (!isCurrent()) return false;
-        return shouldWaitForQRCodeContinuation(sanitizeStructuredScannerInput(text), rules);
+        return shouldWaitForQRCodeContinuation(content, rules);
       },
       submit: () => { void handleQuery(text); },
     });
@@ -388,7 +395,7 @@ export default function StockQueryScreen() {
   const scanState = getWarehouseScanState('stockQuery',
     querying ? { kind: 'loading', message: '正在查询ERP库存' }
     : !selectedAccountAvailable ? { kind: 'unavailable', accountName: selectedAccount.name }
-    : { kind: 'prompt', placeholder: '扫描物料二维码', statusLabel: '库存扫码查询' }
+    : { kind: 'prompt', placeholder: '扫物料码或存货编码', statusLabel: '库存扫码查询' }
   );
 
   return (
@@ -486,7 +493,7 @@ export default function StockQueryScreen() {
                     title={lastQuery ? '当前账套暂无可显示的库存' : '等待查询'}
                     description={lastQuery
                       ? '仅显示当前账套现存量大于 0 的仓库'
-                      : '扫描物料二维码后显示现存量'}
+                      : '扫物料码或存货编码查看现存量'}
                     compact
                     style={styles.empty}
                   />

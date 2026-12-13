@@ -39,6 +39,7 @@ jest.mock('@/utils/database', () => ({
 jest.mock('@/utils/erpCurrentStock', () => ({ fetchCurrentStockByInventoryCode: jest.fn(async () => ({ inventoryCode: 'INV', rows: [] })) }));
 let root: TestRenderer.ReactTestRenderer;
 const input = () => root.root.findByType('ScanInput' as never);
+const realParser = jest.requireActual<typeof import('@/utils/qrcodeParser')>('@/utils/qrcodeParser');
 const deferred = <T,>() => {
   let resolve!: (value: T) => void;
   let reject!: (error: Error) => void;
@@ -150,6 +151,72 @@ it('confirms only an actual account change and preserves current input on resele
   await selectAccount('上海花栗鼠');
   expect(feedbackAccountSwitched).toHaveBeenCalledTimes(2);
   expect(feedbackAccountSwitched).toHaveBeenLastCalledWith('上海花栗鼠');
+});
+
+it('queries a complete inventory code without a QR rule or local binding in the chosen account', async () => {
+  const code = 'IC.00000742.00';
+  jest.mocked(isQRCode).mockImplementation(realParser.isQRCode);
+  expect(realParser.isQRCode(code)).toBe(false);
+  await selectAccount('无锡笃能');
+  jest.mocked(fetchCurrentStockByInventoryCode).mockResolvedValueOnce(stockResult(code, 'wuxi-duneng'));
+  await scan(code);
+  expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledWith(expect.objectContaining({ key: 'wuxi-duneng' }), code);
+  expect(visibleScreen()).toContain(`${code}规格`);
+  expect(detectRule).not.toHaveBeenCalled();
+  expect(getInventoryCodeByModel).not.toHaveBeenCalled();
+});
+
+it.each(['ic.00000742.00\r\n', 'RES.01470052.00', 'IC.M0000255.00', 'RES.123A5678.01', 'RES.1234567.00'])(
+  'recognizes the entire dotted stock code %j even with a dot separator rule',
+  async raw => {
+    await remountWithRuleLoader(async () => [{ id: 'DOT', separator: '.' }] as QRCodeRule[]);
+    await scan(raw);
+    expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledWith(expect.anything(), raw.trim().toUpperCase());
+    expect(detectRule).not.toHaveBeenCalled();
+  }
+);
+
+it('accepts a code with no Enter after the quiet period even while an earlier package is waiting for rules', async () => {
+  const pending = deferred<QRCodeRule[]>();
+  await remountWithRuleLoader(() => pending.promise);
+  const code = 'IC.00000742.00';
+  jest.mocked(fetchCurrentStockByInventoryCode).mockResolvedValueOnce(stockResult(code));
+  await scan('OLD/10/WAIT');
+  await act(async () => { input().props.onChangeText(code); });
+  await act(async () => { await jest.advanceTimersByTimeAsync(499); });
+  expect(fetchCurrentStockByInventoryCode).not.toHaveBeenCalled();
+  await act(async () => { await jest.advanceTimersByTimeAsync(1); });
+  expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledWith(expect.anything(), code);
+  await act(async () => { pending.resolve([]); input().props.onSubmitEditing({ nativeEvent: { text: code } }); });
+  expect(detectRule).not.toHaveBeenCalled();
+  expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledTimes(1);
+  expect(visibleScreen()).toContain(`${code}规格`);
+});
+
+it('keeps a complete package on the rule path when its first field is a stock code', async () => {
+  const code = 'IC.00000742.00';
+  const raw = `${code}/10/LOT`;
+  await act(async () => { input().props.onChangeText(code); await jest.advanceTimersByTimeAsync(300); });
+  await scan(raw);
+  await act(async () => { await jest.advanceTimersByTimeAsync(500); });
+  expect(detectRule).toHaveBeenCalledWith(raw, []);
+  expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledTimes(1);
+  expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledWith(expect.anything(), 'INV');
+});
+
+it('ignores ordinary barcodes, incomplete codes and models without interrupting a direct stock query', async () => {
+  jest.mocked(isQRCode).mockImplementation(realParser.isQRCode);
+  const pending = deferred<CurrentStockQueryResult>();
+  const code = 'IC.00000742.00';
+  jest.mocked(fetchCurrentStockByInventoryCode).mockReturnValueOnce(pending.promise);
+  await scan(code);
+  for (const other of ['81121310001', '100042', 'IC.00000742.0', 'IC.00000742.00X', 'MODEL.ABCDEFGH.01', 'ABC-123']) {
+    await scan(other);
+  }
+  expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledTimes(1);
+  expect(input().props.processing).toBe(true);
+  await act(async () => { pending.resolve(stockResult(code)); });
+  expect(visibleScreen()).toContain(`${code}规格`);
 });
 
 it('waits for the shared quiet period when Enter is absent', async () => {
@@ -363,12 +430,12 @@ it('applies current-account positive-stock display to the other account too', as
   expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledTimes(1);
 });
 
-it('rejects mismatched ERP account results without polluting either account snapshot', async () => {
+it.each(['MISMATCH/10/SCAN', 'IC.00000742.00'])('rejects mismatched ERP account results without polluting either account snapshot (%s)', async raw => {
   jest.mocked(fetchCurrentStockByInventoryCode)
     .mockResolvedValueOnce(stockResult('SAVED-SHANGHAI'))
     .mockResolvedValueOnce(stockResult('WRONG-ACCOUNT', 'wuxi-duneng'));
   await scan('VALID/10/SCAN');
-  await scan('MISMATCH/10/SCAN');
+  await scan(raw);
   expect(visibleScreen()).toContain('ERP返回的账套与当前账套不一致');
   expect(visibleScreen()).not.toContain('WRONG-ACCOUNT规格');
   await reenterStockQuery();
@@ -425,12 +492,12 @@ it('shows a new query error without presenting an old result as the latest query
   expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledTimes(2);
 });
 
-it('accepts the next hardware scan before the previous ERP query finishes', async () => {
+it.each(['OLDER/10/SCAN', 'IC.00000742.00'])('accepts the next hardware scan before the previous ERP query finishes (%s)', async raw => {
   const old = deferred<CurrentStockQueryResult>();
   jest.mocked(fetchCurrentStockByInventoryCode)
     .mockReturnValueOnce(old.promise)
     .mockResolvedValueOnce(stockResult('LATEST-STOCK'));
-  await scan('OLDER/10/SCAN');
+  await scan(raw);
   await scan('LATEST/10/SCAN');
   await act(async () => { old.resolve(stockResult('OUTDATED-STOCK')); });
   expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledTimes(2);
@@ -455,7 +522,7 @@ it('keeps a valid ERP query in flight when the next scan is an ignored one-dimen
   await act(async () => { response.resolve(stockResult('VALID-STOCK')); });
   expect(visibleScreen()).toContain('VALID-STOCK');
   expect(input().props).toMatchObject({
-    placeholder: '扫描物料二维码', statusLabel: '库存扫码查询', processing: false, actionLoading: false,
+    placeholder: '扫物料码或存货编码', statusLabel: '库存扫码查询', processing: false, actionLoading: false,
   });
 });
 

@@ -14,6 +14,20 @@ function replaceRequired(source, from, to) {
   return source.replace(from, to);
 }
 
+function writeSplashWindow(androidRoot) {
+  const drawable = path.join(androidRoot, 'app/src/main/res/drawable');
+  fs.mkdirSync(drawable, { recursive: true });
+  // Android 11 uses the starting window. Android 12+ positions the version
+  // through windowSplashScreenBrandingImage instead.
+  fs.writeFileSync(path.join(drawable, 'warehouse_splash_window.xml'),
+    `<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+  <item android:drawable="@color/splashscreen_background"/>
+  <item android:drawable="@drawable/splashscreen_logo" android:gravity="center"/>
+  <item android:drawable="@drawable/warehouse_splash_version" android:gravity="center_horizontal|bottom" android:bottom="32dp"/>
+</layer-list>
+`);
+}
+
 function writeMotionResources(androidRoot) {
   const resourceRoot = path.join(androidRoot, 'app/src/main/res');
   const animationRoot = path.join(resourceRoot, 'anim');
@@ -39,6 +53,10 @@ module.exports = function withWarehouseAndroid(config) {
   config = withWarehouseKeyboard(config);
   config = withAppBuildGradle(config, (config) => {
     let source = config.modResults.contents;
+    if (!source.includes('plugins/warehouse-splash.gradle')) {
+      source = replaceRequired(source, 'android {', 'apply from: new File(projectRoot, "plugins/warehouse-splash.gradle")\nandroid {');
+      config.modResults.contents = source;
+    }
     if (source.includes('// warehouse-release-signing')) return config;
     source = replaceRequired(source, 'android {', `// warehouse-release-signing
 def warehouseVersionFile = new File(projectRoot, "version.json")
@@ -84,6 +102,8 @@ android {`);
     for (const [styleName, additions] of [
       ['AppTheme', { 'android:windowBackground': '@color/splashscreen_background' }],
       ['Theme.App.SplashScreen', {
+        'android:windowBackground': '@drawable/warehouse_splash_window',
+        'android:windowSplashScreenBrandingImage': '@drawable/warehouse_splash_version',
         'android:statusBarColor': '@color/splashscreen_background',
         'android:navigationBarColor': '@color/splashscreen_background',
         'android:windowLightStatusBar': '@bool/splashscreen_light_bars',
@@ -105,6 +125,7 @@ android {`);
   }]);
 
   return withDangerousMod(config, ['android', (config) => {
+    writeSplashWindow(config.modRequest.platformProjectRoot);
     writeMotionResources(config.modRequest.platformProjectRoot);
     for (const [qualifier, light] of [['values', 'true'], ['values-night', 'false']]) {
       const directory = path.join(config.modRequest.platformProjectRoot, 'app/src/main/res', qualifier);
@@ -117,3 +138,4 @@ android {`);
 };
 
 module.exports.writeMotionResources = writeMotionResources;
+module.exports.writeSplashWindow = writeSplashWindow;
