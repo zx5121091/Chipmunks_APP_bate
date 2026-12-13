@@ -76,6 +76,8 @@ export function RuleSamplePanel({ sample, onSampleChange, rule, rules, configura
   const choices = AVAILABLE_FIELDS.map(field => ({ value: field, label: fieldLabel(field) }))
     .map(option => ({ ...option, disabled: rule.fieldOrder.some((field, index) => index !== mappingIndex && field === option.value) }));
   const segmentCount = inspection?.parts.length ?? 0;
+  const awaitingSeparator = segmentCount < 2 && !rule.fieldOrder.length && !rule.terminator &&
+    suggestions.length > 0 && suggestions[0].value !== rule.separator;
   const canMap = segmentCount >= 2 && segmentCount <= 128 && !configurationError;
   const closePicker = () => {
     steps.reset();
@@ -117,12 +119,16 @@ export function RuleSamplePanel({ sample, onSampleChange, rule, rules, configura
         {!!configurationError && <Text accessibilityRole="alert" style={{ color: theme.error }}>{configurationError}</Text>}
         {inspection && <>
           <View style={[styles.heading, { marginTop: 12 }]}>
-            <Text style={[styles.title, { color: theme.textPrimary }]}>拆分结果 · {inspection.parts.length}段</Text>
+            <Text style={[styles.title, { color: theme.textPrimary }]}>
+              {awaitingSeparator ? '分隔符待确认' : `拆分结果 · ${inspection.parts.length}段`}
+            </Text>
             {inspection.matched && <AppIcon accessibilityLabel="匹配通过" name="check-circle" size={18} color={theme.success} />}
           </View>
-          {segmentCount < 2 && <Text style={{ color: theme.error }}>当前分隔符未拆出多段，请确认分隔符</Text>}
+          {segmentCount < 2 && !awaitingSeparator && <Text style={{ color: theme.error }}>当前分隔符未拆出多段，请确认分隔符</Text>}
           {rule.fieldOrder.length === 0
-            ? <Text style={{ color: theme.textSecondary }}>字段尚未分配</Text>
+            ? <Text style={{ color: theme.textSecondary }}>
+                {awaitingSeparator ? '点「拆分并逐段分配」确认分隔符' : '字段尚未分配'}
+              </Text>
             : inspection.errors.length > 0 && <Text style={[Typography.caption, { color: theme.error }]}>{inspection.errors[0]}</Text>}
           {rule.fieldOrder.length > 0 && !rule.fieldOrder.includes('model') && <Text style={{ color: theme.error }}>型号字段尚未分配</Text>}
           {badQuantity && <Text style={{ color: theme.error }}>

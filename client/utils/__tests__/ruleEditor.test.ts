@@ -43,6 +43,51 @@ describe('rule editor diagnostics', () => {
     expect(suggestRuleSeparators('https://example.com/A')).toEqual([]);
   });
 
+  it.each(Array.from('{}[]()<>'))('recognizes %s used alone and preserves empty middle fields', separator => {
+    expect(suggestRuleSeparators('A' + separator + '100')).toEqual([
+      { value: separator, label: separator, fieldCount: 2 },
+    ]);
+    const raw = ['A', '', '100', ''].join(separator);
+    expect(suggestRuleSeparators(raw)[0]).toMatchObject({ value: separator, fieldCount: 3 });
+    expect(inspectQRCodeRule(raw, { ...rule, separator }).parts).toEqual(['A', '', '100']);
+  });
+
+  it.each(['{}', '[]', '()', '<>'])('keeps wrapped fields together for %s', pair => {
+    const raw = ['A', 'LOT', '100'].map(part => pair[0] + part + pair[1]).join('');
+    expect(suggestRuleSeparators(raw).map(item => item.value)).toEqual([pair]);
+    expect(suggestRuleSeparators(raw, [pair[1]])[0]).toMatchObject({ value: pair, fieldCount: 3 });
+  });
+
+  it('ranks repeated field boundaries ahead of embedded punctuation without changing configured rules', () => {
+    const raw = 'TPT75176A-VS1R}MSOP8}3000}3040000136-BDA}';
+    const expected = { value: '}', label: '}', fieldCount: 4 };
+    expect(suggestRuleSeparators(raw)).toEqual([expected]);
+    expect(suggestRuleSeparators(raw, ['/', '-', '}', '}'])).toEqual([
+      expected, { value: '-', label: '-', fieldCount: 3 },
+    ]);
+    expect(suggestRuleSeparators('MODEL-LOT-100', ['-'])[0].value).toBe('-');
+    expect(suggestRuleSeparators('MODEL~LOT~100')[0]).toMatchObject({ value: '~', fieldCount: 3 });
+    expect(suggestRuleSeparators('型号，批次，数量，')[0]).toMatchObject({ value: '，', fieldCount: 3 });
+    expect(suggestRuleSeparators('A@@B@@100', ['@@'])).toEqual([{ value: '@@', label: '@@', fieldCount: 3 }]);
+    expect(suggestRuleSeparators('A~B', ['~'])[0].value).toBe('~');
+  });
+
+  it('uses the repeated ending marker to resolve short labels with an embedded hyphen or date', () => {
+    for (const model of ['TPT75176A-VS1R', 'TPT-75176A-VS1R']) {
+      expect(suggestRuleSeparators(model + '}3000}', ['/', '-'])[0]).toMatchObject({ value: '}', fieldCount: 2 });
+    }
+    expect(suggestRuleSeparators('A}2026/07/11}B}', ['/'])[0]).toMatchObject({ value: '}', fieldCount: 3 });
+    expect(suggestRuleSeparators('MODEL-2026-01-01-LOT', ['-'])[0]).toMatchObject({ value: '-', fieldCount: 3 });
+  });
+
+  it('avoids guessing from model characters, isolated punctuation, empty tails and URLs', () => {
+    for (const value of ['TPT75176A-VS1R', 'AB-11-CD', 'R1.0.2', 'A_B_C', 'M+N+1', 'IC@V2', 'IC(Rev)A',
+      '}MODEL}', 'MODEL}}', 'https://example.com/A}B}100}', 'A}'.repeat(129)]) {
+      expect(suggestRuleSeparators(value)).toEqual([]);
+    }
+    expect(suggestRuleSeparators('A}'.repeat(128))[0].fieldCount).toBe(128);
+  });
+
   it('only protects complete calendar dates with the selected separator', () => {
     expect(suggestRuleSeparators('2026/07/11')).toEqual([]);
     expect(suggestRuleSeparators('MODEL/2024/2/29/LOT')[0]).toEqual({ value: '/', label: '/', fieldCount: 3 });

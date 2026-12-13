@@ -74,6 +74,37 @@ it('confirms the separator then assigns every segment continuously without using
   expect(dismiss).toHaveBeenCalled();
 });
 
+it('recommends a lone closing brace over embedded model hyphens and maps exactly 13 segments', async () => {
+  const sample = 'B}A250825029}TPT75176A-VS1R}MSOP8}250825A64}3000}2535}TAPD12026N}250825A64005N}MSL3}3040000136-BDA}CN}JP}';
+  const dashRule = { ...base, id: 'dash', separator: '-', fieldOrder: ['model', 'quantity'] };
+  await act(async () => { root = TestRenderer.create(<Harness sample={sample} rules={[dashRule]} />); });
+  const texts = () => root.root.findAllByType(Text).map(node => node.props.children);
+  expect(texts()).toContain('推荐分隔符：} · 13段');
+  expect(texts()).toContain('点「拆分并逐段分配」确认分隔符');
+  expect(texts()).not.toContain('当前分隔符未拆出多段，请确认分隔符');
+  await press('拆分并逐段分配');
+  expect(picker().props.options[0]).toMatchObject({ value: '}', label: '} · 13段（推荐）' });
+  expect(latest().separator).toBe('/');
+  await choose('}');
+  expect(texts()).toContain('拆分结果 · 13段');
+  expect(texts()).not.toContain('分隔符待确认');
+  const parts = ['B', 'A250825029', 'TPT75176A-VS1R', 'MSOP8', '250825A64', '3000', '2535',
+    'TAPD12026N', '250825A64005N', 'MSL3', '3040000136-BDA', 'CN', 'JP'];
+  const assignments: Record<number, string> = { 3: 'model', 4: 'package', 6: 'quantity' };
+  for (const [index, part] of parts.entries()) {
+    expect(picker().props.title).toBe(`第${index + 1} / 13段`);
+    expect(picker().props.detail).toBe(part);
+    await choose(assignments[index + 1] ?? '__ignore__');
+  }
+  expect(picker().props.visible).toBe(false);
+  expect(latest().separator).toBe('}');
+  expect(latest().fieldOrder).toHaveLength(13);
+  expect(latest().fieldOrder.filter(isIgnoredRuleField)).toHaveLength(10);
+  expect(parseWithRule(sample, latest()).standardFields).toEqual({
+    model: 'TPT75176A-VS1R', package: 'MSOP8', quantity: '3000',
+  });
+});
+
 it.each([
   ['/', ['ICW3667B', 'ICW3667B 2626', 'SOP7L', '8000PCS', 'WW20260429009-01', '2026/07/11 SN']],
   ['-', ['ICW3667B', 'ICW3667B 2626', 'SOP7L', '8000PCS', 'WW20260429009', '2026-01-01 SN']],

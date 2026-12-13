@@ -174,29 +174,71 @@ export const joinRuleDateParts = (parts: string[], separator: string): string[] 
   return joined.length === parts.length ? parts : joined;
 };
 
+const bracketPairs = ['{}', '()', '[]', '<>'];
+const commonSeparators = ['\r\n', '\n', '\r', '\t', '\x1D', '\x1E', '||', '|', ';', '&', '#', '*', '/', ',', ':', '%', '-', ' '];
+const skipInference = new Set([...commonSeparators, '.', '_', '+', '=', '"', "'"]);
+
+// 只在样本编辑时找额外的单字符分隔符。连续符号不能靠重复次数抢占首选。
+const inferSampleSeparators = (text: string, configured: readonly string[]) => {
+  const counts = new Map<string, number>();
+  let previous = '';
+  for (const char of text) {
+    if (char !== previous && !skipInference.has(char) && /[\p{P}\p{S}]/u.test(char)) {
+      counts.set(char, (counts.get(char) ?? 0) + 1);
+    }
+    previous = char;
+  }
+
+  const candidates = new Set<string>();
+  for (const [char, count] of counts) {
+    const pair = bracketPairs.find(value => value.includes(char));
+    if (pair) {
+      // A}B 与 {A}{B} 是两种格式。两侧符号都出现时仍按成对格式判断。
+      if (text.includes(pair[0] === char ? pair[1] : pair[0])) continue;
+    } else if (count < 2) continue;
+    // 已配置的复合分隔符（如 @@）优先，避免拆出虚假的空段。
+    if (configured.some(value => value && value !== char && value.includes(char) && text.includes(value))) continue;
+    candidates.add(char);
+  }
+  return candidates;
+};
+
 export const suggestRuleSeparators = (content: string, configured: readonly string[] = []): RuleSeparatorSuggestion[] => {
   if (!content.trim() || /^(?:https?|s?ftp):\/\//i.test(content.trimStart())) return [];
   const text = content.trim();
-  const brackets = ['{}', '()', '[]', '<>'];
-  const separators = [...brackets, '\r\n', '\n', '\r', '\t', '\x1D', '\x1E', '||', '|', ';', '&', '#', '*', '/', ',', ':', '%', '-', ' ', ...configured];
+  const inferred = inferSampleSeparators(text, configured);
+  const separators = [...bracketPairs, ...commonSeparators, ...configured, ...inferred];
   // 候选项只表示可能的格式，型号或规格里的标点也可能被拆开。
-  return [...new Set(separators)].flatMap((value, priority) => {
+  const suggestions = [...new Set(separators)].flatMap(value => {
     if (!value) return [];
     if ((value === '\n' || value === '\r') && text.includes('\r\n') && !text.replace(/\r\n/g, '').includes(value)) return [];
     if (value === '|' && text.includes('||') && !text.replace(/\|\|/g, '').includes('|')) return [];
     let parts: string[];
-    if (brackets.includes(value)) {
+    let joinedDate = false;
+    if (bracketPairs.includes(value)) {
       if (!text.startsWith(value[0]) || !text.endsWith(value[1]) || !text.includes(value[1] + value[0])) return [];
       parts = text.slice(1, -1).split(value[1] + value[0]);
     } else {
       const rawParts = text.split(value);
       parts = joinRuleDateParts(rawParts, value);
+      joinedDate = parts !== rawParts;
       // 横线常用于型号和批次。没有识别到横线日期时，只显示已配置的横线分隔符。
-      if (value === '-' && parts === rawParts && !configured.includes(value)) return [];
+      if (value === '-' && !joinedDate && !configured.includes(value)) return [];
     }
     while (parts.length > 1 && !parts[parts.length - 1].trim()) parts.pop();
     if (parts.length < 2 || parts.length > 128) return [];
-    return [{ value, label: displayRuleSeparator(value), fieldCount: parts.length, priority }];
-  }).sort((a, b) => a.priority - b.priority).slice(0, 8)
-    .map(({ value, label, fieldCount }) => ({ value, label, fieldCount }));
+    const filled = parts.filter(part => part.trim()).length;
+    if (inferred.has(value) && filled < 2 && !configured.includes(value)) return [];
+    // 末尾再出现同一分隔符也是线索，但不增加段数。纯型号中的横线不按出现次数加权。
+    const score = value === '-' && !joinedDate ? 2 : filled + Number(text.endsWith(value));
+    return [{ value, label: displayRuleSeparator(value), fieldCount: parts.length, score }];
+  });
+
+  // 保留已有候选的先后顺序。只有证据更强的新符号才提前，成对格式始终优先。
+  const first = suggestions[0];
+  if (first && inferred.size && !bracketPairs.includes(first.value)) {
+    const priority = (item: typeof first) => inferred.has(item.value) && item.score > first.score ? item.score : 0;
+    suggestions.sort((a, b) => priority(b) - priority(a));
+  }
+  return suggestions.slice(0, 8).map(({ value, label, fieldCount }) => ({ value, label, fieldCount }));
 };

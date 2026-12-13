@@ -13,6 +13,7 @@ import { AppModalHeader } from '@/components/AppModalHeader';
 import { AppSegmentedOptions } from '@/components/AppSegmentedOptions';
 import { UiSwitch } from '@/components/UiSwitch';
 import * as database from '@/utils/database';
+import { suggestRuleSeparators } from '@/utils/ruleConditions';
 
 const mockScrollTo = jest.fn();
 let mockRouteParams: { editRuleId?: string; returnTo?: string } = {};
@@ -404,6 +405,37 @@ it('keeps a literal GS custom separator distinct from the GS control character',
   expect(sample().props.rule.separator).toBe('GS');
   await act(async () => { await root.root.findByType(AppModalActions).props.onPrimaryPress(); });
   expect(database.updateRule).toHaveBeenCalledWith('literal', expect.objectContaining({ separator: 'GS' }));
+});
+
+it('saves the suggested closing brace itself and reads the 13 original fields after reopening', async () => {
+  const raw = 'B}A250825029}TPT75176A-VS1R}MSOP8}250825A64}3000}2535}TAPD12026N}250825A64005N}MSL3}3040000136-BDA}CN}JP}';
+  await press('新增解析规则');
+  await input('规则名称', '单个右大括号');
+  const [suggestion] = suggestRuleSeparators(raw, [sample().props.rule.separator]);
+  expect(suggestion).toEqual({ value: '}', label: '}', fieldCount: 13 });
+  await act(async () => {
+    sample().props.onSampleChange(raw);
+    sample().props.onSeparatorSelect(suggestion.value);
+  });
+  const parts = raw.split('}');
+  for (const [index, field] of [[2, 'model'], [3, 'package'], [5, 'quantity']] as const) {
+    await act(async () => { sample().props.onAssign(index, field, suggestion.fieldCount, parts[index]); });
+  }
+  await act(async () => { await root.root.findByType(AppModalActions).props.onPrimaryPress(); });
+  expect(database.addRule).toHaveBeenCalledWith(expect.objectContaining({ separator: '}', terminator: '' }));
+  const saved = { ...jest.mocked(database.addRule).mock.calls[0][0], id: 'brace', created_at: '', updated_at: '' };
+  await editSavedRule(saved);
+  const reopened = sample().props.rule;
+  expect(reopened.separator).toBe('}');
+  expect(reopened.fieldOrder).toHaveLength(13);
+  for (const scan of [raw, raw.slice(0, -1), raw + '\r\n']) {
+    const matched = await database.detectRule(scan, [reopened]);
+    expect(matched?.id).toBe('brace');
+    expect(database.inspectQRCodeRule(scan, reopened).parts).toEqual(parts.slice(0, 13));
+    expect(database.parseWithRule(scan, reopened).standardFields).toEqual({
+      model: 'TPT75176A-VS1R', package: 'MSOP8', quantity: '3000',
+    });
+  }
 });
 
 it('saves a recommended percent separator as a custom value and restores it when editing', async () => {
