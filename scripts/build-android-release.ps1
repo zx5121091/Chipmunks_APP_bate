@@ -59,6 +59,59 @@ function Assert-FreshEmbeddedUpdateManifest {
     }
 }
 
+function Get-ApkLaunchFiles {
+    param([string]$Resources, [scriptblock]$ReadXml)
+
+    # AAPT shortens filenames and assigns IDs per build. Resolve both in this APK.
+    $blocks = @{}
+    $pattern = '(?ms)^[ \t]*resource (0x[0-9a-f]+) (style/Theme\.App\.SplashScreen|color/splashscreen_background|drawable/(?:splashscreen_logo|warehouse_splash_window|warehouse_splash_version))\r?\n(.*?)(?=^[ \t]*(?:resource |type )|\z)'
+    foreach ($block in [regex]::Matches($Resources, $pattern)) {
+        $blocks[$block.Groups[2].Value] = @{ Id = $block.Groups[1].Value; Text = $block.Groups[3].Value }
+    }
+    $theme = $blocks['style/Theme.App.SplashScreen'].Text
+    if ($theme -notmatch '(?m)^[ \t]*(?:android:windowBackground\(0x01010054\)|0x01010054)=@drawable/warehouse_splash_window\s*$') {
+        throw 'Android 11 launch theme must use the branded warehouse_splash_window drawable, not a plain background.'
+    }
+    if ($theme -notmatch '(?m)^[ \t]*windowSplashScreenBackground\(0x[0-9a-f]+\)=@color/splashscreen_background\s*$' -or
+        $theme -notmatch '(?m)^[ \t]*windowSplashScreenAnimatedIcon\(0x[0-9a-f]+\)=@drawable/splashscreen_logo\s*$' -or
+        $theme -notmatch '(?m)^[ \t]*(?:android:windowSplashScreenBrandingImage\(0x0101062f\)|0x0101062f)=@drawable/warehouse_splash_version\s*$') {
+        throw 'Android 12+ launch theme is missing its background, logo or version image.'
+    }
+    $background = $blocks['color/splashscreen_background'].Text
+    if ($background -notmatch '\(\) #ffffffff' -or $background -notmatch '\(night\) #ff121212') {
+        throw 'APK is missing the light/dark launch background colors.'
+    }
+    $files = @()
+    foreach ($name in @('splashscreen_logo', 'warehouse_splash_version')) {
+        $images = $blocks["drawable/$name"].Text
+        $densities = if ($name -eq 'splashscreen_logo') { 'mdpi','hdpi','xhdpi','xxhdpi','xxxhdpi' } else { 'xxxhdpi' }
+        foreach ($density in $densities) {
+            foreach ($mode in @('', 'night-')) {
+                if ($images -notmatch "(?m)^[ \t]*\($mode$density\) \(file\) (\S+) type=PNG\s*$") {
+                    throw "Missing launch PNG: $name ($mode$density)."
+                }
+                $files += $Matches[1]
+            }
+        }
+    }
+    if ($blocks['drawable/warehouse_splash_window'].Text -notmatch '(?m)^[ \t]*\(\) \(file\) (\S+) type=XML\s*$') {
+        throw 'Android 11 launch window XML is missing.'
+    }
+    $windowFile = $Matches[1]
+    $tree = & $ReadXml $windowFile
+    $layers = [regex]::Matches($tree, '(?m):drawable\(0x01010199\)=@(0x[0-9a-f]+)\s*$')
+    $expected = @('color/splashscreen_background', 'drawable/splashscreen_logo', 'drawable/warehouse_splash_version')
+    if ($tree -notmatch '(?m)^[ \t]*E: layer-list\b' -or $layers.Count -ne $expected.Count) {
+        throw 'Android 11 launch window must contain background, logo and version layers.'
+    }
+    for ($i = 0; $i -lt $expected.Count; $i++) {
+        if ($layers[$i].Groups[1].Value -ne $blocks[$expected[$i]].Id) {
+            throw "Incorrect Android 11 launch layer: expected $($expected[$i])."
+        }
+    }
+    return $files + $windowFile
+}
+
 function Assert-BuildSources {
     param([string]$SourceRoot)
     foreach ($file in @('package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc', 'client/package.json', 'server/package.json')) {
@@ -419,18 +472,11 @@ try {
     # AAPT optimizes resource filenames, so resolve the launch drawable from the APK resource table.
     $resources = (& (Join-Path $buildTools 'aapt2.exe') dump resources $apk) -join "`n"
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read the APK resource table.' }
-    $launchBlock = [regex]::Match($resources, '(?m)^\s*resource [^\r\n]+ drawable/splashscreen_logo\r?\n(?:[ \t]+\([^\r\n]*\)[^\r\n]*\r?\n)+').Value
-    $launchFiles = [regex]::Matches($launchBlock, '\(file\) (\S+) type=PNG')
-    if ($launchFiles.Count -ne 10 -or $launchBlock -notmatch '\(night-' -or $launchBlock -match 'type=XML') {
-        throw 'Expected five light and five dark branded launch images.'
-    }
-    $backgroundBlock = [regex]::Match($resources, '(?m)^\s*resource [^\r\n]+ color/splashscreen_background\r?\n(?:[ \t]+\([^\r\n]*\)[^\r\n]*\r?\n)+').Value
-    if ($backgroundBlock -notmatch '#ffffffff' -or $backgroundBlock -notmatch '\(night\) #ff121212') {
-        throw 'APK is missing the light/dark launch background colors.'
-    }
-    $themeBlock = [regex]::Match($resources, '(?ms)^\s*resource [^\r\n]+ style/Theme\.App\.SplashScreen\r?\n.*?(?=^\s*resource |\z)').Value
-    if (-not $themeBlock -or $themeBlock -match '(android:windowBackground\(|0x01010054=)') {
-        throw 'Launch theme overrides the Android 11 logo layer with a plain background.'
+    $launchFiles = Get-ApkLaunchFiles -Resources $resources -ReadXml {
+        param($file)
+        $tree = & (Join-Path $buildTools 'aapt2.exe') dump xmltree --file $file $apk
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot read Android 11 launch window XML.' }
+        return $tree -join [Environment]::NewLine
     }
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     $zip = [IO.Compression.ZipFile]::OpenRead($apk)
@@ -482,7 +528,7 @@ try {
             $bundleBuffer.Dispose()
         }
         foreach ($launchFile in $launchFiles) {
-            if (-not $zip.GetEntry($launchFile.Groups[1].Value)) { throw 'APK is missing a branded launch resource.' }
+            if (-not $zip.GetEntry($launchFile)) { throw "APK is missing a branded launch resource: $launchFile" }
         }
     } finally { $zip.Dispose() }
     Write-Host '[5/5] Saving verified APK...'

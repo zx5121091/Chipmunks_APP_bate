@@ -50,6 +50,9 @@ namespace Chipmunks.ApkBuilder
         private readonly Button apkButton;
         private readonly Button logButton;
         private readonly Button errorButton;
+        private const string CopyErrorText = "复制错误摘要";
+        private readonly Action<string> writeClipboard;
+        private readonly Stopwatch copyFeedback = new Stopwatch();
         private readonly Button assessmentButton;
         private readonly Button historyButton;
         private readonly Button storageButton;
@@ -72,13 +75,14 @@ namespace Chipmunks.ApkBuilder
 
         public Action<IWin32Window> ManageSigningRequested { get; set; }
 
-        public BuildWindow(string repositoryPath, BuildRunner buildRunner, bool enableTray = true)
+        public BuildWindow(string repositoryPath, BuildRunner buildRunner, bool enableTray = true, Action<string> clipboardWriter = null)
         {
             if (buildRunner == null) throw new ArgumentNullException("buildRunner");
             repository = Path.GetFullPath(repositoryPath);
             runner = buildRunner;
             preview = new WebPreviewRunner(repository);
             this.enableTray = enableTray;
+            writeClipboard = clipboardWriter ?? Clipboard.SetText;
             Text = "掌上仓库构建工具";
             Name = "WarehouseBuildWindow";
             StartPosition = FormStartPosition.CenterScreen;
@@ -206,7 +210,10 @@ namespace Chipmunks.ApkBuilder
             logBox.Font = new Font("Consolas", 9F);
             logBox.Text = "等待开始。完整日志会自动保存，选择或复制这里的文字不会暂停后台构建。\n";
             var logMenu = new ContextMenuStrip();
-            logMenu.Items.Add("复制选中内容", null, delegate { if (logBox.SelectionLength > 0) TryCopy(logBox.SelectedText); });
+            logMenu.Items.Add("复制选中内容", null, delegate {
+                if (logBox.SelectionLength > 0 && !TryCopy(logBox.SelectedText))
+                    ShowError("剪贴板正被其他程序占用，请稍后再试。");
+            });
             logMenu.Items.Add("全选", null, delegate { logBox.SelectAll(); });
             logBox.ContextMenuStrip = logMenu;
             logCard.Controls.Add(logBox);
@@ -216,7 +223,7 @@ namespace Chipmunks.ApkBuilder
             var fileActions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = new Padding(0, 4, 0, 4) };
             apkButton = MakeButton("打开 APK 文件夹", "openApk", false, 142);
             logButton = MakeButton("查看完整日志", "openLog", false, 115);
-            errorButton = MakeButton("复制错误摘要", "copyError", false, 120);
+            errorButton = MakeButton(CopyErrorText, "copyError", false, 120);
             assessmentButton = MakeButton("改动分析", "changeAssessment", false, 92);
             historyButton = MakeButton("任务记录", "taskHistory", false, 92);
             storageButton = MakeButton("存储管理", "storageManager", false, 92);
@@ -229,7 +236,13 @@ namespace Chipmunks.ApkBuilder
             storageButton.Click += delegate { ShowTools("storage"); };
             apkButton.Click += delegate { OpenPath(currentApk, true); };
             logButton.Click += delegate { OpenPath(currentLog, false); };
-            errorButton.Click += delegate { TryCopy(errorSummary); };
+            errorButton.Click += delegate {
+                if (String.IsNullOrEmpty(errorSummary)) return;
+                bool copied = TryCopy(errorSummary);
+                errorButton.Text = copied ? "摘要已复制" : "复制失败，请重试";
+                errorButton.ForeColor = copied ? Good : Bad;
+                copyFeedback.Restart();
+            };
             body.Controls.Add(fileActions, 0, 4);
             ConfigureLabel(resultText, "请选择构建目标。签名与发布连接可在右上方设置中管理。", 8.5F, Muted, false);
             resultText.Name = "buildResult";
@@ -561,6 +574,7 @@ namespace Chipmunks.ApkBuilder
         private void RefreshProgress()
         {
             if (disposing || IsDisposed) return;
+            if (copyFeedback.ElapsedMilliseconds >= 2500) ResetCopyFeedback();
             if (PreviewSelected) {
                 currentLog = preview.LogPath;
                 string[] previewLines = preview.DrainLines(250);
@@ -659,6 +673,7 @@ namespace Chipmunks.ApkBuilder
             cancelButton.Enabled = PreviewSelected ? (!preview.IsStopping && (preview.IsRunning || preview.IsStarting)) : busy;
             apkButton.Enabled = !busy && !String.IsNullOrEmpty(currentApk) && File.Exists(currentApk);
             errorButton.Enabled = !busy && !String.IsNullOrEmpty(errorSummary);
+            if (!errorButton.Enabled) ResetCopyFeedback();
             logButton.Enabled = !String.IsNullOrEmpty(currentLog) && File.Exists(currentLog);
         }
 
@@ -718,11 +733,21 @@ namespace Chipmunks.ApkBuilder
             } catch (Exception error) { ShowError(error.Message); }
         }
 
-        private void TryCopy(string text)
+        private void ResetCopyFeedback()
         {
-            if (String.IsNullOrEmpty(text)) return;
-            try { Clipboard.SetText(BuildRunner.ProtectOutput(text)); }
-            catch { ShowError("剪贴板正被其他程序占用，请稍后再试。"); }
+            if (!copyFeedback.IsRunning) return;
+            copyFeedback.Reset();
+            errorButton.Text = CopyErrorText;
+            errorButton.ForeColor = Ink;
+        }
+
+        private bool TryCopy(string text)
+        {
+            string safeText = BuildRunner.ProtectOutput(text);
+            if (String.IsNullOrEmpty(safeText)) return false;
+            try { writeClipboard(safeText); return true; }
+            catch (System.Runtime.InteropServices.ExternalException) { return false; }
+            catch (System.Threading.ThreadStateException) { return false; }
         }
 
         private void ShowError(string message)

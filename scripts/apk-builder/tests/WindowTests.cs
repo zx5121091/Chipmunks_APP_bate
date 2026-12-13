@@ -67,6 +67,7 @@ internal static class WindowTests
             Run("running-stage-and-success-artifact", Success);
             Run("verified-success-with-log-warning-keeps-artifact-and-history", SuccessWithLogWarning);
             Run("failed-build-with-log-warning-keeps-error-priority", FailureWithLogWarning);
+            Run("copy-error-summary-feedback", CopyErrorSummaryFeedback);
             Run("failed-next-task-clears-previous-artifact", FailureAfterSuccess);
             Run("sdk-attention-exposes-prepare-and-no-artifact", Attention);
             Run("selected-log-copy-does-not-block-worker", SelectedLog);
@@ -260,7 +261,7 @@ internal static class WindowTests
         public readonly BuildRunner Runner;
         public readonly BuildWindow Window;
 
-        public Fixture(string script, Func<WaitHandle, int, bool> waitForOutputEnd = null)
+        public Fixture(string script, Func<WaitHandle, int, bool> waitForOutputEnd = null, Action<string> clipboardWriter = null)
         {
             DirectoryPath = Path.Combine(root, "隔离 UI 空格 ' " + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(DirectoryPath);
@@ -274,7 +275,7 @@ internal static class WindowTests
                 RepositoryPath = DirectoryPath, ScriptPath = Script, SyncScriptPath = Script, LogDirectory = Path.Combine(DirectoryPath, "logs"),
                 WaitForOutputEnd = waitForOutputEnd
             });
-            Window = new BuildWindow(DirectoryPath, Runner, false);
+            Window = new BuildWindow(DirectoryPath, Runner, false, clipboardWriter);
             EnsureHandles(Window);
             Window.PerformLayout();
             SynchronizationContext.SetSynchronizationContext(UiContext);
@@ -514,6 +515,38 @@ internal static class WindowTests
             var history = BuildHistory.Load(f.DirectoryPath);
             Assert(history.Count == 1 && history[0].State == "未完成" && history[0].Summary.Contains("fixture 编译错误"),
                 "Failure history was replaced by a warning success summary.");
+        }
+    }
+
+    private static void CopyErrorSummaryFeedback()
+    {
+        string copied = null;
+        bool locked = false;
+        using (Fixture f = new Fixture("[Console]::WriteLine('BUILD FAILED: fixture https://test:secret@example.invalid/job'); exit 7",
+            clipboardWriter: delegate(string text) {
+                if (locked) throw new ExternalException("clipboard in use");
+                copied = text;
+            })) {
+            f.Start(BuildMode.Build);
+            Finish(f);
+            var button = Find<Button>(f.Window, "copyError");
+            var click = typeof(Button).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic);
+            var detail = f.Window.StatusDetail;
+            Assert(button.Enabled && button.Text == "复制错误摘要", "Copy button was not ready.");
+            click.Invoke(button, new object[] { EventArgs.Empty });
+            Assert(copied != null && copied.Contains("fixture") && !copied.Contains("secret"), "Summary was blank or unredacted.");
+            Assert(button.Text == "摘要已复制" && button.ForeColor == Good, "Missing success feedback.");
+            locked = true;
+            click.Invoke(button, new object[] { EventArgs.Empty });
+            Assert(button.Enabled && button.Text == "复制失败，请重试" && button.ForeColor != Good, "Clipboard failure looked successful.");
+            Assert(f.Window.StatusDetail == detail, "Copy feedback overwrote the build error.");
+            locked = false;
+            click.Invoke(button, new object[] { EventArgs.Empty });
+            Assert(button.Text == "摘要已复制", "Retry did not recover.");
+            PumpUntil(delegate { f.Window.TickForTest(); return button.Text == "复制错误摘要"; }, 5000, "Copy status did not reset.");
+            click.Invoke(button, new object[] { EventArgs.Empty });
+            f.Window.SelectTargetForTest(BuildTarget.SyncHelper);
+            Assert(!button.Enabled && button.Text == "复制错误摘要", "Previous feedback carried over to another target.");
         }
     }
 

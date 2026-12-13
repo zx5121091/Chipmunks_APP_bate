@@ -5,7 +5,7 @@ $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($buildScript, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 Add-Type -AssemblyName System.IO.Compression
-foreach ($name in @('Assert-BuildSources', 'Sync-BuildSourceFolder', 'Assert-FreshEmbeddedUpdateManifest',
+foreach ($name in @('Assert-BuildSources', 'Sync-BuildSourceFolder', 'Assert-FreshEmbeddedUpdateManifest', 'Get-ApkLaunchFiles',
     'Test-AndroidBuildCacheEntry', 'Assert-AndroidBuildCacheOwnership', 'Open-AndroidBuildCache')) {
     $definition = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $false))
     if ($definition.Count -ne 1) { throw "Expected one build helper: $name" }
@@ -64,6 +64,56 @@ function Remove-FixtureTree {
 }
 
 try {
+    # Match the optimized names and numerical Android attributes in aapt2 output.
+    $launchResources = @'
+  resource 0x7f050001 color/splashscreen_background
+    () #ffffffff
+    (night) #ff121212
+  resource 0x7f070000 drawable/warehouse_splash_window
+    () (file) res/a.xml type=XML
+  resource 0x7f070001 drawable/warehouse_splash_version
+    (xxxhdpi) (file) res/b.png type=PNG
+    (night-xxxhdpi) (file) res/c.png type=PNG
+  resource 0x7f110001 style/Theme.App.SplashScreen
+    () (style) size=4
+      0x01010054=@drawable/warehouse_splash_window
+      0x0101062f=@drawable/warehouse_splash_version
+      windowSplashScreenAnimatedIcon(0x7f030000)=@drawable/splashscreen_logo
+      windowSplashScreenBackground(0x7f030001)=@color/splashscreen_background
+  resource 0x7f070002 drawable/splashscreen_logo
+'@
+    foreach ($density in @('mdpi','hdpi','xhdpi','xxhdpi','xxxhdpi')) {
+        foreach ($mode in @('', 'night-')) {
+            $launchResources += [Environment]::NewLine + "    ($mode$density) (file) res/$mode$density.png type=PNG"
+        }
+    }
+    $layerTree = @'
+  E: layer-list (line=1)
+    E: item (line=2)
+      A: android:drawable(0x01010199)=@0x7f050001
+    E: item (line=3)
+      A: android:drawable(0x01010199)=@0x7f070002
+    E: item (line=4)
+      A: android:drawable(0x01010199)=@0x7f070001
+'@
+    $readWindow = { param($entry) Assert-True ($entry -ceq 'res/a.xml') 'Wrong optimized XML path'; return $layerTree }
+    Test-Case 'launch verification accepts the branded window and returns all packaged files' {
+        $files = @(Get-ApkLaunchFiles $launchResources $readWindow)
+        Assert-True ($files.Count -eq 13 -and $files -contains 'res/a.xml' -and $files -contains 'res/c.png') 'Incomplete launch files'
+        $named = $launchResources.Replace('0x01010054=', 'android:windowBackground(0x01010054)=')
+        Assert-True (@(Get-ApkLaunchFiles $named $readWindow).Count -eq 13) 'Named Android resource was not accepted'
+    }
+    Test-Case 'launch verification rejects a plain background or a missing logo layer' {
+        Assert-Throws { Get-ApkLaunchFiles ($launchResources.Replace('@drawable/warehouse_splash_window', '@color/splashscreen_background')) $readWindow } 'Android 11 launch theme'
+        Assert-Throws { Get-ApkLaunchFiles $launchResources { $layerTree.Replace('0x7f070002', '0x7f050001') } } 'expected drawable/splashscreen_logo'
+        Assert-Throws { Get-ApkLaunchFiles $launchResources { 'E: layer-list' } } 'background, logo and version'
+    }
+    Test-Case 'launch verification rejects missing night resources and wrong version references' {
+        Assert-Throws { Get-ApkLaunchFiles ($launchResources.Replace('res/c.png type=PNG', 'res/c.xml type=XML')) $readWindow } 'warehouse_splash_version (night-xxxhdpi)'
+        Assert-Throws { Get-ApkLaunchFiles ($launchResources.Replace('res/night-hdpi.png type=PNG', 'res/bad.xml type=XML')) $readWindow } 'splashscreen_logo (night-hdpi)'
+        Assert-Throws { Get-ApkLaunchFiles ($launchResources.Replace('@drawable/warehouse_splash_version', '@drawable/splashscreen_logo')) $readWindow } 'Android 12+ launch theme'
+        Assert-Throws { Get-ApkLaunchFiles ($launchResources.Replace('@color/splashscreen_background', '@color/other')) $readWindow } 'Android 12+ launch theme'
+    }
     $source = Join-Path $fixture 'source'
     $cache = Join-Path $fixture 'cache'
     New-Item -ItemType Directory -Path (Join-Path $source 'client/android'), (Join-Path $source 'server'), $cache -Force | Out-Null
