@@ -7,7 +7,7 @@ import { IntegerInput } from '@/components/IntegerInput';
 import { UiToolbarButton } from '@/components/UiRedesign';
 import { WarehouseScanInput, type WarehouseScanInputHandle } from '@/components/WarehouseScanInput';
 import { ERP_ACCOUNTS, isErpAccountAvailable, type ErpAccountKey } from '@/utils/erpAccounts';
-import { feedbackPrintResult, feedbackQueryFailed } from '@/utils/feedback';
+import { feedbackAccountSwitched, feedbackPrintResult, feedbackQueryFailed } from '@/utils/feedback';
 import { findExistingInternalLabelPackage, queryInternalLabelStock, type InternalLabelStock } from '@/utils/internalLabels';
 import { parseLabelCorrectionQuantity } from '@/utils/labelReprint';
 import type { createStyles } from './styles';
@@ -221,6 +221,7 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, account
                       if (account.key === accountKey || queryingRef.current || printingRef.current) return;
                       onAccountChange(account.key);
                       clearQuery();
+                      void feedbackAccountSwitched(account.name);
                     }} />)}
                 </View>
                 <Text style={styles.formLabel}>存货编码</Text>

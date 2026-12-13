@@ -4,6 +4,7 @@ import { detectRule, getActiveRules, getAllWarehouses, getInventoryCodeByModel, 
 import { isQRCode, shouldWaitForQRCodeContinuation } from '@/utils/qrcodeParser';
 import { fetchCurrentStockByInventoryCode, type CurrentStockQueryResult } from '@/utils/erpCurrentStock';
 import { clearStockQuerySession } from '@/utils/stockQuerySession';
+import { feedbackAccountSwitched } from '@/utils/feedback';
 
 const mockRouter = { back: jest.fn() };
 const mockToast = jest.fn();
@@ -26,7 +27,7 @@ jest.mock('@/components/UiRedesign', () => ({ UiPageHeader: 'Header', UiWorkflow
 jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon' }));
 jest.mock('@/utils/logger', () => ({ logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
 jest.mock('@/utils/qrcodeParser', () => ({ isQRCode: jest.fn(() => true), shouldWaitForQRCodeContinuation: jest.fn(() => false) }));
-jest.mock('@/utils/feedback', () => ({ feedbackError: jest.fn(), feedbackNotBound: jest.fn(), feedbackQueryFailed: jest.fn(), feedbackQuerySuccess: jest.fn() }));
+jest.mock('@/utils/feedback', () => ({ feedbackAccountSwitched: jest.fn(), feedbackError: jest.fn(), feedbackNotBound: jest.fn(), feedbackQueryFailed: jest.fn(), feedbackQuerySuccess: jest.fn() }));
 jest.mock('@/utils/database', () => ({
   requireActiveInternalLabel: jest.fn(),
   initDatabase: jest.fn(async () => undefined), getActiveRules: jest.fn(async () => []),
@@ -138,11 +139,17 @@ it('confirms only an actual account change and preserves current input on resele
   await selectAccount('上海花栗鼠');
   expect(input().props.value).toBe('SAMPLE');
   expect(mockToast).not.toHaveBeenCalled();
+  expect(feedbackAccountSwitched).not.toHaveBeenCalled();
   await selectAccount('无锡笃能');
   expect(input().props.value).toBe('');
   expect(mockToast).toHaveBeenCalledWith('已切换到 无锡笃能', 'success');
   await selectAccount('无锡笃能');
   expect(mockToast).toHaveBeenCalledTimes(1);
+  expect(feedbackAccountSwitched).toHaveBeenCalledTimes(1);
+  expect(feedbackAccountSwitched).toHaveBeenCalledWith('无锡笃能');
+  await selectAccount('上海花栗鼠');
+  expect(feedbackAccountSwitched).toHaveBeenCalledTimes(2);
+  expect(feedbackAccountSwitched).toHaveBeenLastCalledWith('上海花栗鼠');
 });
 
 it('waits for the shared quiet period when Enter is absent', async () => {

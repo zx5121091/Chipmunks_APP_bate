@@ -8,6 +8,7 @@ import { getUiSurface, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { useTheme } from '@/hooks/useTheme';
 import { ERP_ACCOUNTS, isErpAccountAvailable, type ErpAccountConfig } from '@/utils/erpAccounts';
+import { feedbackAccountSwitched } from '@/utils/feedback';
 import type { useToast } from '@/utils/toast';
 
 // Keep account changes, scanner focus and list ownership in the individual workflows.
@@ -70,6 +71,7 @@ export function notifyAccountSwitch(
   }
   const restored = restoredCount > 0 ? `，恢复 ${restoredCount} 条暂存` : '';
   showToast(`已切换到 ${account.name}${restored}`, 'success');
+  void feedbackAccountSwitched(account.name);
 }
 
 export function WarehouseAccountRow({ selected, busy = false, onChange }: {

@@ -11,7 +11,7 @@ import {
 import LabelReprintScreen from '../index';
 import { RelabelKeyboardInsets } from '../RelabelKeyboardInsets';
 import * as db from '@/utils/database';
-import { feedbackError, feedbackPrintResult, feedbackQueryFailed } from '@/utils/feedback';
+import { feedbackAccountSwitched, feedbackError, feedbackPrintResult, feedbackQueryFailed } from '@/utils/feedback';
 import { preflightRelabel } from '@/utils/labelReprint';
 import {
   applyLabelQuantityCorrection, IgnoredLabelReprintScan,
@@ -56,7 +56,7 @@ jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
 jest.mock('@/components/CustomAlert', () => ({ CustomAlert: 'Alert' }));
 jest.mock('@/components/UiRedesign', () => ({ UiToolbarButton: 'Button', UiTabHeader: 'TabHeader' }));
 jest.mock('@/components/WarehouseScanInput', () => ({ WarehouseScanInput: 'Scanner' }));
-jest.mock('@/utils/feedback', () => ({ feedbackPrintResult: jest.fn(), feedbackError: jest.fn(), feedbackQueryFailed: jest.fn() }));
+jest.mock('@/utils/feedback', () => ({ feedbackAccountSwitched: jest.fn(), feedbackPrintResult: jest.fn(), feedbackError: jest.fn(), feedbackQueryFailed: jest.fn() }));
 jest.mock('@/utils/labelReprint', () => ({
   preflightRelabel: jest.fn(),
   prepareLabelReprint: jest.fn(), submitLabelReprint: jest.fn(),
@@ -532,6 +532,9 @@ describe('label reprint page visit', () => {
 
     await act(async () => { buttons('新建内部标签')[0].props.onPress(); });
     await act(async () => { root.root.findByType(Modal).props.onShow(); });
+    expect(feedbackAccountSwitched).not.toHaveBeenCalled();
+    await act(async () => { choice('无锡笃能').props.onPress(); });
+    expect(feedbackAccountSwitched).toHaveBeenCalledWith('无锡笃能');
     await act(async () => { choice('无锡笃能').props.onPress(); });
     await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: first.inventoryCode } }); });
     await act(async () => { buttons('确认打印')[0].props.onPress(); });
@@ -565,6 +568,7 @@ describe('label reprint page visit', () => {
     expect(choice('无锡笃能').props.accessibilityState.checked).toBe(true);
     expect(stockScanner().props.value).toBe('');
     expect(jest.mocked(submitLabelReprint).mock.calls.map(([job]) => job.id)).toEqual(['FIRST', 'SECOND']);
+    expect(feedbackAccountSwitched).toHaveBeenCalledTimes(1);
   });
 
   it('restores locally registered packages without starting an abandoned batch after leaving and returning', async () => {

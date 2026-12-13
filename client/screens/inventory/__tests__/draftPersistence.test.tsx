@@ -5,7 +5,7 @@ import InventoryScreen from '../index';
 import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalActions } from '@/components/AppModalActions';
 import { MotionSurface } from '@/components/AppMotion';
-import { feedbackSuccess, feedbackError, feedbackWarning, feedbackInventoryComplete, feedbackQuantityUpdated } from '@/utils/feedback';
+import { feedbackAccountSwitched, feedbackSuccess, feedbackError, feedbackWarning, feedbackInventoryComplete, feedbackQuantityUpdated } from '@/utils/feedback';
 import { addInventoryCheckRecordsBatch, detectRule, generateCheckNo, generateId, getActiveRules, getExistingInventoryCheckRecordIds, getInternalLabelSpecifications, getInventoryBindingByCode, getInventoryCodeByModel, getInventorySupplierById, requireActiveInternalLabel, updateInventoryCheckDocumentSyncStatus, type QRCodeRule } from '@/utils/database';
 import { buildInternalLabel, internalLabelPackageKey, parseInternalLabel } from '@/utils/internalLabelCode';
 import { fetchCurrentStockByInventoryCode } from '@/utils/erpCurrentStock';
@@ -68,6 +68,7 @@ jest.mock('@/utils/inventoryReconciliation', () => ({ reconcileInventoryRecords:
 jest.mock('@/utils/erpCurrentStock', () => ({ fetchCurrentStockByInventoryCode: jest.fn() }));
 jest.mock('@/utils/qrcodeParser', () => ({ recoverConfirmedScannerContent: (code: string) => code, isQRCode: () => true, shouldWaitForQRCodeContinuation: jest.fn(() => false) }));
 jest.mock('@/utils/feedback', () => ({
+  feedbackAccountSwitched: jest.fn(),
   feedbackSuccess: jest.fn(), feedbackError: jest.fn(), feedbackWarning: jest.fn(), feedbackClear: jest.fn(),
   feedbackClearFailed: jest.fn(), feedbackDuplicate: jest.fn(), feedbackQuantityUpdated: jest.fn(), feedbackInventoryComplete: jest.fn(),
   feedbackNotBound: jest.fn(), feedbackDeleted: jest.fn(),
@@ -789,6 +790,7 @@ it.each(['success', 'failure', 'exit'] as const)('keeps the scanner steady and i
   mockScannerClear.mockClear();
   await act(async () => { targetButton.props.onPress(); });
   expect(getExistingInventoryCheckRecordIds).toHaveBeenLastCalledWith(['target-draft']);
+  expect(feedbackAccountSwitched).not.toHaveBeenCalled();
   expect(mockToast).not.toHaveBeenCalledWith(expect.stringContaining('已切换到'), 'success');
   expectSteadyScanner();
   await scan('MODEL/10/DURING-SWITCH');
@@ -803,6 +805,7 @@ it.each(['success', 'failure', 'exit'] as const)('keeps the scanner steady and i
     const [, message, confirm] = mockAlert.showConfirm.mock.lastCall!;
     expect(message).toContain('停止读取');
     await act(async () => { confirm(); restore.resolve(); });
+    expect(feedbackAccountSwitched).not.toHaveBeenCalled();
     expect(mockNavigation.dispatch).toHaveBeenCalledTimes(1);
     expect(records().flatMap((item: { records: unknown[] }) => item.records)).toEqual([originalRecord]);
     await scan('MODEL/10/AFTER-EXIT');
@@ -817,7 +820,10 @@ it.each(['success', 'failure', 'exit'] as const)('keeps the scanner steady and i
   if (completed) {
     expect(mockScannerFocus).toHaveBeenCalledWith(120);
     expect(mockToast).toHaveBeenCalledWith('已切换到 无锡笃能，恢复 1 条暂存', 'success');
+    expect(feedbackAccountSwitched).toHaveBeenCalledTimes(1);
+    expect(feedbackAccountSwitched).toHaveBeenCalledWith('无锡笃能');
   } else {
+    expect(feedbackAccountSwitched).not.toHaveBeenCalled();
     expect(mockToast).toHaveBeenCalledWith('切换账套失败，当前盘点暂存未改变', 'error');
     expect(mockToast).not.toHaveBeenCalledWith(expect.stringContaining('已切换到'), 'success');
   }

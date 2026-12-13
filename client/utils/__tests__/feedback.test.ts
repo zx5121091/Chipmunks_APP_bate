@@ -3,6 +3,7 @@ import * as Speech from 'expo-speech';
 import { AppState } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
+  feedbackAccountSwitched,
   feedbackInboundStart,
   feedbackInboundComplete,
   feedbackSuccess,
@@ -247,6 +248,21 @@ describe('feedback speech scheduling', () => {
     ]);
     expect(jest.mocked(Speech.speak).mock.calls.map(([, options]) => options?.rate)).toEqual([1, 1, 1, 1, 1.3, 1]);
     expect(Speech.stop).toHaveBeenCalledTimes(5);
+  });
+
+  it('speaks only the selected account name, respects mute and adds no vibration', async () => {
+    await feedbackAccountSwitched('上海花栗鼠');
+    await feedbackAccountSwitched('无锡笃能');
+    await setSoundEnabled(false);
+    await feedbackAccountSwitched('上海花栗鼠');
+    expect(jest.mocked(Speech.speak).mock.calls.map(([text]) => text)).toEqual(['上海花栗鼠', '无锡笃能']);
+    expect(Haptics.notificationAsync).not.toHaveBeenCalled();
+    expect(Haptics.performAndroidHapticsAsync).not.toHaveBeenCalled();
+  });
+
+  it('drops an outdated account name when the user immediately switches back', async () => {
+    await Promise.all([feedbackAccountSwitched('无锡笃能'), feedbackAccountSwitched('上海花栗鼠')]);
+    expect(jest.mocked(Speech.speak).mock.calls.map(([text]) => text)).toEqual(['上海花栗鼠']);
   });
 
   it('respects the sound switch for query, clear and unpack announcements', async () => {

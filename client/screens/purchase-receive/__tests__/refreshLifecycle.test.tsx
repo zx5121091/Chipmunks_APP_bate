@@ -3,7 +3,7 @@ import { AppState, FlatList, Text, TouchableOpacity } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import PurchaseReceiveScreen from '../index';
 import * as erp from '@/utils/erpPurchaseReceive';
-import { feedbackError, feedbackInboundStart } from '@/utils/feedback';
+import { feedbackAccountSwitched, feedbackError, feedbackInboundStart } from '@/utils/feedback';
 import { ERP_ACCOUNTS } from '@/utils/erpAccounts';
 import { WarehouseScanInput } from '@/components/WarehouseScanInput';
 import { UiPageHeader, UiWorkflowSummary } from '@/components/UiRedesign';
@@ -35,7 +35,7 @@ jest.mock('@/components/WarehouseScanInput', () => ({ WarehouseScanInput: 'ScanI
 jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon' }));
 jest.mock('@/utils/database', () => ({ getInboundDocumentSummaries: jest.fn(async () => []) }));
 jest.mock('@/utils/logger', () => ({ logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
-jest.mock('@/utils/feedback', () => ({ feedbackInboundStart: jest.fn(), feedbackError: jest.fn() }));
+jest.mock('@/utils/feedback', () => ({ feedbackAccountSwitched: jest.fn(), feedbackInboundStart: jest.fn(), feedbackError: jest.fn() }));
 jest.mock('@/utils/erpPurchaseReceive', () => ({
   getLocalPurchaseReceiveProgress: jest.requireActual('@/utils/erpPurchaseReceive').getLocalPurchaseReceiveProgress,
   getPendingPurchaseReceivesSnapshot: jest.fn(),
@@ -104,6 +104,8 @@ it('confirms the new purchase account only once even if the same button is press
   await switchAccount();
   expect(mockToast).toHaveBeenCalledTimes(1);
   expect(mockToast).toHaveBeenCalledWith(`已切换到 ${accountB.name}`, 'success');
+  expect(feedbackAccountSwitched).toHaveBeenCalledTimes(1);
+  expect(feedbackAccountSwitched).toHaveBeenCalledWith(accountB.name);
   expect(feedbackError).not.toHaveBeenCalled();
   expect(feedbackInboundStart).not.toHaveBeenCalled();
 });

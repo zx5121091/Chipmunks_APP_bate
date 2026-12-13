@@ -1,6 +1,6 @@
 /**
  * 掌上仓库唯一的作业声音入口。页面仅在结果确定且仍属当前作业时调用。
- * 不从按钮、提示框、ERP 或异常文本推断语音。导航、搜索、取消、切账套和后台任务保持安静。
+ * 不从按钮、提示框、ERP 或异常文本推断语音。导航、搜索、取消和后台任务保持安静。
  */
 import { playFeedback } from './feedbackPlayback';
 
@@ -68,6 +68,8 @@ export const feedbackClearFailed = () => playFeedback('清空失败', 'Error', '
 export const feedbackQuerySuccess = () => playFeedback('查询成功', 'Success');
 export const feedbackQueryFailed = () => playFeedback('查询失败', 'Error', 'urgent');
 export const feedbackSyncComplete = () => playFeedback('已同步', 'Success');
+// 与切单同优先级。等重要提示说完，快速切换只报最后选中的账套，不额外振动。
+export const feedbackAccountSwitched = (name: string) => playFeedback(name, null, 'order-ready');
 
 const printResults = {
   submitted: '已提交',
