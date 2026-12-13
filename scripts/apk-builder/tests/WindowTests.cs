@@ -84,6 +84,7 @@ internal static class WindowTests
             Run("signing-manager-callback-and-no-cmd-control", SigningEntry);
             Run("preview-third-target-and-maintenance-entrypoints", PreviewTarget);
             Run("maintenance-dialogs-load-and-fit", MaintenanceDialogs);
+            Run("history-clear-single-checked-and-all", HistoryClear);
             Run("storage-virtual-list-filter-numeric-sort-and-selection", StorageList);
             Run("cancel-before-background-launch-does-not-run", CancelBeforeLaunch);
             if (selectedTest == null) RealProjectIdlePreview();
@@ -215,6 +216,65 @@ internal static class WindowTests
             }
         }
     }
+    private static void HistoryClear()
+    {
+        bool accept = false;
+        string prompt = null;
+        using (Fixture f = new Fixture("exit 0"))
+        using (var dialog = new BuildToolsWindow(f.DirectoryPath, "history", message => { prompt = message; return accept; })) {
+            string package = Path.Combine(f.DirectoryPath, "update.zip"), log = Path.Combine(f.DirectoryPath, "fixture.log");
+            File.WriteAllText(package, "package"); File.WriteAllText(log, "log"); File.WriteAllText(f.Apk, "apk");
+            for (int i = 0; i < 5; i++) BuildHistory.Append(f.DirectoryPath, new BuildHistoryEntry {
+                Date = "2026-12-14 09:00:00", Target = "APK", Mode = i == 4 ? "发布热更新" : "构建",
+                State = i == 4 ? "未完成" : "成功", Summary = "entry-" + i,
+                ArtifactPath = i == 4 ? package : f.Apk, LogPath = log
+            });
+            EnsureHandles(dialog);
+            var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+            var load = (System.Threading.Tasks.Task)typeof(BuildToolsWindow).GetMethod("LoadContent", flags).Invoke(dialog, null);
+            PumpUntil(() => load.IsCompleted, 10000, "History load timed out.");
+            var table = Descendants(dialog).OfType<DataGridView>().Single();
+            var all = (CheckBox)dialog.Controls.Find("selectAllHistory", true).Single();
+            var clear = (Button)dialog.Controls.Find("clearHistory", true).Single();
+            var status = (Label)dialog.Controls.Find("historyStatus", true).Single();
+            var detail = Descendants(dialog).OfType<TextBox>().Single();
+            var retry = Descendants(dialog).OfType<Button>().Single(b => b.Text == "重新上传此热更新");
+            Action<Control> click = control => control.GetType().GetMethod("OnClick", flags).Invoke(control, new object[] { EventArgs.Empty });
+            Action<int> single = row => typeof(DataGridView).GetMethod("OnCellContentClick", flags).Invoke(table,
+                new object[] { new DataGridViewCellEventArgs(table.Columns["clear"].Index, row) });
+            Action wait = () => PumpUntil(() => table.Enabled, 10000, "History write did not finish.");
+            Assert(table.RowCount == 5 && !clear.Enabled && all.Enabled && retry.Enabled && detail.Text.Contains("entry-4"), "Initial history action state incorrect.");
+            table.Rows[1].Cells["checked"].Value = true;
+            table.Rows[3].Cells["checked"].Value = true;
+            Assert(clear.Enabled && all.CheckState == CheckState.Indeterminate && status.Text.Contains("已勾选 2"), "Selection count incorrect.");
+            dialog.Size = dialog.MinimumSize; dialog.PerformLayout();
+            Screenshot(dialog, "history-checked");
+            Assert(table.Columns["Date"].Width >= table.Rows[0].Cells["Date"].PreferredSize.Width &&
+                clear.Right <= clear.Parent.ClientSize.Width, "History time or clear button clipped.");
+            single(0);
+            Assert(prompt.Contains("1 条") && prompt.Contains("重传") && table.RowCount == 5 && retry.Enabled, "Cancelled removal lost retry or ignored the pending package.");
+            click(clear);
+            Assert(prompt.Contains("2 条") && !prompt.Contains("重传") && BuildHistory.Load(f.DirectoryPath).Count == 5, "Cancel or checked row targeting failed.");
+            accept = true;
+            single(2); wait();
+            Assert(table.RowCount == 4 && status.Text.Contains("已清除 1 条") && status.Text.Contains("已勾选 2") &&
+                Convert.ToBoolean(table.Rows[1].Cells["checked"].Value) && Convert.ToBoolean(table.Rows[2].Cells["checked"].Value),
+                "Single clear affected other selections.");
+            click(clear); wait();
+            Assert(BuildHistory.Load(f.DirectoryPath).Select(entry => entry.Summary).SequenceEqual(new[] { "entry-4", "entry-0" }) &&
+                !clear.Enabled && retry.Enabled && all.CheckState == CheckState.Unchecked, "Batch clear touched unchecked rows.");
+            click(all);
+            Assert(all.Checked && status.Text.Contains("已勾选 2") && clear.Enabled, "Select all failed.");
+            click(all);
+            Assert(!all.Checked && !clear.Enabled, "Deselect all failed.");
+            click(all); click(clear); wait();
+            Assert(prompt.Contains("重传") && !all.Enabled && !clear.Enabled && table.RowCount == 0 && !retry.Enabled &&
+                detail.Text.Contains("暂无任务") && BuildHistory.Load(f.DirectoryPath).Count == 0, "Empty history still offered actions or showed old details.");
+            Assert(File.ReadAllText(package) == "package" && File.ReadAllText(log) == "log" && File.ReadAllText(f.Apk) == "apk",
+                "Clearing tasks altered a package or log.");
+        }
+    }
+
     private static void StorageList()
     {
         using (Fixture f = new Fixture("exit 0"))

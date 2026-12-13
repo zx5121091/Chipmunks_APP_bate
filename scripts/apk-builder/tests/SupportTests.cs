@@ -97,6 +97,29 @@ namespace Chipmunks.ApkBuilder
                     Assert(list.Count == 100 && list[0].Summary == "entry-104" && list[99].Summary == "entry-5", "History cap/order incorrect.");
                     Assert(BuildHistory.Load(Path.Combine(root, "separate-project")).Count == 0, "Different projects share history.");
                 });
+                Test("history clears the selected legacy rows even with duplicate times and identical contents", delegate {
+                    var rows = new[] { "same", "other", "same", "last" }
+                        .Select(text => new { Date = "2026-12-01T11:12:13", State = "Failed", Summary = text }).ToList();
+                    BuildStateFiles.Write(BuildStateFiles.ProjectPath(repo, "history.json"), rows);
+                    var list = BuildHistory.Load(repo);
+                    var remaining = BuildHistory.Remove(repo, list, new List<BuildHistoryEntry> { list[2] });
+                    Assert(remaining.SequenceEqual(new[] { list[0], list[1], list[3] }), "Wrong row removed or surviving selection lost.");
+                    Assert(BuildHistory.Load(repo).Select(row => row.Summary).SequenceEqual(new[] { "same", "other", "last" }), "Single removal was not persisted.");
+                    remaining = BuildHistory.Remove(repo, remaining, new List<BuildHistoryEntry> { remaining[2], remaining[0] });
+                    Assert(remaining.Single() == list[1] && BuildHistory.Load(repo).Single().Summary == "other", "Batch cleared unrelated rows.");
+                    Assert(BuildHistory.Remove(repo, remaining, remaining).Count == 0 && BuildHistory.Load(repo).Count == 0, "Clear all did not persist.");
+                });
+                Test("history rejects stale selections and preserves new tasks", delegate {
+                    BuildHistory.Append(repo, new BuildHistoryEntry { Summary = "previous" });
+                    var stale = BuildHistory.Load(repo);
+                    BuildHistory.Append(repo, new BuildHistoryEntry { Summary = "new" });
+                    Throws(delegate { BuildHistory.Remove(repo, stale, stale); });
+                    var current = BuildHistory.Load(repo);
+                    Throws(delegate { BuildHistory.Remove(repo, current, stale); });
+                    current.Reverse();
+                    Throws(delegate { BuildHistory.Remove(repo, current, current); });
+                    Assert(BuildHistory.Load(repo).Select(row => row.Summary).SequenceEqual(new[] { "new", "previous" }), "Stale selection changed history.");
+                });
                 Test("storage preserves newest and most recent successful APK with metadata", delegate {
                     Write("dist/apk/old_20260101_010101.apk", "old");
                     Write("dist/apk/success_20260102_010101.apk", "last successful");
@@ -115,6 +138,16 @@ namespace Chipmunks.ApkBuilder
                     Assert(!Find(items, "dist/apk/20260102_010101-verification.txt").CanDelete, "Success verification unprotected.");
                     Assert(!Find(items, "logs/android-build/gui/last-success.log").CanDelete, "Success log unprotected.");
                     Assert(items.All(item => item.Path != At("dist/apk/ota-baseline.json")), "Compatibility baseline exposed for cleanup.");
+                    var history = BuildHistory.Load(repo);
+                    BuildHistory.Remove(repo, history, history);
+                    var retained = BuildHistory.LoadAll(repo).Single();
+                    Assert(retained.StorageOnly && retained.Summary == null && retained.Date == null && BuildHistory.Load(repo).Count == 0,
+                        "Clearing history exposed or retained task details.");
+                    BuildHistory.Append(repo, new BuildHistoryEntry { State = "Failed", Summary = "after clear" });
+                    items = BuildStorage.Inventory(repo);
+                    Assert(!Find(items, "dist/apk/success_20260102_010101.apk").CanDelete &&
+                        !Find(items, "dist/apk/20260102_010101-verification.txt").CanDelete &&
+                        !Find(items, "logs/android-build/gui/last-success.log").CanDelete, "Clearing history lost artifact or log protection.");
                     BuildStorage.Delete(repo, Find(items, "dist/apk/old_20260101_010101.apk"));
                     Assert(!File.Exists(At("dist/apk/old_20260101_010101.apk")) && File.Exists(At("dist/apk/new_20260103_010101.apk")), "Selective deletion incorrect.");
                 });
@@ -139,6 +172,11 @@ namespace Chipmunks.ApkBuilder
                     var before = BuildStorage.Scan(repo);
                     Assert(!Find(before, "dist/ota/2026-11-11_01-01").CanDelete, "Reused path authorized a different package.");
                     BuildHistory.Append(repo, new BuildHistoryEntry { Mode = "重新上传热更新", State = "成功", UpdateId = id });
+                    BuildHistory.Append(repo, new BuildHistoryEntry { Mode = "重新上传热更新", State = "成功", UpdateId = Guid.NewGuid().ToString() });
+                    BuildHistory.Append(repo, new BuildHistoryEntry { Mode = "发布热更新", State = "未完成", ArtifactPath = At(pending + "/update.zip") });
+                    var history = BuildHistory.Load(repo);
+                    BuildHistory.Remove(repo, history, history);
+                    Assert(BuildHistory.Load(repo).Count == 0 && File.Exists(At(pending + "/update.zip")), "History removal deleted a pending upload.");
                     var items = BuildStorage.Scan(repo);
                     Assert(Find(items, "dist/ota/2026-11-11_01-01").CanDelete, "Historical OTA not clearable.");
                     Assert(!Find(items, "dist/ota/2026-11-11_01-01_02").CanDelete, "Latest OTA suffix folder unprotected.");

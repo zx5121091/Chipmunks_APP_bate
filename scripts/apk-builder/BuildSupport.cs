@@ -73,29 +73,78 @@ namespace Chipmunks.ApkBuilder
         public long Size { get; set; }
         public string Runtime { get; set; }
         public string Summary { get; set; }
+        public bool StorageOnly { get; set; }
         internal bool IsOtaTask() { return Mode == "发布热更新" || Mode == "重新上传热更新" || Mode == "PublishUpdate"; }
         internal bool IsSuccess() { return State == "成功" || State == "Succeeded"; }
+        internal string StorageGroup() { return (Target ?? "") + "|" + (Mode ?? ""); }
     }
 
     public static class BuildHistory
     {
         private static readonly object Gate = new object();
 
-        public static List<BuildHistoryEntry> Load(string repository)
+        internal static List<BuildHistoryEntry> LoadAll(string repository)
         {
             return BuildStateFiles.Read<List<BuildHistoryEntry>>(BuildStateFiles.ProjectPath(repository, "history.json"))
                 ?? new List<BuildHistoryEntry>();
+        }
+
+        public static List<BuildHistoryEntry> Load(string repository)
+        {
+            return LoadAll(repository).Where(entry => !entry.StorageOnly).ToList();
+        }
+
+        // Keep storage protection in the same atomic write and in original task order.
+        // A newer success supersedes the previous paths, but not a distinct OTA receipt.
+        private static void Save(string repository, List<BuildHistoryEntry> entries)
+        {
+            var groupsWithPaths = new HashSet<string>(entries.Where(entry => entry.IsSuccess() &&
+                (!String.IsNullOrWhiteSpace(entry.ArtifactPath) || !String.IsNullOrWhiteSpace(entry.LogPath))).Select(entry => entry.StorageGroup()));
+            var confirmed = new HashSet<string>();
+            var result = new List<BuildHistoryEntry>();
+            foreach (var entry in entries) {
+                bool newest = entry.IsSuccess() && groupsWithPaths.Remove(entry.StorageGroup());
+                bool receipt = entry.IsSuccess() && entry.IsOtaTask() && !String.IsNullOrEmpty(entry.UpdateId) && confirmed.Add(entry.UpdateId);
+                if (!entry.StorageOnly) result.Add(entry);
+                else if (newest || receipt) result.Add(new BuildHistoryEntry {
+                    StorageOnly = true, Target = entry.Target, Mode = entry.Mode, State = entry.State,
+                    ArtifactPath = newest ? entry.ArtifactPath : null, LogPath = newest ? entry.LogPath : null,
+                    UpdateId = receipt ? entry.UpdateId : null
+                });
+                if (result.Count == 100) break;
+            }
+            BuildStateFiles.Write(BuildStateFiles.ProjectPath(repository, "history.json"), result);
+        }
+
+        internal static List<BuildHistoryEntry> Remove(string repository, List<BuildHistoryEntry> snapshot, List<BuildHistoryEntry> selected)
+        {
+            if (snapshot == null) throw new ArgumentNullException("snapshot");
+            if (selected == null) throw new ArgumentNullException("selected");
+            lock (Gate) {
+                var entries = LoadAll(repository);
+                var visible = entries.Where(entry => !entry.StorageOnly).ToList();
+                var chosen = new HashSet<BuildHistoryEntry>(selected);
+                var json = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
+                if (!chosen.IsSubsetOf(snapshot) || visible.Count != snapshot.Count || json.Serialize(visible) != json.Serialize(snapshot))
+                    throw new InvalidOperationException("任务记录已变化，请刷新后重新选择。");
+                if (chosen.Count == 0) return snapshot;
+                // Legacy records have no ID. Match by position only after verifying the entire snapshot.
+                for (int i = 0; i < visible.Count; i++)
+                    if (chosen.Contains(snapshot[i])) visible[i].StorageOnly = true;
+                Save(repository, entries);
+                return snapshot.Where(entry => !chosen.Contains(entry)).ToList();
+            }
         }
 
         public static void Append(string repository, BuildHistoryEntry entry)
         {
             if (entry == null) throw new ArgumentNullException("entry");
             lock (Gate) {
-                var entries = Load(repository);
+                var entries = LoadAll(repository);
                 if (String.IsNullOrWhiteSpace(entry.Date)) entry.Date = DateTimeOffset.Now.ToString("o", CultureInfo.InvariantCulture);
                 entry.Summary = BuildRunner.ProtectOutput(entry.Summary ?? "");
                 entries.Insert(0, entry);
-                BuildStateFiles.Write(BuildStateFiles.ProjectPath(repository, "history.json"), entries.Take(100).ToList());
+                Save(repository, entries);
             }
         }
     }
@@ -391,8 +440,8 @@ namespace Chipmunks.ApkBuilder
             var verified = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             AssertNoLinks(root, verified);
             var protectedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var successes = BuildHistory.Load(root).Where(entry => entry.IsSuccess()).ToList();
-            foreach (var group in successes.GroupBy(entry => (entry.Target ?? "") + "|" + (entry.Mode ?? ""))) {
+            var successes = BuildHistory.LoadAll(root).Where(entry => entry.IsSuccess()).ToList();
+            foreach (var group in successes.GroupBy(entry => entry.StorageGroup())) {
                 token.ThrowIfCancellationRequested();
                 var entry = group.First();
                 if (!String.IsNullOrWhiteSpace(entry.ArtifactPath)) protectedPaths.Add(Full(entry.ArtifactPath));

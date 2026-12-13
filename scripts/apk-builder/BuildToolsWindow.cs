@@ -35,11 +35,19 @@ namespace Chipmunks.ApkBuilder
         private int storageGeneration;
         private Button rescanButton, stopSizeButton, deleteButton, retryButton, artifactButton;
         private Control storageToolbar;
+        private readonly Func<string, bool> confirmHistoryClear;
+        private readonly CheckBox allHistory = new CheckBox();
+        private readonly Button clearHistory = new Button();
+        private Button historyLog;
+        private bool updatingHistory;
+        private List<BuildHistoryEntry> history = new List<BuildHistoryEntry>();
         internal string RetryPackage { get; private set; }
 
-        internal BuildToolsWindow(string repo, string mode)
+        internal BuildToolsWindow(string repo, string mode, Func<string, bool> confirmClear = null)
         {
             repository = repo; kind = mode;
+            confirmHistoryClear = confirmClear ?? (message => MessageBox.Show(this, message, "清除任务记录",
+                MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.OK);
             Text = mode == "storage" ? "存储管理" : mode == "history" ? "最近任务" : "改动与交付建议";
             Font = new Font("Microsoft YaHei UI", 9F);
             BackColor = Color.FromArgb(238, 243, 248);
@@ -64,7 +72,7 @@ namespace Chipmunks.ApkBuilder
             details.WordWrap = true; details.Dock = DockStyle.Fill; details.BackColor = Color.White;
             details.BorderStyle = BorderStyle.FixedSingle;
             actions.Dock = DockStyle.Fill; actions.WrapContents = false; actions.Padding = new Padding(0, 6, 0, 0);
-            layout.Controls.Add(status, 0, 0);
+            layout.Controls.Add(mode == "history" ? HistoryToolbar() : status, 0, 0);
             Control content = mode == "assessment" ? (Control)details : grid;
             if (mode == "storage") {
                 var storagePanel = new Panel { Dock = DockStyle.Fill };
@@ -94,12 +102,26 @@ namespace Chipmunks.ApkBuilder
             if (mode != "assessment") layout.Controls.Add(details, 0, 2);
             layout.Controls.Add(actions, 0, 3); Controls.Add(layout);
             if (mode == "history") {
-                Column("时间", "Date", 140); Column("目标 / 任务", "Task", 150); Column("结果", "State", 90);
+                grid.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "勾选", Name = "checked",
+                    MinimumWidth = 50, FillWeight = 50, SortMode = DataGridViewColumnSortMode.NotSortable });
+                Column("时间", "Date", 165); Column("目标 / 任务", "Task", 150); Column("结果", "State", 78);
                 Column("更新编号", "UpdateId", 170); Column("大小", "Size", 80);
+                grid.Columns.Add(new DataGridViewLinkColumn { HeaderText = "操作", Name = "clear", Text = "清除",
+                    UseColumnTextForLinkValue = true, TrackVisitedState = false, ReadOnly = true,
+                    FillWeight = 56, MinimumWidth = 52, LinkColor = clearHistory.ForeColor, LinkBehavior = LinkBehavior.HoverUnderline });
                 artifactButton = Button("打开产物文件夹", delegate { OpenSelected(false); });
-                Button("查看日志", delegate { OpenSelected(true); });
+                historyLog = Button("查看日志", delegate { OpenSelected(true); });
                 retryButton = Button("重新上传此热更新", delegate { SelectRetry(); });
-                grid.SelectionChanged += delegate { ShowHistoryDetails(); };
+                grid.CurrentCellChanged += delegate { if (!updatingHistory) ShowHistoryDetails(); };
+                grid.CurrentCellDirtyStateChanged += delegate { if (grid.IsCurrentCellDirty) grid.CommitEdit(DataGridViewDataErrorContexts.Commit); };
+                grid.CellValueChanged += delegate(object sender, DataGridViewCellEventArgs e) {
+                    if (!updatingHistory && e.RowIndex >= 0 && e.ColumnIndex == 0) UpdateHistorySelection();
+                };
+                grid.CellContentClick += async delegate(object sender, DataGridViewCellEventArgs e) {
+                    if (e.RowIndex >= 0 && e.ColumnIndex == grid.Columns["clear"].Index)
+                        await ClearHistory(new List<BuildHistoryEntry> { (BuildHistoryEntry)grid.Rows[e.RowIndex].Tag });
+                };
+                ShowHistoryDetails();
             } else if (mode == "storage") {
                 grid.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "选择", Width = 52, MinimumWidth = 52, FillWeight = 52, Name = "selected" });
                 Column("类型", "Kind", 120); Column("路径", "Path", 450); Column("大小", "Size", 90);
@@ -184,13 +206,7 @@ namespace Chipmunks.ApkBuilder
                 } else if (kind == "history") {
                     var entries = await Task.Run(delegate { return BuildHistory.Load(repository); });
                     if (IsDisposed || Disposing) return;
-                    grid.Rows.Clear();
-                    foreach (var entry in entries) {
-                        int row = grid.Rows.Add(entry.Date, entry.Target + " / " + entry.Mode, entry.State, entry.UpdateId ?? "—", SizeText(entry.Size));
-                        grid.Rows[row].Tag = entry;
-                    }
-                    status.Text = "保留最近任务及结果；重新上传会校验并沿用已生成包的更新编号。";
-                    ShowHistoryDetails();
+                    DisplayHistory(entries);
                 } else {
                     var items = await Task.Run(delegate { return BuildStorage.Inventory(repository, cancellation.Token); });
                     if (IsDisposed || Disposing || generation != storageGeneration) return;
@@ -318,12 +334,112 @@ namespace Chipmunks.ApkBuilder
             if (Object.ReferenceEquals(storageCancellation, cancellation)) storageCancellation = null;
             cancellation.Dispose();
         }
+        private Control HistoryToolbar()
+        {
+            var bar = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty };
+            bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            allHistory.Name = "selectAllHistory"; allHistory.Text = "全选"; allHistory.AutoSize = true;
+            allHistory.Anchor = AnchorStyles.Left; allHistory.AutoCheck = false; allHistory.Enabled = false;
+            allHistory.Click += delegate {
+                grid.EndEdit();
+                bool check = allHistory.CheckState != CheckState.Checked;
+                updatingHistory = true;
+                try { foreach (DataGridViewRow row in grid.Rows) row.Cells["checked"].Value = check; }
+                finally { updatingHistory = false; }
+                UpdateHistorySelection();
+            };
+            status.Name = "historyStatus"; status.AutoEllipsis = true;
+            clearHistory.Name = "clearHistory"; clearHistory.Text = "清除勾选记录"; clearHistory.Enabled = false;
+            clearHistory.FlatStyle = FlatStyle.Flat; clearHistory.BackColor = Color.White;
+            clearHistory.ForeColor = Color.FromArgb(174, 53, 53);
+            clearHistory.FlatAppearance.BorderColor = Color.FromArgb(224, 192, 192);
+            clearHistory.Width = 116; clearHistory.Dock = DockStyle.Fill;
+            clearHistory.Click += async delegate { grid.EndEdit(); await ClearHistory(CheckedHistory()); };
+            bar.Controls.Add(allHistory, 0, 0); bar.Controls.Add(status, 1, 0); bar.Controls.Add(clearHistory, 2, 0);
+            return bar;
+        }
+
+        private List<BuildHistoryEntry> CheckedHistory()
+        {
+            return grid.Rows.Cast<DataGridViewRow>().Where(row => Convert.ToBoolean(row.Cells["checked"].Value))
+                .Select(row => (BuildHistoryEntry)row.Tag).ToList();
+        }
+
+        private void UpdateHistorySelection(int removed = 0)
+        {
+            int count = CheckedHistory().Count;
+            allHistory.Enabled = history.Count > 0;
+            allHistory.CheckState = count == 0 ? CheckState.Unchecked :
+                count == history.Count ? CheckState.Checked : CheckState.Indeterminate;
+            clearHistory.Enabled = count > 0;
+            status.Text = (removed > 0 ? "已清除 " + removed + " 条  ·  " : "") +
+                "共 " + history.Count + " 条，已勾选 " + count + " 条。清除记录会保留产物和日志。";
+        }
+
+        private void DisplayHistory(List<BuildHistoryEntry> entries, List<BuildHistoryEntry> keepChecked = null, int removed = 0)
+        {
+            var focused = Selected<BuildHistoryEntry>();
+            int index = grid.CurrentRow == null ? 0 : grid.CurrentRow.Index;
+            updatingHistory = true;
+            try {
+                history = entries;
+                grid.Rows.Clear();
+                foreach (var entry in history) {
+                    int row = grid.Rows.Add(keepChecked != null && keepChecked.Contains(entry), entry.Date,
+                        entry.Target + " / " + entry.Mode, entry.State, entry.UpdateId ?? "—", SizeText(entry.Size));
+                    grid.Rows[row].Tag = entry;
+                }
+                if (history.Count > 0) {
+                    int kept = history.IndexOf(focused);
+                    grid.CurrentCell = grid.Rows[kept >= 0 ? kept : Math.Min(index, history.Count - 1)].Cells["Date"];
+                }
+            } finally { updatingHistory = false; }
+            ShowHistoryDetails();
+            UpdateHistorySelection(removed);
+        }
+
+        private async Task ClearHistory(List<BuildHistoryEntry> selected)
+        {
+            if (working || selected.Count == 0) return;
+            string message = "确认清除这 " + selected.Count + " 条任务记录？";
+            if (selected.Count == 1) message += "\r\n" + selected[0].Date + "  " + selected[0].Target + " / " + selected[0].Mode;
+            message += "\r\n\r\n仅清除记录，保留构建产物、更新包和日志。";
+            if (selected.Any(CanRetry))
+                message += "\r\n其中有可重传的热更新。清除后将失去对应记录的重传入口，建议先重传。";
+            if (!confirmHistoryClear(message)) return;
+            var keepChecked = CheckedHistory().Except(selected).ToList();
+            working = true;
+            grid.Enabled = actions.Enabled = allHistory.Enabled = clearHistory.Enabled = false;
+            status.Text = "正在清除任务记录…";
+            try {
+                var remaining = await Task.Run(delegate { return BuildHistory.Remove(repository, history, selected); });
+                if (!IsDisposed && !Disposing) DisplayHistory(remaining, keepChecked, selected.Count);
+            } catch (Exception error) {
+                if (!IsDisposed && !Disposing) {
+                    UpdateHistorySelection();
+                    status.Text = "清除失败，请重新打开任务记录后重试。";
+                    details.Text = BuildRunner.ProtectOutput(error.Message);
+                }
+            } finally {
+                working = false;
+                if (!IsDisposed && !Disposing) grid.Enabled = actions.Enabled = true;
+            }
+        }
+
+        private static bool CanRetry(BuildHistoryEntry entry)
+        {
+            return entry != null && entry.IsOtaTask() && !entry.IsSuccess() && File.Exists(entry.ArtifactPath)
+                && String.Equals(Path.GetFileName(entry.ArtifactPath), "update.zip", StringComparison.OrdinalIgnoreCase);
+        }
+
         private void ShowHistoryDetails()
         {
             var entry = Selected<BuildHistoryEntry>();
             artifactButton.Enabled = entry != null && File.Exists(entry.ArtifactPath);
-            retryButton.Enabled = artifactButton.Enabled && entry.IsOtaTask() && !entry.IsSuccess()
-                && String.Equals(Path.GetFileName(entry.ArtifactPath), "update.zip", StringComparison.OrdinalIgnoreCase);
+            historyLog.Enabled = entry != null && File.Exists(entry.LogPath);
+            retryButton.Enabled = CanRetry(entry);
             details.Text = entry == null ? "暂无任务记录。" : BuildRunner.ProtectOutput((entry.Summary ?? "") +
                 "\r\n产物：" + (entry.ArtifactPath ?? "—") + "\r\n日志：" + (entry.LogPath ?? "—") +
                 "\r\n更新编号：" + (entry.UpdateId ?? "—") + "\r\n兼容版本：" + (entry.Runtime ?? "—"));
