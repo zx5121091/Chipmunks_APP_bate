@@ -7,24 +7,38 @@ import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { BorderRadius, BorderWidth, Spacing, Typography, withAlpha } from '@/constants/theme';
 import { rf } from '@/utils/responsive';
 import { useMotionPresence, useRetainedValue } from '@/components/AppMotion';
+import type { FeedbackType } from '@/utils/feedbackTiming';
 
-export type AppPillToastType = 'success' | 'warning' | 'error' | 'info';
+export type AppPillToastType = FeedbackType;
 
 interface AppPillToastProps {
   text: string;
+  errorTitle?: string;
   type?: AppPillToastType;
   bottom?: number;
   style?: StyleProp<ViewStyle>;
   visible?: boolean;
 }
 
-export function AppPillToast({ text: inputText, type: inputType = 'success', bottom, style, visible = true }: AppPillToastProps) {
+// 旧页面已写明「保存失败，请重试」这类短标题时，只调整排版，不猜测原因或改变播报。
+function errorLines(text: string, title?: string) {
+  if (title) return { title, text };
+  const prefix = /^([^，。\n：:]{1,14}(?:失败|异常|无效|未确认|未验证|未加载|已满|未保存|未恢复))[，：:]\s*/.exec(text);
+  return prefix && text.length > prefix[0].length
+    ? { title: prefix[1], text: text.slice(prefix[0].length) }
+    : { title: undefined, text };
+}
+
+export function AppPillToast({ text: inputText, type: inputType = 'success', errorTitle, bottom, style, visible = true }: AppPillToastProps) {
   const { theme } = useTheme();
   const styles = useResponsiveStyles(theme, createStyles);
   const insets = useSafeAreaInsets();
   const { present, progress: anim } = useMotionPresence(visible && Boolean(inputText));
-  const value = useMemo(() => ({ text: inputText, type: inputType }), [inputText, inputType]);
-  const { text, type } = useRetainedValue(visible && Boolean(inputText), value);
+  const value = useMemo(() => ({
+    type: inputType,
+    ...(inputType === 'error' ? errorLines(inputText, errorTitle) : { text: inputText, title: undefined }),
+  }), [inputText, inputType, errorTitle]);
+  const { text, type, title } = useRetainedValue(visible && Boolean(inputText), value);
   if (!present) return null;
 
   const color =
@@ -99,7 +113,12 @@ export function AppPillToast({ text: inputText, type: inputType = 'success', bot
             { color: foregroundColor },
           ]}
         >
-          {text}
+          {title ? (
+            <>
+              <Text style={styles.errorTitle}>{title}</Text>{'\n'}
+              <Text style={styles.errorDetail}>{text}</Text>
+            </>
+          ) : text}
         </Text>
       </Animated.View>
     </Animated.View>
@@ -144,8 +163,17 @@ const createStyles = () => StyleSheet.create({
   },
   text: {
     ...Typography.feedback,
+    flexShrink: 1,
     textAlign: 'center',
     includeFontPadding: false,
+  },
+  errorTitle: {
+    fontSize: rf(16),
+    lineHeight: rf(22),
+    fontWeight: '800',
+  },
+  errorDetail: {
+    fontWeight: '500',
   },
   multilineText: {
     flexShrink: 1,

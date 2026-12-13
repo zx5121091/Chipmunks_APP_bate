@@ -18,14 +18,16 @@ import {
   UiWorkflowSummary,
 } from '@/components/UiRedesign';
 import { WarehouseScanInput, type WarehouseScanInputHandle } from '@/components/WarehouseScanInput';
+import { getWarehouseScanState } from '@/components/warehouseScanState';
 import { WarehouseWorkActions, WarehouseWorkHeader, WarehouseWorkPanel } from '@/components/WarehouseWorkPanel';
 import { WarehouseConnectionStatus } from '@/components/WarehouseConnectionStatus';
 import { createStyles } from './styles';
 import { useCustomAlert } from '@/components/CustomAlert';
+import { scanErrors } from '@/utils/scanErrors';
 import { useSafeRouter, useSafeSearchParams } from '@/hooks/useSafeRouter';
 import { workDraftStorage as AsyncStorage } from '@/utils/workDraftIsolation';
 import { safeJsonParseNullable } from '@/utils/json';
-import { getPortableSetting } from '@/utils/portableSettings';
+import { loadStoredSyncConfig } from '@/utils/syncConfig';
 import { logger } from '@/utils/logger';
 import {
   Warehouse,
@@ -65,11 +67,9 @@ import {
   feedbackOverQuantity,
   feedbackDeleted,
 } from '@/utils/feedback';
-import { useToast } from '@/utils/toast';
 import { useScannerSession } from '@/hooks/useScannerSession';
 import { Str } from '@/resources/strings';
 import { formatDate } from '@/utils/time';
-import { STORAGE_KEYS } from '@/constants/config';
 
 import { formatSyncErrorMessage, syncExcelToComputer } from '@/utils/excel';
 import {
@@ -449,7 +449,7 @@ export default function InboundScreen() {
 
   // 已保存入库记录
   // Toast
-  const { showToast, ToastContainer } = useToast({ persistentErrors: true });
+  const { showToast } = alert;
 
   useEffect(() => {
     scanRecordsRef.current = scanRecords;
@@ -1176,7 +1176,7 @@ export default function InboundScreen() {
             };
           } else {
             logger.warn('[扫码入库] 未检测到匹配的解析规则');
-            showToast('没有匹配的二维码解析规则，请先在设置中配置', 'error');
+            showToast(...scanErrors.noRule);
             void feedbackError('scanInvalid');
             return;
           }
@@ -1241,7 +1241,7 @@ export default function InboundScreen() {
         const normalizedModel = normalizeInboundModel(parsedRecord.model);
         const normalizedVersion = normalizeInboundVersion(parsedRecord.version);
         if (!normalizedModel) {
-          showToast('未识别到型号信息', 'error');
+          showToast(...scanErrors.noModel);
           void feedbackError('modelMissing');
           return;
         }
@@ -1249,7 +1249,7 @@ export default function InboundScreen() {
 
         if (quantity === null) {
           logger.warn('[扫码入库] 要求正整数数量', { codeLength: code.length });
-          showToast('二维码数量无效，请重新扫描', 'error');
+          showToast(...scanErrors.invalidQuantity);
           void feedbackError('quantityInvalid');
           return;
         }
@@ -1663,17 +1663,18 @@ export default function InboundScreen() {
       let syncResult: { success: boolean; skipped: boolean; fileName?: string; message?: string } = { success: false, skipped: true };
       let contentVersion: string | undefined;
       try {
-        const savedSyncConfig = await getPortableSetting(STORAGE_KEYS.SYNC_CONFIG);
-        const syncConfig = savedSyncConfig ? safeJsonParseNullable<SyncConfig>(savedSyncConfig, 'inbound.syncConfig') : null;
-        if (syncConfig?.ip) {
+        const saved = await loadStoredSyncConfig();
+        if (saved.status !== 'missing') {
           const snapshot = await getInboundArchiveSnapshot(inboundNo, currentWarehouse.id, selectedAccountKey || '');
           const expectedIds = new Set(syncedRecordIds);
           if (!snapshot || snapshot.records.length !== expectedIds.size || snapshot.records.some(record => !expectedIds.has(record.id))) {
             throw new Error('本机入库单明细已有变化，请在入库记录中核对并同步');
           }
           contentVersion = inboundSyncContentVersion(snapshot.records, snapshot.archive);
-          syncResult = await syncInboundSnapshot(snapshot.records, currentWarehouse, inboundNo,
-            snapshot.sharedFileName, syncConfig, snapshot.archive);
+          syncResult = saved.status === 'invalid'
+            ? { success: false, skipped: false, message: saved.message }
+            : await syncInboundSnapshot(snapshot.records, currentWarehouse, inboundNo,
+              snapshot.sharedFileName, saved.config, snapshot.archive);
         }
       } catch (syncError) {
         logger.warn('[handleSaveInbound] 入库已保存，但同步流程异常:', syncError);
@@ -1876,20 +1877,18 @@ export default function InboundScreen() {
 
   // 计算已确认数量
   const confirmedCount = confirmedGroups.size;
-  const currentInboundStep = scanRecords.length === 0 ? 'scan' : 'review';
   const hasPausedScans = pausedScanCount > 0;
   const draftWritePaused = hasPausedScans && pausedScanScopeRef.current?.reason === 'draft-write';
-  const currentInboundPlaceholder = draftWritePaused
-    ? `待保存 ${pausedScanCount} 条，点右侧重试`
-    : hasPausedScans
-      ? `待处理 ${pausedScanCount} 条，点右侧继续`
-      : erpVoucherLoading
-        ? '正在读取ERP采购入库单...'
-        : erpVoucherError
-          ? 'ERP采购入库单加载失败'
-          : currentInboundStep === 'scan'
-            ? '持续扫描物料二维码'
-            : '继续扫描或确认保存';
+  const scanState = getWarehouseScanState('inbound',
+    hasPausedScans ? { kind: draftWritePaused ? 'retrySave' : 'resume', count: pausedScanCount }
+    : erpVoucherLoading ? { kind: 'loading', message: '正在读取ERP采购入库单' }
+    : erpVoucherError ? { kind: 'prompt', placeholder: 'ERP采购入库单加载失败' }
+    : {
+      kind: 'prompt',
+      placeholder: scanRecords.length === 0 ? '持续扫描物料二维码' : '继续扫描或确认保存',
+      statusLabel: erpVoucher ? '采购入库扫码核对' : scanRecords.length === 0 ? '入库扫码录入' : '继续扫码或确认保存',
+    }
+  );
 
   // 入库作业按型号聚合；不同版本保留在展开明细中，不重复计算型号数。
   const aggregatedRecords = useMemo(() => {
@@ -2175,34 +2174,19 @@ export default function InboundScreen() {
 
         {/* 扫码输入 */}
         <WarehouseScanInput
+          {...scanState}
           inputRef={inputRef}
           rejectionScope={`${inboundDraftScope}:${currentWarehouse?.id ?? ''}`}
           active={inputValue.length > 0}
           processing={erpVoucherLoading || saving}
-          statusLabel={
-            draftWritePaused
-              ? `暂存失败 · 待保存 ${pausedScanCount} 条`
-              : hasPausedScans
-                ? `待处理 ${pausedScanCount} 条已暂停`
-                : erpVoucherLoading
-                  ? '正在读取ERP采购入库单'
-                  : erpVoucher
-                    ? '采购入库扫码核对'
-                    : currentInboundStep === 'scan'
-                      ? '入库扫码录入'
-                      : '继续扫码或确认保存'
-          }
           value={inputValue}
           onChangeText={handleInputChange}
           onSubmitEditing={handleSubmitEditing}
-          placeholder={currentInboundPlaceholder}
           placeholderTextColor={theme.textMuted}
           autoCapitalize="none"
           autoFocus={!alert.visible}
           editable={draftReady && !saving && !erpVoucherLoading && Boolean(erpVoucher)}
           showSoftInputOnFocus={false}
-          actionIcon={draftWritePaused ? 'rotate-cw' : hasPausedScans ? 'play' : undefined}
-          actionLabel={draftWritePaused ? '重试保存扫码' : hasPausedScans ? '继续处理待扫码队列' : '提交入库扫码内容'}
           actionDisabled={!draftReady || !erpVoucher || saving || (draftWritePaused && scanBusy)}
           actionLoading={erpVoucherLoading || (draftWritePaused && scanBusy)}
           onActionPress={() => {
@@ -2285,7 +2269,6 @@ export default function InboundScreen() {
         </WarehouseWorkPanel>
 
         {alert.AlertComponent}
-        <ToastContainer />
       </View>
     </Screen>
   );

@@ -7,6 +7,7 @@ import { AppEmptyState } from '@/components/AppEmptyState';
 import { Screen } from '@/components/Screen';
 import { UiPageHeader, UiWorkflowSummary } from '@/components/UiRedesign';
 import { WarehouseScanInput, type WarehouseScanInputHandle } from '@/components/WarehouseScanInput';
+import { getWarehouseScanState } from '@/components/warehouseScanState';
 import { useToast } from '@/utils/toast';
 import { notifyAccountSwitch, WarehouseAccountRow, WarehouseWorkError, WarehouseWorkHeader, WarehouseWorkLoading, WarehouseWorkPanel } from '@/components/WarehouseWorkPanel';
 import { useTheme } from '@/hooks/useTheme';
@@ -384,6 +385,12 @@ export default function StockQueryScreen() {
     []
   );
 
+  const scanState = getWarehouseScanState('stockQuery',
+    querying ? { kind: 'loading', message: '正在查询ERP库存' }
+    : !selectedAccountAvailable ? { kind: 'unavailable', accountName: selectedAccount.name }
+    : { kind: 'prompt', placeholder: '扫描物料二维码', statusLabel: '库存扫码查询' }
+  );
+
   return (
     <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
       <View style={styles.container}>
@@ -402,32 +409,18 @@ export default function StockQueryScreen() {
         <WarehouseAccountRow selected={selectedAccount} busy={querying} onChange={handleAccountChange} />
 
         <WarehouseScanInput
+          {...scanState}
           inputRef={inputRef}
           active={inputValue.length > 0 || querying}
           processing={querying}
           acceptInputWhileProcessing
-          statusLabel={
-            querying
-              ? '正在查询ERP库存'
-              : selectedAccountAvailable
-                ? '库存扫码查询'
-                : `${selectedAccount.name}账套暂未开放`
-          }
           value={inputValue}
           onChangeText={handleInputChange}
           onSubmitEditing={handleSubmitEditing}
-          placeholder={
-            querying
-              ? '正在查询ERP库存...'
-              : selectedAccountAvailable
-                ? '扫描物料二维码'
-                : `${selectedAccount.name}账套暂未开放`
-          }
           placeholderTextColor={theme.textMuted}
           autoCapitalize="none"
           editable={selectedAccountAvailable}
           showSoftInputOnFocus={false}
-          actionLabel="查询ERP库存"
           actionDisabled={!selectedAccountAvailable}
           actionLoading={querying}
           onActionPress={() => {

@@ -23,8 +23,10 @@ import {
   UiWorkflowSummary,
 } from '@/components/UiRedesign';
 import { WarehouseScanInput, type WarehouseScanInputHandle } from '@/components/WarehouseScanInput';
+import { getWarehouseScanState } from '@/components/warehouseScanState';
 import { notifyAccountSwitch, WarehouseAccountRow, WarehouseWorkActions, WarehouseWorkHeader, WarehouseWorkPanel } from '@/components/WarehouseWorkPanel';
 import { useCustomAlert } from '@/components/CustomAlert';
+import { scanErrors } from '@/utils/scanErrors';
 import { createStyles } from './styles';
 import { useSafeRouter } from '@/hooks/useSafeRouter';
 import { useHardwareBack } from '@/hooks/useHardwareBack';
@@ -68,12 +70,10 @@ import {
   feedbackNotBound,
   feedbackDeleted,
 } from '@/utils/feedback';
-import { useToast } from '@/utils/toast';
 import { workDraftStorage as AsyncStorage } from '@/utils/workDraftIsolation';
 import { safeJsonParseNullable } from '@/utils/json';
-import { getPortableSetting } from '@/utils/portableSettings';
+import { loadStoredSyncConfig } from '@/utils/syncConfig';
 import { formatDate, getISODateTime } from '@/utils/time';
-import { STORAGE_KEYS, SyncConfig } from '@/constants/config';
 import { formatSyncErrorMessage, syncExcelToComputer } from '@/utils/excel';
 import {
   buildInventoryExportFileNameFromNo,
@@ -186,9 +186,8 @@ export default function InventoryScreen() {
   const styles = useResponsiveStyles(theme, createStyles);
   const quantityModalStyles = useResponsiveStyles(theme, createQuantityModalStyles);
   const router = useSafeRouter();
-  const { showToast, ToastContainer } = useToast({ persistentErrors: true });
   const alert = useCustomAlert({ persistentErrors: true });
-  const { showConfirm } = alert;
+  const { showConfirm, showToast } = alert;
 
   const [selectedAccount, setSelectedAccount] = useState<ErpAccountConfig>(ERP_ACCOUNTS[0]);
   const selectedAccountRef = useRef<ErpAccountConfig>(ERP_ACCOUNTS[0]);
@@ -870,7 +869,7 @@ export default function InventoryScreen() {
         const rule = internal ? null : await detectRule(code, rules);
         if (!isCurrent()) return;
         if (!rule && !internal) {
-          showToast('没有匹配的二维码解析规则，请先在设置中配置', 'error');
+          showToast(...scanErrors.noRule);
           logger.error('[盘点] 无法识别二维码格式', { codeLength: code.length });
           void feedbackError('scanInvalid');
           return;
@@ -891,7 +890,7 @@ export default function InventoryScreen() {
         const version = standardFields.version || '';
 
         if (!model) {
-          showToast('未识别到型号信息', 'error');
+          showToast(...scanErrors.noModel);
           void feedbackError('modelMissing');
           logger.error('[盘点] 无法识别型号信息');
           return;
@@ -899,7 +898,7 @@ export default function InventoryScreen() {
 
         if (quantity === null) {
           logger.warn('[盘点] 要求正整数数量', { codeLength: code.length });
-          showToast('二维码数量无效，请重新扫描', 'error');
+          showToast(...scanErrors.invalidQuantity);
           void feedbackError('quantityInvalid');
           return;
         }
@@ -1089,21 +1088,16 @@ export default function InventoryScreen() {
     checkNo: string,
     recordIds: readonly string[],
   ): Promise<{ success: boolean; skipped: boolean; fileName?: string; message?: string }> => {
-    const savedSyncConfig = await getPortableSetting(STORAGE_KEYS.SYNC_CONFIG);
-    const syncConfig = savedSyncConfig
-      ? safeJsonParseNullable<SyncConfig>(savedSyncConfig, 'inventory.syncConfig')
-      : null;
-
-    if (!syncConfig?.ip) {
-      return { success: false, skipped: true };
-    }
+    const saved = await loadStoredSyncConfig();
+    if (saved.status === 'missing') return { success: false, skipped: true };
+    if (saved.status === 'invalid') return { success: false, skipped: false, message: saved.message };
 
     const fileName = buildInventoryExportFileNameFromNo(warehouse.name, mode, checkNo);
     const archive = await getInventoryCheckArchiveSnapshot(checkNo, warehouse.id, recordIds);
     const result = await syncExcelToComputer(
       buildInventorySheets(records),
       '/inventory',
-      syncConfig,
+      saved.config,
       undefined,
       undefined,
       undefined,
@@ -1398,24 +1392,18 @@ export default function InventoryScreen() {
   };
 
   const totalDraftCount = scanRecords.length;
-  const currentInventoryStep =
-    scanRecords.length === 0
-      ? 'scan'
-      : quantityModalVisible
-        ? 'adjust'
-        : 'review';
-  const currentInventoryPlaceholder =
-    pausedScanCount > 0
-      ? ruleConflictPaused ? `规则冲突，待处理 ${pausedScanCount} 条` : `待保存 ${pausedScanCount} 条，点右侧重试`
-      : saving
-      ? reconciliationProgress || '正在准备库存核对…'
-      : !selectedAccountAvailable
-      ? `${selectedAccount.name}账套暂未开放`
-      : currentInventoryStep === 'scan'
-      ? '持续扫描盘点二维码'
-      : currentInventoryStep === 'adjust'
-        ? '调整实际数量'
-        : '继续扫码或完成盘点';
+  const scanState = getWarehouseScanState('inventory',
+    pausedScanCount > 0 ? { kind: ruleConflictPaused ? 'ruleConflict' : 'retrySave', count: pausedScanCount }
+    : saving ? {
+      kind: 'prompt',
+      placeholder: reconciliationProgress || '正在准备库存核对…',
+      statusLabel: reconciliationProgress || '正在核对ERP库存',
+    }
+    : !selectedAccountAvailable ? { kind: 'unavailable', accountName: selectedAccount.name }
+    : scanRecords.length === 0 ? { kind: 'prompt', placeholder: '持续扫描盘点二维码', statusLabel: '盘点扫码录入' }
+    : quantityModalVisible ? { kind: 'prompt', placeholder: '调整实际数量' }
+    : { kind: 'prompt', placeholder: '继续扫码或完成盘点', statusLabel: '继续扫码或确认盘点' }
+  );
 
   // 普通标签按型号和版本汇总，内部标签按存货编码区分同名物料。
   const aggregatedRecords = useMemo<InventoryAggregatedRecord[]>(() => {
@@ -1666,33 +1654,18 @@ export default function InventoryScreen() {
 
         {/* 扫码输入 */}
         <WarehouseScanInput
+          {...scanState}
           inputRef={inputRef}
           rejectionScope={`${selectedAccount.key}:${currentWarehouse.id}`}
           active={inputValue.length > 0}
-          statusLabel={
-            pausedScanCount > 0
-              ? currentInventoryPlaceholder
-              : saving
-              ? reconciliationProgress || '正在核对ERP库存'
-              : !selectedAccountAvailable
-              ? '当前账套暂未开放'
-              : currentInventoryStep === 'scan'
-              ? '盘点扫码录入'
-              : currentInventoryStep === 'adjust'
-                ? '调整实际数量'
-                : '继续扫码或确认盘点'
-          }
           value={inputValue}
           editable={draftReady && selectedAccountAvailable && !saving && !saveConfirmVisible}
           onChangeText={handleInputChange}
           onSubmitEditing={handleSubmitEditing}
-          placeholder={currentInventoryPlaceholder}
           placeholderTextColor={theme.textMuted}
           autoCapitalize="none"
           autoFocus={!quantityModalVisible && !saveConfirmVisible && !alert.visible}
           showSoftInputOnFocus={false}
-          actionIcon={pausedScanCount > 0 ? 'rotate-cw' : undefined}
-          actionLabel={ruleConflictPaused ? '继续处理待盘扫码' : pausedScanCount > 0 ? '重试保存扫码' : '提交盘点扫码内容'}
           actionDisabled={!draftReady || !selectedAccountAvailable || saving || (pausedScanCount > 0 && scanBusy)}
           actionLoading={saving || (pausedScanCount > 0 && scanBusy)}
           onActionPress={() => {
@@ -1825,7 +1798,6 @@ export default function InventoryScreen() {
           </AppModalViewport>
         </> : null}</Modal>}
         {alert.AlertComponent}
-        <ToastContainer />
       </View>
     </Screen>
   );

@@ -77,7 +77,8 @@ jest.mock('@/components/WarehouseScanInput', () => {
   } };
 });
 jest.mock('@/components/CustomAlert', () => {
-  const alert = { showAlert: jest.fn(), showConfirm: jest.fn(), AlertComponent: null };
+  const alert = { showAlert: jest.fn(), showConfirm: jest.fn(), AlertComponent: null,
+    showToast: require('@/utils/toast').useToast().showToast };
   return { useCustomAlert: () => ({ ...alert }) };
 });
 jest.mock('@/utils/ruleConflictDiagnosis', () => ({
@@ -454,7 +455,9 @@ it('preserves the conflicting scan and the queued scans in order through repeate
 
   const parsedCodes = () => jest.mocked(database.detectRule).mock.calls.map(([raw]) => raw);
   expect(parsedCodes()).toEqual([saved, conflict]);
-  expect(scanner().props.placeholder).toBe('待处理 3 条，点右侧继续');
+  expect(scanner().props).toMatchObject({
+    placeholder: '待处理 3 条，点右侧继续', statusLabel: '待处理 3 条已暂停', actionIcon: 'play',
+  });
   expect(complete().props.disabled).toBe(true);
   expect(feedbackSuccess).toHaveBeenCalledTimes(1);
   await scan(late);
@@ -629,7 +632,7 @@ it('can leave pre-commit ERP verification without submitting an inbound receipt'
 
 it('protects an inbound commit and permits departure while the saved receipt is syncing', async () => {
   jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(100));
-  await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1' }));
+  await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1', port: '8080' }));
   let finishSync!: (result: Awaited<ReturnType<typeof syncExcelToComputer>>) => void;
   jest.mocked(syncExcelToComputer).mockReturnValueOnce(new Promise(resolve => { finishSync = resolve; }));
   await mount();
@@ -1290,7 +1293,9 @@ it('retains failed and queued inbound scans until an explicit retry saves them i
   await tick();
 
   expect(feedbackError).toHaveBeenCalledWith('draftUnconfirmed');
-  expect(scanner().props.placeholder).toBe('待保存 3 条，点右侧重试');
+  expect(scanner().props).toMatchObject({
+    placeholder: '待保存 3 条，点右侧重试', statusLabel: '暂存未确认 · 待保存 3 条', actionIcon: 'rotate-cw',
+  });
   expect(scanner().props.editable).toBe(true);
   expect(scanner().props.actionLabel).toBe('重试保存扫码');
   await scan(late);
@@ -1593,7 +1598,7 @@ it('resumes saved quantity, exports the full cumulative receipt and only saves n
   jest.mocked(database.getInboundRecordsByNo).mockResolvedValue([previous]);
   jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(100));
   jest.mocked(database.parseWithRule).mockReturnValue({ standardFields: { model: 'Model A', quantity: '40', traceNo: 'NEW-TRACE' }, customFields: {} });
-  await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1' }));
+  await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1', port: '8080' }));
   jest.mocked(syncExcelToComputer).mockResolvedValue({ success: true, fileName: 'receipt.xlsx' });
   await mount();
   await scan();
@@ -1610,9 +1615,21 @@ it('resumes saved quantity, exports the full cumulative receipt and only saves n
   });
 });
 
-it('warns about local receipt failure after a completed inbound file reached the computer', async () => {
+it('saves inbound locally and warns without sending a file when the helper port field is missing', async () => {
   jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(100));
   await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1' }));
+  await mount();
+  await scan();
+  await act(async () => { await complete().props.onPress(); });
+  expect(database.addInboundRecordsBatch).toHaveBeenCalledTimes(1);
+  expect(syncExcelToComputer).not.toHaveBeenCalled();
+  expect(feedbackWarning).toHaveBeenCalledWith('savedPendingSync');
+  expect(feedbackInboundComplete).not.toHaveBeenCalled();
+});
+
+it('warns about local receipt failure after a completed inbound file reached the computer', async () => {
+  jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(100));
+  await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1', port: '8080' }));
   jest.mocked(syncExcelToComputer).mockResolvedValueOnce({ success: true, fileName: 'accepted.xlsx' });
   jest.mocked(database.updateInboundDocumentSyncStatus).mockRejectedValueOnce(new Error('storage busy'));
   await mount();
@@ -1627,7 +1644,7 @@ it('warns about local receipt failure after a completed inbound file reached the
 it.each([[100, 'savedPendingSync'], [200, 'inboundPartialPendingSync']] as const)(
   'announces a saved receipt with pending sync once for ERP quantity %i', async (quantity, event) => {
     jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(quantity));
-    await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1' }));
+    await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1', port: '8080' }));
     jest.mocked(syncExcelToComputer).mockResolvedValueOnce({ success: false, message: 'offline' });
     await mount();
     await scan();

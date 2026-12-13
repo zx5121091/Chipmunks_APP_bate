@@ -1,65 +1,37 @@
 import { useDocumentDetails } from '@/hooks/useDocumentDetails';
-import { receiptWarning, recordAcceptedDocument, repairAcceptedDocument } from '@/utils/documentSyncReceipt';
+import { useDocumentResync } from '@/hooks/useDocumentResync';
+import { readInventoryResync } from '@/utils/documentResync';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { UiPageHeader } from '@/components/UiRedesign';
-import { HistoryScopeBar, HistoryScopePicker } from '@/screens/inbound-records/HistoryScope';
-import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FlatList, RefreshControl, Text, View } from 'react-native';
+import { HistoryScopeFilter } from '@/components/history/HistoryScope';
+import { HistoryDocumentList, type HistoryDisplay } from '@/components/history/HistoryDocumentList';
+import { formatHistoryQuantity as formatQuantity } from '@/components/history/HistoryDocumentContent';
+import { createStyles } from '@/components/history/styles';
+import { useHistoryGroupExpansion, type HistoryDetailGroup } from '@/hooks/useHistoryRows';
+import { useCallback, useRef, useState } from 'react';
+import { View } from 'react-native';
 import { useFocusEffect } from 'expo-router';
-import { AppIcon } from '@/components/AppIcon';
-import { AppEmptyState } from '@/components/AppEmptyState';
-import { AppPillToast, AppPillToastType } from '@/components/AppPillToast';
 import { Screen } from '@/components/Screen';
-import { formatHistoryQuantity as formatQuantity, HistoryDocumentContent } from '@/screens/inbound-records/HistoryDocumentContent';
 import { useCustomAlert } from '@/components/CustomAlert';
 import { useSafeRouter } from '@/hooks/useSafeRouter';
 import { useTheme } from '@/hooks/useTheme';
-import { useHardwareBack } from '@/hooks/useHardwareBack';
 import { useDocumentTarget } from '@/hooks/useDocumentTarget';
-import { feedbackDeleted, feedbackError, feedbackSyncComplete, feedbackWarning } from '@/utils/feedback';
+import { feedbackDeleted, feedbackError } from '@/utils/feedback';
 import { recordDeletionDetail } from '@/utils/recordDeletionDetail';
 import {
   deleteInventoryCheckDocument,
   deleteInventoryCheckRecord,
   getInventoryCheckDocumentSummaries,
   getInventoryCheckRecordsByNo,
-  getInventoryCheckArchiveSnapshot,
-  getInternalLabelSpecifications,
   InventoryCheckDocumentSummary,
   InventoryCheckRecord,
-  updateInventoryCheckDocumentSyncStatus,
 } from '@/utils/database';
 import {
   ERP_ACCOUNTS,
-  type ErpAccountConfig,
   type ErpAccountKey,
 } from '@/utils/erpAccounts';
-import { formatSyncErrorMessage, syncExcelToComputer } from '@/utils/excel';
-import {
-  buildInventoryExportFileNameFromNo,
-  buildInventorySheets,
-  type InventoryExportRecord,
-} from '@/utils/inventoryExport';
-import { STORAGE_KEYS, type SyncConfig } from '@/constants/config';
-import { safeJsonParseNullable } from '@/utils/json';
-import { getPortableSetting } from '@/utils/portableSettings';
-import { isInternalLabelPackageKey } from '@/utils/internalLabelCode';
-import { createStyles } from './styles';
-import { useHistoryRows, type HistoryDetailRow } from '@/screens/inbound-records/useHistoryRows';
 
-type NoticeType = AppPillToastType;
-type InventoryDetailGroup = {
-  key: string;
-  inventoryCode: string;
-  model: string;
-  version: string;
-  records: InventoryCheckRecord[];
-  totalQuantity: number;
-};
-
-type DetailRow = HistoryDetailRow<InventoryCheckDocumentSummary, InventoryDetailGroup, InventoryCheckRecord>;
-type HistoryRow = InventoryCheckDocumentSummary | DetailRow;
+type InventoryDetailGroup = HistoryDetailGroup<InventoryCheckRecord>;
 
 const getDocumentKey = (
   item: Pick<InventoryCheckDocumentSummary, 'warehouse_id' | 'check_no'>
@@ -80,21 +52,6 @@ const getEffectiveQuantity = (record: InventoryCheckRecord) => {
 
 const getDocumentAccountLabel = (item: InventoryCheckDocumentSummary) =>
   item.erp_account_name?.trim() || '未记录账套';
-
-const isSyncConfig = (value: unknown): value is SyncConfig => {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    typeof (value as SyncConfig).ip === 'string' &&
-    typeof (value as SyncConfig).port === 'string'
-  );
-};
-
-const getStoredSyncConfig = async (): Promise<SyncConfig | null> => {
-  const saved = await getPortableSetting(STORAGE_KEYS.SYNC_CONFIG);
-  if (!saved) return null;
-  return safeJsonParseNullable<SyncConfig>(saved, 'inventoryRecords.syncConfig', isSyncConfig);
-};
 
 function getDetailGroups(records: InventoryCheckRecord[]): InventoryDetailGroup[] {
   const groupMap = new Map<string, InventoryDetailGroup>();
@@ -127,10 +84,23 @@ function getDetailGroups(records: InventoryCheckRecord[]): InventoryDetailGroup[
   });
 }
 
+const historyDisplay: HistoryDisplay<InventoryCheckDocumentSummary, InventoryCheckRecord> = {
+  title: '盘点记录',
+  emptyDescription: '确认盘点后，会在这里按盘点单归档。',
+  icon: 'check-square',
+  quantityLabel: '实盘',
+  formatQuantity: record => `实盘 ${formatQuantity(getEffectiveQuantity(record))}`,
+  header: item => ({
+    number: item.check_no,
+    date: item.check_date,
+    accountLabel: getDocumentAccountLabel(item),
+  }),
+};
+
 export default function InventoryRecordsScreen() {
   const { theme, isDark } = useTheme();
   const router = useSafeRouter();
-  const { showConfirm, AlertComponent } = useCustomAlert();
+  const { showConfirm, showToast: showNotice, AlertComponent } = useCustomAlert({ bottom: 28 });
   const styles = useResponsiveStyles(theme, createStyles);
 
   const [selectedAccountKey, setSelectedAccountKey] = useState<ErpAccountKey | null>(null);
@@ -140,50 +110,9 @@ export default function InventoryRecordsScreen() {
   const documentRequestRef = useRef(0);
   const [documents, setDocuments] = useState<InventoryCheckDocumentSummary[]>([]);
   const [documentsLoaded, setDocumentsLoaded] = useState(false);
-  const [expandedDetailGroupKeys, setExpandedDetailGroupKeys] = useState<Set<string>>(new Set());
-  const [showAccountPicker, setShowAccountPicker] = useState(false);
+  const { expandedDetailGroupKeys, setExpandedDetailGroupKeys, toggleDetailGroup } = useHistoryGroupExpansion();
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [syncingKeys, setSyncingKeys] = useState<Set<string>>(new Set());
-  const syncingKeysRef = useRef(new Set<string>());
-  const [notice, setNotice] = useState<{ text: string; type: NoticeType } | null>(null);
-  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useHardwareBack(useCallback(() => {
-    if (!showAccountPicker) return false;
-    setShowAccountPicker(false);
-    return true;
-  }, [showAccountPicker]));
-
-  const showNotice = useCallback((text: string, type: NoticeType = 'success') => {
-    if (noticeTimerRef.current) {
-      clearTimeout(noticeTimerRef.current);
-    }
-
-    setNotice({ text, type });
-    noticeTimerRef.current = setTimeout(() => {
-      setNotice(null);
-      noticeTimerRef.current = null;
-    }, type === 'error' ? 2800 : type === 'warning' ? 2400 : 2200);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (noticeTimerRef.current) {
-        clearTimeout(noticeTimerRef.current);
-      }
-    };
-  }, []);
-
-  const selectedAccountName = useMemo(() => {
-    if (!selectedAccountKey) return '全部账套';
-    return ERP_ACCOUNTS.find((item) => item.key === selectedAccountKey)?.name || '当前账套';
-  }, [selectedAccountKey]);
-
-  const totalInfo = useMemo(() => {
-    const documentCount = documents.length;
-    return { documentCount };
-  }, [documents]);
 
   const capturePageOwner = useCallback((accountKey: ErpAccountKey | null) => {
     const sessionId = pageSessionRef.current;
@@ -191,7 +120,7 @@ export default function InventoryRecordsScreen() {
       selectedAccountRef.current === accountKey;
   }, []);
 
-  const onDetailReadFailure = useCallback(() => showNotice('明细加载失败，请点击单据重试', 'error'), [showNotice]);
+  const onDetailReadFailure = useCallback(() => showNotice('请点击单据重试', 'error', '明细加载失败'), [showNotice]);
   const { detailsByKey, expandedKeys, expandedKeysRef, toggle, refreshDetails, discardPending, removeCachedRow } =
     useDocumentDetails(getDocumentKey, readDocumentRows, getDetailGroups, onDetailReadFailure);
 
@@ -224,12 +153,19 @@ export default function InventoryRecordsScreen() {
     }
   }, [capturePageOwner, refreshDetails, showNotice]);
 
+  const refreshDocumentSummaries = useCallback(() => loadDocuments(selectedAccountKey, false, true),
+    [loadDocuments, selectedAccountKey]);
+  const { handleResyncDocument, syncingKeys, refreshSyncingKeys } = useDocumentResync({
+    name: '盘点单', getDocumentKey, readSnapshot: readInventoryResync,
+    filter: selectedAccountKey, capturePageOwner, pageActiveRef, refresh: refreshDocumentSummaries, showNotice,
+  });
+
   useFocusEffect(
     useCallback(() => {
       pageActiveRef.current = true;
       const sessionId = ++pageSessionRef.current;
       discardPending();
-      setSyncingKeys(new Set(syncingKeysRef.current));
+      refreshSyncingKeys();
       void loadDocuments(selectedAccountKey);
 
       return () => {
@@ -238,7 +174,7 @@ export default function InventoryRecordsScreen() {
         pageSessionRef.current += 1;
         documentRequestRef.current += 1;
       };
-    }, [loadDocuments, selectedAccountKey, discardPending])
+    }, [loadDocuments, selectedAccountKey, discardPending, refreshSyncingKeys])
   );
 
   const handleRefresh = useCallback(async () => {
@@ -266,10 +202,9 @@ export default function InventoryRecordsScreen() {
       documentRequestRef.current += 1;
     }
     setSelectedAccountKey(accountKey);
-    setShowAccountPicker(false);
     refreshDetails([], capturePageOwner(selectedAccountRef.current));
     setExpandedDetailGroupKeys(new Set());
-  }, [capturePageOwner, clearTarget, refreshDetails]);
+  }, [capturePageOwner, clearTarget, refreshDetails, setExpandedDetailGroupKeys]);
 
   const reloadAfterDelete = useCallback(async (documentKey: string) => {
     const result = await loadDocuments(selectedAccountKey, false, true);
@@ -280,7 +215,7 @@ export default function InventoryRecordsScreen() {
       ));
     }
     return true;
-  }, [loadDocuments, selectedAccountKey]);
+  }, [loadDocuments, selectedAccountKey, setExpandedDetailGroupKeys]);
 
   const handleDeleteDocument = useCallback((item: InventoryCheckDocumentSummary) => {
     const key = getDocumentKey(item);
@@ -297,7 +232,7 @@ export default function InventoryRecordsScreen() {
             void feedbackDeleted();
           } catch {
             if (ownsPage()) {
-              showNotice('删除失败', 'error');
+              showNotice('请刷新后核对单据', 'error', '整单删除失败');
               void feedbackError('deleteFailed');
             }
           }
@@ -327,7 +262,7 @@ export default function InventoryRecordsScreen() {
             void feedbackDeleted();
           } catch {
             if (ownsPage()) {
-              showNotice('删除失败', 'error');
+              showNotice('请刷新后核对明细', 'error', '明细删除失败');
               void feedbackError('deleteFailed');
             }
           }
@@ -337,355 +272,33 @@ export default function InventoryRecordsScreen() {
     );
   }, [showConfirm, capturePageOwner, reloadAfterDelete, removeCachedRow, selectedAccountKey, showNotice]);
 
-  const refreshDocumentSummaries = useCallback(async () => {
-    return loadDocuments(selectedAccountKey, false, true);
-  }, [loadDocuments, selectedAccountKey]);
-
-  const handleResyncDocument = useCallback((item: InventoryCheckDocumentSummary) => {
-    const key = getDocumentKey(item);
-    const ownsPage = capturePageOwner(selectedAccountKey);
-    if (!ownsPage() || syncingKeysRef.current.has(key)) return;
-    // Lock before the first await so rapid taps cannot submit the same document twice.
-    syncingKeysRef.current.add(key);
-
-    void (async () => {
-      setSyncingKeys((prev) => new Set(prev).add(key));
-
-      let computerAccepted = false;
-      let submittedIds: string[] | undefined;
-      try {
-        const records = await getInventoryCheckRecordsByNo(item.check_no, item.warehouse_id);
-        if (!ownsPage()) return;
-        if (records.length === 0) {
-          showNotice('该盘点单没有可同步明细', 'warning');
-          void feedbackWarning('syncFailed');
-          return;
-        }
-        const scope = { type: 'inventory' as const, no: item.check_no, warehouseId: item.warehouse_id };
-        const ids = records.map(record => record.id);
-        const repaired = await repairAcceptedDocument(scope, ids);
-        if (!ownsPage()) return;
-        if (repaired !== 'none') {
-          if (repaired === 'saved') {
-            computerAccepted = true;
-            showNotice('电脑此前已接收文件，本机同步状态已补记', 'success');
-            void feedbackSyncComplete();
-            await refreshDocumentSummaries();
-          } else {
-            showNotice('暂时无法补记或核对本机回执，请稍后重试。本次未重新发送文件。', 'warning');
-            void feedbackWarning('syncNeedsReview');
-          }
-          return;
-        }
-        const syncConfig = await getStoredSyncConfig();
-        if (!ownsPage()) return;
-        if (!syncConfig?.ip) {
-          showNotice('请先在设置中配置电脑同步', 'warning');
-          void feedbackWarning('syncFailed');
-          return;
-        }
-
-        const packageKeys = records.map((record) => record.package_key).filter(isInternalLabelPackageKey);
-        const specifications = packageKeys.length ? await getInternalLabelSpecifications(packageKeys) : undefined;
-        if (!ownsPage()) return;
-
-        const fileName = buildInventoryExportFileNameFromNo(
-          item.warehouse_name,
-          'complete',
-          item.check_no
-        );
-        const exportRecords: InventoryExportRecord[] = records.map((record) => ({
-          ...record,
-          internalSpecification: record.package_key ? specifications?.get(record.package_key) : undefined,
-          account_name: record.erp_account_name || item.erp_account_name || '',
-        }));
-        const archive = await getInventoryCheckArchiveSnapshot(item.check_no, item.warehouse_id, ids);
-        if (!ownsPage()) return;
-        const sheets = buildInventorySheets(exportRecords);
-        submittedIds = ids;
-        const result = await syncExcelToComputer(
-          sheets,
-          '/inventory',
-          syncConfig,
-          undefined,
-          undefined,
-          undefined,
-          fileName,
-          { warehouse: { id: item.warehouse_id, name: item.warehouse_name }, accountKey: item.erp_account_key, ...archive },
-        );
-
-        computerAccepted = result.success;
-        if (result.success) {
-          const receipt = await recordAcceptedDocument(scope, ids, result.fileName || fileName);
-          if (!ownsPage()) return;
-          if (receipt === 'saved') showNotice('盘点单已重新同步', 'success');
-          else showNotice(receiptWarning(receipt), 'warning');
-          void (receipt === 'saved' ? feedbackSyncComplete() : feedbackWarning('syncNeedsReview'));
-        } else {
-          await updateInventoryCheckDocumentSyncStatus(scope.no, scope.warehouseId, 'failed', undefined, result.message, ids);
-          if (!ownsPage()) return;
-          showNotice(`同步失败：${formatSyncErrorMessage(result.message)}`, 'warning');
-          void feedbackError('syncFailed');
-        }
-
-        await refreshDocumentSummaries();
-      } catch (error) {
-        if (computerAccepted) {
-          if (ownsPage()) {
-            showNotice('电脑已接收文件，请重新打开记录页核对本机状态', 'warning');
-            void feedbackWarning('syncNeedsReview');
-          }
-          return;
-        }
-        if (!submittedIds) {
-          if (ownsPage()) {
-            showNotice('未能准备盘点明细，请刷新后重试。本次未发送文件。', 'error');
-            void feedbackError('syncFailed');
-          }
-          return;
-        }
-        try {
-          await updateInventoryCheckDocumentSyncStatus(
-            item.check_no,
-            item.warehouse_id,
-            'failed',
-            undefined,
-            error instanceof Error ? error.message : String(error),
-            submittedIds,
-          );
-        } catch {
-          // A status-write failure must not swallow the sync error or prevent a retry.
-        }
-        if (ownsPage()) {
-          showNotice('重新同步失败，请检查同步助手', 'error');
-          void feedbackError('syncFailed');
-          await refreshDocumentSummaries();
-        }
-      } finally {
-        syncingKeysRef.current.delete(key);
-        if (pageActiveRef.current) setSyncingKeys(new Set(syncingKeysRef.current));
-      }
-    })();
-  }, [capturePageOwner, refreshDocumentSummaries, selectedAccountKey, showNotice]);
-
-  const { rows: historyRows, continuedDocumentKeys } = useHistoryRows({
-    documents: visibleDocuments,
-    detailsByKey,
-    expandedKeys,
-    expandedGroupKeys: expandedDetailGroupKeys,
-    getDocumentKey,
-  });
-
-  const toggleDetailGroup = useCallback((key: string) => {
-    setExpandedDetailGroupKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) {
-        next.delete(key);
-      } else {
-        next.add(key);
-      }
-      return next;
-    });
-  }, []);
-
-  const renderDetail = useCallback((
-    record: InventoryCheckRecord,
-    document: InventoryCheckDocumentSummary
-  ) => (
-      <TouchableOpacity
-        key={record.id}
-        style={styles.detailRow}
-        feedback="none"
-        activeOpacity={0.86}
-        onLongPress={() => handleDeleteRecord(record, document)}
-      >
-        <View style={styles.detailContent}>
-          <Text style={styles.detailTitle}>
-            批次：{record.batch || '-'}
-          </Text>
-          <Text style={styles.detailMeta}>
-            生产日期：{record.productionDate || '-'}
-          </Text>
-          <Text style={styles.detailMeta}>
-            追溯码：{record.traceNo?.trim() || '-'}
-          </Text>
-        </View>
-        <View style={styles.detailQtyBox}>
-          <View style={styles.detailQuantityRow}>
-            <Text style={styles.detailQty}>实盘 {formatQuantity(getEffectiveQuantity(record))}</Text>
-            <Text style={styles.detailQtyUnit}>/ PCS</Text>
-          </View>
-        </View>
-      </TouchableOpacity>
-  ), [handleDeleteRecord, styles]);
-
-  const renderDetailGroup = useCallback((
-    { group, groupKey, expanded, lastInDocument }: Extract<DetailRow, { kind: 'group' }>,
-  ) => (
-    <View style={[styles.documentContinuation, styles.detailGroupOffset, lastInDocument && styles.documentContinuationEnd]}>
-      <View style={[styles.detailGroupCard, expanded && styles.detailGroupCardContinued]}>
-          <TouchableOpacity
-            style={styles.detailGroupRow}
-            feedback="none"
-            activeOpacity={0.86}
-            onPress={() => toggleDetailGroup(groupKey)}
-          >
-            <View style={styles.detailGroupContent}>
-              <Text style={styles.detailGroupTitle}>
-                存货编码：{group.inventoryCode || '-'}
-              </Text>
-              <Text style={[styles.detailGroupTitle, styles.detailGroupModelSpacing]}>
-                型号：{group.model}
-              </Text>
-              <Text style={styles.detailGroupMeta}>
-                版本号：{group.version || '-'}
-              </Text>
-              <Text style={styles.detailGroupCount}>{group.records.length} 条明细</Text>
-            </View>
-            <View style={styles.detailGroupRight}>
-              <View style={styles.detailGroupQuantityRow}>
-                <Text style={styles.detailGroupQty}>{formatQuantity(group.totalQuantity)}</Text>
-                <Text style={styles.detailQtyUnit}>实盘</Text>
-              </View>
-            </View>
-            <AppIcon name={expanded ? "chevron-up" : "chevron-down"} size={18} color={theme.textSecondary} />
-          </TouchableOpacity>
-      </View>
-    </View>
-  ), [styles, theme.textSecondary, toggleDetailGroup]);
-
-  const renderDocument = useCallback((item: InventoryCheckDocumentSummary, index: number) => {
-    const key = getDocumentKey(item);
-    const wantsDetails = expandedKeys.has(key);
-    const isExpanded = wantsDetails && Boolean(detailsByKey[key]);
-    const detailLoading = wantsDetails && !isExpanded;
-    const hasContinuation = continuedDocumentKeys.has(key);
-    const syncing = syncingKeys.has(key);
-    return (
-      <TouchableOpacity feedback="none" testID="history-document-header"
-        accessibilityRole="button" accessibilityState={{ expanded: isExpanded, busy: detailLoading }}
-        style={[styles.documentCard, index > 0 && styles.documentGap, hasContinuation && styles.documentCardContinued]}
-        onPress={() => toggleDocument(item)} onLongPress={() => handleDeleteDocument(item)}>
-        <HistoryDocumentContent item={item} number={item.check_no} date={item.check_date}
-          accountLabel={getDocumentAccountLabel(item)} icon="check-square" quantityLabel="实盘"
-          isExpanded={isExpanded} detailLoading={detailLoading}
-          syncing={syncing} resyncDocument={handleResyncDocument} theme={theme} styles={styles}>
-          {isExpanded ? (
-            <View testID="document-expanded-details" style={styles.detailWrap}>
-              <View style={styles.detailHintRow}>
-                <Text style={styles.detailHint}>点型号展开明细，长按明细可删除</Text>
-              </View>
-            </View>
-          ) : null}
-        </HistoryDocumentContent>
-      </TouchableOpacity>
-    );
-  }, [
-    continuedDocumentKeys,
-    expandedKeys,
-    handleDeleteDocument,
-    handleResyncDocument,
-    detailsByKey,
-    styles,
-    theme,
-    toggleDocument,
-    syncingKeys,
-  ]);
-
-  const renderHistoryRow = useCallback(({ item, index }: { item: HistoryRow; index: number }) => {
-    if (!('kind' in item)) return renderDocument(item, index);
-    if (item.kind === 'group') return renderDetailGroup(item);
-    return (
-      <View style={[styles.documentContinuation, item.lastInDocument && styles.documentContinuationEnd]}>
-        <View style={[
-          styles.detailGroupDetails,
-          item.firstInGroup && styles.detailGroupDetailsStart,
-          item.lastInGroup && styles.detailGroupDetailsEnd,
-        ]}>
-          {renderDetail(item.record, item.document)}
-        </View>
-      </View>
-    );
-  }, [renderDetail, renderDetailGroup, renderDocument, styles]);
-
-  const keyExtractor = useCallback(
-    (item: HistoryRow) => 'kind' in item ? item.key : getDocumentKey(item),
-    []
-  );
-
-  const historyList = useMemo(() => (
-    <FlatList
-      data={historyRows}
-      keyExtractor={keyExtractor}
-      renderItem={renderHistoryRow}
-      contentContainerStyle={[
-        styles.listContent,
-        documents.length === 0 && styles.emptyListContent,
-        { paddingBottom: 24 },
-      ]}
-      refreshControl={
-        <RefreshControl
-          refreshing={refreshing}
-          onRefresh={handleRefresh}
-          tintColor={theme.primary}
-          colors={[theme.primary]}
-        />
-      }
-      ListEmptyComponent={
-        loading ? (
-          <AppEmptyState icon="loader" title="正在加载盘点记录" loading compact />
-        ) : (
-          <AppEmptyState
-            icon="inbox"
-            title="暂无盘点记录"
-            description="确认盘点后，会在这里按盘点单归档。"
-            compact
-          />
-        )
-      }
-      showsVerticalScrollIndicator={false}
-      initialNumToRender={8}
-      windowSize={7}
-      removeClippedSubviews={false}
-    />
-  ), [historyRows, keyExtractor, renderHistoryRow, styles.listContent,
-    styles.emptyListContent, documents.length, refreshing, handleRefresh, theme.primary, loading]);
-
   return (
     <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
       <View style={styles.container}>
         <UiPageHeader
-          title="盘点记录"
+          title={historyDisplay.title}
           subtitle="按盘点单查看明细，长按可删除本机记录"
           backLabel="返回上一页"
           onBack={() => router.back()}
           style={styles.header}
         />
-        <HistoryScopeBar
-          icon={selectedAccountKey ? 'building' : 'layers'}
-          name={selectedAccountName}
-          count={totalInfo.documentCount}
-          onOpen={() => setShowAccountPicker(true)}
-        />
+        <HistoryScopeFilter
+          scope="账套" data={ERP_ACCOUNTS} getKey={item => item.key}
+          selectedKey={selectedAccountKey} count={documents.length} onSelect={handleAccountSelect}
+        >
+          <HistoryDocumentList
+            display={historyDisplay} theme={theme} styles={styles}
+            documents={visibleDocuments} getDocumentKey={getDocumentKey} detailsByKey={detailsByKey}
+            expandedKeys={expandedKeys} expandedGroupKeys={expandedDetailGroupKeys} syncingKeys={syncingKeys}
+            onToggleDocument={toggleDocument} onToggleGroup={toggleDetailGroup}
+            onDeleteDocument={handleDeleteDocument} onDeleteRecord={handleDeleteRecord}
+            onResyncDocument={handleResyncDocument}
+            loading={loading} refreshing={refreshing} onRefresh={handleRefresh}
+          />
+        </HistoryScopeFilter>
 
-        {historyList}
-
-        <HistoryScopePicker<ErpAccountConfig | null>
-          visible={showAccountPicker}
-          title="选择账套"
-          data={showAccountPicker ? [null, ...ERP_ACCOUNTS] : []}
-          getKey={item => item?.key || 'all'}
-          label={item => item ? item.name : '全部账套'}
-          icon={item => item ? 'building' : 'layers'}
-          selected={item => selectedAccountKey === (item?.key || null)}
-          onSelect={item => handleAccountSelect(item?.key || null)}
-          onClose={() => setShowAccountPicker(false)}
-        />
-
-        <AppPillToast text={notice?.text || ''} type={notice?.type || 'success'} visible={Boolean(notice)} bottom={28} />
+        {AlertComponent}
       </View>
-
-      {AlertComponent}
     </Screen>
   );
 }

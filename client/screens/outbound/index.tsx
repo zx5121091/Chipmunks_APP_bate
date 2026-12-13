@@ -36,9 +36,12 @@ import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalViewport } from '@/components/AppModalViewport';
 import { UiPageHeader, UiWorkflowSummary, UiToolbarButton } from '@/components/UiRedesign';
 import { WarehouseScanInput, type WarehouseScanInputHandle } from '@/components/WarehouseScanInput';
+import { getWarehouseScanState } from '@/components/warehouseScanState';
+import { PRINT_TASK_HINT, printRetryMessage, PrintTaskStatus } from '@/components/PrintTaskFeedback';
 import { WarehouseWorkHeader, WarehouseWorkPanel } from '@/components/WarehouseWorkPanel';
 import { WarehouseConnectionStatus, type WarehouseErpStatus } from '@/components/WarehouseConnectionStatus';
 import { useCustomAlert } from '@/components/CustomAlert';
+import { scanErrors } from '@/utils/scanErrors';
 import { createStyles } from './styles';
 import {
   initDatabase,
@@ -95,7 +98,6 @@ import {
   feedbackDeleted,
   initSoundSetting,
 } from '@/utils/feedback';
-import { useToast } from '@/utils/toast';
 import { getISODateTime } from '@/utils/time';
 import { formatPrintTaskTime } from '@/utils/printTaskTime';
 import { sanitizeStructuredScannerInput } from '@/utils/scannerInput';
@@ -1011,7 +1013,7 @@ export default function PDAScanScreen() {
   const expandedGroupsRef = useRef<Set<string>>(new Set());
 
   // Toast
-  const { showToast: notifyToast, ToastContainer } = useToast({ persistentErrors: true });
+  const { showToast: notifyToast } = alert;
   const showToast = useCallback((...args: Parameters<typeof notifyToast>) => {
     notifyToast(...args);
     if (args[1] === 'error') pausePendingScans();
@@ -1059,33 +1061,6 @@ export default function PDAScanScreen() {
       if (isCurrentSession(sessionId)) setRetryingPrintTask((current) => current === pairId ? null : current);
     }
   }, [isCurrentSession, notifyToast, refreshPrintTasks]);
-  const currentScanStep = !orderNo ? 'order' : 'material';
-  const currentScanPlaceholder = isErpOrderLoading
-    ? '正在查询ERP单据...'
-    : initializationError
-      ? '数据未加载，请点击右上角重新加载'
-    : queuePaused && pendingScanCount > 0
-      ? '待处理已暂停，核对后点击扫码按钮'
-    : orderNo && !orderMaterialsReady
-      ? '本单记录未加载，请重新扫描订单或点击刷新'
-    : erpVoucherRecoveryRequired
-      ? 'ERP单据未验证，请重新扫描订单或点击刷新'
-    : currentScanStep === 'order'
-      ? '先扫描订单号'
-      : '继续扫描物料二维码';
-  const currentScanStatusLabel = isErpOrderLoading
-    ? '正在读取ERP单据'
-    : initializationError
-      ? '出库数据加载失败'
-    : queuePaused && pendingScanCount > 0
-      ? '待处理扫码已暂停'
-    : orderNo && !orderMaterialsReady
-      ? '本单记录需要恢复'
-    : erpVoucherRecoveryRequired
-      ? 'ERP单据需要验证'
-    : currentScanStep === 'order'
-      ? '等待出库单号'
-      : '物料扫码录入';
 
   useEffect(() => {
     scannerFocusBlockedRef.current = showWarehousePicker || !!pendingOutboundUnpack || alert.visible || showLegacyReview || showPrintTasks;
@@ -2458,7 +2433,7 @@ export default function PDAScanScreen() {
         }
 
         if (!parsed) {
-          showToast('没有匹配的二维码解析规则，请先在设置中配置', 'error');
+          showToast(...scanErrors.noRule);
           void feedbackError('scanInvalid');
           return;
         }
@@ -2468,14 +2443,14 @@ export default function PDAScanScreen() {
         const normalizedQuantity = parseQuantity(parsed.quantity);
 
         if (!normalizedModel) {
-          showToast('未识别到型号信息', 'error');
+          showToast(...scanErrors.noModel);
           void feedbackError('modelMissing');
           return;
         }
 
         if (normalizedQuantity === null) {
           logger.warn('[扫码出库] 要求正整数数量', { codeLength: code.length });
-          showToast('二维码数量无效，请重新扫描', 'error');
+          showToast(...scanErrors.invalidQuantity);
           void feedbackError('quantityInvalid');
           return;
         }
@@ -2956,6 +2931,19 @@ export default function PDAScanScreen() {
     [erpVoucher, scanRecords]
   );
   const isSalesReturn = !!erpVoucher && getSaleDispatchDirection(erpVoucher.lines) === 'sales_return';
+  const scanState = getWarehouseScanState(isSalesReturn ? 'return' : 'outbound',
+    isErpOrderLoading ? { kind: 'loading', message: '正在查询ERP单据', statusLabel: '正在读取ERP单据' }
+    : initializationError ? { kind: 'prompt', placeholder: '数据未加载，请点击右上角重新加载', statusLabel: '出库数据加载失败' }
+    : queuePaused && pendingScanCount > 0 ? { kind: 'review', count: pendingScanCount, hasInput: Boolean(inputValue.trim()) }
+    : orderNo && !orderMaterialsReady ? {
+      kind: 'prompt', placeholder: '本单记录未加载，请重新扫描订单或点击刷新', statusLabel: '本单记录需要恢复',
+    }
+    : erpVoucherRecoveryRequired ? {
+      kind: 'prompt', placeholder: 'ERP单据未验证，请重新扫描订单或点击刷新', statusLabel: 'ERP单据需要验证',
+    }
+    : !orderNo ? { kind: 'prompt', placeholder: '先扫描订单号', statusLabel: '等待出库单号' }
+    : { kind: 'prompt', placeholder: '继续扫描物料二维码', statusLabel: '物料扫码录入' }
+  );
 
 
   const erpRequiredTotal = useMemo(
@@ -3237,7 +3225,7 @@ export default function PDAScanScreen() {
     const guidance = unsupported
       ? `首包所属单号 ${requiredOrder} 无法匹配 ERP 账套。请核对实物，可移除这一包后在正确单据重扫。\n首包码值：${first.code}`
       : requiredOrder ? `首包属于 ${requiredOrder}。请先核对并扫描该订单，再继续处理。`
-      : '请核对刚才的错误及当前订单，再点击扫码框右侧按钮继续。';
+      : '请核对刚才的错误和当前订单，确认无误后点「继续处理」。';
     alertRef.current.showAlert('待处理扫码已暂停',
       `还有 ${count} 条扫码尚未保存。${guidance}`,
       [{ text: '先核对' }, unsupported ? { text: '移除首包并重扫', onPress: () => {
@@ -3719,22 +3707,20 @@ export default function PDAScanScreen() {
 
         {/* 扫码输入 */}
         <WarehouseScanInput
+          {...scanState}
           inputRef={inputRef}
           rejectionScope={`${isSalesReturn ? 'return' : 'outbound'}:${orderNo}:${currentWarehouse?.id ?? ''}:${erpVoucher?.accountKey ?? ''}`}
           active={inputValue.length > 0 || isErpOrderLoading}
           processing={isErpOrderLoading}
           acceptInputWhileProcessing={!initializationError}
           editable={!initializationError}
-          statusLabel={currentScanStatusLabel}
           value={inputValue}
           onChangeText={handleInputChange}
           onSubmitEditing={handleSubmitEditing}
-          placeholder={currentScanPlaceholder}
           placeholderTextColor={theme.textMuted}
           autoCapitalize="none"
           autoFocus={!showWarehousePicker && !pendingOutboundUnpack && !alert.visible && !showLegacyReview && !showPrintTasks}
           showSoftInputOnFocus={false}
-          actionLabel={isSalesReturn ? '提交退货扫码内容' : '提交出库扫码内容'}
           actionLoading={isErpOrderLoading}
           onActionPress={() => {
             if (inputValue.trim()) {
@@ -3849,20 +3835,19 @@ export default function PDAScanScreen() {
 
         {<Modal transparent visible={Boolean(showPrintTasks) && (true)} animationType="fade" onRequestClose={() => setShowPrintTasks(false)}>{showPrintTasks ? <>
             <AppModalViewport style={styles.modalOverlay}>
-              <AppModalCard title="拆包标签任务" subtitle="任务回执由同步助手提供，请核对标签是否实际出纸"
+              <AppModalCard title="拆包标签任务" subtitle={PRINT_TASK_HINT}
                 size="list" stableListHeight scrollMode="body" style={{ maxHeight: 440 }} stretchBody onClose={() => setShowPrintTasks(false)}>
                 <ScrollView style={styles.modalScroll} contentContainerStyle={styles.listContent}
                   showsVerticalScrollIndicator keyboardDismissMode="on-drag" keyboardShouldPersistTaps="handled">
                   {printTasks.map((task) => {
-                    const label = task.status === 'submitted' ? '已提交同步助手' : task.status === 'skipped' ? '按策略跳过'
-                      : task.status === 'failed' ? '失败待处理' : task.status === 'submitting' ? '正在提交' : '待提交';
                     const canRetry = task.status === 'pending' || task.status === 'failed';
                     const inFlight = retryingPrintTask === task.pair_id || isUnpackPrintTaskInFlight(task.pair_id);
                     return (
                       <View key={task.pair_id} style={styles.erpLineCard}>
                         <View style={styles.erpLineDetails}>
                           <Text style={styles.erpLineCode}>{task.model || '拆包标签'}</Text>
-                          <Text style={[styles.detailText, { color: task.status === 'failed' ? theme.warning : theme.textSecondary }]}>{label} · 尝试 {task.attempt_count} 次</Text>
+                          <PrintTaskStatus style={styles.detailText} state={canRetry && inFlight ? 'submitting' : task.status}
+                            suffix={` · 尝试 ${task.attempt_count} 次`} />
                           {task.shipped_quantity != null ? <Text style={styles.detailText}>出库 {task.shipped_quantity} / 剩余 {task.remaining_quantity}</Text> : null}
                           {task.remainder_traceNo ? <Text style={styles.detailText}>剩余追溯码：{task.remainder_traceNo}</Text> : null}
                           {task.shipped_sourceNo ? <Text style={styles.detailText}>出库箱号：{task.shipped_sourceNo}</Text> : null}
@@ -3873,7 +3858,7 @@ export default function PDAScanScreen() {
                             onPress={() => {
                               const taskSessionId = pageSessionRef.current;
                               alertRef.current.showAlert('重试标签任务',
-                                `请先核对 ${task.model || '这笔拆包'} 的标签是否已出纸。确认仍需处理后，将重新提交原任务。`,
+                                printRetryMessage(task.model || '这笔拆包'),
                                 [{ text: '取消', style: 'cancel' }, { text: '核对并提交', onPress: () => {
                                   void submitPrintTask(task.pair_id, task.order_no, task.warehouse_id,
                                     taskSessionId, { closeOnSuccess: true, retryConfirmed: true });
@@ -4029,7 +4014,6 @@ export default function PDAScanScreen() {
             </AppModalCard>
           </AppModalViewport>
         </Modal>
-        <ToastContainer />
         {alert.AlertComponent}
       </View>
     </Screen>

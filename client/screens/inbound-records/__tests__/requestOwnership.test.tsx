@@ -47,13 +47,18 @@ jest.mock('@/hooks/useTheme', () => {
 jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
 jest.mock('@/components/AppEmptyState', () => ({ AppEmptyState: 'Empty' }));
 jest.mock('@/components/AppPillToast', () => ({ AppPillToast: 'Notice' }));
-jest.mock('@/components/CustomAlert', () => ({ useCustomAlert: () => mockAlert }));
+jest.mock('@/components/CustomAlert', () => ({
+  useCustomAlert(options: { bottom: number }) {
+    const { showToast, ToastContainer } = require('@/utils/toast').useToast(options);
+    return { ...mockAlert, showToast, AlertComponent: require('react').createElement(ToastContainer) };
+  },
+}));
 jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon', FontAwesome6: 'Icon' }));
 jest.mock('react-native-safe-area-context', () => ({
   useSafeAreaInsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
 }));
 jest.mock('@/utils/feedback', () => ({ feedbackDeleted: jest.fn(), feedbackError: jest.fn(), feedbackWarning: jest.fn(), feedbackSyncComplete: jest.fn() }));
-jest.mock('@/utils/excel', () => ({ formatSyncErrorMessage: jest.fn(), syncExcelToComputer: jest.fn() }));
+jest.mock('@/utils/excel', () => ({ formatSyncErrorMessage: (message: string) => message, syncExcelToComputer: jest.fn() }));
 jest.mock('@/utils/erpAccounts', () => ({ ERP_ACCOUNTS: [
   { key: 'shanghai-chipmunk', name: '账套 A' }, { key: 'wuxi-duneng', name: '账套 B' },
 ] }));
@@ -142,6 +147,34 @@ describe.each(variants)('$name document request ownership', variant => {
     await act(async () => { root = TestRenderer.create(<variant.Screen />); });
   };
   afterEach(async () => { if (root) await act(async () => { root.unmount(); }); });
+
+  it('marks only the selected scope, returns to all and clears the previous expansion', async () => {
+    await mount();
+    const options = () => root.root.findAllByType(TouchableOpacity)
+      .filter(node => node.props.accessibilityRole === 'radio');
+    const checked = () => options().filter(node => node.props.accessibilityState.checked)
+      .map(node => node.findByType(Text).props.children);
+    await pressText(root.root, variant.all);
+    expect(options().map(node => node.findByType(Text).props.children)).toEqual([
+      variant.all, variant.scopeA, variant.scopeB,
+    ]);
+    expect(checked()).toEqual([variant.all]);
+    await act(async () => { options()[2].props.onPress(); });
+    // 退出动画结束前保留最后一帧，期间弹层已隐藏且不再允许点选。
+    await act(async () => { jest.advanceTimersByTime(300); });
+    expect(options()).toHaveLength(0);
+    expect(list(root).props.data).toEqual([document('B')]);
+    jest.mocked(variant.read).mockResolvedValueOnce([]);
+    await act(async () => { documentHeaders(root)[0].props.onPress(); });
+    expect(documentHeaders(root)[0].props.accessibilityState.expanded).toBe(true);
+    await pressText(root.root, variant.scopeB);
+    expect(checked()).toEqual([variant.scopeB]);
+    await act(async () => { options()[0].props.onPress(); });
+    expect(list(root).props.data).toEqual([document('A')]);
+    expect(documentHeaders(root)[0].props.accessibilityState.expanded).toBe(false);
+    await pressText(root.root, variant.all);
+    expect(checked()).toEqual([variant.all]);
+  });
 
   it('keeps both Android document summaries on an unclipped rounded surface after repeated collapses', async () => {
     const originalPlatform = Object.getOwnPropertyDescriptor(Platform, 'OS')!;
@@ -271,7 +304,13 @@ describe.each(variants)('$name document request ownership', variant => {
       expect(labels.match(/账套 A/g)).toHaveLength(1);
       expect(labels).not.toContain('账套：');
       expect(labels).toContain('点型号展开明细');
-      if (variant.name === 'inbound') expect(labels).toContain('可继续扫码');
+      if (variant.name === 'inbound') {
+        expect(labels).toContain('部分入库');
+        expect(labels).toContain('可继续扫码');
+      } else {
+        expect(labels).not.toContain('入库');
+        expect(labels).not.toContain('可继续扫码');
+      }
     } finally {
       if (row) await act(async () => { row.unmount(); });
     }
@@ -685,6 +724,55 @@ describe.each(variants)('$name repeat document sync', variant => {
       expect(sheets.map(sheet => sheet.rows[0][sheet.headers.indexOf('型号')])).toEqual([specification, specification]);
     });
   }
+
+  it('does not submit or mark a saved document failed when its snapshot cannot be prepared', async () => {
+    await mount('success');
+    jest.mocked(variant.read).mockRejectedValueOnce(new Error('database is closed'));
+    await pressSync();
+    expect(syncExcelToComputer).not.toHaveBeenCalled();
+    expect(variant.update).not.toHaveBeenCalled();
+    expect(root.root.findByType('Notice').props.errorTitle).toContain('同步准备失败');
+    expect(root.root.findByType('Notice').props.text).toContain('本次未发送');
+    expect(button().props.disabled).toBe(false);
+  });
+
+  it('rejects broken connection settings without sending or leaking the pairing key and reads the new target on retry', async () => {
+    await mount();
+    await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: 'old', port: '99999', pairingKey: 'fixture-secret' }));
+    await pressSync();
+    expect(syncExcelToComputer).not.toHaveBeenCalled();
+    expect(variant.update).not.toHaveBeenCalled();
+    expect(root.root.findByType('Notice').props.errorTitle).toBe('同步配置无效');
+    expect(root.root.findByType('Notice').props.text).not.toContain('fixture-secret');
+    await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: ' new-host ', port: ' ' }));
+    await pressSync();
+    expect(jest.mocked(syncExcelToComputer).mock.calls[0][2]).toEqual({ ip: 'new-host', port: '8080' });
+  });
+
+  it('keeps one failed result and unlocks the button if writing that result fails', async () => {
+    await mount('pending');
+    jest.mocked(syncExcelToComputer).mockResolvedValueOnce({ success: false, message: '同步助手未连接' });
+    jest.mocked(variant.update).mockRejectedValueOnce(new Error('write failed'));
+    await pressSync();
+    expect(variant.update).toHaveBeenCalledTimes(1);
+    expect(root.root.findByType('Notice').props.text).toBe('同步助手未连接');
+    expect(button().props.disabled).toBe(false);
+    expect(require('@/utils/feedback').feedbackError).toHaveBeenCalledTimes(1);
+  });
+
+  it('records a delayed receipt for its own document only and leaves the new filter silent', async () => {
+    await mount('pending');
+    const upload = deferred<{ success: boolean; fileName: string }>();
+    jest.mocked(syncExcelToComputer).mockReturnValueOnce(upload.promise);
+    await pressSync();
+    await changeScope(root, variant.all, variant.scopeB);
+    await act(async () => { upload.resolve({ success: true, fileName: 'accepted.xlsx' }); });
+    expect(jest.mocked(variant.update).mock.calls[0].slice(0, 4)).toEqual([
+      variant.name === 'inbound' ? 'II-A' : 'PD-A', 'W1', 'success', 'accepted.xlsx',
+    ]);
+    expect(require('@/utils/feedback').feedbackSyncComplete).not.toHaveBeenCalled();
+    expect(root.root.findByType('Notice').props.visible).toBe(false);
+  });
 
   it.each(['pending', 'success', 'failed'] as const)('allows %s documents to sync again using fresh complete records and the same filename', async status => {
     await mount(status);

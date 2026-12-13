@@ -437,14 +437,19 @@ it('keeps a valid ERP query in flight when the next scan is an ignored one-dimen
   jest.mocked(isQRCode).mockImplementation(code => code !== '81121310001');
 
   await scan('MODEL/10/VALID');
-  expect(input().props.processing).toBe(true);
+  expect(input().props).toMatchObject({
+    placeholder: '正在查询ERP库存...', statusLabel: '正在查询ERP库存', processing: true,
+    acceptInputWhileProcessing: true, actionLabel: '查询ERP库存', actionLoading: true,
+  });
   await scan('81121310001');
   expect(input().props.processing).toBe(true);
   expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledTimes(1);
 
   await act(async () => { response.resolve(stockResult('VALID-STOCK')); });
   expect(visibleScreen()).toContain('VALID-STOCK');
-  expect(input().props.processing).toBe(false);
+  expect(input().props).toMatchObject({
+    placeholder: '扫描物料二维码', statusLabel: '库存扫码查询', processing: false, actionLoading: false,
+  });
 });
 
 it('ignores an earlier route response after switching account and completing a new query', async () => {

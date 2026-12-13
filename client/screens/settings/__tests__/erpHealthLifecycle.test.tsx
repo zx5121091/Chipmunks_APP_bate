@@ -25,7 +25,6 @@ jest.mock('@react-native-async-storage/async-storage', () => jest.requireActual(
 jest.mock('expo-constants', () => ({ __esModule: true, default: { expoConfig: { extra: {} } } }));
 jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
 jest.mock('@/components/CustomAlert', () => ({ useCustomAlert: () => mockAlert }));
-jest.mock('@/utils/toast', () => ({ useToast: () => ({ ToastContainer: () => null }) }));
 jest.mock('@/utils/feedback', () => ({ initSoundSetting: jest.fn(), setSoundEnabled: jest.fn(), isSoundEnabled: () => true, subscribeSoundSetting: () => () => undefined }));
 jest.mock('@/utils/logger', () => ({ logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
 jest.mock('@/utils/database', () => ({

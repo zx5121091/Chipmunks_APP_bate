@@ -1,13 +1,32 @@
-import { useMemo } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import type { DocumentDetails } from '@/hooks/useDocumentDetails';
 
-type DetailGroup<Record> = { key: string; records: Record[] };
+export type HistoryDetailGroup<Row> = {
+  key: string;
+  inventoryCode: string;
+  model: string;
+  version: string;
+  records: Row[];
+  totalQuantity: number;
+};
+
+export function useHistoryGroupExpansion() {
+  const [expandedDetailGroupKeys, setExpandedDetailGroupKeys] = useState<Set<string>>(new Set());
+  const toggleDetailGroup = useCallback((key: string) => {
+    setExpandedDetailGroupKeys(previous => {
+      const next = new Set(previous);
+      if (!next.delete(key)) next.add(key);
+      return next;
+    });
+  }, []);
+  return { expandedDetailGroupKeys, setExpandedDetailGroupKeys, toggleDetailGroup };
+}
 
 export type HistoryDetailRow<Document, Group, Record> =
   | { kind: 'group'; key: string; document: Document; group: Group; groupKey: string; expanded: boolean; lastInDocument: boolean }
   | { kind: 'record'; key: string; document: Document; record: Record; firstInGroup: boolean; lastInGroup: boolean; lastInDocument: boolean };
 
-export function useHistoryRows<Document, Record extends { id: string }, Group extends DetailGroup<Record>>({
+export function useHistoryRows<Document, Record extends { id: string }, Group extends HistoryDetailGroup<Record>>({
   documents, detailsByKey, expandedKeys, expandedGroupKeys, getDocumentKey,
 }: {
   documents: Document[];

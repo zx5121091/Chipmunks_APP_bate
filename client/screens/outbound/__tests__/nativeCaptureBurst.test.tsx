@@ -38,7 +38,8 @@ jest.mock('@/components/AppModalCard', () => ({ AppModalCard: 'Card' }));
 jest.mock('@/components/UiRedesign', () => ({ UiPageHeader: 'Header', UiWorkflowSummary: 'Summary', UiToolbarButton: 'ToolbarButton' }));
 // WarehouseScanInput intentionally stays real: all events below enter its native TextInput handlers.
 jest.mock('@/components/CustomAlert', () => {
-  const alert = { showAlert: jest.fn(), showConfirm: jest.fn(), AlertComponent: null };
+  const alert = { showAlert: jest.fn(), showConfirm: jest.fn(), AlertComponent: null,
+    showToast: require('@/utils/toast').useToast().showToast };
   return { useCustomAlert: () => alert };
 });
 jest.mock('@/utils/ruleConflictDiagnosis', () => ({ buildRuleConflictDiagnostic: jest.fn(), formatRuleConflictDiagnostic: jest.fn() }));

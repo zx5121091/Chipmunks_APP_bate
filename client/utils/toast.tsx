@@ -1,96 +1,66 @@
-/**
- * Toast 提示工具
- * 统一的提示反馈组件
- */
-
-import { useState, useCallback, useRef, useEffect, useMemo, useSyncExternalStore } from 'react';
+import { useState, useCallback, useContext, useRef, useEffect, useMemo, useSyncExternalStore } from 'react';
+import { NavigationContext } from 'expo-router/react-navigation';
 import { AppPillToast } from '@/components/AppPillToast';
-import { getFeedbackDuration, type FeedbackTimingOptions } from '@/utils/feedbackTiming';
+import { getFeedbackDuration, type FeedbackTimingOptions, type FeedbackType } from '@/utils/feedbackTiming';
 
-// 页面提示类型
-type ToastType = 'success' | 'warning' | 'error';
+type ToastState = { text: string; type: FeedbackType; title?: string } | null;
+export type ToastOptions = FeedbackTimingOptions & { bottom?: number };
 
-// ============================================================================
-// 页面内提示
-// ============================================================================
-
-type ToastOptions = FeedbackTimingOptions;
-
-interface UseToastReturn {
-  showToast: (text: string, type?: ToastType) => void;
-  ToastContainer: React.FC;
-}
-
-/**
- * Toast Hook
- * 
- * @example
- * function MyScreen() {
- *   const { showToast, ToastContainer } = useToast();
- *   
- *   const handleClick = () => {
- *     showToast('操作成功', 'success');
- *   };
- *   
- *   return (
- *     <View>
- *       <Button title="点击" onPress={handleClick} />
- *       <ToastContainer />
- *     </View>
- *   );
- * }
- */
-type ToastState = { text: string; type: ToastType } | null;
+// 每页只保留一条提示，仅提示条订阅更新，连扫时不重绘作业列表。
 function createToastStore() {
   let value: ToastState = null;
   const listeners = new Set<() => void>();
-  return { get: () => value, subscribe: (listener: () => void) => {
-    listeners.add(listener); return () => { listeners.delete(listener); };
-  }, set: (next: ToastState) => { value = next; listeners.forEach(listener => listener()); } };
+  return {
+    get: () => value,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    set(next: ToastState) {
+      value = next;
+      listeners.forEach(listener => listener());
+    },
+  };
 }
 
-export function useToast(options: ToastOptions = {}): UseToastReturn {
-  const { duration, persistentErrors } = options;
+export function useToast({ duration, persistentErrors, bottom }: ToastOptions = {}) {
+  const navigation = useContext(NavigationContext);
   const [store] = useState(createToastStore);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const showToast = useCallback((text: string, type: ToastType = 'success') => {
-    if (timerRef.current) clearTimeout(timerRef.current);
+  const active = useRef(true);
+  const dismiss = useCallback(() => {
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
     timerRef.current = null;
-    store.set({ text, type });
+    store.set(null);
+  }, [store]);
+  const showToast = useCallback((text: string, type: FeedbackType = 'success', title?: string) => {
+    if (!active.current || (navigation && !navigation.isFocused())) return;
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
+    timerRef.current = null;
+    store.set({ text, type, title });
     const delay = getFeedbackDuration(type, { duration, persistentErrors });
-    if (delay !== null) timerRef.current = setTimeout(() => {
-      store.set(null);
-      timerRef.current = null;
-    }, delay);
-  }, [duration, persistentErrors, store]);
-  useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
+    if (delay !== null) timerRef.current = setTimeout(dismiss, delay);
+  }, [dismiss, duration, navigation, persistentErrors, store]);
+  // 切换底部标签时旧页通常不会卸载。离页就清除提示，不影响页面自己的草稿和队列。
+  useEffect(() => navigation?.addListener('blur', dismiss), [navigation, dismiss]);
+  useEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+      dismiss();
+    };
+  }, [dismiss]);
   const ToastContainer = useMemo(() => function ToastHost() {
     const value = useSyncExternalStore(store.subscribe, store.get, store.get);
-    return <AppPillToast text={value?.text || ''} type={value?.type || 'success'} visible={Boolean(value)} />;
-  }, [store]);
+    return (
+      <AppPillToast
+        text={value?.text || ''}
+        errorTitle={value?.title}
+        type={value?.type}
+        bottom={bottom}
+        visible={Boolean(value)}
+      />
+    );
+  }, [store, bottom]);
   return { showToast, ToastContainer };
-}
-
-// ============================================================================
-// 兼容仍在使用全局提示的旧页面。
-// ============================================================================
-
-// 全局状态（简单实现）
-let globalShowToast: ((text: string, type?: ToastType) => void) | null = null;
-
-/**
- * 设置全局 Toast 函数
- * 用于无法使用 Hook 的场景（如回调函数）
- */
-export function setGlobalToast(showFn: (text: string, type?: ToastType) => void) {
-  globalShowToast = showFn;
-}
-
-/**
- * 显示全局 Toast
- */
-export function toast(text: string, type: ToastType = 'success') {
-  if (globalShowToast) {
-    globalShowToast(text, type);
-  }
 }

@@ -1,24 +1,23 @@
 import { useDocumentDetails } from '@/hooks/useDocumentDetails';
-import { receiptWarning, recordAcceptedDocument, repairAcceptedDocument } from '@/utils/documentSyncReceipt';
+import { useDocumentResync } from '@/hooks/useDocumentResync';
+import { readInboundResync } from '@/utils/documentResync';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { UiPageHeader } from '@/components/UiRedesign';
-import { HistoryScopeBar, HistoryScopePicker } from '@/screens/inbound-records/HistoryScope';
-import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FlatList, RefreshControl, Text, View } from 'react-native';
+import { HistoryScopeFilter } from '@/components/history/HistoryScope';
+import { HistoryDocumentList, type HistoryDisplay } from '@/components/history/HistoryDocumentList';
+import { formatHistoryQuantity as formatQuantity } from '@/components/history/HistoryDocumentContent';
+import { createStyles } from '@/components/history/styles';
+import { useHistoryGroupExpansion, type HistoryDetailGroup } from '@/hooks/useHistoryRows';
+import { useCallback, useRef, useState } from 'react';
+import { View } from 'react-native';
 import { useFocusEffect } from 'expo-router';
-import { AppIcon } from '@/components/AppIcon';
-import { AppEmptyState } from '@/components/AppEmptyState';
-import { AppPillToast, AppPillToastType } from '@/components/AppPillToast';
 import { Screen } from '@/components/Screen';
-import { formatHistoryQuantity as formatQuantity, HistoryDocumentContent } from './HistoryDocumentContent';
 import { ERP_ACCOUNTS } from '@/utils/erpAccounts';
 import { useCustomAlert } from '@/components/CustomAlert';
 import { useSafeRouter } from '@/hooks/useSafeRouter';
 import { useTheme } from '@/hooks/useTheme';
-import { useHardwareBack } from '@/hooks/useHardwareBack';
 import { useDocumentTarget } from '@/hooks/useDocumentTarget';
-import { feedbackDeleted, feedbackError, feedbackSyncComplete, feedbackWarning } from '@/utils/feedback';
+import { feedbackDeleted, feedbackError } from '@/utils/feedback';
 import { recordDeletionDetail } from '@/utils/recordDeletionDetail';
 import {
   deleteInboundDocument,
@@ -26,42 +25,18 @@ import {
   getAllWarehouses,
   getInboundDocumentSummaries,
   getInboundRecordsByNo,
-  getInboundArchiveSnapshot,
   InboundDocumentSummary,
   InboundRecord,
-  updateInboundDocumentSyncStatus,
   Warehouse,
 } from '@/utils/database';
-import { formatSyncErrorMessage, syncExcelToComputer } from '@/utils/excel';
-import {
-  buildInboundExportFileNameFromNo,
-  buildInboundSheets,
-  inboundSyncContentVersion,
-} from '@/utils/inboundExport';
-import { STORAGE_KEYS, type SyncConfig } from '@/constants/config';
-import { safeJsonParseNullable } from '@/utils/json';
-import { getPortableSetting } from '@/utils/portableSettings';
 import {
   buildInboundModelKey,
   deduplicateInboundRowsById,
   normalizeInboundModel,
   normalizeInboundVersion,
 } from '@/utils/inboundRecords';
-import { createStyles } from './styles';
-import { useHistoryRows, type HistoryDetailRow } from './useHistoryRows';
 
-type NoticeType = AppPillToastType;
-type InboundDetailGroup = {
-  key: string;
-  inventoryCode: string;
-  model: string;
-  version: string;
-  records: InboundRecord[];
-  totalQuantity: number;
-};
-
-type DetailRow = HistoryDetailRow<InboundDocumentSummary, InboundDetailGroup, InboundRecord>;
-type HistoryRow = InboundDocumentSummary | DetailRow;
+type InboundDetailGroup = HistoryDetailGroup<InboundRecord>;
 
 const getDocumentKey = (item: Pick<InboundDocumentSummary, 'warehouse_id' | 'inbound_no' | 'erp_account_key'>) =>
   `${item.warehouse_id}::${item.inbound_no}${item.erp_account_key ? `::${item.erp_account_key}` : ''}`;
@@ -73,21 +48,6 @@ const readDocumentRows = (item: InboundDocumentSummary) =>
 const formatVersion = (value?: string | null) => {
   const normalized = value?.trim();
   return normalized ? ` / ${normalized}` : '';
-};
-
-const isSyncConfig = (value: unknown): value is SyncConfig => {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    typeof (value as SyncConfig).ip === 'string' &&
-    typeof (value as SyncConfig).port === 'string'
-  );
-};
-
-const getStoredSyncConfig = async (): Promise<SyncConfig | null> => {
-  const saved = await getPortableSetting(STORAGE_KEYS.SYNC_CONFIG);
-  if (!saved) return null;
-  return safeJsonParseNullable<SyncConfig>(saved, 'inboundRecords.syncConfig', isSyncConfig);
 };
 
 function getDetailGroups(records: InboundRecord[]): InboundDetailGroup[] {
@@ -121,10 +81,27 @@ function getDetailGroups(records: InboundRecord[]): InboundDetailGroup[] {
   });
 }
 
+const historyDisplay: HistoryDisplay<InboundDocumentSummary, InboundRecord> = {
+  title: '入库记录',
+  emptyDescription: '扫码入库确认保存后，会在这里按入库单归档。',
+  icon: 'log-in',
+  quantityLabel: 'PCS',
+  formatQuantity: record => formatQuantity(record.quantity),
+  header: item => ({
+    number: item.inbound_no,
+    date: item.in_date,
+    accountLabel: item.erp_account_keys?.split(',').map(key =>
+      ERP_ACCOUNTS.find(account => account.key === key)?.name || '未知账套'
+    ).join('、') || '未记录账套',
+    completion: item.completion_status === 'partial' ? '部分入库' : '已入库完成',
+    hint: item.completion_status === 'partial' ? '可继续扫码' : undefined,
+  }),
+};
+
 export default function InboundRecordsScreen() {
   const { theme, isDark } = useTheme();
   const router = useSafeRouter();
-  const { showConfirm, AlertComponent } = useCustomAlert();
+  const { showConfirm, showToast: showNotice, AlertComponent } = useCustomAlert({ bottom: 28 });
   const styles = useResponsiveStyles(theme, createStyles);
 
   const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
@@ -135,50 +112,9 @@ export default function InboundRecordsScreen() {
   const documentRequestRef = useRef(0);
   const [documents, setDocuments] = useState<InboundDocumentSummary[]>([]);
   const [documentsLoaded, setDocumentsLoaded] = useState(false);
-  const [expandedDetailGroupKeys, setExpandedDetailGroupKeys] = useState<Set<string>>(new Set());
-  const [showWarehousePicker, setShowWarehousePicker] = useState(false);
+  const { expandedDetailGroupKeys, setExpandedDetailGroupKeys, toggleDetailGroup } = useHistoryGroupExpansion();
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [syncingKeys, setSyncingKeys] = useState<Set<string>>(new Set());
-  const syncingKeysRef = useRef(new Set<string>());
-  const [notice, setNotice] = useState<{ text: string; type: NoticeType } | null>(null);
-  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useHardwareBack(useCallback(() => {
-    if (!showWarehousePicker) return false;
-    setShowWarehousePicker(false);
-    return true;
-  }, [showWarehousePicker]));
-
-  const showNotice = useCallback((text: string, type: NoticeType = 'success') => {
-    if (noticeTimerRef.current) {
-      clearTimeout(noticeTimerRef.current);
-    }
-
-    setNotice({ text, type });
-    noticeTimerRef.current = setTimeout(() => {
-      setNotice(null);
-      noticeTimerRef.current = null;
-    }, type === 'error' ? 2800 : type === 'warning' ? 2400 : 2200);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (noticeTimerRef.current) {
-        clearTimeout(noticeTimerRef.current);
-      }
-    };
-  }, []);
-
-  const selectedWarehouseName = useMemo(() => {
-    if (!selectedWarehouseId) return '全部仓库';
-    return warehouses.find((item) => item.id === selectedWarehouseId)?.name || '当前仓库';
-  }, [selectedWarehouseId, warehouses]);
-
-  const totalInfo = useMemo(() => {
-    const documentCount = documents.length;
-    return { documentCount };
-  }, [documents]);
 
   const capturePageOwner = useCallback((warehouseId: string | null) => {
     const sessionId = pageSessionRef.current;
@@ -186,7 +122,7 @@ export default function InboundRecordsScreen() {
       selectedWarehouseRef.current === warehouseId;
   }, []);
 
-  const onDetailReadFailure = useCallback(() => showNotice('明细加载失败，请点击单据重试', 'error'), [showNotice]);
+  const onDetailReadFailure = useCallback(() => showNotice('请点击单据重试', 'error', '明细加载失败'), [showNotice]);
   const { detailsByKey, expandedKeys, expandedKeysRef, toggle, refreshDetails, discardPending, removeCachedRow } =
     useDocumentDetails(getDocumentKey, readDocumentRows, getDetailGroups, onDetailReadFailure);
 
@@ -229,12 +165,19 @@ export default function InboundRecordsScreen() {
     }
   }, [capturePageOwner, showNotice]);
 
+  const refreshDocumentSummaries = useCallback(() => loadDocuments(selectedWarehouseId, false, true),
+    [loadDocuments, selectedWarehouseId]);
+  const { handleResyncDocument, syncingKeys, refreshSyncingKeys } = useDocumentResync({
+    name: '入库单', getDocumentKey, readSnapshot: readInboundResync,
+    filter: selectedWarehouseId, capturePageOwner, pageActiveRef, refresh: refreshDocumentSummaries, showNotice,
+  });
+
   useFocusEffect(
     useCallback(() => {
       pageActiveRef.current = true;
       const sessionId = ++pageSessionRef.current;
       discardPending();
-      setSyncingKeys(new Set(syncingKeysRef.current));
+      refreshSyncingKeys();
       void Promise.all([loadWarehouses(), loadDocuments(selectedWarehouseId)]);
 
       return () => {
@@ -243,7 +186,7 @@ export default function InboundRecordsScreen() {
         pageSessionRef.current += 1;
         documentRequestRef.current += 1;
       };
-    }, [loadDocuments, loadWarehouses, selectedWarehouseId, discardPending])
+    }, [loadDocuments, loadWarehouses, selectedWarehouseId, discardPending, refreshSyncingKeys])
   );
 
   const handleRefresh = useCallback(async () => {
@@ -274,10 +217,9 @@ export default function InboundRecordsScreen() {
       documentRequestRef.current += 1;
     }
     setSelectedWarehouseId(warehouseId);
-    setShowWarehousePicker(false);
     refreshDetails([], capturePageOwner(selectedWarehouseRef.current));
     setExpandedDetailGroupKeys(new Set());
-  }, [capturePageOwner, clearTarget, refreshDetails]);
+  }, [capturePageOwner, clearTarget, refreshDetails, setExpandedDetailGroupKeys]);
 
   const reloadAfterDelete = useCallback(async (documentKey: string) => {
     const result = await loadDocuments(selectedWarehouseId, false, true);
@@ -288,7 +230,7 @@ export default function InboundRecordsScreen() {
       ));
     }
     return true;
-  }, [loadDocuments, selectedWarehouseId]);
+  }, [loadDocuments, selectedWarehouseId, setExpandedDetailGroupKeys]);
 
   const handleDeleteDocument = useCallback((item: InboundDocumentSummary) => {
     const key = getDocumentKey(item);
@@ -305,7 +247,7 @@ export default function InboundRecordsScreen() {
             void feedbackDeleted();
           } catch {
             if (ownsPage()) {
-              showNotice('删除失败', 'error');
+              showNotice('请刷新后核对单据', 'error', '整单删除失败');
               void feedbackError('deleteFailed');
             }
           }
@@ -335,7 +277,7 @@ export default function InboundRecordsScreen() {
             void feedbackDeleted();
           } catch {
             if (ownsPage()) {
-              showNotice('删除失败', 'error');
+              showNotice('请刷新后核对明细', 'error', '明细删除失败');
               void feedbackError('deleteFailed');
             }
           }
@@ -345,342 +287,33 @@ export default function InboundRecordsScreen() {
     );
   }, [showConfirm, capturePageOwner, reloadAfterDelete, removeCachedRow, selectedWarehouseId, showNotice]);
 
-  const refreshDocumentSummaries = useCallback(async () => {
-    return loadDocuments(selectedWarehouseId, false, true);
-  }, [loadDocuments, selectedWarehouseId]);
-
-  const handleResyncDocument = useCallback((item: InboundDocumentSummary) => {
-    const key = getDocumentKey(item);
-    const ownsPage = capturePageOwner(selectedWarehouseId);
-    if (!ownsPage() || syncingKeysRef.current.has(key)) return;
-    // Lock before the first await so rapid taps cannot submit the same document twice.
-    syncingKeysRef.current.add(key);
-
-    void (async () => {
-      setSyncingKeys((prev) => new Set(prev).add(key));
-
-      let computerAccepted = false;
-      let writeFailure: ((message?: string) => Promise<void>) | undefined;
-      try {
-        const snapshot = await getInboundArchiveSnapshot(item.inbound_no, item.warehouse_id, item.erp_account_key ?? '');
-        if (!ownsPage()) return;
-        if (!snapshot) {
-          showNotice('该入库单没有可同步明细', 'warning');
-          void feedbackWarning('syncFailed');
-          return;
-        }
-        const scope = { type: 'inbound' as const, no: item.inbound_no, warehouseId: item.warehouse_id, accountKey: item.erp_account_key ?? '' };
-        const { records, archive, sharedFileName } = snapshot;
-        const ids = records.map(record => record.id);
-        const contentVersion = inboundSyncContentVersion(records, archive);
-        const repaired = await repairAcceptedDocument(scope, ids, contentVersion);
-        if (!ownsPage()) return;
-        if (repaired !== 'none') {
-          if (repaired === 'saved') {
-            computerAccepted = true;
-            showNotice('电脑此前已接收文件，本机同步状态已补记', 'success');
-            void feedbackSyncComplete();
-            await refreshDocumentSummaries();
-          } else if (repaired === 'stale') {
-            showNotice(receiptWarning(repaired), 'warning');
-            void feedbackWarning('syncNeedsReview');
-            await refreshDocumentSummaries();
-          } else {
-            showNotice('暂时无法补记或核对本机回执，请稍后重试。本次未重新发送文件。', 'warning');
-            void feedbackWarning('syncNeedsReview');
-          }
-          return;
-        }
-        const syncConfig = await getStoredSyncConfig();
-        if (!ownsPage()) return;
-        if (!syncConfig?.ip) {
-          showNotice('请先在设置中配置电脑同步', 'warning');
-          void feedbackWarning('syncFailed');
-          return;
-        }
-
-
-        const fileName = buildInboundExportFileNameFromNo(item.warehouse_name, item.inbound_no,
-          sharedFileName ? item.erp_account_key || '历史账套' : undefined);
-        writeFailure = message => updateInboundDocumentSyncStatus(
-          scope.no, scope.warehouseId, 'failed', undefined, message, scope.accountKey, ids, contentVersion,
-        );
-        const result = await syncExcelToComputer(
-          buildInboundSheets(records),
-          '/inbound',
-          syncConfig,
-          undefined,
-          undefined,
-          undefined,
-          fileName,
-          { warehouse: { id: item.warehouse_id, name: item.warehouse_name }, accountKey: item.erp_account_key, ...archive },
-        );
-
-        computerAccepted = result.success;
-        if (result.success) {
-          const receipt = await recordAcceptedDocument(scope, ids, result.fileName || fileName, contentVersion);
-          if (!ownsPage()) return;
-          if (receipt === 'saved') showNotice('入库单已重新同步', 'success');
-          else showNotice(receiptWarning(receipt), 'warning');
-          void (receipt === 'saved' ? feedbackSyncComplete() : feedbackWarning('syncNeedsReview'));
-        } else {
-          const markFailure = writeFailure;
-          writeFailure = undefined;
-          await markFailure(result.message);
-          if (!ownsPage()) return;
-          showNotice(`同步失败：${formatSyncErrorMessage(result.message)}`, 'warning');
-          void feedbackError('syncFailed');
-        }
-
-        await refreshDocumentSummaries();
-      } catch (error) {
-        if (computerAccepted) {
-          if (ownsPage()) {
-            showNotice('电脑已接收文件，请重新打开记录页核对本机状态', 'warning');
-            void feedbackWarning('syncNeedsReview');
-          }
-          return;
-        }
-        try {
-          await writeFailure?.(error instanceof Error ? error.message : String(error));
-        } catch {
-          // A status-write failure must not swallow the sync error or prevent a retry.
-        }
-        if (ownsPage()) {
-          showNotice('重新同步失败，请检查同步助手', 'error');
-          void feedbackError('syncFailed');
-          await refreshDocumentSummaries();
-        }
-      } finally {
-        syncingKeysRef.current.delete(key);
-        if (pageActiveRef.current) setSyncingKeys(new Set(syncingKeysRef.current));
-      }
-    })();
-  }, [capturePageOwner, refreshDocumentSummaries, selectedWarehouseId, showNotice]);
-
-  const { rows: historyRows, continuedDocumentKeys } = useHistoryRows({
-    documents: visibleDocuments,
-    detailsByKey,
-    expandedKeys,
-    expandedGroupKeys: expandedDetailGroupKeys,
-    getDocumentKey,
-  });
-
-  const toggleDetailGroup = useCallback((key: string) => {
-    setExpandedDetailGroupKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) {
-        next.delete(key);
-      } else {
-        next.add(key);
-      }
-      return next;
-    });
-  }, []);
-
-  const renderDetail = useCallback((
-    record: InboundRecord,
-    document: InboundDocumentSummary
-  ) => (
-    <TouchableOpacity
-      key={record.id}
-      style={styles.detailRow}
-        feedback="none"
-      activeOpacity={0.86}
-      onLongPress={() => handleDeleteRecord(record, document)}
-    >
-      <View style={styles.detailContent}>
-        <Text style={styles.detailTitle}>
-          批次：{record.batch || '-'}
-        </Text>
-        <Text style={styles.detailMeta}>
-          生产日期：{record.productionDate || '-'}
-        </Text>
-        <Text style={styles.detailMeta}>
-          追溯码：{record.traceNo?.trim() || '-'}
-        </Text>
-      </View>
-      <View style={styles.detailQtyBox}>
-        <View style={styles.detailQuantityRow}>
-          <Text style={styles.detailQty}>{formatQuantity(record.quantity)}</Text>
-          <Text style={styles.detailQtyUnit}>/ PCS</Text>
-        </View>
-      </View>
-    </TouchableOpacity>
-  ), [handleDeleteRecord, styles]);
-
-  const renderDetailGroup = useCallback((
-    { group, groupKey, expanded, lastInDocument }: Extract<DetailRow, { kind: 'group' }>,
-  ) => (
-    <View style={[styles.documentContinuation, styles.detailGroupOffset, lastInDocument && styles.documentContinuationEnd]}>
-      <View style={[styles.detailGroupCard, expanded && styles.detailGroupCardContinued]}>
-          <TouchableOpacity
-            style={styles.detailGroupRow}
-            feedback="none"
-            activeOpacity={0.86}
-            onPress={() => toggleDetailGroup(groupKey)}
-          >
-            <View style={styles.detailGroupContent}>
-              <Text style={styles.detailGroupTitle}>
-                存货编码：{group.inventoryCode || '-'}
-              </Text>
-              <Text style={[styles.detailGroupTitle, styles.detailGroupModelSpacing]}>
-                型号：{group.model}
-              </Text>
-              <Text style={styles.detailGroupMeta}>
-                版本号：{group.version || '-'}
-              </Text>
-              <Text style={styles.detailGroupCount}>{group.records.length} 条明细</Text>
-            </View>
-            <View style={styles.detailGroupRight}>
-              <View style={styles.detailGroupQuantityRow}>
-                <Text style={styles.detailGroupQty}>{formatQuantity(group.totalQuantity)}</Text>
-                <Text style={styles.detailQtyUnit}>PCS</Text>
-              </View>
-            </View>
-            <AppIcon name={expanded ? "chevron-up" : "chevron-down"} size={18} color={theme.textSecondary} />
-          </TouchableOpacity>
-      </View>
-    </View>
-  ), [styles, theme.textSecondary, toggleDetailGroup]);
-
-  const renderDocument = useCallback((item: InboundDocumentSummary, index: number) => {
-    const key = getDocumentKey(item);
-    const wantsDetails = expandedKeys.has(key);
-    const isExpanded = wantsDetails && Boolean(detailsByKey[key]);
-    const detailLoading = wantsDetails && !isExpanded;
-    const hasContinuation = continuedDocumentKeys.has(key);
-    const accountLabel = item.erp_account_keys?.split(',').map(key =>
-      ERP_ACCOUNTS.find(account => account.key === key)?.name || '未知账套'
-    ).join('、') || '未记录账套';
-    const syncing = syncingKeys.has(key);
-    return (
-      <TouchableOpacity feedback="none" testID="history-document-header"
-        accessibilityRole="button" accessibilityState={{ expanded: isExpanded, busy: detailLoading }}
-        style={[styles.documentCard, index > 0 && styles.documentGap, hasContinuation && styles.documentCardContinued]}
-        onPress={() => toggleDocument(item)} onLongPress={() => handleDeleteDocument(item)}>
-        <HistoryDocumentContent item={item} number={item.inbound_no} date={item.in_date}
-          accountLabel={accountLabel} icon="log-in" quantityLabel="PCS"
-          completion={item.completion_status === 'partial' ? '部分入库' : '已入库完成'}
-          isExpanded={isExpanded} detailLoading={detailLoading}
-          syncing={syncing} resyncDocument={handleResyncDocument} theme={theme} styles={styles}>
-          {isExpanded ? (
-            <View testID="document-expanded-details" style={styles.detailWrap}>
-              {item.completion_status === 'partial' && <Text style={styles.detailHint}>可继续扫码</Text>}
-              <View style={styles.detailHintRow}>
-                <Text style={styles.detailHint}>点型号展开明细，长按明细可删除</Text>
-              </View>
-            </View>
-          ) : null}
-        </HistoryDocumentContent>
-      </TouchableOpacity>
-    );
-  }, [
-    continuedDocumentKeys,
-    expandedKeys,
-    handleDeleteDocument,
-    handleResyncDocument,
-    detailsByKey,
-    styles,
-    theme,
-    toggleDocument,
-    syncingKeys,
-  ]);
-
-  const renderHistoryRow = useCallback(({ item, index }: { item: HistoryRow; index: number }) => {
-    if (!('kind' in item)) return renderDocument(item, index);
-    if (item.kind === 'group') return renderDetailGroup(item);
-    return (
-      <View style={[styles.documentContinuation, item.lastInDocument && styles.documentContinuationEnd]}>
-        <View style={[
-          styles.detailGroupDetails,
-          item.firstInGroup && styles.detailGroupDetailsStart,
-          item.lastInGroup && styles.detailGroupDetailsEnd,
-        ]}>
-          {renderDetail(item.record, item.document)}
-        </View>
-      </View>
-    );
-  }, [renderDetail, renderDetailGroup, renderDocument, styles]);
-
-  const keyExtractor = useCallback(
-    (item: HistoryRow) => 'kind' in item ? item.key : getDocumentKey(item),
-    []
-  );
-
-  const historyList = useMemo(() => (
-    <FlatList
-      data={historyRows}
-      keyExtractor={keyExtractor}
-      renderItem={renderHistoryRow}
-      contentContainerStyle={[
-        styles.listContent,
-        documents.length === 0 && styles.emptyListContent,
-        { paddingBottom: 24 },
-      ]}
-      refreshControl={
-        <RefreshControl
-          refreshing={refreshing}
-          onRefresh={handleRefresh}
-          tintColor={theme.primary}
-          colors={[theme.primary]}
-        />
-      }
-      ListEmptyComponent={
-        loading ? (
-          <AppEmptyState icon="loader" title="正在加载入库记录" loading compact />
-        ) : (
-          <AppEmptyState
-            icon="inbox"
-            title="暂无入库记录"
-            description="扫码入库确认保存后，会在这里按入库单归档。"
-            compact
-          />
-        )
-      }
-      showsVerticalScrollIndicator={false}
-      initialNumToRender={8}
-      windowSize={7}
-      removeClippedSubviews={false}
-    />
-  ), [historyRows, keyExtractor, renderHistoryRow, styles.listContent,
-    styles.emptyListContent, documents.length, refreshing, handleRefresh, theme.primary, loading]);
-
   return (
     <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
       <View style={styles.container}>
         <UiPageHeader
-          title="入库记录"
+          title={historyDisplay.title}
           subtitle="按入库单查看明细，长按可删除本机记录"
           backLabel="返回上一页"
           onBack={() => router.back()}
           style={styles.header}
         />
-        <HistoryScopeBar
-          icon={selectedWarehouseId ? 'warehouse' : 'layers'}
-          name={selectedWarehouseName}
-          count={totalInfo.documentCount}
-          onOpen={() => setShowWarehousePicker(true)}
-        />
+        <HistoryScopeFilter
+          scope="仓库" data={warehouses} getKey={item => item.id}
+          selectedKey={selectedWarehouseId} count={documents.length} onSelect={handleWarehouseSelect}
+        >
+          <HistoryDocumentList
+            display={historyDisplay} theme={theme} styles={styles}
+            documents={visibleDocuments} getDocumentKey={getDocumentKey} detailsByKey={detailsByKey}
+            expandedKeys={expandedKeys} expandedGroupKeys={expandedDetailGroupKeys} syncingKeys={syncingKeys}
+            onToggleDocument={toggleDocument} onToggleGroup={toggleDetailGroup}
+            onDeleteDocument={handleDeleteDocument} onDeleteRecord={handleDeleteRecord}
+            onResyncDocument={handleResyncDocument}
+            loading={loading} refreshing={refreshing} onRefresh={handleRefresh}
+          />
+        </HistoryScopeFilter>
 
-        {historyList}
-
-        <HistoryScopePicker<Warehouse | null>
-          visible={showWarehousePicker}
-          title="选择仓库"
-          data={showWarehousePicker ? [null, ...warehouses] : []}
-          getKey={item => item?.id || 'all'}
-          label={item => item ? item.name : '全部仓库'}
-          icon={item => item ? 'warehouse' : 'layers'}
-          selected={item => selectedWarehouseId === (item?.id || null)}
-          onSelect={item => handleWarehouseSelect(item?.id || null)}
-          onClose={() => setShowWarehousePicker(false)}
-        />
-
-        <AppPillToast text={notice?.text || ''} type={notice?.type || 'success'} visible={Boolean(notice)} bottom={28} />
+        {AlertComponent}
       </View>
-
-      {AlertComponent}
     </Screen>
   );
 }

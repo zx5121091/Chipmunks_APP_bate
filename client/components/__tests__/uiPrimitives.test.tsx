@@ -168,6 +168,25 @@ describe('shared UI visual contracts', () => {
     }
   });
 
+  it('emphasizes the supplied error type and replaces both lines on success', async () => {
+    let root!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      root = TestRenderer.create(<AppPillToast text="请核对数量后重新扫描" errorTitle="二维码数量无效" type="error" />);
+    });
+    try {
+      const title = findText(root, '二维码数量无效');
+      const detail = findText(root, '请核对数量后重新扫描');
+      expect(title?.props.style.fontWeight).toBe('800');
+      expect(detail?.props.style.fontWeight).toBe('500');
+      expect(root.root.findAllByProps({ accessibilityRole: 'alert' }).length).toBeGreaterThan(0);
+      await act(async () => { root.update(<AppPillToast text="录入成功" type="success" />); });
+      expect(findText(root, '二维码数量无效')).toBeUndefined();
+      expect(findText(root, '录入成功')).toBeDefined();
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
+  });
+
   it('keeps long error feedback fully wrapped instead of truncating it', async () => {
     let root: TestRenderer.ReactTestRenderer | undefined;
     const message = '扫码失败：二维码无法解析，请检查识别规则与物料绑定后重新扫描。'.repeat(3);
@@ -176,8 +195,9 @@ describe('shared UI visual contracts', () => {
       await act(async () => {
         root = TestRenderer.create(<AppPillToast text={message} type="error" />);
       });
-      const errorText = findText(root!, message);
-      expect(errorText).toBeDefined();
+      const errorText = root!.root.findAllByType(Text).find(node => node.props.accessibilityRole === 'alert');
+      expect(findText(root!, '扫码失败')).toBeDefined();
+      expect(findText(root!, message.slice('扫码失败：'.length))).toBeDefined();
       expect(errorText!.props.numberOfLines).toBeUndefined();
       expect(errorText!.props.style).toContainEqual(expect.objectContaining({ flexShrink: 1, textAlign: 'left' }));
       expect(root!.root.findAllByProps({ pointerEvents: 'none' }).length).toBeGreaterThan(0);

@@ -99,6 +99,7 @@ it('shows the complete existing remark directly after scan time and copies it', 
     button.findAllByType(Text).some(text => text.props.children === '复制内容'))!;
   await act(async () => { await copy.props.onPress(); });
   expect(Clipboard.setStringAsync).toHaveBeenCalledWith(expect.stringContaining('备注: 拆包核对\n保留完整备注'));
+  expect(mockAlert.showSuccess).toHaveBeenCalledWith('内容已复制到剪贴板');
 });
 
 it('omits the remark field and copy line when all remarks are empty', async () => {
@@ -142,6 +143,31 @@ it('copies only the chosen order number, customer, batch or trace number on long
   for (const field of fields) await act(async () => { await field.props.onLongPress(); });
   expect(jest.mocked(Clipboard.setStringAsync).mock.calls).toEqual([['ORDER-1'], ['客户 A'], ['0005'], ['TRACE-1-02']]);
   expect(mockAlert.showSuccess.mock.calls).toEqual([['订单号已复制'], ['客户名称已复制'], ['批次已复制'], ['追溯码已复制']]);
+});
+
+it('reports failed writes once per attempt, whether the clipboard returns false or throws', async () => {
+  jest.mocked(Clipboard.setStringAsync).mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('clipboard'));
+  await renderScreen();
+  const field = root!.root.findAllByType(AppPressable).find(button => button.props.accessibilityHint === '长按复制')!;
+  await act(async () => { await field.props.onLongPress(); await field.props.onLongPress(); });
+  expect(mockAlert.showError.mock.calls).toEqual([['复制失败，请稍后重试'], ['复制失败，请稍后重试']]);
+  expect(mockAlert.showSuccess).not.toHaveBeenCalled();
+});
+
+it('does not display the old clipboard notice on a different record', async () => {
+  let finish!: (value: boolean) => void;
+  jest.mocked(Clipboard.setStringAsync).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await renderScreen();
+  const field = root!.root.findAllByType(AppPressable).find(button => button.props.accessibilityHint === '长按复制')!;
+  const pending = field.props.onLongPress();
+  expect(Clipboard.setStringAsync).toHaveBeenCalledWith('ORDER-1');
+  mockRecordId = 'material-2';
+  jest.mocked(getMaterial).mockResolvedValue(material(mockRecordId, 'ORDER-2'));
+  await renderScreen();
+  expect(textValues()).toContain('ORDER-2');
+  await act(async () => { finish(true); await pending; });
+  expect(mockAlert.showSuccess).not.toHaveBeenCalled();
+  expect(mockAlert.showError).not.toHaveBeenCalled();
 });
 
 it('leaves missing customer, batch and trace placeholders as read-only text', async () => {

@@ -4,7 +4,8 @@ import { Keyboard, ScrollView, Text, View } from 'react-native';
 import { AppIcon, getIconInk } from '@/components/AppIcon';
 import { AppPressable } from '@/components/AppPressable';
 import { Screen } from '@/components/Screen';
-import { UiInput, UiPageHeader } from '@/components/UiRedesign';
+import { UiPageHeader } from '@/components/UiRedesign';
+import { UiSearchInput } from '@/components/UiSearchInput';
 import { useHardwareBack } from '@/hooks/useHardwareBack';
 import { useSafeRouter } from '@/hooks/useSafeRouter';
 import { useTheme } from '@/hooks/useTheme';
@@ -135,10 +136,13 @@ export default function HelpScreen() {
           }}
         />
         <View style={styles.searchShell}>
-          <UiInput
+          <UiSearchInput
             accessibilityLabel="搜索使用说明"
             placeholder="搜索操作或问题，如：补打、未绑定"
             value={query}
+            clearButtonStyle={styles.clearButton}
+            clearIconSize={18}
+            onClear={() => Keyboard.dismiss()}
             autoCorrect={false}
             autoCapitalize="none"
             returnKeyType="search"
@@ -149,24 +153,6 @@ export default function HelpScreen() {
               scrollTop();
             }}
             onSubmitEditing={() => Keyboard.dismiss()}
-            leftElement={<AppIcon name="search" size={18} color={theme.textMuted} />}
-            rightElement={
-              query ? (
-                <AppPressable
-                  accessibilityRole="button"
-                  accessibilityLabel="清空搜索"
-                  style={styles.clearButton}
-                  onPress={() => {
-                    setQuery('');
-                    setArticleId(null);
-                    Keyboard.dismiss();
-                    scrollTop();
-                  }}
-                >
-                  <AppIcon name="x" size={18} color={theme.textMuted} />
-                </AppPressable>
-              ) : undefined
-            }
           />
         </View>
       </View>

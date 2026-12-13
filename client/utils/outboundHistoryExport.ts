@@ -1,10 +1,7 @@
-import { STORAGE_KEYS, type SyncConfig } from '@/constants/config';
 import { getOutboundExportRows, reserveExportSequence, type Warehouse } from '@/utils/database';
 import { syncExcelToComputer } from '@/utils/excel';
 import { buildOutboundExportFileName, buildOutboundSheets } from '@/utils/outboundExport';
-import { getSyncConfigError, normalizeSyncConfig } from '@/utils/heartbeat';
-import { safeJsonParseNullable } from '@/utils/json';
-import { getPortableSetting } from '@/utils/portableSettings';
+import { loadStoredSyncConfig } from '@/utils/syncConfig';
 import { scanQueue } from '@/utils/scanQueue';
 
 // Serialize history exports even if the page is reopened while a request is running.
@@ -15,13 +12,11 @@ export async function exportOutboundHistoryToComputer(warehouse: Pick<Warehouse,
   if (exportInProgress) throw new Error('历史记录正在导出，请稍候');
   exportInProgress = true;
   try {
-    const saved = await getPortableSetting(STORAGE_KEYS.SYNC_CONFIG);
-    const config = saved ? safeJsonParseNullable<SyncConfig>(saved, 'outboundHistory.syncConfig') : null;
-    if (!config || typeof config.ip !== 'string' || typeof config.port !== 'string') {
+    const saved = await loadStoredSyncConfig();
+    if (saved.status === 'missing' || (saved.status === 'invalid' && saved.reason === 'format')) {
       throw new Error('请先在设置中配置电脑同步助手');
     }
-    const configError = getSyncConfigError(config);
-    if (configError) throw new Error(configError);
+    if (saved.status === 'invalid') throw new Error(saved.message);
 
     const reviewItems = await scanQueue.restoreForReview();
     const pendingCount = reviewItems.filter(item => {
@@ -38,7 +33,7 @@ export async function exportOutboundHistoryToComputer(warehouse: Pick<Warehouse,
     const sequence = await reserveExportSequence('outbound', date);
     const fileName = buildOutboundExportFileName(warehouse.name, sequence, date);
     const result = await syncExcelToComputer(
-      buildOutboundSheets(records), '/outbound', normalizeSyncConfig(config),
+      buildOutboundSheets(records), '/outbound', saved.config,
       undefined, undefined, undefined, fileName, { warehouse },
     );
     if (!result.success) throw new Error(result.message || '导出失败，请检查电脑同步助手');

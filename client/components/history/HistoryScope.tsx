@@ -1,3 +1,4 @@
+import { useState, type ReactNode } from 'react';
 import { AppIcon } from '@/components/AppIcon';
 import { FlatList, StyleSheet, Text, View } from 'react-native';
 import { MotionPresence } from '@/components/AppMotion';
@@ -6,12 +7,54 @@ import { APP_MODAL_MAX_WIDTH } from '@/constants/modal';
 import { BorderWidth, Spacing, Typography, type Theme } from '@/constants/theme';
 import { getUiModalShadow, getUiRedesignIconBackground, getUiSurface, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
+import { useHardwareBack } from '@/hooks/useHardwareBack';
 import { useTheme } from '@/hooks/useTheme';
 import { MIN_TOUCH_TARGET } from '@/utils/responsive';
 
 type ScopeIcon = 'warehouse' | 'building' | 'layers';
 
-export function HistoryScopeBar({ icon, name, count, onOpen }: {
+/** 入库和盘点允许选「全部」。弹层开合留在筛选区，避免刷新下方的单据列表。 */
+export function HistoryScopeFilter<T extends { name: string }, Key extends string>({
+  scope, data, getKey, selectedKey, count, onSelect, children,
+}: {
+  scope: '仓库' | '账套';
+  data: readonly T[];
+  getKey: (item: T) => Key;
+  selectedKey: Key | null;
+  count: number;
+  onSelect: (key: Key | null) => void;
+  children: ReactNode;
+}) {
+  const [visible, setVisible] = useState(false);
+  useHardwareBack(() => {
+    if (!visible) return false;
+    setVisible(false);
+    return true;
+  });
+  const all = `全部${scope}`;
+  const icon = scope === '仓库' ? 'warehouse' : 'building';
+  const name = selectedKey ? data.find(item => getKey(item) === selectedKey)?.name || `当前${scope}` : all;
+  const keyOf = (item: T | null) => item ? getKey(item) || null : null;
+  return (
+    <>
+      <HistoryScopeBar icon={selectedKey ? icon : 'layers'} name={name} count={count} onOpen={() => setVisible(true)} />
+      {children}
+      <HistoryScopePicker<T | null>
+        visible={visible}
+        title={`选择${scope}`}
+        data={visible ? [null, ...data] : []}
+        getKey={item => keyOf(item) || 'all'}
+        label={item => item ? item.name : all}
+        icon={item => item ? icon : 'layers'}
+        selected={item => selectedKey === keyOf(item)}
+        onSelect={item => { onSelect(keyOf(item)); setVisible(false); }}
+        onClose={() => setVisible(false)}
+      />
+    </>
+  );
+}
+
+function HistoryScopeBar({ icon, name, count, onOpen }: {
   icon: ScopeIcon; name: string; count: number; onOpen: () => void;
 }) {
   const { theme } = useTheme();

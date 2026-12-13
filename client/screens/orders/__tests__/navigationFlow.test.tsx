@@ -37,8 +37,6 @@ jest.mock('@/hooks/useTheme', () => {
   const theme = jest.requireActual('@/constants/theme').Colors.light;
   return { useTheme: () => ({ theme, isDark: false }) };
 });
-jest.mock('@/screens/inbound-records/styles', () => ({ createStyles: () => ({}) }));
-jest.mock('@/screens/inventory-records/styles', () => ({ createStyles: () => ({}) }));
 jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
 jest.mock('@/components/AnimatedCard', () => ({ AnimatedCard: 'Card' }));
 jest.mock('@/components/AppEmptyState', () => ({ AppEmptyState: 'Empty' }));
@@ -140,6 +138,7 @@ it('keeps order-query warehouse selection separate from the outbound work wareho
   expect(textContent(root!)).toContain('仓库 A');
 
   await pressText(root!, '仓库 A');
+  expect(textContent(root!)).not.toContain('全部仓库');
   await pressText(root!, '仓库 B');
   expect(JSON.parse((await AsyncStorage.getItem(STORAGE_KEYS.ORDERS_WAREHOUSE))!).id).toBe('W2');
   expect(await AsyncStorage.getItem(STORAGE_KEYS.GLOBAL_WAREHOUSE)).toBe(workWarehouse);
@@ -288,6 +287,28 @@ it.each(['全部', '当天'])('keeps %s, search type, search text and expansion 
   expect(textContent(root!)).toContain('合计：103 PCS扫码记录：2 条');
 });
 
+it('clears the pending batch query once without replacing the focused field or changing filters', async () => {
+  await act(async () => { root = TestRenderer.create(<OrdersScreen />); });
+  await pressText(root!, '全部');
+  await pressText(root!, '批次');
+  await act(async () => { await jest.advanceTimersByTimeAsync(300); });
+  jest.mocked(getQueryFilteredOrders).mockClear();
+  const input = root!.root.findByType(TextInput);
+  await act(async () => { input.props.onChangeText('LOT-A'); });
+  const clearButton = () => root!.root.findAllByType(TouchableOpacity)
+    .find(button => button.props.accessibilityLabel === '清空搜索');
+  await act(async () => { clearButton()!.props.onPress(); });
+  expect(root!.root.findByType(TextInput)).toBe(input);
+  expect(input.props.value).toBe('');
+  expect(clearButton()).toBeUndefined();
+  await act(async () => { await jest.advanceTimersByTimeAsync(219); });
+  expect(getQueryFilteredOrders).not.toHaveBeenCalled();
+  await act(async () => { await jest.advanceTimersByTimeAsync(1); });
+  expect(jest.mocked(getQueryFilteredOrders).mock.calls).toEqual([[
+    { searchText: '', searchType: 'batch', warehouseId: 'W1', timeFilter: 'all' },
+  ]]);
+});
+
 it('copies the complete order number and customer separately without expanding on long press', async () => {
   const result: Order = { ...order, operation_type: 'sales_return' };
   jest.mocked(getQueryFilteredOrders).mockResolvedValue([result]);
@@ -305,6 +326,22 @@ it('copies the complete order number and customer separately without expanding o
   expect(root!.root.findAllByProps({ testID: 'order-expanded-details' }).length).toBeGreaterThan(0);
   expect(getQueryMaterialsByOrder).toHaveBeenCalledWith(result.order_no, result.warehouse_id);
   expect(Clipboard.setStringAsync).toHaveBeenCalledTimes(2);
+});
+
+it.each([true, false])('ignores a late clipboard result (%s) after revisiting orders', async result => {
+  let finish!: (value: boolean) => void;
+  jest.mocked(Clipboard.setStringAsync).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await act(async () => { root = TestRenderer.create(<OrdersScreen />); });
+  await pressText(root!, '全部');
+  const field = root!.root.findAllByType(TouchableOpacity)
+    .find(button => button.props.accessibilityLabel === '订单号，ORDER-A')!;
+  const pending = field.props.onLongPress();
+  expect(Clipboard.setStringAsync).toHaveBeenCalledWith('ORDER-A');
+  await changeFocus(false);
+  await changeFocus(true);
+  await act(async () => { finish(result); await pending; });
+  expect(mockAlert.showSuccess).not.toHaveBeenCalled();
+  expect(mockAlert.showError).not.toHaveBeenCalled();
 });
 
 it('searches by trace and opens a matched split label even if the current scan trace has changed', async () => {

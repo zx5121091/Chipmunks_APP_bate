@@ -1,5 +1,5 @@
 import { StyleSheet } from 'react-native';
-import { BorderRadius, BorderWidth, Spacing, Theme, Typography } from '@/constants/theme';
+import { BorderRadius, BorderWidth, Spacing, type Theme, Typography } from '@/constants/theme';
 import { UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { withAlpha } from '@/utils/colors';
 

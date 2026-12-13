@@ -2,7 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { updateInboundDocumentSyncStatus, updateInventoryCheckDocumentSyncStatus } from './database';
 import { DocumentSyncSnapshotChangedError } from './inboundExport';
 
-type DocumentScope = { type: 'inbound' | 'inventory'; no: string; warehouseId: string; accountKey?: string };
+export type DocumentScope = { type: 'inbound' | 'inventory'; no: string; warehouseId: string; accountKey?: string };
 type Receipt = { ids: string[]; fileName?: string; contentVersion?: string };
 type ReceiptResult = 'none' | 'saved' | 'pending' | 'volatile' | 'stale';
 

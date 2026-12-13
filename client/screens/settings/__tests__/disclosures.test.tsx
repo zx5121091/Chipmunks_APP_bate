@@ -53,7 +53,6 @@ const mockShowSuccess = jest.fn();
 jest.mock('@/components/CustomAlert', () => ({ useCustomAlert: () => ({
   showAlert: mockShowAlert, showConfirm: mockShowConfirm, showError: mockShowError, showSuccess: mockShowSuccess, close: mockCloseAlert, AlertComponent: null,
 }) }));
-jest.mock('@/utils/toast', () => ({ useToast: () => ({ ToastContainer: () => null }) }));
 jest.mock('@/utils/feedback', () => ({ feedbackBackupResult: jest.fn(), initSoundSetting: jest.fn(), setSoundEnabled: jest.fn(), isSoundEnabled: () => true, subscribeSoundSetting: () => () => undefined }));
 jest.mock('@/utils/database', () => ({
   STORAGE_KEYS: { SYNC_CONFIG: 'sync-config' }, importDatabaseFile: jest.fn(),

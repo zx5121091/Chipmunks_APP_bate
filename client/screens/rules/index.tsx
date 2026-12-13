@@ -51,7 +51,6 @@ import { useSafeRouter, useSafeSearchParams } from '@/hooks/useSafeRouter';
 import { useHardwareBack } from '@/hooks/useHardwareBack';
 import { AppIcon } from '@/components/AppIcon';
 import { useCustomAlert } from '@/components/CustomAlert';
-import { useToast } from '@/utils/toast';
 import { decodeRuleTerminator, displayRuleTerminator } from '@/utils/ruleTerminator';
 import {
   CONDITION_OPERATORS,
@@ -134,7 +133,7 @@ export default function RulesScreen() {
   const showRuleLoadError = alert.showError;
   const showRuleConfirm = alert.showConfirm;
   const showRuleSuccess = alert.showSuccess;
-  const { showToast, ToastContainer } = useToast();
+  const { showToast } = alert;
 
   const [rules, setRules] = useState<QRCodeRule[]>([]);
   const [folders, setFolders] = useState<QRCodeRuleFolder[]>([]);
@@ -2026,7 +2025,6 @@ export default function RulesScreen() {
         {supplierPickerContent}
         {folderPickerContent}
         {alert.AlertComponent}
-        <ToastContainer />
       </>
     );
   }
@@ -2189,7 +2187,6 @@ export default function RulesScreen() {
 
       {/* 自定义弹窗 */}
       {!modalVisible && alert.AlertComponent}
-      <ToastContainer />
     </Screen>
   );
 }

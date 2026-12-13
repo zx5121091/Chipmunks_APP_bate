@@ -3,6 +3,7 @@ import { NETWORK_CONFIG, STORAGE_KEYS, type ConnectionStatus, type SyncConfig } 
 import { getSyncConfigError, normalizeSyncConfig, testConnection } from '@/utils/heartbeat';
 import { logger } from '@/utils/logger';
 import { getPortableSetting, setPortableSetting } from '@/utils/portableSettings';
+import { parseStoredSyncConfig } from '@/utils/syncConfig';
 
 export interface SyncConnectionSnapshot {
   readonly config: SyncConfig | null;
@@ -23,22 +24,10 @@ const sameTarget = (left: SyncConfig | null, right: SyncConfig | null): boolean 
   left === right || Boolean(left && right && left.ip === right.ip && left.port === right.port &&
     (left.pairingKey || '') === (right.pairingKey || ''));
 
-const readSavedConfig = (serialized: string | null): SyncConfig | null => {
-  if (!serialized) return null;
-  try {
-    const value: unknown = JSON.parse(serialized);
-    if (!value || typeof value !== 'object') return null;
-    const config = value as Partial<SyncConfig>;
-    if (typeof config.ip !== 'string' || typeof config.port !== 'string') return null;
-    const candidate = config as SyncConfig;
-    return getSyncConfigError(candidate) ? null : normalizeSyncConfig(candidate);
-  } catch {
-    return null;
-  }
-};
-
 /** One foreground monitor shared by the settings screen and operation results. */
 export const createSyncConnectionMonitor = (dependencies: SyncConnectionDependencies) => {
+  const readSavedConfig = async () =>
+    parseStoredSyncConfig(await dependencies.storage.getItem(STORAGE_KEYS.SYNC_CONFIG)).config;
   let snapshot: SyncConnectionSnapshot = Object.freeze({ config: null, status: 'idle' });
   const listeners = new Set<() => void>();
   let active = false;
@@ -97,7 +86,7 @@ export const createSyncConnectionMonitor = (dependencies: SyncConnectionDependen
     let config: SyncConfig | null;
     try {
       // Imports/restores also write this key, so do not retain an in-memory address forever.
-      config = readSavedConfig(await dependencies.storage.getItem(STORAGE_KEYS.SYNC_CONFIG));
+      config = await readSavedConfig();
     } catch (error) {
       if (active && generation === expectedGeneration) {
         confirmedOnline = false;
@@ -138,7 +127,7 @@ export const createSyncConnectionMonitor = (dependencies: SyncConnectionDependen
     // Confirm the target again before publishing that response.
     let latestConfig: SyncConfig | null;
     try {
-      latestConfig = readSavedConfig(await dependencies.storage.getItem(STORAGE_KEYS.SYNC_CONFIG));
+      latestConfig = await readSavedConfig();
     } catch (error) {
       dependencies.onError?.(error);
       return;
@@ -247,7 +236,7 @@ export const createSyncConnectionMonitor = (dependencies: SyncConnectionDependen
     if (generation !== expectedGeneration) return;
     let savedConfig: SyncConfig | null;
     try {
-      savedConfig = readSavedConfig(await dependencies.storage.getItem(STORAGE_KEYS.SYNC_CONFIG));
+      savedConfig = await readSavedConfig();
     } catch (error) {
       dependencies.onError?.(error);
       return;

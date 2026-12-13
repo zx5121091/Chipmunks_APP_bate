@@ -1,7 +1,7 @@
 import { beginOtaSensitiveOperation } from '@/utils/otaSafety';
 import { fetchSyncResponse } from './syncRequest';
-import { NETWORK_CONFIG, STORAGE_KEYS, type SyncConfig } from '@/constants/config';
-import { getPortableSetting } from '@/utils/portableSettings';
+import { NETWORK_CONFIG, type SyncConfig } from '@/constants/config';
+import { loadStoredSyncConfig } from '@/utils/syncConfig';
 import {
   checkInternalLabelPrint,
   detectRule,
@@ -21,7 +21,6 @@ import {
   getSyncConfigError,
   getSyncPairingHeaders,
   getSyncServiceBaseUrl,
-  normalizeSyncConfig,
 } from '@/utils/heartbeat';
 import { parseQuantity } from '@/utils/quantity';
 import { isQRCode } from '@/utils/qrcodeParser';
@@ -424,23 +423,10 @@ const checkActive = (options: LabelReprintSubmitOptions) => {
 
 /** Reads existing connection settings without updating settings/status storage. */
 const loadConfig = async (): Promise<SyncConfig> => {
-  const serialized = await getPortableSetting(STORAGE_KEYS.SYNC_CONFIG);
-  try {
-    const value: unknown = serialized ? JSON.parse(serialized) : null;
-    if (
-      value && typeof value === 'object' &&
-      'ip' in value && typeof value.ip === 'string' &&
-      'port' in value && typeof value.port === 'string'
-    ) {
-      const pairingKey = 'pairingKey' in value ? value.pairingKey : undefined;
-      if (pairingKey !== undefined && typeof pairingKey !== 'string') {
-        throw new LabelReprintSubmissionError('配对密钥配置无效，请在设置中重新填写并测试连接。本次未提交打印。', 'NO_SYNC_CONFIG');
-      }
-      return normalizeSyncConfig({ ip: value.ip, port: value.port, pairingKey });
-    }
-  } catch (error) {
-    if (error instanceof LabelReprintSubmissionError) throw error;
-    // No labels/configuration are sent to logs by this feature.
+  const saved = await loadStoredSyncConfig();
+  if (saved.status === 'ready') return saved.config;
+  if (saved.status === 'invalid' && saved.reason !== 'format') {
+    throw new LabelReprintSubmissionError(`${saved.message}。本次未提交打印。`, 'NO_SYNC_CONFIG');
   }
   throw new LabelReprintSubmissionError(
     '请先在设置中配置同步助手的电脑地址和端口', 'NO_SYNC_CONFIG'

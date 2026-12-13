@@ -9,6 +9,7 @@ import { AppIcon } from '@/components/AppIcon';
 import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalViewport } from '@/components/AppModalViewport';
 import { IntegerInput } from '@/components/IntegerInput';
+import { getLabelPrintState, PRINT_TASK_HINT, printRetryMessage, printStatusLabel, PrintTaskStatus } from '@/components/PrintTaskFeedback';
 import { CustomAlert, type AlertButtonType } from '@/components/CustomAlert';
 import { Screen } from '@/components/Screen';
 import { UiTabHeader, UiToolbarButton } from '@/components/UiRedesign';
@@ -50,16 +51,6 @@ const printOutcome = (task: LabelReprintTask) => {
 
 const canRetryLabelTask = (task: LabelReprintTask) =>
   !task.internalCanceled && (task.status === 'failed' || task.status === 'pending') && task.retryAllowed !== false;
-
-const getTaskStatusLabel = (task: LabelReprintTask) => {
-  if (task.internalCanceled) return '已取消换贴';
-  if (task.status === 'submitted' && needsInternalLabelReplacement(task)) return '已提交打印，待确认换贴';
-  if (task.status === 'submitted' && task.internalActivated) return '已换贴，新标签已启用';
-  if (task.status === 'submitted') return '已提交同步助手';
-  if (task.status === 'submitting') return '正在提交';
-  if (task.status === 'pending') return '待提交';
-  return task.retryAllowed === false ? '本次未打印' : '失败待处理';
-};
 
 const describeTaskLabel = (task: LabelReprintTask) => [
   task.record.specification?.trim() || task.model,
@@ -269,7 +260,7 @@ export default function LabelReprintScreen() {
     setFeedback(result.status === 'submitted'
       ? needsReplacement ? '已提交两张新标签，换贴后请在任务中确认'
         : result.lastMessage || `已提交${getLabelPrintCopies(result) === 1 ? '一' : '两'}张标签，请核对是否实际出纸`
-      : result.lastError || '标签打印提交失败');
+      : result.lastError || (result.resultUnknown ? '打印结果未确认，请核对实际出纸' : '标签打印提交失败'));
     setFeedbackIsError(result.status !== 'submitted');
     if (needsReplacement) {
       modalOpenRef.current = true;
@@ -704,16 +695,11 @@ export default function LabelReprintScreen() {
   const newestJob = jobs[0];
   const latest = newestJob && (!latestTask || Date.parse(newestJob.created) > Date.parse(latestTask.createdAt))
     ? newestJob : latestTask;
-  const taskStatusColor = (task: LabelReprintTask) => {
-    if (task.internalCanceled) return theme.textMuted;
-    if (task.status === 'submitted') return theme.success;
-    if (task.status === 'failed') return theme.error;
-    return theme.textSecondary;
-  };
   const renderTaskReceipt = (task: LabelReprintTask, showActions = false) => {
     const inventoryCode = task.record.inventory_code?.trim() || task.inventoryCode || (task.internalPackageId ? task.model : '');
     const specification = task.record.specification?.trim() || (task.internalPackageId ? '' : task.model);
     const canRetry = canRetryLabelTask(task);
+    const state = getLabelPrintState(task);
     const canCancelReplacement = task.status !== 'submitting' && needsInternalLabelReplacement(task);
     const canActivateReplacement = task.status === 'submitted' && canCancelReplacement;
     const showError = Boolean(task.lastError) && !canRetry;
@@ -729,14 +715,13 @@ export default function LabelReprintScreen() {
         <View style={styles.taskRow}>
           <Text style={[styles.detail, styles.taskText]} numberOfLines={2}
             accessibilityLabel={`规格型号：${specification || '未记录'}`}>{specification || '—'}</Text>
-          <Text style={[styles.status, styles.taskStatus, { color: taskStatusColor(task) }]}>{getTaskStatusLabel(task)}</Text>
+          <PrintTaskStatus state={state} style={[styles.status, styles.taskStatus]} />
         </View>
         {showActions && (canRetry || canCancelReplacement || showError) ? <View style={styles.taskActions}>
           {canRetry ? <UiToolbarButton {...actionProps} label={task.status === 'pending' ? '核对后提交' : '核对后重试'}
             onPress={() => setNotice({ title: '重试标签任务', retryTask: task,
-              message: [describeTaskLabel(task), task.lastError,
-                `请先核对${getLabelPrintCopies(task) === 1 ? '一' : '两'}张标签是否已出纸。确认仍需补打后，将重新提交原任务。`,
-              ].filter(Boolean).join('\n') })} /> : null}
+              message: printRetryMessage(describeTaskLabel(task), { error: task.lastError, copies: getLabelPrintCopies(task) }),
+            })} /> : null}
           {canActivateReplacement ? <UiToolbarButton {...actionProps} label="确认换贴"
             onPress={() => setNotice({ title: '确认内部标签已换贴',
               message: `${describeTaskLabel(task)}\n核对两张新标签已打印，实物上的旧标签已换下。确认后新标签生效，旧版二维码作废。`,
@@ -746,7 +731,7 @@ export default function LabelReprintScreen() {
               message: `${describeTaskLabel(task)}\n原标签继续有效。请废弃此任务已打印的新标签。`,
               internalChange: { task, action: 'cancel' } })} /> : null}
           {showError ? <UiToolbarButton {...actionProps} label="查看原因"
-            onPress={() => setNotice({ title: getTaskStatusLabel(task), message: `${describeTaskLabel(task)}\n${task.lastError}` })} /> : null}
+            onPress={() => setNotice({ title: printStatusLabel(state), message: `${describeTaskLabel(task)}\n${task.lastError}` })} /> : null}
         </View> : null}
       </View>
     );
@@ -756,15 +741,17 @@ export default function LabelReprintScreen() {
     const sending = printingJobId === job.id && job.state === 'sending';
     const uncertain = job.state === 'unknown' || (job.state === 'sending' && !sending);
     const nextPart = `第 ${job.next + 1} 份`;
-    const status = job.state === 'done' ? `已处理 ${job.total} 份`
-      : `已处理 ${job.next}/${job.total} 份 · ${nextPart}${sending ? '正在提交' : uncertain ? '待核对出纸' : '待提交'}`;
     const id = [job.trace && `追溯码 ${job.trace}`, job.box && `箱号 ${job.box}`].filter(Boolean).join('　');
+    const description = [job.model, id].filter(Boolean).join('\n');
     const confirm = (action: ResumeAction) => setNotice({ title: `核对${nextPart}`,
-      message: `${job.model}\n${id}\n${action === 'printed' ? '确认这份已经完整出纸，将从下一份继续。' : '确认这份仍需打印，将沿用原编号提交。'}`,
+      message: action === 'printed' ? `${description}\n确认这份已经完整出纸，将从下一份继续。`
+        : printRetryMessage(description, { relabelPart: true }),
       resume: { job, action } });
     return <View key={job.id} testID={showActions ? undefined : 'label-reprint-latest-task'} style={[styles.card, styles.taskCard]}>
       <Text style={styles.model} numberOfLines={2}>{showActions ? `改标 · ${job.model}` : job.model}</Text>
-      <Text style={styles.detail}>{status}</Text>
+      {job.state === 'done' ? <Text style={styles.detail}>{`已处理 ${job.total} 份`}</Text>
+        : <PrintTaskStatus style={styles.detail} state={sending ? 'submitting' : uncertain ? 'unknown' : 'pending'}
+            prefix={`已处理 ${job.next}/${job.total} 份 · ${nextPart}`} />}
       {showActions && job.state !== 'done' && <>{id ? <Text selectable style={styles.detail}>{id}</Text> : null}
         {job.message ? <Text style={styles.correctionError}>{job.message}</Text> : null}
         <View style={styles.taskActions}>{uncertain ? <>
@@ -894,7 +881,7 @@ export default function LabelReprintScreen() {
                 const height = nativeEvent.layout.height;
                 if (height > 0) setTaskViewportHeight(height);
               }}>
-              <AppModalCard title="补打标签任务" subtitle="任务回执由同步助手提供，请核对标签是否实际出纸"
+              <AppModalCard title="补打标签任务" subtitle={PRINT_TASK_HINT}
                 size="list" stableListHeight stretchBody scrollMode="body"
                 style={{ maxHeight: taskModalHeight }} bodyStyle={styles.modalBody}
                 onClose={processing ? undefined : closeTasks} footer={<UiToolbarButton label="稍后" disabled={processing} onPress={closeTasks} />}>

@@ -65,6 +65,20 @@ it('keeps explicit decisions open until the user chooses an action', async () =>
   expect(root.root.findByType(CustomAlert).props.buttons).toHaveLength(2);
 });
 
+it('uses a single message and timer across scan results and alert helpers on the same page', async () => {
+  await act(async () => { root = TestRenderer.create(<Harness />); });
+  await act(async () => { alert.showSuccess('上一张已保存'); });
+  await act(async () => { jest.advanceTimersByTime(2100); });
+  await act(async () => { alert.showToast('请检查标签', 'error', '型号缺失'); });
+  await act(async () => { jest.advanceTimersByTime(100); });
+  expect(root.root.findByType('ToastMessage').children).toEqual(['请检查标签']);
+  expect(root.root.findByType(CustomAlert).props.visible).toBe(false);
+  await act(async () => { alert.showWarning('暂存待核对'); });
+  expect(root.root.findByType('ToastMessage').children).toEqual(['暂存待核对']);
+  await act(async () => { jest.advanceTimersByTime(2400); });
+  expect(root.root.findAllByType('ToastMessage')).toHaveLength(0);
+});
+
 it('keeps ordinary dialog clicks and success text silent even with a cancel style or deletion wording', async () => {
   const { feedbackCancel, feedbackConfirm, feedbackDeleted } = require('@/utils/feedback');
   const press = jest.fn();

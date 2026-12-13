@@ -1,8 +1,8 @@
 import { Dimensions, StyleSheet, Text } from 'react-native';
 import TestRenderer, { act } from 'react-test-renderer';
 import { Colors, getStatusTextColors, Typography } from '@/constants/theme';
-import { HistoryDocumentContent } from '@/screens/inbound-records/HistoryDocumentContent';
-import { createStyles as historyStyles } from '@/screens/inbound-records/styles';
+import { HistoryDocumentContent } from '@/components/history/HistoryDocumentContent';
+import { createStyles as historyStyles } from '@/components/history/styles';
 import { createStyles as orderStyles } from '@/screens/orders/styles';
 import { createStyles as purchaseStyles } from '@/screens/purchase-receive/styles';
 import { withAlpha } from '@/utils/colors';

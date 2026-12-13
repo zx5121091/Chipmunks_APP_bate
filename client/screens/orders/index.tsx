@@ -1,14 +1,14 @@
-import { UiInput } from '@/components/UiInput';
+import { UiSearchInput } from '@/components/UiSearchInput';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { UiPageHeader } from '@/components/UiRedesign';
-import { HistoryScopePicker } from '@/screens/inbound-records/HistoryScope';
+import { HistoryScopePicker } from '@/components/history/HistoryScope';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { memo, useState, useCallback, useMemo, useRef, useEffect, useLayoutEffect } from 'react';
 import { View, Text, ActivityIndicator, FlatList, Platform } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect } from 'expo-router';
 import { AppIcon } from '@/components/AppIcon';
-import * as Clipboard from 'expo-clipboard';
+import { CopyableField, useCopyText } from '@/components/CopyableField';
 import { useTheme } from '@/hooks/useTheme';
 import { useHardwareBack } from '@/hooks/useHardwareBack';
 import { Screen } from '@/components/Screen';
@@ -62,7 +62,7 @@ const OrderCard = memo(function OrderCard({ order, expanded, hasDetails, loading
   hasDetails: boolean;
   loading: boolean;
   onToggle: (order: Order) => Promise<void>;
-  onCopy: (label: '订单号' | '客户名称', value: string) => Promise<void>;
+  onCopy: ReturnType<typeof useCopyText>;
   styles: ReturnType<typeof createStyles>;
   primary: string;
   textSecondary: string;
@@ -78,25 +78,21 @@ const OrderCard = memo(function OrderCard({ order, expanded, hasDetails, loading
           {loading ? <ActivityIndicator size="small" color={primary} /> : (
             <AppIcon name={expanded ? 'chevron-down' : 'chevron-right'} size={18} color={textSecondary} />
           )}
-          <TouchableOpacity style={styles.orderNoTarget} feedback="none"
-            accessibilityRole="button" accessibilityLabel={`订单号，${order.order_no}`}
-            accessibilityHint="点击展开或收起，长按复制"
-            onPress={toggleOrder} onLongPress={() => onCopy('订单号', order.order_no)}>
+          <CopyableField style={styles.orderNoTarget} label="订单号" value={order.order_no}
+            onToggle={toggleOrder} onCopy={onCopy}>
             <Text style={styles.orderNo} numberOfLines={expanded ? undefined : 1} ellipsizeMode="tail">{order.order_no}</Text>
-          </TouchableOpacity>
+          </CopyableField>
         </View>
         <Text style={styles.orderDate}>{formatDate(order.created_at)}</Text>
       </View>
       <View style={styles.orderContent}>
         {customerName ? (
-          <TouchableOpacity style={styles.orderInfo} feedback="none"
-            accessibilityRole="button" accessibilityLabel={`客户名称，${customerName}`}
-            accessibilityHint="点击展开或收起，长按复制"
-            onPress={toggleOrder} onLongPress={() => onCopy('客户名称', customerName)}>
+          <CopyableField style={styles.orderInfo} label="客户名称" value={customerName}
+            onToggle={toggleOrder} onCopy={onCopy}>
             <Text style={styles.customerName} numberOfLines={expanded ? undefined : 1}>
               {order.operation_type === 'sales_return' ? `销售退货 · ${customerName}` : customerName}
             </Text>
-          </TouchableOpacity>
+          </CopyableField>
         ) : (
           <View style={styles.orderInfo}>
             <Text style={styles.noCustomer} numberOfLines={1}>暂无客户名称</Text>
@@ -209,7 +205,7 @@ export default function OrdersScreen() {
     setExpandedMaterialsLoadingId(null);
   }, [setExpandedOrder]);
   const showDetailError = alert.showError;
-  const showSuccess = alert.showSuccess;
+  const copyOrderField = useCopyText(alert, screenVisitRef, screenActiveRef);
 
   useEffect(
     () => () => {
@@ -624,18 +620,6 @@ export default function OrdersScreen() {
     }
   }, [clearExpandedOrder, currentWarehouse?.id, loadExpandedMaterials, setExpandedOrder]);
 
-  const copyOrderField = useCallback(async (label: '订单号' | '客户名称', value: string) => {
-    const visit = screenVisitRef.current;
-    const isCurrent = () => screenActiveRef.current && screenVisitRef.current === visit;
-    try {
-      if (!(await Clipboard.setStringAsync(value))) throw new Error('剪贴板写入失败');
-      if (isCurrent()) showSuccess(`${label}已复制`);
-    } catch (error) {
-      logger.error('复制订单字段失败:', error);
-      if (isCurrent()) showDetailError('复制失败，请稍后重试');
-    }
-  }, [showDetailError, showSuccess]);
-
   const renderMaterialRow = useCallback((material: MaterialRecord) => {
     const traceNo = material.traceNo?.trim() || '-';
     return (
@@ -889,16 +873,10 @@ export default function OrdersScreen() {
         />
 
         {timeFilter !== 'current' && (
-          <UiInput
+          <UiSearchInput
             containerStyle={styles.searchContainer}
-            leftElement={<AppIcon name="search" size={18} color={theme.textMuted} />}
-            rightElement={searchText.length > 0 && (
-              <TouchableOpacity onPress={() => handleSearchInput('')} style={styles.searchClear}>
-                <AppIcon name="x" size={16} color={theme.textMuted} />
-              </TouchableOpacity>
-            )}
+            clearButtonStyle={styles.searchClear}
             placeholder={ORDER_SEARCH_OPTIONS.find(option => option.key === searchType)?.placeholder}
-            placeholderTextColor={theme.textMuted}
             value={searchText}
             onChangeText={handleSearchInput}
           />

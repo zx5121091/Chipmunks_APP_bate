@@ -14,6 +14,8 @@ import { useSafeRouter } from '@/hooks/useSafeRouter';
 import * as database from '@/utils/database';
 import RulesScreen from '../index';
 
+jest.mock('@/utils/feedback', () => ({ feedbackDeleted: jest.fn() }));
+
 // Keep the installed navigation container, focus events and usePreventRemove real.
 // Only Expo's file-route adapter and unavailable OS/data services are replaced.
 jest.mock('expo-router', () => {
@@ -49,12 +51,9 @@ jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon' }));
 jest.mock('@/utils/logger', () => ({ logger: { error: jest.fn() } }));
 const mockShowToast = jest.fn();
 const mockShowError = jest.fn();
-jest.mock('@/utils/toast', () => {
-  const toast = { showToast: (...args: unknown[]) => mockShowToast(...args), ToastContainer: () => null };
-  return { useToast: () => toast };
-});
 jest.mock('@/components/CustomAlert', () => {
   const alert = {
+    showToast: (...args: unknown[]) => mockShowToast(...args),
     showAlert: jest.fn(), showConfirm: jest.fn(), showError: (...args: unknown[]) => mockShowError(...args),
     showSuccess: jest.fn(), showWarning: jest.fn(), AlertComponent: null,
   };

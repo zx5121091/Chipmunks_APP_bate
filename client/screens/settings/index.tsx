@@ -62,7 +62,6 @@ import {
 } from '@/utils/apkUpdateCache';
 import { artifactFromDownload, probeApkUpdateArtifact } from '@/utils/apkUpdateArtifact';
 import * as IntentLauncher from 'expo-intent-launcher';
-import { useToast } from '@/utils/toast';
 import {
   listIsolatedWorkDrafts, restoreIsolatedWorkDraft, type IsolatedWorkDraft,
 } from '@/utils/workDraftIsolation';
@@ -165,7 +164,6 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
   const alert = useCustomAlert();
   const showSettingsLoadError = alert.showError;
   const closeAlert = alert.close;
-  const { ToastContainer } = useToast();
 
   // 窗口及像素密度变化都必须使包含响应式 token 的样式快照失效。
   const { width: screenWidth, height: screenHeight, scale: screenScale } = useWindowDimensions();
@@ -655,7 +653,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
       } else {
         const errorMessage = getUpdateRequestErrorMessage(error);
         logger.error('检查更新失败:', errorMessage);
-        alert.showError(`检查更新失败：${errorMessage}。请确认网络可访问更新服务器。`);
+        alert.showError(errorMessage, '检查更新失败');
       }
     } finally {
       if (visit === settingsVisit.current) {
@@ -768,7 +766,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
   const handleDatabaseBackup = async () => {
     if (databaseFileOperation.current) return;
     if (Platform.OS === 'web') {
-      alert.showError('Web 平台不支持数据库文件备份，请在 Android 设备上使用此功能');
+      alert.showError('请使用安卓设备备份数据库', '网页版不支持备份');
       return;
     }
 
@@ -887,7 +885,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
   const handleDatabaseRestore = async () => {
     if (databaseFileOperation.current) return;
     if (Platform.OS === 'web') {
-      alert.showError('Web 平台不支持数据库文件恢复，请在 Android 设备上使用此功能');
+      alert.showError('请使用安卓设备恢复数据库', '网页版不支持恢复');
       return;
     }
 
@@ -1479,7 +1477,6 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
       </Modal>
 
       {(isFocused || showRestartModal) && alert.AlertComponent}
-      <ToastContainer />
 
       {/* 数据库恢复后的重启提示弹窗 - 强制重启 */}
       <Modal

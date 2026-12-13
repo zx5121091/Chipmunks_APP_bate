@@ -1,12 +1,11 @@
-import { STORAGE_KEYS, type SyncConfig } from '@/constants/config';
+import { NETWORK_CONFIG, type SyncConfig } from '@/constants/config';
 import {
   getSupplierForInventoryBinding,
   requireActiveInternalLabel,
   type UnpackRecord,
 } from '@/utils/database';
 import { formatSyncErrorMessage, syncExcelToComputer } from '@/utils/excel';
-import { safeJsonParseNullable } from '@/utils/json';
-import { getPortableSetting } from '@/utils/portableSettings';
+import { loadStoredSyncConfig } from '@/utils/syncConfig';
 import { buildUnpackLabelSheet } from '@/utils/labelExport';
 import { internalLabelPackageKey, isInternalLabelPackageKey } from '@/utils/internalLabelCode';
 import { parseQuantity } from '@/utils/quantity';
@@ -59,12 +58,9 @@ const enrichUnpackRecordsWithSuppliers = async (
 };
 
 export const loadLabelSyncConfig = async (): Promise<SyncConfig> => {
-  const savedSyncConfig = await getPortableSetting(STORAGE_KEYS.SYNC_CONFIG);
-  const parsedConfig = savedSyncConfig
-    ? safeJsonParseNullable<SyncConfig>(savedSyncConfig, 'unpack.syncConfig')
-    : null;
-
-  return parsedConfig || { ip: '', port: '8080' };
+  const saved = await loadStoredSyncConfig();
+  if (saved.status === 'invalid') throw new Error(saved.message);
+  return saved.config ?? { ip: '', port: NETWORK_CONFIG.DEFAULT_PORT };
 };
 
 export const getUnpackSyncFailureMessage = (error: unknown): string => {

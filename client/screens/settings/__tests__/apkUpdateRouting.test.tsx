@@ -38,7 +38,6 @@ jest.mock('@/components/AppModal', () => ({
     ? require('react').createElement(require('react-native').View, {}, children) : null,
 }));
 jest.mock('@/components/CustomAlert', () => ({ useCustomAlert: () => mockAlert }));
-jest.mock('@/utils/toast', () => ({ useToast: () => ({ ToastContainer: () => null }) }));
 jest.mock('@/utils/feedback', () => ({ initSoundSetting: jest.fn(), setSoundEnabled: jest.fn(), isSoundEnabled: () => true, subscribeSoundSetting: () => () => undefined, feedbackConfirm: jest.fn(), feedbackCancel: jest.fn() }));
 jest.mock('@/utils/logger', () => ({ logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
 jest.mock('@/utils/database', () => ({ STORAGE_KEYS: {} }));
@@ -566,7 +565,7 @@ it('shows a safe check failure and releases the check guard for a later retry', 
   fetchMock.mockRejectedValue(new Error(`${relay} private native failure`));
   await mount();
   await check();
-  expect(mockAlert.showError).toHaveBeenCalledWith(expect.stringContaining('无法读取APK更新清单'));
+  expect(mockAlert.showError).toHaveBeenCalledWith(expect.stringContaining('无法读取APK更新清单'), '检查更新失败');
   expect(JSON.stringify(mockAlert.showError.mock.calls)).not.toContain('fixture-pass');
   expect(checkButton().props.disabled).toBe(false);
   fetchMock.mockResolvedValue(response());

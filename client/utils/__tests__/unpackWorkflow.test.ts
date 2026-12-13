@@ -1,6 +1,7 @@
 import { getSupplierForInventoryBinding, requireActiveInternalLabel, type UnpackRecord } from '../database';
 import { syncExcelToComputer } from '../excel';
-import { getUnpackSyncFailureMessage, submitUnpackRecordsToComputer, syncUnpackRecordsToComputer } from '../unpackWorkflow';
+import { getUnpackSyncFailureMessage, loadLabelSyncConfig, submitUnpackRecordsToComputer, syncUnpackRecordsToComputer } from '../unpackWorkflow';
+import { getPortableSetting } from '../portableSettings';
 import { buildInternalLabel, internalLabelPackageKey } from '../internalLabelCode';
 import { buildUnpackLabelSheet } from '../labelExport';
 import { assertDongweiSixPrintSupported, DongweiPrintCompatibilityError } from '../dongweiPrintCompatibility';
@@ -13,6 +14,7 @@ jest.mock('../database', () => ({
   getSupplierForInventoryBinding: jest.fn(),
   requireActiveInternalLabel: jest.fn(),
 }));
+jest.mock('../portableSettings', () => ({ getPortableSetting: jest.fn() }));
 jest.mock('../excel', () => ({
   syncExcelToComputer: jest.fn(),
   formatSyncErrorMessage: (message: string) => message,
@@ -36,6 +38,14 @@ describe('unpack native submission response', () => {
     jest.mocked(syncExcelToComputer).mockResolvedValue({
       success: true, nativePrint: true, nativePrintJobId: 'pair-1', fileName: 'label.xlsx',
     });
+  });
+
+  it('retains the unconfigured fallback and blocks submission with an invalid pairing key', async () => {
+    jest.mocked(getPortableSetting).mockResolvedValueOnce(null);
+    await expect(loadLabelSyncConfig()).resolves.toEqual({ ip: '', port: '8080' });
+    jest.mocked(getPortableSetting).mockResolvedValueOnce(JSON.stringify({ ...config, pairingKey: [] }));
+    await expect(submitUnpackRecordsToComputer(records)).rejects.toThrow('配对密钥');
+    expect(syncExcelToComputer).not.toHaveBeenCalled();
   });
 
   it('uses the original pair ID as print_job_id and describes submission rather than physical printing', async () => {

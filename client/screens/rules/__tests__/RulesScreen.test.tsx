@@ -46,12 +46,8 @@ jest.mock('@/components/AppModalActions', () => ({ AppModalActions: 'Actions' })
 jest.mock('../RuleSamplePanel', () => ({ RuleSamplePanel: 'Sample' }));
 jest.mock('../RuleFolderManager', () => ({ RuleFolderManager: 'FolderManager' }));
 jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon' }));
-jest.mock('@/utils/toast', () => {
-  const toast = { showToast: jest.fn(), ToastContainer: () => null };
-  return { useToast: () => toast };
-});
 jest.mock('@/components/CustomAlert', () => {
-  const alert = { showAlert: jest.fn(), showConfirm: jest.fn(), showError: jest.fn(), showSuccess: jest.fn(), showWarning: jest.fn(),
+  const alert = { showToast: jest.fn(), showAlert: jest.fn(), showConfirm: jest.fn(), showError: jest.fn(), showSuccess: jest.fn(), showWarning: jest.fn(),
     AlertComponent: require('react').createElement('RuleFeedback') };
   return { useCustomAlert: () => alert };
 });

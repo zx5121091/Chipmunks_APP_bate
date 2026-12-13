@@ -1,12 +1,11 @@
 import { UiInput } from '@/components/UiInput';
-import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
+import { CopyableField, useCopyText } from '@/components/CopyableField';
 import { UiPageHeader, UiToolbarButton } from '@/components/UiRedesign';
 import { AppModal as Modal } from '@/components/AppModal';
 import { useState, useCallback, useRef, useMemo } from 'react';
 import { View, Text, ScrollView } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
-import * as Clipboard from 'expo-clipboard';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '@/hooks/useTheme';
 import { useSafeRouter, useSafeSearchParams } from '@/hooks/useSafeRouter';
@@ -66,6 +65,7 @@ export default function DetailScreen() {
   const [notesSaving, setNotesSaving] = useState(false);
   const [notesSaveError, setNotesSaveError] = useState<string | null>(null);
   const detailSessionRef = useRef(0);
+  const copyText = useCopyText(alert, detailSessionRef);
   const notesSaveOwnerRef = useRef<object | null>(null);
   const [detailRule, setDetailRule] = useState<QRCodeRule | null>(null);
   const rawContent = record?.raw_content || '';
@@ -241,17 +241,6 @@ export default function DetailScreen() {
     }
   };
 
-  const copyText = async (text: string, successMessage: string) => {
-    const sessionId = detailSessionRef.current;
-    try {
-      if (!(await Clipboard.setStringAsync(text))) throw new Error('剪贴板写入失败');
-      if (detailSessionRef.current === sessionId) alert.showSuccess(successMessage);
-    } catch (copyError) {
-      logger.error('复制内容失败:', copyError);
-      if (detailSessionRef.current === sessionId) alert.showError('复制失败，请稍后重试');
-    }
-  };
-
   const handleCopy = async () => {
     if (!record) return;
     
@@ -280,16 +269,9 @@ ${remarksContent ? `备注: ${remarksContent}\n` : ''}原始内容: ${record.raw
       </>
     );
     return text ? (
-      <TouchableOpacity
-        style={rowStyle}
-        feedback="none"
-        accessibilityRole="button"
-        accessibilityLabel={`${label}，${text}`}
-        accessibilityHint="长按复制"
-        onLongPress={() => copyText(text, `${label}已复制`)}
-      >
+      <CopyableField style={rowStyle} label={label} value={text} onCopy={copyText}>
         {content}
-      </TouchableOpacity>
+      </CopyableField>
     ) : <View style={rowStyle}>{content}</View>;
   };
   

@@ -58,6 +58,13 @@ it('rejects missing settings and allows a later retry', async () => {
   await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1', port: '8080' }));
   await expect(exportOutboundHistoryToComputer(warehouse)).resolves.toMatchObject({ recordCount: 2 });
 });
+it('rejects invalid helper settings before reading warehouse data or reserving a file name', async () => {
+  await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1', port: '65536' }));
+  await expect(exportOutboundHistoryToComputer(warehouse)).rejects.toThrow('端口');
+  expect(getOutboundExportRows).not.toHaveBeenCalled();
+  expect(reserveExportSequence).not.toHaveBeenCalled();
+  expect(syncExcelToComputer).not.toHaveBeenCalled();
+});
 it('does not send empty data', async () => {
   jest.mocked(getOutboundExportRows).mockResolvedValueOnce([]);
   await expect(exportOutboundHistoryToComputer(warehouse)).rejects.toThrow('暂无历史出库记录');

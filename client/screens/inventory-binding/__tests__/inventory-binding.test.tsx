@@ -11,7 +11,8 @@ import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalActions } from '@/components/AppModalActions';
 import { AppPressable } from '@/components/AppPressable';
 import { AnimatedButton } from '@/components/AnimatedButton';
-import { UiInput, UiToolbarButton } from '@/components/UiRedesign';
+import { UiToolbarButton } from '@/components/UiRedesign';
+import { UiInput } from '@/components/UiInput';
 import * as motion from '@/components/AppMotion';
 import { SupplierManager } from '../SupplierManager';
 import { useCustomAlert } from '@/components/CustomAlert';
@@ -36,11 +37,7 @@ jest.mock('@/components/AppModalCard', () => ({
 }));
 jest.mock('@/components/AppModalActions', () => ({ AppModalActions: 'Actions' }));
 jest.mock('@/components/AppFormField', () => ({ AppFormField: 'Field' }));
-jest.mock('@/components/UiRedesign', () => ({
-  UiToolbarButton: 'Tool',
-  UiInput: (props: { leftElement?: import('react').ReactNode; rightElement?: import('react').ReactNode }) =>
-    require('react').createElement('Input', props, props.leftElement, props.rightElement),
-}));
+jest.mock('@/components/UiRedesign', () => ({ UiToolbarButton: 'Tool' }));
 jest.mock('@/utils/logger', () => ({ logger: { error: jest.fn() } }));
 jest.mock('@/utils/feedback', () => ({ feedbackDeleted: jest.fn(), feedbackClear: jest.fn() }));
 jest.mock('@/components/CustomAlert', () => {
@@ -127,6 +124,7 @@ it('isolates typing in the search field and expanding a single binding from the 
 
 it('retains the draft across pending searches, displays the latest result and clears back to page one', async () => {
   const input = root.root.findByType(UiInput);
+  const nativeInput = input.findByType(TextInput);
   const loadPage = jest.mocked(database.getInventoryBindingsPage);
   loadPage.mockClear();
   let finishFirstSearch!: (result: database.InventoryBindingPageResult) => void;
@@ -153,6 +151,8 @@ it('retains the draft across pending searches, displays the latest result and cl
   expect(require('@/utils/feedback').feedbackClear).not.toHaveBeenCalled();
   expect(root.root.findByType(UiInput)).toBe(input);
   expect(input.props.value).toBe('');
+  expect(input.findByType(TextInput)).toBe(nativeInput);
+  expect(loadPage).toHaveBeenCalledTimes(3);
   expect(loadPage).toHaveBeenLastCalledWith({ page: 1, pageSize: 10, keyword: '' });
   expect(root.root.findByType(FlatList).props.data).toEqual([binding]);
 });

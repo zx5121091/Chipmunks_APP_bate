@@ -12,14 +12,14 @@ const DETAIL_SPINNER_DELAY_MS = 200;
 export const formatHistoryQuantity = (value?: number | string | null) =>
   quantityFormatter.format(Number(value || 0));
 
-type Summary = {
+export type HistorySummary = {
   sync_status: DocumentSyncStatus;
   model_count: number;
   record_count: number;
   total_quantity: number;
 };
 
-type Props<T extends Summary> = {
+type Props<T extends HistorySummary> = {
   item: T;
   number: string;
   date: string;
@@ -47,7 +47,7 @@ function PendingDisclosureIcon({ theme }: { theme: Theme }) {
   );
 }
 
-function HistoryDocumentContentView<T extends Summary>({
+function HistoryDocumentContentView<T extends HistorySummary>({
   item, number, date, accountLabel, completion, icon, quantityLabel,
   isExpanded, detailLoading, syncing, resyncDocument, theme, styles, children,
 }: Props<T>) {

@@ -15,7 +15,7 @@ import { syncExcelToComputer } from '@/utils/excel';
 import { STORAGE_KEYS } from '@/constants/config';
 
 const mockToast = jest.fn();
-const mockAlert = { visible: false, showConfirm: jest.fn(), showAlert: jest.fn() };
+const mockAlert = { showToast: mockToast, visible: false, showConfirm: jest.fn(), showAlert: jest.fn() };
 const mockScannerFocus = jest.fn();
 const mockScannerClear = jest.fn();
 const mockShowScanRejection = jest.fn();
@@ -62,7 +62,6 @@ jest.mock('@/components/AppEmptyState', () => ({ AppEmptyState: 'Empty' }));
 jest.mock('@/components/AggregatedRecordItem', () => ({ AggregatedRecordItem: 'Record' }));
 jest.mock('@/components/UiRedesign', () => ({ UiPageHeader: 'Header', UiSafeBottomBar: 'Bottom', UiToolbarButton: 'Toolbar', UiWorkflowSummary: 'Summary' }));
 jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon' }));
-jest.mock('@/utils/toast', () => ({ useToast: () => ({ showToast: mockToast, ToastContainer: () => null }) }));
 jest.mock('@/utils/logger', () => ({ logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
 jest.mock('@/utils/excel', () => ({ syncExcelToComputer: jest.fn(), formatSyncErrorMessage: (text: string) => text }));
 jest.mock('@/utils/inventoryReconciliation', () => ({ reconcileInventoryRecords: jest.fn(), getInventoryCodeLookupKey: (text: string) => text }));
@@ -155,6 +154,9 @@ it('preserves the conflicting pack and following scans across rule configuration
   await scan('B/10/NEXT');
   await act(async () => { reject(conflict); });
   await act(async () => { await jest.advanceTimersByTimeAsync(20); });
+  expect(scanner()).toMatchObject({
+    placeholder: '规则冲突，待处理 2 条', actionIcon: 'play', actionLabel: '继续处理待扫码队列',
+  });
   expect(mockPreventRemove).toBe(true);
   expect(modalCard('完成盘点')).toBeUndefined();
   expect(feedbackSuccess).not.toHaveBeenCalled();
@@ -164,6 +166,8 @@ it('preserves the conflicting pack and following scans across rule configuration
   await act(async () => { scanner().onActionPress(); });
   await act(async () => { await jest.advanceTimersByTimeAsync(20); });
   expect(jest.mocked(detectRule).mock.calls.map(([code]) => code)).toEqual(['A/10/FIRST','A/10/FIRST','A/10/FIRST','B/10/NEXT']);
+  expect(scanner().actionIcon).toBeUndefined();
+  expect(scanner().actionLabel).toBe('提交盘点扫码内容');
   expect(feedbackSuccess).toHaveBeenCalledTimes(2);
   expect(JSON.parse((await AsyncStorage.getItem(DRAFT_KEY))!)[SCOPE]).toHaveLength(2);
 });
@@ -346,7 +350,7 @@ it('recovers the specification from the local label registry for an older invent
 });
 
 it('protects number reservation, DB and draft cleanup, then releases the page while the receipt finishes', async () => {
-  await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1' }));
+  await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1', port: '8080' }));
   await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
   await scan();
   await act(async () => { await jest.advanceTimersByTimeAsync(1); });
@@ -470,8 +474,21 @@ it.each(['ERP', 'database'])('releases leave protection after %s failure while p
   expect(feedbackInventoryComplete).not.toHaveBeenCalled();
 });
 
+it('saves the count locally and never sends without a valid pairing field', async () => {
+  await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1', port: '8080', pairingKey: 42 }));
+  await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
+  await scan();
+  await act(async () => { await jest.advanceTimersByTimeAsync(1); });
+  await confirmSave();
+  expect(records()).toEqual([]);
+  expect(addInventoryCheckRecordsBatch).toHaveBeenCalledTimes(1);
+  expect(syncExcelToComputer).not.toHaveBeenCalled();
+  expect(mockToast).toHaveBeenCalledWith(expect.stringContaining('配对密钥'), 'warning');
+  expect(feedbackWarning).toHaveBeenCalledWith('savedPendingSync');
+});
+
 it('reports the accepted file separately from a failed local sync status write', async () => {
-  await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1' }));
+  await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1', port: '8080' }));
   await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
   await scan();
   await act(async () => { await jest.advanceTimersByTimeAsync(1); });
@@ -485,7 +502,7 @@ it('reports the accepted file separately from a failed local sync status write',
 });
 
 it('allows leaving after a saved count finishes with a computer sync failure', async () => {
-  await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1' }));
+  await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1', port: '8080' }));
   await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
   await scan();
   await act(async () => { await jest.advanceTimersByTimeAsync(1); });
@@ -504,7 +521,7 @@ it('recovers only unsaved scans after a committed inventory batch could not clea
   const otherAccountScope = 'wuxi-duneng::erp-account:wuxi-duneng';
   const otherDraft = { id: 'other-account', traceCode: 'OTHER', model: 'OTHER', quantity: 10, scanTime: '2026-11-19' };
   await AsyncStorage.setItem(DRAFT_KEY, JSON.stringify({ [otherAccountScope]: [otherDraft] }));
-  await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1' }));
+  await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1', port: '8080' }));
   await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
   await scan();
   await act(async () => { await jest.advanceTimersByTimeAsync(1); });
@@ -617,7 +634,9 @@ it('does not acknowledge or add a scan whose durable draft write failed; retry s
   expect(feedbackError).toHaveBeenCalledWith('draftUnconfirmed');
   expect(await AsyncStorage.getItem(DRAFT_KEY)).toBeNull();
   expect(scanner().actionLabel).toBe('重试保存扫码');
-  expect(scanner().placeholder).toBe('待保存 1 条，点右侧重试');
+  expect(scanner()).toMatchObject({
+    placeholder: '待保存 1 条，点右侧重试', statusLabel: '暂存未确认 · 待保存 1 条', actionIcon: 'rotate-cw',
+  });
   expect(mockPreventRemove).toBe(true);
   await act(async () => {
     expect(mockHardwareBack()).toBe(true);

@@ -8,9 +8,8 @@ import { Spacing, BorderWidth, Typography } from '@/constants/theme';
 import { getUiActionColors, getUiModalShadow, getUiPrimaryLight, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { APP_MODAL_MAX_WIDTH, getAppModalWidth } from '@/constants/modal';
 import { withAlpha } from '@/utils/colors';
-import { AppPillToast, AppPillToastType } from './AppPillToast';
+import { useToast, type ToastOptions } from '@/utils/toast';
 import { MotionSurface } from '@/components/AppMotion';
-import { getFeedbackDuration, type FeedbackTimingOptions } from '@/utils/feedbackTiming';
 
 export type AlertButtonType = {
   text: string;
@@ -220,39 +219,14 @@ export interface AlertConfig {
   icon?: AlertIconType;
 }
 
-export function useCustomAlert({ duration, persistentErrors }: FeedbackTimingOptions = {}) {
+export function useCustomAlert(options: ToastOptions = {}) {
+  const { showToast, ToastContainer } = useToast(options);
   const [visible, setVisible] = useState(false);
-  const [pill, setPill] = useState<{ text: string; type: AppPillToastType } | null>(null);
-  const pillTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [config, setConfig] = useState<AlertConfig>({
     title: '',
     message: '',
     buttons: [{ text: '确定' }],
   });
-
-  const showPill = useCallback((text: string, type: AppPillToastType) => {
-    if (pillTimerRef.current) {
-      clearTimeout(pillTimerRef.current);
-    }
-    pillTimerRef.current = null;
-
-    setPill({ text, type });
-    const delay = getFeedbackDuration(type, { duration, persistentErrors });
-    if (delay !== null) {
-      pillTimerRef.current = setTimeout(() => {
-        setPill(null);
-        pillTimerRef.current = null;
-      }, delay);
-    }
-  }, [duration, persistentErrors]);
-
-  useEffect(() => {
-    return () => {
-      if (pillTimerRef.current) {
-        clearTimeout(pillTimerRef.current);
-      }
-    };
-  }, []);
 
   const shouldUsePill = useCallback((message: string) => {
     return !message.includes('\n') && message.length <= 42;
@@ -298,7 +272,7 @@ export function useCustomAlert({ duration, persistentErrors }: FeedbackTimingOpt
 
   const showSuccess = useCallback((message: string) => {
     if (shouldUsePill(message)) {
-      showPill(message, 'success');
+      showToast(message, 'success');
       return;
     }
 
@@ -309,18 +283,18 @@ export function useCustomAlert({ duration, persistentErrors }: FeedbackTimingOpt
       icon: 'success',
     });
     setVisible(true);
-  }, [shouldUsePill, showPill]);
+  }, [shouldUsePill, showToast]);
 
-  const showError = useCallback((message: string) => {
+  const showError = useCallback((message: string, title?: string) => {
     // Long errors use the same wrapping, non-blocking feedback as short errors.
     // Only an explicit showAlert/showConfirm opens a decision dialog.
     setVisible(false);
-    showPill(message, 'error');
-  }, [showPill]);
+    showToast(message, 'error', title);
+  }, [showToast]);
 
   const showWarning = useCallback((message: string) => {
     if (shouldUsePill(message)) {
-      showPill(message, 'warning');
+      showToast(message, 'warning');
       return;
     }
 
@@ -331,30 +305,29 @@ export function useCustomAlert({ duration, persistentErrors }: FeedbackTimingOpt
       icon: 'warning',
     });
     setVisible(true);
-  }, [shouldUsePill, showPill]);
+  }, [shouldUsePill, showToast]);
 
   const close = useCallback(() => {
     setVisible(false);
   }, []);
 
-  // 直接渲染 AlertComponent，不再使用 useMemo 缓存
-  // 因为 config.buttons.onPress 需要及时更新
   const AlertComponent = (
     <>
-        <CustomAlert
-          visible={visible}
-          title={config.title}
-          message={config.message}
-          buttons={config.buttons}
-          icon={config.icon}
-          onClose={close}
-        />
-      <AppPillToast text={pill?.text || ''} type={pill?.type || 'success'} visible={Boolean(pill)} />
+      <CustomAlert
+        visible={visible}
+        title={config.title}
+        message={config.message}
+        buttons={config.buttons}
+        icon={config.icon}
+        onClose={close}
+      />
+      <ToastContainer />
     </>
   );
 
   return {
     visible,
+    showToast,
     config,
     showAlert,
     showConfirm,

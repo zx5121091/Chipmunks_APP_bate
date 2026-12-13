@@ -60,7 +60,8 @@ jest.mock('@/components/WarehouseScanInput', () => {
   } };
 });
 jest.mock('@/components/CustomAlert', () => {
-  const alert = { showAlert: jest.fn(), showConfirm: jest.fn(), AlertComponent: null };
+  const alert = { showAlert: jest.fn(), showConfirm: jest.fn(), AlertComponent: null,
+    showToast: require('@/utils/toast').useToast().showToast };
   return { useCustomAlert: jest.fn(() => alert) };
 });
 jest.mock('@/utils/ruleConflictDiagnosis', () => ({
@@ -545,6 +546,7 @@ it('loads a negative order as returns and releases each saved partial receipt be
   await scan(no);
   expect(feedbackSalesReturnOrderReady).toHaveBeenCalledWith('loaded');
   expect(root.root.findByType(UiPageHeader).props.title).toBe('销售退货验收');
+  expect(root.root.findByType(WarehouseScanInput).props.actionLabel).toBe('提交退货扫码内容');
   expect(database.getSalesReturnsByOrder).toHaveBeenCalledWith(no, warehouse.id);
   expect(database.upsertOrder).not.toHaveBeenCalled();
   expect(root.root.findByType(FlatList).props.data[0]).toMatchObject({ requiredQuantity: 10000, scannedQuantity: 0 });
@@ -907,7 +909,7 @@ it('ignores an old visit ERP response without releasing a new visit scan lock', 
   );
 });
 
-it('pauses queued material scans after the requested order fails ERP loading', async () => {
+it.each(['native', 'button'])('pauses queued material scans after ERP loading fails and recovers by %s', async method => {
   await scan(no);
   const secondNo = 'IO-2026-09-06-002';
   let rejectLoad!: (error: Error) => void;
@@ -928,12 +930,33 @@ it('pauses queued material scans after the requested order fails ERP loading', a
   expectSilentDeferredButton('待处理扫码已暂停', '先核对');
   expect(feedbackSuccess).not.toHaveBeenCalled();
   expect(feedbackError).toHaveBeenCalled();
+  const scanner = () => root.root.findByType(WarehouseScanInput).props;
+  await pressAlertButton('待处理扫码已暂停', '先核对');
+  expect(scanner()).toMatchObject({
+    placeholder: '待处理 1 条，点右侧核对', actionIcon: 'list', actionLabel: '核对待处理扫码',
+  });
+  const alerts = jest.mocked(useCustomAlert().showAlert);
+  const alertCount = alerts.mock.calls.length;
+  await act(async () => { scanner().onActionPress(); });
+  expect(alerts).toHaveBeenCalledTimes(alertCount + 1);
+  expect(alerts).toHaveBeenLastCalledWith(
+    '待处理扫码已暂停', expect.stringContaining('还有 1 条扫码尚未保存'), expect.any(Array), 'warning'
+  );
+  expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
   // A premature resume must not consume the package while the wrong order is open.
   await pressAlertButton('待处理扫码已暂停', '继续处理');
   await pressAlertButton('待处理扫码已暂停', '继续处理');
   expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
   jest.mocked(fetchSaleDispatchVoucher).mockResolvedValueOnce(voucher(3000, secondNo));
-  await scan(secondNo);
+  if (method === 'button') {
+    await act(async () => { scanner().onChangeText(secondNo); });
+    expect(scanner().actionIcon).toBeUndefined();
+    expect(scanner().actionLabel).toBe('提交出库扫码内容');
+    await act(async () => { scanner().onActionPress(); });
+    await tick();
+  } else {
+    await scan(secondNo);
+  }
   await pressAlertButton('待处理扫码已暂停', '继续处理');
   expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(1);
   expect(database.addMaterialWithOrder).toHaveBeenCalledWith(
@@ -1359,7 +1382,7 @@ it.each([false, true])('reloads committed quantities after legacy acknowledgemen
 
 it.each(['failed', 'pending'] as const)('offers manual handling for a %s print task and retries its existing pair ID without creating another unpack', async status => {
   const task: database.UnpackPrintTask = {
-    pair_id: 'pair-existing', order_no: no, warehouse_id: warehouse.id, warehouse_name: warehouse.name,
+    pair_id: 'pair-existing', model: 'MODEL-X', order_no: no, warehouse_id: warehouse.id, warehouse_name: warehouse.name,
     shipment_record_id: 'shipped', remainder_record_id: 'remainder', status, attempt_count: 1,
     last_error: 'helper unavailable', created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
   };
@@ -1379,12 +1402,21 @@ it.each(['failed', 'pending'] as const)('offers manual handling for a %s print t
   );
   expect(submitUnpackPrintTask).not.toHaveBeenCalled();
   await pressAlertButton('拆包标签待处理', '查看标签任务');
+  const card = root.root.findByType(AppModalCard);
+  expect(card.props.subtitle).toContain('核对标签是否实际出纸');
+  expect(card.findAllByType(Text).map(row => row.props.children)).toContain(
+    `${status === 'failed' ? '失败待处理' : '待提交'} · 尝试 1 次`
+  );
   jest.mocked(loadUnpackPrintTasks).mockResolvedValue([{ ...task, status: 'submitted' }]);
 
   await act(async () => { root.root.findByType(UiToolbarButton).props.onPress(); });
   await tick();
 
   expect(submitUnpackPrintTask).not.toHaveBeenCalled();
+  const message = jest.mocked(useCustomAlert().showAlert).mock.calls.at(-1)![1];
+  expect(message).toContain('MODEL-X');
+  expect(message).toContain('请先核对标签是否已出纸');
+  expect(message).toContain('重新提交原任务');
   const confirmation = jest.mocked(useCustomAlert().showAlert).mock.calls.at(-1)![2]!
     .find(button => button.text === '核对并提交');
   expect(confirmation).toBeDefined();
@@ -1431,6 +1463,9 @@ it('keeps a manually skipped task result visible instead of treating it as submi
   jest.mocked(loadUnpackPrintTasks).mockResolvedValue([skipped]);
   await pressAlertButton('重试标签任务', '核对并提交');
   expect(root.root.findAllByType(AppModalCard)).toHaveLength(1);
+  expect(root.root.findByType(AppModalCard).findAllByType(Text).map(row => row.props.children))
+    .toContain('按策略跳过 · 尝试 0 次');
+  expect(root.root.findAllByType(UiToolbarButton)).toHaveLength(0);
   expect(useToast().showToast).toHaveBeenCalledWith('该供应商标签按策略跳过打印', 'warning');
   expect(feedbackPrintResult).not.toHaveBeenCalled();
   expect(feedbackWarning).not.toHaveBeenCalledWith('unpackPrintPending');
@@ -1488,10 +1523,14 @@ it('keeps an opened task list visible when an automatic unpack submission succee
   await act(async () => { root.root.findByType(UiPageHeader).props.onRightPress(); });
   await tick();
   await pressAlertButton('拆包标签待处理', '查看标签任务');
+  const taskTexts = () => root.root.findByType(AppModalCard).findAllByType(Text).map(row => row.props.children);
+  expect(taskTexts()).toContain('正在提交 · 尝试 0 次');
+  expect(root.root.findByType(UiToolbarButton).props.disabled).toBe(true);
   const submitted = { ...task, status: 'submitted' as const };
   jest.mocked(loadUnpackPrintTasks).mockResolvedValue([submitted]);
   await act(async () => { completeAutomatic(submitted); });
   await tick();
+  expect(taskTexts()).toContain('已提交同步助手 · 尝试 0 次');
   expect(root.root.findAllByType(AppModalCard)).toHaveLength(1);
   expect(useToast().showToast).toHaveBeenCalledWith('标签任务已提交同步助手', 'success');
   expect(feedbackPrintResult).not.toHaveBeenCalled();
@@ -1728,6 +1767,9 @@ it('keeps a scan that failed the database readiness check for explicit retry bef
   expect(database.checkMaterialExists).not.toHaveBeenCalled();
   expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
   expect(useToast().showToast).toHaveBeenCalledWith(expect.stringContaining('本次扫码尚未写入'), 'warning');
+  expect(useCustomAlert().showAlert).toHaveBeenCalledWith(
+    '待处理扫码已暂停', expect.stringContaining('确认无误后点「继续处理」'), expect.any(Array), 'warning'
+  );
   await pressAlertButton('待处理扫码已暂停', '继续处理');
   expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(1);
   expectMaterialSummary('1 条明细 / 已扫 1 包');
@@ -2251,7 +2293,7 @@ it('allows a configured space delimiter and still validates structured codes wit
   jest.mocked(database.detectRule).mockResolvedValueOnce(null);
   await scan('Unknown/100');
   expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(1);
-  expect(useToast().showToast).toHaveBeenCalledWith('没有匹配的二维码解析规则，请先在设置中配置', 'error');
+  expect(useToast().showToast).toHaveBeenCalledWith('请核对标签，或到设置中检查规则', 'error', '未匹配解析规则');
 });
 
 it('starts the cached order live query while local restoration is still pending and applies it only afterward', async () => {

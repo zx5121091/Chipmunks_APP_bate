@@ -1,5 +1,5 @@
 import TestRenderer, { act } from 'react-test-renderer';
-import { Text } from 'react-native';
+import { Keyboard, Text, TextInput } from 'react-native';
 import { AppPressable } from '@/components/AppPressable';
 import HelpScreen from '../index';
 import { HELP_QUICK_STARTS, HELP_TOPICS, searchHelp } from '../content';
@@ -31,6 +31,7 @@ beforeEach(async () => {
   });
 });
 afterEach(async () => {
+  jest.restoreAllMocks();
   await act(async () => root.unmount());
 });
 
@@ -76,9 +77,19 @@ it('finds partial-inbound instructions globally even while a category is filtere
 });
 
 it('shows a recoverable empty search and clears results without stale details', async () => {
+  const dismiss = jest.spyOn(Keyboard, 'dismiss');
+  const input = root.root.findByType(TextInput);
   await search('不存在的说明xyz987');
   expect(textVisible('没有找到相关说明')).toBe(true);
+  expect(dismiss).not.toHaveBeenCalled();
+  await act(async () => input.props.onSubmitEditing());
+  expect(dismiss).toHaveBeenCalledTimes(1);
+  expect(input.props.value).toBe('不存在的说明xyz987');
   await act(async () => button('清空搜索').props.onPress());
+  expect(dismiss).toHaveBeenCalledTimes(2);
+  expect(root.root.findByType(TextInput)).toBe(input);
+  expect(input.props.value).toBe('');
+  expect(button('清空搜索')).toBeUndefined();
   expect(textVisible('你现在想做什么？')).toBe(true);
   expect(textVisible('没有找到相关说明')).toBe(false);
   await search('SF OS');

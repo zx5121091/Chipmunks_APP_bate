@@ -351,6 +351,28 @@ describe('label reprint page visit', () => {
   });
   const quantityInput = () => numberInput('正确数量');
 
+  it('asks about the exact relabel part and offers a separate acknowledgement without sending another print', async () => {
+    await AsyncStorage.setItem('relabel_job_v1:batch', JSON.stringify({
+      id: 'batch', model: 'APM32', total: 3, next: 1, state: 'unknown',
+      trace: 'TRACE-2', box: 'BOX-B', message: '', created: '2026-10-15T12:00:00.000Z',
+    }));
+    await act(async () => { mockBlur?.(); mockBlur = mockFocus?.(); });
+    await act(async () => { buttons('打印任务')[0].props.onPress(); });
+    expect(text()).toContain('第 2 份待核对出纸');
+    await act(async () => { buttons('核对后重试')[0].props.onPress(); });
+    const notice = () => root.root.findByType('Alert' as unknown as React.ElementType).props;
+    expect(notice().title).toBe('核对第 2 份');
+    expect(notice().message).toContain('TRACE-2');
+    expect(notice().message).toContain('BOX-B');
+    expect(notice().message).toContain('请先核对这份标签是否已出纸');
+    expect(notice().message).toContain('沿用原编号提交');
+    await act(async () => { notice().onClose(); });
+    await act(async () => { buttons('已出纸，继续')[0].props.onPress(); });
+    expect(notice().message).toContain('确认这份已经完整出纸，将从下一份继续');
+    expect(submitLabelReprint).not.toHaveBeenCalled();
+    expect(feedbackPrintResult).not.toHaveBeenCalled();
+  });
+
   it('restores a single serialized relabel receipt on focus and compares creation times across all three sources', async () => {
     const stored = { id: 'batch', model: 'APM32', total: 10, next: 8, state: 'sending',
       trace: 'TRACE-9', box: '', message: '', created: '2026-10-15T12:00:00.000Z' };
@@ -476,8 +498,11 @@ describe('label reprint page visit', () => {
       expect(text()).toContain('已提交 2 包，1 包待处理');
       expect(buttons('核对后重试')).toHaveLength(1);
       await act(async () => { buttons('核对后重试')[0].props.onPress(); });
+      const alert = root.root.findByType('Alert' as unknown as React.ElementType);
+      expect(alert.props.message).toContain('包号：P1');
+      expect(alert.props.message).toContain('请先核对一张标签是否已出纸');
+      expect(submitLabelReprint).toHaveBeenCalledTimes(3);
       await act(async () => {
-        const alert = root.root.findByType('Alert' as unknown as React.ElementType);
         alert.props.buttons.find((button: { text: string }) => button.text === '核对并提交').onPress();
       });
       expect(jest.mocked(submitLabelReprint).mock.calls.map(([job]) => job.id))
@@ -1067,10 +1092,14 @@ describe('label reprint page visit', () => {
     expect(jest.mocked(submitLabelReprint).mock.calls.map(([job]) => job.id)).toEqual(['PACK-A', 'PACK-B']);
   });
 
-  it('keeps an uncertain print receipt distinct from rejection', async () => {
-    jest.mocked(submitLabelReprint).mockResolvedValueOnce(task('UNKNOWN', { status: 'failed', resultUnknown: true }));
+  it.each([false, true])('keeps an uncertain print receipt distinct from rejection (retry allowed=%s)', async retryAllowed => {
+    jest.mocked(submitLabelReprint).mockResolvedValueOnce(task('UNKNOWN', { status: 'failed', resultUnknown: true, retryAllowed }));
     await scan('UNKNOWN');
     expect(jest.mocked(feedbackPrintResult).mock.calls).toEqual([['pending']]);
+    expect(text()).toContain('待核对出纸');
+    expect(text()).not.toMatch(/本次未打印|失败待处理|标签打印提交失败/);
+    expect(buttons('核对后重试')).toHaveLength(retryAllowed ? 1 : 0);
+    expect(submitLabelReprint).toHaveBeenCalledTimes(1);
   });
 
   it('retries the same task and closes the task modal after submission succeeds', async () => {
@@ -1083,6 +1112,9 @@ describe('label reprint page visit', () => {
     const alert = root.root.findByType('Alert' as unknown as React.ElementType);
     expect(alert.props.visible).toBe(true);
     expect(alert.props.message).toContain('同步助手未连接');
+    expect(alert.props.message).toContain('请先核对两张标签是否已出纸');
+    expect(alert.props.message).toContain('重新提交原任务');
+    expect(submitLabelReprint).toHaveBeenCalledTimes(1);
     await act(async () => {
       alert.props.buttons.find((button: { text: string }) => button.text === '核对并提交').onPress();
       alert.props.onClose();
