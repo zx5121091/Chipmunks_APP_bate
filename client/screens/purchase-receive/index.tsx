@@ -41,7 +41,7 @@ import {
 import { logger } from '@/utils/logger';
 import { formatDateTime } from '@/utils/time';
 import { formatUserFacingErrorMessage } from '@/utils/userFacingError';
-import { feedbackInboundStart } from '@/utils/feedback';
+import { feedbackError, feedbackInboundStart } from '@/utils/feedback';
 import { createStyles } from './styles';
 
 const getUpdatedLabel = (value: string) =>
@@ -464,6 +464,10 @@ export default function PurchaseReceiveScreen() {
           setErrorMessage(
             formatUserFacingErrorMessage(error, '采购入库单详情查询失败，请稍后重试')
           );
+          // 只有启动入库的请求才发声，展开列表、旧账套和离页后的响应保持安静。
+          if (options.requireFresh && focusedRef.current && isForegroundState(appStateRef.current)) {
+            void feedbackError('orderUnavailable');
+          }
         }
         return null;
       } finally {
@@ -493,15 +497,25 @@ export default function PurchaseReceiveScreen() {
     [auditedVoucherCodes, completedVoucherCodes, expandedCode, loadVoucherDetail]
   );
 
+  const openInbound = useCallback((voucher: PurchaseReceiveVoucher) => {
+    if (focusedRef.current && isForegroundState(appStateRef.current)) void feedbackInboundStart();
+    router.push('/inbound', {
+      accountKey: voucher.accountKey,
+      voucherCode: voucher.code,
+    });
+  }, [router]);
+
   const handleStartScan = useCallback(
     async (item: PurchaseReceiveListItem) => {
       const voucherCode = normalizeVoucherCode(item.code);
       if (auditedVoucherCodes.has(voucherCode)) {
         setErrorMessage(`${item.code} 已在ERP审核，不再允许扫码入库`);
+        void feedbackError('orderUnavailable');
         return;
       }
       if (completedVoucherCodes.has(voucherCode)) {
         setErrorMessage(`${item.code} 已在本机完成入库，请先在ERP审核该单据`);
+        void feedbackError('orderComplete');
         return;
       }
       const voucher = await loadVoucherDetail(item, { requireFresh: true });
@@ -509,13 +523,9 @@ export default function PurchaseReceiveScreen() {
         return;
       }
 
-      void feedbackInboundStart();
-      router.push('/inbound', {
-        accountKey: voucher.accountKey,
-        voucherCode: voucher.code,
-      });
+      openInbound(voucher);
     },
-    [auditedVoucherCodes, completedVoucherCodes, loadVoucherDetail, router]
+    [auditedVoucherCodes, completedVoucherCodes, loadVoucherDetail, openInbound]
   );
 
   const handleManualLookup = useCallback(async (nextVoucherCode?: string) => {
@@ -535,11 +545,13 @@ export default function PurchaseReceiveScreen() {
     setManualVoucherCode('');
     if (auditedVoucherCodes.has(voucherCode)) {
       setErrorMessage(`${voucherCode} 已在ERP审核，不再属于待入库单`);
+      void feedbackError('orderUnavailable');
       setExpandedCode('');
       return;
     }
     if (completedVoucherCodes.has(voucherCode)) {
       setErrorMessage(`${voucherCode} 已在本机完成入库，正在等待ERP审核`);
+      void feedbackError('orderComplete');
       setExpandedCode('');
       return;
     }
@@ -577,10 +589,7 @@ export default function PurchaseReceiveScreen() {
       };
       setItems((current) => [listItem, ...current.filter((item) => item.code !== voucher.code)]);
       setErrorMessage('');
-      router.push('/inbound', {
-        accountKey: voucher.accountKey,
-        voucherCode: voucher.code,
-      });
+      openInbound(voucher);
     } finally {
       if (manualLookupInProgressRef.current === requestKey) {
         manualLookupInProgressRef.current = '';
@@ -591,7 +600,7 @@ export default function PurchaseReceiveScreen() {
     completedVoucherCodes,
     loadVoucherDetail,
     loadingDetailCode,
-    router,
+    openInbound,
     selectedAccount,
     selectedAccountAvailable,
   ]);

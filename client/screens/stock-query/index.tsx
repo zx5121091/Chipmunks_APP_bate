@@ -21,8 +21,8 @@ import {
   type CurrentStockRow,
 } from '@/utils/erpCurrentStock';
 import { detectRule, getActiveRules, getInventoryCodeByModel, initDatabase, parseWithRule, requireActiveInternalLabel, type QRCodeRule } from '@/utils/database';
-import { assertInternalLabelStockMatches, isInternalLabelInput } from '@/utils/internalLabelCode';
-import { feedbackNotBound, feedbackQueryFailed, feedbackQuerySuccess } from '@/utils/feedback';
+import { assertInternalLabelStockMatches, InternalLabelAccountMismatchError, isInternalLabelInput } from '@/utils/internalLabelCode';
+import { feedbackError, feedbackNotBound, feedbackQueryFailed, feedbackQuerySuccess } from '@/utils/feedback';
 import { isQRCode, shouldWaitForQRCodeContinuation } from '@/utils/qrcodeParser';
 import { cancelScanSubmit, MATERIAL_SCAN_QUIET_MS, RECENT_SCAN_DUPLICATE_WINDOW_MS, resolvePendingScannerSubmit, scheduleScanSubmitWithCompletionCheck, sanitizeStructuredScannerInput } from '@/utils/scannerInput';
 import { logger } from '@/utils/logger';
@@ -279,7 +279,8 @@ export default function StockQueryScreen() {
         if (!isCurrent() && !isLatestIdleInput()) return;
         logger.error('[库存查询] 查询失败:', error);
         presentError(formatUserFacingErrorMessage(error, '库存查询失败，请稍后重试'));
-        void feedbackQueryFailed();
+        if (error instanceof InternalLabelAccountMismatchError) void feedbackError('wrongAccount');
+        else void feedbackQueryFailed();
       } finally {
         if (isCurrent()) {
           queryingRef.current = false;

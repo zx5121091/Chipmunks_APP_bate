@@ -7,6 +7,7 @@ import { AppModalActions } from '@/components/AppModalActions';
 import { AnimatedButton } from '@/components/AnimatedButton';
 import * as database from '@/utils/database';
 
+jest.mock('@/utils/feedback', () => ({ feedbackDeleted: jest.fn() }));
 jest.mock('expo-router', () => ({ useFocusEffect: (callback: () => void) => require('react').useEffect(callback, [callback]) }));
 jest.mock('@/hooks/useSafeRouter', () => ({ useSafeRouter: () => ({ back: jest.fn() }) }));
 jest.mock('@/hooks/useTheme', () => ({ useTheme: () => ({ theme: require('@/constants/theme').Colors.light, isDark: false }) }));

@@ -7,6 +7,7 @@ import { IntegerInput } from '@/components/IntegerInput';
 import { UiToolbarButton } from '@/components/UiRedesign';
 import { WarehouseScanInput, type WarehouseScanInputHandle } from '@/components/WarehouseScanInput';
 import { ERP_ACCOUNTS, isErpAccountAvailable, type ErpAccountKey } from '@/utils/erpAccounts';
+import { feedbackPrintResult, feedbackQueryFailed } from '@/utils/feedback';
 import { findExistingInternalLabelPackage, queryInternalLabelStock, type InternalLabelStock } from '@/utils/internalLabels';
 import { parseLabelCorrectionQuantity } from '@/utils/labelReprint';
 import type { createStyles } from './styles';
@@ -102,7 +103,10 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, account
         formScroll.current?.scrollTo({ y: 0, animated: false });
       }
     } catch (cause) {
-      if (mountedRef.current) setError(cause instanceof Error ? cause.message : '查询 ERP 现存量失败');
+      if (mountedRef.current) {
+        setError(cause instanceof Error ? cause.message : '查询 ERP 现存量失败');
+        void feedbackQueryFailed();
+      }
     } finally {
       queryingRef.current = false;
       if (mountedRef.current) setQuerying(false);
@@ -141,7 +145,10 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, account
         formScroll.current?.scrollTo({ y: 0, animated: false });
       }
     } catch (cause) {
-      if (mountedRef.current) setError(cause instanceof Error ? cause.message : '内部标签建标失败');
+      if (mountedRef.current) {
+        setError(cause instanceof Error ? cause.message : '内部标签建标失败');
+        void feedbackPrintResult('failed');
+      }
     } finally {
       printingRef.current = false;
       if (mountedRef.current) setPrinting(false);

@@ -68,6 +68,13 @@ export const isInternalLabelPackageKey = (key?: string | null): boolean => key?.
 export const normalizeInternalLabelSpecification = (value: string): string =>
   value.normalize('NFKC').replace(/\s+/g, '').toUpperCase();
 
+export class InternalLabelAccountMismatchError extends Error {
+  constructor(message = '此内部标签不在当前账套，请切换账套后重扫') {
+    super(message);
+    this.name = 'InternalLabelAccountMismatchError';
+  }
+}
+
 export function assertInternalLabelStockMatches(
   label: InternalLabelPackage,
   rows: readonly { inventoryCode: string; specification: string }[],
@@ -77,7 +84,7 @@ export function assertInternalLabelStockMatches(
   const matching = rows.filter(row => row.inventoryCode.trim().toUpperCase() === code);
   const specifications = matching.map(row => normalizeInternalLabelSpecification(row.specification));
   if (!matching.length || (specification && specifications.some(value => value && value !== specification))) {
-    throw new Error('此内部标签不在当前账套，请切换账套后重扫');
+    throw new InternalLabelAccountMismatchError();
   }
   if (!specification || specifications.includes('')) {
     throw new Error('物料规格缺失，无法跨账套核对，请切换到建标账套');

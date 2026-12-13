@@ -42,7 +42,7 @@ jest.mock('@/components/UiRedesign', () => ({
     require('react').createElement('Input', props, props.leftElement, props.rightElement),
 }));
 jest.mock('@/utils/logger', () => ({ logger: { error: jest.fn() } }));
-jest.mock('@/utils/feedback', () => ({ feedbackClear: jest.fn() }));
+jest.mock('@/utils/feedback', () => ({ feedbackDeleted: jest.fn(), feedbackClear: jest.fn() }));
 jest.mock('@/components/CustomAlert', () => {
   const alert = { showConfirm: jest.fn(), showError: jest.fn(), showSuccess: jest.fn(), showWarning: jest.fn(), AlertComponent: null };
   return { useCustomAlert: () => alert };
@@ -150,6 +150,7 @@ it('retains the draft across pending searches, displays the latest result and cl
   const clear = input.findAllByType(AppPressable).find(button =>
     button.props.accessibilityLabel === '清空物料搜索')!;
   await act(async () => { clear.props.onPress(); });
+  expect(require('@/utils/feedback').feedbackClear).not.toHaveBeenCalled();
   expect(root.root.findByType(UiInput)).toBe(input);
   expect(input.props.value).toBe('');
   expect(loadPage).toHaveBeenLastCalledWith({ page: 1, pageSize: 10, keyword: '' });

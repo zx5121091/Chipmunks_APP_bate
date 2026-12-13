@@ -24,7 +24,7 @@ import { SupplierManager } from './SupplierManager';
 import { BindingCard } from './BindingCard';
 import { BindingSearchInput } from './BindingSearchInput';
 import { logger } from '@/utils/logger';
-import { feedbackClear } from '@/utils/feedback';
+import { feedbackDeleted } from '@/utils/feedback';
 import { useCustomAlert } from '@/components/CustomAlert';
 import {
   InventoryBinding,
@@ -257,6 +257,7 @@ export default function InventoryBindingScreen() {
       async () => {
         try {
           await deleteInventoryBinding(binding.id);
+          void feedbackDeleted();
           showBindingSuccess('绑定已删除');
           await loadBindings(currentPage, searchKeyword);
         } catch (error) {
@@ -525,7 +526,6 @@ export default function InventoryBindingScreen() {
 
   const handleClearSearch = useCallback(async () => {
     setSearchKeyword('');
-    void feedbackClear();
     await loadBindings(1, '');
   }, [loadBindings]);
 

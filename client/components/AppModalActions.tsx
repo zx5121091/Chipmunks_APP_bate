@@ -5,7 +5,6 @@ import { useTheme } from '@/hooks/useTheme';
 import { BorderWidth, Spacing, Typography } from '@/constants/theme';
 import { getUiActionColors, getUiPrimaryLight, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { MIN_TOUCH_TARGET } from '@/utils/responsive';
-import { feedbackCancel, feedbackConfirm } from '@/utils/feedback';
 
 interface AppModalActionsProps {
   primaryLabel: string;
@@ -60,10 +59,7 @@ export function AppModalActions({
           accessibilityRole="button"
           accessibilityState={{ disabled: secondaryDisabled }}
           disabled={secondaryDisabled}
-          onPress={() => {
-            if (secondaryLabel === '取消') void feedbackCancel();
-            onSecondaryPress?.();
-          }}
+          onPress={() => onSecondaryPress?.()}
         >
           <Text style={{ ...Typography.bodyMedium, color: secondaryColor, textAlign: 'center' }}>
             {secondaryLabel}
@@ -77,10 +73,7 @@ export function AppModalActions({
         accessibilityRole="button"
         accessibilityState={{ disabled: primaryDisabled }}
         disabled={primaryDisabled}
-        onPress={() => {
-          if (primaryLabel === '确认' || primaryLabel === '确定') void feedbackConfirm();
-          onPrimaryPress();
-        }}
+        onPress={() => onPrimaryPress()}
       >
         <Text style={{ ...Typography.dialogAction, color: primaryColor, textAlign: 'center' }}>
           {primaryLabel}

@@ -1,6 +1,8 @@
 import TestRenderer, { act } from 'react-test-renderer';
 import { useEffect } from 'react';
 import { CustomAlert, useCustomAlert } from '@/components/CustomAlert';
+import { AppModalActions } from '@/components/AppModalActions';
+import { AppPressable } from '@/components/AppPressable';
 import type { FeedbackTimingOptions } from '@/utils/feedbackTiming';
 
 jest.mock('@/hooks/useTheme', () => ({ useTheme: () => ({ theme: require('@/constants/theme').Colors.light }) }));
@@ -61,4 +63,25 @@ it('keeps explicit decisions open until the user chooses an action', async () =>
   await act(async () => { jest.advanceTimersByTime(60_000); });
   expect(root.root.findByType(CustomAlert).props.visible).toBe(true);
   expect(root.root.findByType(CustomAlert).props.buttons).toHaveLength(2);
+});
+
+it('keeps ordinary dialog clicks and success text silent even with a cancel style or deletion wording', async () => {
+  const { feedbackCancel, feedbackConfirm, feedbackDeleted } = require('@/utils/feedback');
+  const press = jest.fn();
+  await act(async () => { root = TestRenderer.create(<Harness />); });
+  await act(async () => { alert.showSuccess('已保存「已删除」的出库单号样例'); });
+  for (const button of [{ text: '继续扫码', style: 'cancel' as const }, { text: '确定' }]) {
+    await act(async () => { alert.showAlert('提示', '', [{ ...button, onPress: press }]); });
+    await act(async () => { root.root.findByType(AppPressable).props.onPress(); });
+  }
+  await act(async () => {
+    root.update(<AppModalActions primaryLabel="确认" onPrimaryPress={press} secondaryLabel="取消" onSecondaryPress={press} />);
+  });
+  for (const button of root.root.findAllByType(AppPressable)) {
+    await act(async () => { button.props.onPress(); });
+  }
+  expect(press).toHaveBeenCalledTimes(4);
+  expect(feedbackCancel).not.toHaveBeenCalled();
+  expect(feedbackConfirm).not.toHaveBeenCalled();
+  expect(feedbackDeleted).not.toHaveBeenCalled();
 });

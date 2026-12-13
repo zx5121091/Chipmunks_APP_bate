@@ -366,7 +366,8 @@ export default function RootLayout() {
       try {
         logger.log('[App] lifecycle resume check started');
         await ensureDatabaseConnectionReady('[App] resume database check');
-        await resumeFeedbackAfterAppActive();
+        // 声音设置与语音预热不应阻塞唤醒后的备份补查。
+        void resumeFeedbackAfterAppActive();
         lastResumeCheckAt = Date.now();
         runAutoNasBackupCheck('app-active');
         logger.log('[App] lifecycle resume check completed');

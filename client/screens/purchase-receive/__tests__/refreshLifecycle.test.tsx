@@ -3,6 +3,7 @@ import { AppState, FlatList, Text, TouchableOpacity } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import PurchaseReceiveScreen from '../index';
 import * as erp from '@/utils/erpPurchaseReceive';
+import { feedbackError, feedbackInboundStart } from '@/utils/feedback';
 import { ERP_ACCOUNTS } from '@/utils/erpAccounts';
 import { WarehouseScanInput } from '@/components/WarehouseScanInput';
 import { UiPageHeader, UiWorkflowSummary } from '@/components/UiRedesign';
@@ -34,7 +35,7 @@ jest.mock('@/components/WarehouseScanInput', () => ({ WarehouseScanInput: 'ScanI
 jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon' }));
 jest.mock('@/utils/database', () => ({ getInboundDocumentSummaries: jest.fn(async () => []) }));
 jest.mock('@/utils/logger', () => ({ logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
-jest.mock('@/utils/feedback', () => ({ feedbackInboundStart: jest.fn() }));
+jest.mock('@/utils/feedback', () => ({ feedbackInboundStart: jest.fn(), feedbackError: jest.fn() }));
 jest.mock('@/utils/erpPurchaseReceive', () => ({
   getLocalPurchaseReceiveProgress: jest.requireActual('@/utils/erpPurchaseReceive').getLocalPurchaseReceiveProgress,
   getPendingPurchaseReceivesSnapshot: jest.fn(),
@@ -103,6 +104,8 @@ it('confirms the new purchase account only once even if the same button is press
   await switchAccount();
   expect(mockToast).toHaveBeenCalledTimes(1);
   expect(mockToast).toHaveBeenCalledWith(`已切换到 ${accountB.name}`, 'success');
+  expect(feedbackError).not.toHaveBeenCalled();
+  expect(feedbackInboundStart).not.toHaveBeenCalled();
 });
 
 beforeEach(() => {
@@ -147,6 +150,22 @@ it.each(['read', 'write'] as const)('opens the verified receipt after a local ca
   await act(async () => { input().onActionPress(); });
   expect(erp.fetchPurchaseReceiveVoucher).toHaveBeenCalledWith(accountA, item.code, { bypassCache: true });
   expect(mockRouter.push).toHaveBeenCalledWith('/inbound', { accountKey: accountA.key, voucherCode: item.code });
+  expect(feedbackInboundStart).toHaveBeenCalledTimes(1);
+});
+
+it('keeps a failed lookup from the previous account silent', async () => {
+  const detail = deferred<erp.PurchaseReceiveVoucher>();
+  jest.mocked(erp.fetchPurchaseReceiveVoucher).mockReturnValueOnce(detail.promise);
+  await mount();
+  const input = () => root!.root.findByType(WarehouseScanInput).props;
+  await act(async () => { input().onChangeText('OLD'); });
+  await act(async () => { void input().onActionPress(); });
+  expect(erp.fetchPurchaseReceiveVoucher).toHaveBeenCalledTimes(1);
+  await switchAccount();
+  await act(async () => { detail.reject(Error('已过期')); });
+  expect(feedbackError).not.toHaveBeenCalled();
+  expect(feedbackInboundStart).not.toHaveBeenCalled();
+  expect(mockRouter.push).not.toHaveBeenCalled();
 });
 
 it('shows the workbench-prefetched snapshot while the current validation is still pending', async () => {
@@ -196,12 +215,15 @@ it('shows an unknown count until a list is retrieved and preserves an independen
   expect(pendingSummary().value).toBe('未获取');
   expect(textValues()).not.toContain('0 待入');
   expect(list().ListEmptyComponent.props).toMatchObject({ title: '未能读取待入库单', description: expect.stringContaining('读取服务超时') });
+  expect(feedbackError).not.toHaveBeenCalled();
 
   jest.mocked(erp.fetchPurchaseReceiveVoucher).mockRejectedValueOnce(new Error('没有这张单据'));
   const input = () => root!.root.findByType(WarehouseScanInput).props;
   await act(async () => { input().onChangeText('UNKNOWN'); });
   await act(async () => { input().onActionPress(); });
   expect(textValues()).toContain('没有这张单据');
+  expect(feedbackError).toHaveBeenCalledWith('orderUnavailable');
+  expect(feedbackInboundStart).not.toHaveBeenCalled();
   await changeAppState('background');
   await changeAppState('active');
   expect(list().ListEmptyComponent.props.title).toBe('暂无未审采购入库单');
@@ -292,6 +314,8 @@ it('pauses local audit polling during detail loading and resumes without queryin
       ...item, accountName: accountA.name, lines: [], raw: {}, sourceVoucherCode: '',
     });
   });
+  expect(feedbackInboundStart).not.toHaveBeenCalled();
+  expect(feedbackError).not.toHaveBeenCalled();
   await tick(30_000);
   expect(erp.revalidatePendingPurchaseReceives).toHaveBeenCalledTimes(1);
   expect(erp.fetchPurchaseReceiveVoucherStatuses).toHaveBeenCalledTimes(2);

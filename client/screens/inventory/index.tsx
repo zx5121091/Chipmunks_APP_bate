@@ -51,9 +51,9 @@ import {
 } from '@/utils/database';
 import { isQRCode, recoverConfirmedScannerContent, shouldWaitForQRCodeContinuation } from '@/utils/qrcodeParser';
 import { buildPackageKey, packageFieldValue, packageKeysMatch } from '@/utils/packageRecognition';
-import { assertRuleSupplierForScan } from '@/utils/ruleSupplierValidation';
+import { assertRuleSupplierForScan, RuleSupplierValidationError } from '@/utils/ruleSupplierValidation';
 import { fetchCurrentStockByInventoryCode } from '@/utils/erpCurrentStock';
-import { assertInternalLabelStockMatches, internalLabelPackageKey, INTERNAL_LABEL_RULE_ID, INTERNAL_LABEL_RULE_NAME, isInternalLabelInput, isInternalLabelPackageKey } from '@/utils/internalLabelCode';
+import { assertInternalLabelStockMatches, InternalLabelAccountMismatchError, internalLabelPackageKey, INTERNAL_LABEL_RULE_ID, INTERNAL_LABEL_RULE_NAME, isInternalLabelInput, isInternalLabelPackageKey } from '@/utils/internalLabelCode';
 import { parseQuantity } from '@/utils/quantity';
 import { buildInboundModelKey, buildInboundModelVersionKey } from '@/utils/inboundRecords';
 import {
@@ -63,11 +63,10 @@ import {
   feedbackClear,
   feedbackClearFailed,
   feedbackDuplicate,
-  feedbackConfirm,
+  feedbackQuantityUpdated,
   feedbackInventoryComplete,
   feedbackNotBound,
   feedbackDeleted,
-  useFeedbackCleanup,
 } from '@/utils/feedback';
 import { useToast } from '@/utils/toast';
 import { workDraftStorage as AsyncStorage } from '@/utils/workDraftIsolation';
@@ -410,7 +409,7 @@ export default function InventoryScreen() {
       setPausedScanCount(saved ? 0 : scanQueueRef.current.length + 1);
       if (!saved) {
         showToast('盘点暂存结果未确认，请重试保存，或返回后核对草稿', 'error');
-        feedbackError();
+        void feedbackError('draftUnconfirmed');
         return;
       }
       replaceScanRecords(nextRecords);
@@ -652,7 +651,7 @@ export default function InventoryScreen() {
               if (!screenActiveRef.current || session !== inventorySessionRef.current) return;
               if (!saved) {
                 showToast('删除暂存失败，请重试', 'error');
-                feedbackError();
+                void feedbackError('deleteFailed');
                 return;
               }
               replaceScanRecords(updated);
@@ -668,9 +667,6 @@ export default function InventoryScreen() {
     },
     [showConfirm, beginSaveOperation, blockWhileScanPaused, currentWarehouse, finishSaveOperation, replaceScanRecords, saveCheckRecords, selectedAccount.key, showToast, submitTimerRef]
   );
-
-  // 自动清理震动和提示音
-  useFeedbackCleanup();
 
   // 页面聚焦时初始化和恢复数据
   useFocusEffect(
@@ -778,7 +774,7 @@ export default function InventoryScreen() {
           accountSwitchInProgressRef.current = 'reading';
           if (!saved) {
             showToast('当前盘点暂存失败，已取消切换账套', 'error');
-            feedbackError();
+            void feedbackError('draftUnconfirmed');
             return;
           }
         }
@@ -803,7 +799,7 @@ export default function InventoryScreen() {
         if (!isCurrent()) return;
         logger.error('[盘点] 切换账套失败:', error);
         showToast('切换账套失败，当前盘点暂存未改变', 'error');
-        feedbackError();
+        void feedbackError('accountSwitchFailed');
       } finally {
         // Keep native focus while switching, then discard any text and Enter events received under the lock.
         if (generation === scanGenerationRef.current) {
@@ -866,7 +862,7 @@ export default function InventoryScreen() {
         }
         if (!selectedAccountAvailable) {
           showToast(`${selectedAccount.name}账套暂未开放，不能开始盘点`, 'warning');
-          feedbackWarning();
+          void feedbackWarning('accountUnavailable');
           return;
         }
         // 解析二维码
@@ -876,7 +872,7 @@ export default function InventoryScreen() {
         if (!rule && !internal) {
           showToast('没有匹配的二维码解析规则，请先在设置中配置', 'error');
           logger.error('[盘点] 无法识别二维码格式', { codeLength: code.length });
-          feedbackError();
+          void feedbackError('scanInvalid');
           return;
         }
 
@@ -896,7 +892,7 @@ export default function InventoryScreen() {
 
         if (!model) {
           showToast('未识别到型号信息', 'error');
-          feedbackError();
+          void feedbackError('modelMissing');
           logger.error('[盘点] 无法识别型号信息');
           return;
         }
@@ -904,7 +900,7 @@ export default function InventoryScreen() {
         if (quantity === null) {
           logger.warn('[盘点] 要求正整数数量', { codeLength: code.length });
           showToast('二维码数量无效，请重新扫描', 'error');
-          feedbackError();
+          void feedbackError('quantityInvalid');
           return;
         }
 
@@ -973,12 +969,13 @@ export default function InventoryScreen() {
           inputRef.current?.showRejection();
           alert.showAlert('解析规则冲突', `${e.message}\n含当前包共 ${count} 条已暂停。修正规则后，点扫码框右侧继续。`,
             [{ text: '知道了' }, { text: '去配置规则', onPress: () => router.push('/rules') }], 'warning');
-          feedbackWarning();
+          void feedbackWarning('ruleConflict');
           return;
         }
         logger.error('[盘点] 处理失败', { codeLength: code.length });
         showToast(e instanceof Error && e.message ? e.message : '处理失败，请重新扫描', 'error');
-        feedbackError();
+        void feedbackError(e instanceof InternalLabelAccountMismatchError ? 'wrongAccount'
+          : e instanceof RuleSupplierValidationError ? 'supplierInvalid' : 'scanFailed');
       } finally {
         if (isCurrent()) {
           processingRef.current = false;
@@ -1012,7 +1009,7 @@ export default function InventoryScreen() {
     if (processingRef.current || pendingScanDraftRef.current || conflictScanRef.current || scanQueueRef.current.length > 0) {
       if (scanQueueRef.current.length >= 100) {
         showToast('已有 100 条扫码待处理，本次未接收，请等待后重扫', 'error');
-        feedbackError();
+        void feedbackError('notReceived');
         return;
       }
       scanQueueRef.current.push({ code, previousNativeText });
@@ -1060,7 +1057,7 @@ export default function InventoryScreen() {
       if (!screenActiveRef.current || session !== inventorySessionRef.current) return;
       if (!saved) {
         setQuantityError('实盘数量保存失败，原数量未修改，请重试');
-        feedbackError();
+        void feedbackError('saveFailed');
         return;
       }
       replaceScanRecords(nextRecords);
@@ -1069,7 +1066,7 @@ export default function InventoryScreen() {
       setQuantityModalVisible(false);
       setEditingRecord(null);
       showToast(`实盘数量已改为 ${qty}`, 'success');
-      feedbackConfirm();
+      void feedbackQuantityUpdated();
     } finally {
       finishSaveOperation(operation, session);
       if (screenActiveRef.current && session === inventorySessionRef.current) setTimeout(resumeQueuedScans, 0);
@@ -1138,7 +1135,7 @@ export default function InventoryScreen() {
     }
     if (!selectedAccountAvailable) {
       showToast(`${selectedAccount.name}账套暂未开放，无法核对ERP库存`, 'warning');
-      feedbackWarning();
+      void feedbackWarning('accountUnavailable');
       return;
     }
     saveInProgressRef.current = true;
@@ -1151,7 +1148,7 @@ export default function InventoryScreen() {
       const allDraftRecords = [...scanRecordsRef.current];
       if (allDraftRecords.length === 0) {
         showToast('暂无扫描记录', 'warning');
-        feedbackWarning();
+        void feedbackWarning('busy');
         return;
       }
 
@@ -1311,13 +1308,15 @@ export default function InventoryScreen() {
       }
       showToast(cleanupWarning ? `${resultMessage}\n${cleanupWarning}` : resultMessage,
         cleanupWarning || statusWarning || syncFailed ? 'warning' : 'success');
-      feedbackInventoryComplete();
+      if (syncFailed) void feedbackWarning('savedPendingSync');
+      else if (cleanupWarning || statusWarning) void feedbackWarning('savedNeedsReview');
+      else void feedbackInventoryComplete();
     } catch (error) {
       if (!isCurrent()) return;
       logger.error('[库存盘点] 保存失败:', error);
       const errorMessage = error instanceof Error ? error.message : String(error);
       showToast(`盘点未完成：${errorMessage}\n扫描暂存已保留`, 'error');
-      feedbackError();
+      void feedbackError(operation.verifying ? 'verificationFailed' : 'saveFailed');
     } finally {
       finishSaveOperation(operation, session);
     }
@@ -1331,12 +1330,12 @@ export default function InventoryScreen() {
     if (blockWhileScanPaused()) return;
     if (scanRecords.length === 0) {
       showToast('暂无扫描记录', 'warning');
-      feedbackWarning();
+      void feedbackWarning('busy');
       return;
     }
     if (!selectedAccountAvailable) {
       showToast(`${selectedAccount.name}账套暂未开放，无法完成盘点`, 'warning');
-      feedbackWarning();
+      void feedbackWarning('accountUnavailable');
       return;
     }
 

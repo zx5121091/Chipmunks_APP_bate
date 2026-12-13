@@ -16,6 +16,7 @@ import { WarehouseScanInput, type WarehouseScanInputHandle } from '@/components/
 import { useTheme } from '@/hooks/useTheme';
 import { Spacing } from '@/constants/theme';
 import { ERP_ACCOUNTS, isErpAccountAvailable } from '@/utils/erpAccounts';
+import { feedbackError, feedbackPrintResult } from '@/utils/feedback';
 import {
   activateInternalLabelCorrection, cancelInternalLabelCorrection, createInternalLabelTasks, loadInternalLabelTasks,
   type InternalLabelStock,
@@ -40,6 +41,12 @@ type Notice = { title: string; message: string; retryTask?: LabelReprintTask; in
 
 const needsInternalLabelReplacement = (task: LabelReprintTask) =>
   task.internalAction === 'correction' && !task.internalActivated && !task.internalCanceled;
+
+// A missing receipt is not evidence that a second print is safe.
+const printOutcome = (task: LabelReprintTask) => {
+  if (task.status === 'submitted') return needsInternalLabelReplacement(task) ? 'replacement' : 'submitted';
+  return task.status === 'failed' && !task.resultUnknown ? 'failed' : 'pending';
+};
 
 const canRetryLabelTask = (task: LabelReprintTask) =>
   !task.internalCanceled && (task.status === 'failed' || task.status === 'pending') && task.retryAllowed !== false;
@@ -256,7 +263,9 @@ export default function LabelReprintScreen() {
 
   const displayResult = useCallback((result: LabelReprintTask, source: 'scan' | 'quantity' | 'retry') => {
     updateTask(result);
-    const needsReplacement = result.status === 'submitted' && needsInternalLabelReplacement(result);
+    const outcome = printOutcome(result);
+    void feedbackPrintResult(outcome);
+    const needsReplacement = outcome === 'replacement';
     setFeedback(result.status === 'submitted'
       ? needsReplacement ? '已提交两张新标签，换贴后请在任务中确认'
         : result.lastMessage || `已提交${getLabelPrintCopies(result) === 1 ? '一' : '两'}张标签，请核对是否实际出纸`
@@ -298,6 +307,7 @@ export default function LabelReprintScreen() {
     setProcessing(true);
     setFeedback(relabelModeRef.current ? '正在读取原标签' : correctingQuantity ? '正在解析标签，请稍后输入正确数量' : '正在解析标签并提交补打');
     setFeedbackIsError(false);
+    let submitting = false;
     try {
       const prepared = await prepareLabelReprint(raw);
       if (!isCurrent()) return;
@@ -321,6 +331,7 @@ export default function LabelReprintScreen() {
         return;
       }
       updateTask({ ...prepared, status: 'submitting' });
+      submitting = true;
       const result = await submitLabelReprint(prepared, { signal: controller.signal, shouldContinue: isCurrent });
       if (!isCurrent()) return;
       displayResult(result, 'scan');
@@ -333,6 +344,8 @@ export default function LabelReprintScreen() {
         return;
       }
       const message = error instanceof Error ? error.message : '无法识别标签，请检查解析规则和型号绑定';
+      if (submitting) void feedbackPrintResult('failed');
+      else void feedbackError('scanInvalid');
       correctionScanPendingRef.current = false;
       setFeedback(message);
       setFeedbackIsError(true);
@@ -431,12 +444,19 @@ export default function LabelReprintScreen() {
       const result = await runRelabelJob(job, 'action' in input ? input.action : 'continue', { ...options, onProgress: showProgress }, target);
       if (!current()) return;
       const done = result.state === 'done';
+      // Manually acknowledging the last sheet does not submit another print.
+      const acknowledgedLast = 'action' in input && input.action === 'printed' && job.next + 1 === job.total;
+      if (!acknowledgedLast) {
+        void feedbackPrintResult(done ? 'submitted' : result.next > 0 ? 'partial'
+          : result.state === 'ready' ? 'failed' : 'pending');
+      }
       setFeedback(done ? `改标 ${result.total} 份已处理，请核对实际出纸` : result.message || '请在打印任务中继续处理');
       setFeedbackIsError(!done);
       if (!done) { modalOpenRef.current = true; setShowTasks(true); }
     } catch (e) {
       if (!current()) return;
       const message = e instanceof Error ? e.message : '改标任务处理失败';
+      void feedbackPrintResult(staged ? 'pending' : 'failed');
       if (staged) { modalOpenRef.current = true; setShowTasks(true); setNotice({ title: '请核对改标任务', message }); }
       else setRelabelError(message);
     } finally {
@@ -506,6 +526,7 @@ export default function LabelReprintScreen() {
       if (!isCurrent()) return;
       const message = error instanceof Error ? error.message : '数量修改失败，请核对标签和解析规则';
       if (!editedTask) {
+        void feedbackPrintResult('failed');
         setQuantityError(message);
       } else {
         quantityModeRef.current = false;
@@ -565,6 +586,7 @@ export default function LabelReprintScreen() {
 
       let submittedCount = 0;
       let submittedCopies = 0;
+      let needsVerification = false;
       for (const task of prepared) {
         updateTask({ ...task, status: 'submitting' });
         let result: LabelReprintTask;
@@ -577,8 +599,13 @@ export default function LabelReprintScreen() {
         if (!isCurrent()) return;
         updateTask(result);
         if (result.status === 'submitted') { submittedCount += 1; submittedCopies += getLabelPrintCopies(result); }
+        else if (printOutcome(result) === 'pending') needsVerification = true;
       }
       const pendingCount = prepared.length - submittedCount;
+      if (prepared.length) {
+        void feedbackPrintResult(!pendingCount ? 'submitted' : submittedCount ? 'partial'
+          : needsVerification ? 'pending' : 'failed');
+      }
       const receipt = pendingCount ? `已提交 ${submittedCount} 包，${pendingCount} 包待处理`
         : `已提交 ${submittedCount} 包、${submittedCopies} 张标签，请核对是否实际出纸`;
       setFeedback(receipt);
@@ -614,6 +641,7 @@ export default function LabelReprintScreen() {
     } catch (error) {
       if (!isCurrent()) return;
       const message = error instanceof Error ? error.message : '提交失败，请稍后重试';
+      void feedbackPrintResult(task.resultUnknown ? 'pending' : 'failed');
       updateTask({ ...task, status: 'failed', lastError: message });
       setFeedback(message);
       setFeedbackIsError(true);

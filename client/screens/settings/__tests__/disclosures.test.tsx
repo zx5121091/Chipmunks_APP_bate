@@ -1,5 +1,5 @@
 import TestRenderer, { act } from 'react-test-renderer';
-import { Dimensions, StyleSheet, ScrollView, Text, TouchableOpacity } from 'react-native';
+import { AppState, Dimensions, StyleSheet, ScrollView, Text, TouchableOpacity, type AppStateStatus } from 'react-native';
 import SettingsScreen from '../index';
 import { AnimatedButton } from '@/components/AnimatedButton';
 import { Colors } from '@/constants/theme';
@@ -17,7 +17,7 @@ import { readAsStringAsync } from 'expo-file-system/legacy';
 import { isAvailableAsync, shareAsync } from 'expo-sharing';
 import { createRealtimeDatabaseBackupFile, uploadDatabaseBackupToNas } from '@/utils/nasBackup';
 import { readBackupDiagnostic } from '@/utils/backupDiagnostic';
-import { setSoundEnabled } from '@/utils/feedback';
+import { feedbackBackupResult, setSoundEnabled } from '@/utils/feedback';
 
 // Keep the actual settings groups and shared disclosure/button components.
 // Stub navigation without starting native storage and network checks.
@@ -54,7 +54,7 @@ jest.mock('@/components/CustomAlert', () => ({ useCustomAlert: () => ({
   showAlert: mockShowAlert, showConfirm: mockShowConfirm, showError: mockShowError, showSuccess: mockShowSuccess, close: mockCloseAlert, AlertComponent: null,
 }) }));
 jest.mock('@/utils/toast', () => ({ useToast: () => ({ ToastContainer: () => null }) }));
-jest.mock('@/utils/feedback', () => ({ initSoundSetting: jest.fn(), setSoundEnabled: jest.fn(), isSoundEnabled: () => true, subscribeSoundSetting: () => () => undefined }));
+jest.mock('@/utils/feedback', () => ({ feedbackBackupResult: jest.fn(), initSoundSetting: jest.fn(), setSoundEnabled: jest.fn(), isSoundEnabled: () => true, subscribeSoundSetting: () => () => undefined }));
 jest.mock('@/utils/database', () => ({
   STORAGE_KEYS: { SYNC_CONFIG: 'sync-config' }, importDatabaseFile: jest.fn(),
   importBackupData: jest.fn(), isBackupDataShape: jest.fn(),
@@ -86,15 +86,18 @@ jest.mock('expo-sharing', () => ({ isAvailableAsync: jest.fn(), shareAsync: jest
 jest.mock('expo-intent-launcher', () => ({}));
 
 let root: TestRenderer.ReactTestRenderer | undefined;
+const initialAppState = AppState.currentState;
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   jest.useFakeTimers();
   jest.clearAllMocks();
+  AppState.currentState = 'active';
   mockFocused = true;
 });
 afterEach(async () => {
   if (root) await act(async () => { root!.unmount(); });
   root = undefined;
+  AppState.currentState = initialAppState;
   jest.useRealTimers();
 });
 
@@ -107,6 +110,7 @@ const confirmManualBackup = async () => {
   await act(async () => { press('备份与恢复'); });
   await act(async () => { await press('备份数据库'); });
   expect(createRealtimeDatabaseBackupFile).not.toHaveBeenCalled();
+  expect(feedbackBackupResult).not.toHaveBeenCalled();
   await act(async () => { await mockShowConfirm.mock.lastCall![2](); });
 };
 
@@ -136,6 +140,7 @@ it.each([
 
   await confirmManualBackup();
 
+  expect(jest.mocked(feedbackBackupResult).mock.calls).toEqual([[uploaded ? 'uploaded' : 'localOnly']]);
   expect(uploadDatabaseBackupToNas).toHaveBeenCalledWith(localFilePath, { source: 'manual-export' });
   expect(shareAsync).toHaveBeenCalledTimes(sharing === 'failed' || sharing === 'opened' ? 1 : 0);
   const nasMessage = uploaded ? '已备份到 NAS：NAS-01.db' : 'NAS 备份失败：网络断开';
@@ -147,8 +152,39 @@ it('keeps an unsuccessful snapshot out of the NAS and share flows', async () => 
   jest.mocked(createRealtimeDatabaseBackupFile).mockRejectedValueOnce(new Error('快照失败'));
   await confirmManualBackup();
   expect(mockShowError).toHaveBeenCalledWith('快照失败');
+  expect(jest.mocked(feedbackBackupResult).mock.calls).toEqual([['failed']]);
   expect(uploadDatabaseBackupToNas).not.toHaveBeenCalled();
   expect(isAvailableAsync).not.toHaveBeenCalled();
+});
+
+it.each(['resumed', 'left', 'expired'] as const)('only announces a share receipt on a fresh return to settings (%s)', async mode => {
+  const subscribe = AppState.addEventListener;
+  const listeners = new Set<(state: AppStateStatus) => void>();
+  AppState.addEventListener = (event, listener) => {
+    if (event === 'change') listeners.add(listener);
+    return { remove: () => { listeners.delete(listener); } };
+  };
+  const change = (state: AppStateStatus) => {
+    AppState.currentState = state;
+    listeners.forEach(listener => listener(state));
+  };
+  try {
+    jest.mocked(createRealtimeDatabaseBackupFile).mockResolvedValueOnce({ localFilePath: 'file:///test.db' });
+    jest.mocked(uploadDatabaseBackupToNas).mockRejectedValueOnce(Error('离线'));
+    jest.mocked(isAvailableAsync).mockResolvedValueOnce(true);
+    jest.mocked(shareAsync).mockImplementationOnce(async () => { change('background'); });
+    await confirmManualBackup();
+    expect(feedbackBackupResult).not.toHaveBeenCalled();
+    await act(async () => {
+      if (mode === 'left') mockBlurListener!();
+      if (mode === 'expired') jest.advanceTimersByTime(6000);
+      change('active');
+    });
+    await act(async () => { change('background'); change('active'); });
+    expect(jest.mocked(feedbackBackupResult).mock.calls).toEqual(mode === 'resumed' ? [['localOnly']] : []);
+  } finally {
+    AppState.addEventListener = subscribe;
+  }
 });
 
 it('tells the operator when a sound change could not be saved', async () => {

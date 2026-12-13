@@ -5,7 +5,7 @@ import InventoryScreen from '../index';
 import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalActions } from '@/components/AppModalActions';
 import { MotionSurface } from '@/components/AppMotion';
-import { feedbackSuccess, feedbackConfirm } from '@/utils/feedback';
+import { feedbackSuccess, feedbackError, feedbackWarning, feedbackInventoryComplete, feedbackQuantityUpdated } from '@/utils/feedback';
 import { addInventoryCheckRecordsBatch, detectRule, generateCheckNo, generateId, getActiveRules, getExistingInventoryCheckRecordIds, getInternalLabelSpecifications, getInventoryBindingByCode, getInventoryCodeByModel, getInventorySupplierById, requireActiveInternalLabel, updateInventoryCheckDocumentSyncStatus, type QRCodeRule } from '@/utils/database';
 import { buildInternalLabel, internalLabelPackageKey, parseInternalLabel } from '@/utils/internalLabelCode';
 import { fetchCurrentStockByInventoryCode } from '@/utils/erpCurrentStock';
@@ -69,9 +69,9 @@ jest.mock('@/utils/inventoryReconciliation', () => ({ reconcileInventoryRecords:
 jest.mock('@/utils/erpCurrentStock', () => ({ fetchCurrentStockByInventoryCode: jest.fn() }));
 jest.mock('@/utils/qrcodeParser', () => ({ recoverConfirmedScannerContent: (code: string) => code, isQRCode: () => true, shouldWaitForQRCodeContinuation: jest.fn(() => false) }));
 jest.mock('@/utils/feedback', () => ({
-  feedbackSuccess: jest.fn(), feedbackError: jest.fn(), feedbackWarning: jest.fn(), feedbackClear: jest.fn(), feedbackCancel: jest.fn(),
-  feedbackClearFailed: jest.fn(), feedbackDuplicate: jest.fn(), feedbackConfirm: jest.fn(), feedbackInventoryComplete: jest.fn(),
-  feedbackNotBound: jest.fn(), feedbackDeleted: jest.fn(), useFeedbackCleanup: jest.fn(),
+  feedbackSuccess: jest.fn(), feedbackError: jest.fn(), feedbackWarning: jest.fn(), feedbackClear: jest.fn(),
+  feedbackClearFailed: jest.fn(), feedbackDuplicate: jest.fn(), feedbackQuantityUpdated: jest.fn(), feedbackInventoryComplete: jest.fn(),
+  feedbackNotBound: jest.fn(), feedbackDeleted: jest.fn(),
 }));
 jest.mock('@/utils/database', () => ({
   QRCodeRuleConflictError: jest.requireActual('@/utils/database').QRCodeRuleConflictError,
@@ -255,14 +255,15 @@ it('counts equal-quantity internal packs separately, groups by stock code and re
   expect(getInventoryBindingByCode).not.toHaveBeenCalled();
 });
 
-it('shows concise current-account guidance when another account label has no current stock row', async () => {
+it.each(['no matching row', 'ERP offline'])('only announces a confirmed label mismatch (%s)', async outcome => {
   const packageId = 'PACKAGEID001';
   const code = buildInternalLabel({ inventoryCode: 'INV', quantity: 10, packageId, revision: 1 });
   jest.mocked(requireActiveInternalLabel).mockResolvedValue({
     inventoryCode: 'INV', quantity: 10, packageId, revision: 1, accountKey: 'wuxi-duneng',
     inventoryName: 'MODEL', specification: '12K', warehouseCode: '001', warehouseName: '无锡总仓',
   });
-  jest.mocked(fetchCurrentStockByInventoryCode).mockResolvedValue({
+  if (outcome === 'ERP offline') jest.mocked(fetchCurrentStockByInventoryCode).mockRejectedValueOnce(Error('ERP offline'));
+  else jest.mocked(fetchCurrentStockByInventoryCode).mockResolvedValue({
     accountKey: 'shanghai-chipmunk', accountName: '上海花栗鼠', inventoryCode: 'INV', rows: [],
   });
 
@@ -270,7 +271,9 @@ it('shows concise current-account guidance when another account label has no cur
   await scan(code);
 
   expect(records()).toEqual([]);
-  expect(mockToast).toHaveBeenCalledWith('此内部标签不在当前账套，请切换账套后重扫', 'error');
+  expect(mockToast).toHaveBeenCalledWith(outcome === 'ERP offline' ? 'ERP offline' : '此内部标签不在当前账套，请切换账套后重扫', 'error');
+  expect(feedbackError).toHaveBeenCalledTimes(1);
+  expect(feedbackError).toHaveBeenCalledWith(outcome === 'ERP offline' ? 'scanFailed' : 'wrongAccount');
   expect(await AsyncStorage.getItem(DRAFT_KEY)).toBeNull();
 });
 
@@ -303,6 +306,7 @@ it.each(['mismatched', 'missing'] as const)('rejects a %s explicitly linked supp
   expect(feedbackSuccess).not.toHaveBeenCalled();
   expect(await AsyncStorage.getItem(DRAFT_KEY)).toBeNull();
   expect(mockToast).toHaveBeenCalledWith(expect.stringContaining(mode === 'missing' ? '关联的供应商已不存在' : '物料绑定中的供应商：供应商B'), 'error');
+  expect(feedbackError).toHaveBeenCalledWith('supplierInvalid');
 });
 
 it('does not save or acknowledge supplier validation from an earlier visit after re-entry', async () => {
@@ -462,6 +466,8 @@ it.each(['ERP', 'database'])('releases leave protection after %s failure while p
   expect(mockHardwareBack()).toBe(false);
   expect(records()).toHaveLength(1);
   expect(mockToast).toHaveBeenCalledWith(expect.stringContaining('扫描暂存已保留'), 'error');
+  expect(feedbackError).toHaveBeenCalledWith(stage === 'ERP' ? 'verificationFailed' : 'saveFailed');
+  expect(feedbackInventoryComplete).not.toHaveBeenCalled();
 });
 
 it('reports the accepted file separately from a failed local sync status write', async () => {
@@ -474,6 +480,8 @@ it('reports the accepted file separately from a failed local sync status write',
   expect(records()).toEqual([]);
   expect(addInventoryCheckRecordsBatch).toHaveBeenCalledTimes(1);
   expect(mockToast).toHaveBeenCalledWith(expect.stringContaining('电脑已接收文件'), 'warning');
+  expect(feedbackWarning).toHaveBeenCalledWith('savedNeedsReview');
+  expect(feedbackInventoryComplete).not.toHaveBeenCalled();
 });
 
 it('allows leaving after a saved count finishes with a computer sync failure', async () => {
@@ -488,6 +496,8 @@ it('allows leaving after a saved count finishes with a computer sync failure', a
   expect(records()).toEqual([]);
   expect(updateInventoryCheckDocumentSyncStatus).toHaveBeenCalledWith('CHECK-1', expect.any(String), 'failed', undefined, 'computer offline', ['record-1']);
   expect(mockToast).toHaveBeenCalledWith(expect.stringContaining('盘点已保存，稍后可在盘点记录重新同步'), 'warning');
+  expect(feedbackWarning).toHaveBeenCalledWith('savedPendingSync');
+  expect(feedbackInventoryComplete).not.toHaveBeenCalled();
 });
 
 it('recovers only unsaved scans after a committed inventory batch could not clear its draft', async () => {
@@ -504,6 +514,8 @@ it('recovers only unsaved scans after a committed inventory batch could not clea
   expect(records()).toEqual([]);
   expect(mockToast).toHaveBeenLastCalledWith(expect.stringContaining('本地草稿未清理'), 'warning');
   expect(mockToast.mock.lastCall![0]).toContain('盘点已保存并同步');
+  expect(feedbackWarning).toHaveBeenCalledWith('savedNeedsReview');
+  expect(feedbackInventoryComplete).not.toHaveBeenCalled();
   expect(scanner().editable).toBe(false);
   expect(scanner().actionDisabled).toBe(true);
   expect(mockHardwareBack()).toBe(false);
@@ -602,6 +614,7 @@ it('does not acknowledge or add a scan whose durable draft write failed; retry s
   expect(records()).toEqual([]);
   expect(feedbackSuccess).not.toHaveBeenCalled();
   expect(mockToast).toHaveBeenCalledWith(expect.stringContaining('盘点暂存结果未确认'), 'error');
+  expect(feedbackError).toHaveBeenCalledWith('draftUnconfirmed');
   expect(await AsyncStorage.getItem(DRAFT_KEY)).toBeNull();
   expect(scanner().actionLabel).toBe('重试保存扫码');
   expect(scanner().placeholder).toBe('待保存 1 条，点右侧重试');
@@ -862,6 +875,7 @@ it.each([[320, 480, 1.3], [360, 640, 1]])('keeps the actual quantity editor comp
   await act(async () => { await saveCard.findByType(AppModalActions).props.onPrimaryPress(); });
   expect(records()[0].records[0].actualQuantity).toBe(7);
   expect(JSON.parse((await AsyncStorage.getItem(DRAFT_KEY))!)[SCOPE][0].actualQuantity).toBe(7);
+  expect(feedbackQuantityUpdated).toHaveBeenCalledTimes(1);
 });
 
 it('keeps the original actual quantity and editor open if saving a quantity adjustment fails', async () => {
@@ -882,7 +896,8 @@ it('keeps the original actual quantity and editor open if saving a quantity adju
   await act(async () => { await card.findByType(AppModalActions).props.onPrimaryPress(); });
   expect(records()[0].records[0].actualQuantity).toBe(10);
   expect(modalCard('修改实盘数量')).toBe(card);
-  expect(feedbackConfirm).not.toHaveBeenCalled();
+  expect(feedbackQuantityUpdated).not.toHaveBeenCalled();
+  expect(feedbackError).toHaveBeenCalledWith('saveFailed');
   expect(error()?.props.children).toContain('原数量未修改');
   expect(input.props.value).toBe('0');
   await act(async () => { await card.findByType(AppModalActions).props.onPrimaryPress(); });

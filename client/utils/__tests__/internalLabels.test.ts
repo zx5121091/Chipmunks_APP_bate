@@ -1,6 +1,6 @@
 import { fetchCurrentStockByInventoryCode } from '../erpCurrentStock';
 import { queryInternalLabelStock } from '../internalLabels';
-import { assertInternalLabelStockMatches, type InternalLabelPackage } from '../internalLabelCode';
+import { assertInternalLabelStockMatches, InternalLabelAccountMismatchError, type InternalLabelPackage } from '../internalLabelCode';
 import { ERP_ACCOUNTS } from '../erpAccounts';
 import { recoverConfirmedScannerContent, shouldWaitForQRCodeContinuation } from '../qrcodeParser';
 
@@ -35,10 +35,12 @@ describe('using a registered internal label in another account', () => {
     { reason: 'conflicting specifications', rows: [row, { ...row, specification: '47K' }] },
   ])('asks for the correct account on $reason', ({ rows }) => {
     expect(() => assertInternalLabelStockMatches(label, rows)).toThrow('此内部标签不在当前账套，请切换账套后重扫');
+    expect(() => assertInternalLabelStockMatches(label, rows)).toThrow(InternalLabelAccountMismatchError);
   });
 
   it('identifies missing specifications separately on either side', () => {
     expect(() => assertInternalLabelStockMatches({ ...label, specification: '' }, [row])).toThrow('物料规格缺失');
+    expect(() => assertInternalLabelStockMatches({ ...label, specification: '' }, [row])).not.toThrow(InternalLabelAccountMismatchError);
     expect(() => assertInternalLabelStockMatches(label, [row, { ...row, specification: ' ' }])).toThrow('物料规格缺失');
   });
 });

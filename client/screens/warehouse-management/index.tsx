@@ -18,6 +18,7 @@ import { AppToggleRow } from '@/components/AppToggleRow';
 import { createStyles } from './styles';
 import { useSafeRouter } from '@/hooks/useSafeRouter';
 import { logger } from '@/utils/logger';
+import { feedbackDeleted } from '@/utils/feedback';
 import { refreshSyncConnection } from '@/utils/syncConnection';
 import { useCustomAlert } from '@/components/CustomAlert';
 import { ERP_WAREHOUSE_DELETE_MESSAGE, isErpManagedWarehouse } from '@/utils/erpAccounts';
@@ -156,10 +157,11 @@ export default function WarehouseManagementScreen() {
       async () => {
         try {
           await deleteWarehouse(warehouse.id);
+          void feedbackDeleted();
           alert.showSuccess('仓库已删除');
           await loadWarehouses();
         } catch (error) {
-      logger.error('删除仓库失败:', error);
+          logger.error('删除仓库失败:', error);
           alert.showError(error instanceof Error ? error.message : '删除失败，请重试');
         }
       },

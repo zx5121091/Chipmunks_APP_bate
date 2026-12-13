@@ -47,7 +47,7 @@ import {
   ICP_FILING_URL,
   SELF_UPDATE_ENABLED,
 } from '@/constants/version';
-import { initSoundSetting, isSoundEnabled, setSoundEnabled, subscribeSoundSetting } from '@/utils/feedback';
+import { feedbackBackupResult, initSoundSetting, isSoundEnabled, setSoundEnabled, subscribeSoundSetting } from '@/utils/feedback';
 import {
   getSyncConnectionSnapshot,
   refreshSyncConnection,
@@ -255,13 +255,15 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
   const [updateModalVisible, setUpdateModalVisible] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const checkingUpdateRef = useRef(false);
-  const updateVisit = useRef(0);
+  const settingsVisit = useRef(0);
+  const pendingBackupVoice = useRef<{ result: 'uploaded' | 'localOnly'; expiresAt: number } | null>(null);
   const [downloadProgress, setDownloadProgress] = useState(0);
   const [downloading, setDownloading] = useState(false);
   const downloadingRef = useRef(false);
   useEffect(() => {
     const unsubscribe = navigation.addListener('blur', () => {
-      updateVisit.current += 1;
+      settingsVisit.current += 1;
+      pendingBackupVoice.current = null;
       checkingUpdateRef.current = false;
       setCheckingUpdate(false);
       if (!downloadingRef.current) setUpdateModalVisible(false);
@@ -269,7 +271,8 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
       closeAlert();
     });
     return () => {
-      updateVisit.current += 1;
+      settingsVisit.current += 1;
+      pendingBackupVoice.current = null;
       unsubscribe();
     };
   }, [closeAlert, navigation]);
@@ -537,6 +540,17 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
       lastAppState = nextState;
       if (nextState !== 'active') interrupted = cancelCheck() || interrupted;
       else if (resumed) {
+        // Android 分享返回时，回执可能早于前台事件。只在这次设置页内补报一次。
+        const pending = pendingBackupVoice.current;
+        pendingBackupVoice.current = null;
+        if (pending && Date.now() < pending.expiresAt) {
+          const visit = settingsVisit.current;
+          void Promise.resolve().then(() => {
+            if (visit === settingsVisit.current && AppState.currentState === 'active') {
+              void feedbackBackupResult(pending.result);
+            }
+          });
+        }
         void checkErpConnections({ force: interrupted || Boolean(erpCheckController.current) });
         interrupted = false;
       }
@@ -577,7 +591,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
   const checkForUpdate = async () => {
     if (checkingUpdateRef.current || downloadingRef.current) return;
     checkingUpdateRef.current = true;
-    const visit = updateVisit.current;
+    const visit = settingsVisit.current;
     setCheckingUpdate(true);
     setDownloadProgress(0);
     try {
@@ -585,7 +599,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
       // Keep the persistent NAS backup destination unchanged; APK routing is read-only.
       const baseUrl = (await getUpdateServer()).trim().replace(/\/+$/, '');
       const { data, manifestBaseUrl } = await fetchApkUpdateManifest(baseUrl, { androidPackage: ANDROID_PACKAGE });
-      if (visit !== updateVisit.current) return;
+      if (visit !== settingsVisit.current) return;
 
       // 比较版本号
       const currentVersion = APP_VERSION.replace(/^V/, '');
@@ -620,7 +634,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
         // A transient HEAD failure preserves the cache registry; it cannot
         // establish that a previously downloaded file is still the same APK.
         const cachedApk = artifact ? await readCachedApk(cacheTarget).catch(() => null) : null;
-        if (visit !== updateVisit.current) return;
+        if (visit !== settingsVisit.current) return;
         setCachedApkReady(Boolean(cachedApk));
         setUpdateInfo({
           version: latestVersion,
@@ -635,7 +649,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
         alert.showSuccess(`当前已是最新版本 (${APP_VERSION})`);
       }
     } catch (error) {
-      if (visit !== updateVisit.current) return;
+      if (visit !== settingsVisit.current) return;
       if (error instanceof ApkUpdateManifestError && error.failures.every(failure => failure.reason === 'package')) {
         alert.showWarning('NAS 上的更新清单不是当前正式版。请先上传包含正确包名的 version.json 和对应 APK，再检查更新。');
       } else {
@@ -644,7 +658,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
         alert.showError(`检查更新失败：${errorMessage}。请确认网络可访问更新服务器。`);
       }
     } finally {
-      if (visit === updateVisit.current) {
+      if (visit === settingsVisit.current) {
         checkingUpdateRef.current = false;
         setCheckingUpdate(false);
       }
@@ -764,6 +778,8 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
       async () => {
         if (databaseFileOperation.current) return;
         databaseFileOperation.current = true;
+        const visit = settingsVisit.current;
+        pendingBackupVoice.current = null;
         setDbBackupLoading(true);
         try {
           const { localFilePath } = await createRealtimeDatabaseBackupFile({
@@ -806,10 +822,19 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
             [{ text: '确定' }],
             nasUploaded && shareOpened ? 'success' : !nasUploaded && !shareOpened ? 'error' : 'warning'
           );
+          if (visit === settingsVisit.current) {
+            const result = nasUploaded ? 'uploaded' : 'localOnly';
+            if (AppState.currentState == null || AppState.currentState === 'active') {
+              void feedbackBackupResult(result);
+            } else if (shareOpened) {
+              pendingBackupVoice.current = { result, expiresAt: Date.now() + 5000 };
+            }
+          }
         } catch (error) {
           logger.error('数据库备份失败:', error);
           const message = error instanceof Error ? error.message : '备份失败，请重试';
           alert.showError(message);
+          if (visit === settingsVisit.current) void feedbackBackupResult('failed');
         } finally {
           databaseFileOperation.current = false;
           setDbBackupLoading(false);
@@ -1161,7 +1186,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
               )}
               {renderSwitchCard(
                 '操作提示音',
-                '扫码、确认、取消和删除等语音反馈',
+                '扫码、保存、打印和手动备份等语音反馈',
                 'radio',
                 theme.primary,
                 soundEnabled,

@@ -1,5 +1,6 @@
 import * as Haptics from 'expo-haptics';
 import * as Speech from 'expo-speech';
+import { AppState } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   feedbackInboundStart,
@@ -18,10 +19,10 @@ import {
   feedbackSalesReturnSaved,
   feedbackError,
   feedbackWarning,
-  feedbackNewOrder,
-  feedbackSwitchOrder,
-  feedbackConfirm,
-  feedbackCancel,
+  feedbackPrintResult,
+  feedbackBackupResult,
+  feedbackQuantityUpdated,
+  feedbackSyncComplete,
   feedbackDeleted,
   setSoundEnabled,
   initSoundSetting,
@@ -64,6 +65,10 @@ jest.mock('@/utils/portableSettings', () => {
     setPortableSetting: (key: string, value: string) => storage.setItem(key, value),
   };
 });
+
+const initialState = AppState.currentState;
+beforeAll(() => { AppState.currentState = 'active'; });
+afterAll(() => { AppState.currentState = initialState; });
 
 describe('feedback speech scheduling', () => {
   beforeEach(async () => {
@@ -169,7 +174,7 @@ describe('feedback speech scheduling', () => {
     expect(jest.mocked(Speech.speak).mock.calls.map(([, options]) => options?.rate)).toEqual([1, 1, 1, 1, 1, 1]);
   });
 
-  it('announces every unpack stage without stopping or deduplicating scan feedback', async () => {
+  it('prioritizes each unpack stage over ordinary scan feedback', async () => {
     await feedbackSuccess();
     await feedbackUnpackRequired();
     await feedbackUnpackComplete();
@@ -178,7 +183,7 @@ describe('feedback speech scheduling', () => {
     expect(jest.mocked(Speech.speak).mock.calls.map(([text]) => text)).toEqual([
       '成功', '需要拆包', '拆包完成', '需要拆包', '拆包完成',
     ]);
-    expect(Speech.stop).not.toHaveBeenCalled();
+    expect(Speech.stop).toHaveBeenCalledTimes(4);
   });
 
   it('announces a completed outbound order with one clear priority message', async () => {
@@ -192,34 +197,31 @@ describe('feedback speech scheduling', () => {
     expect(Speech.stop).toHaveBeenCalledTimes(2);
   });
 
-  it('distinguishes restored order states while retaining legacy order feedback', async () => {
+  it('distinguishes restored order states', async () => {
     await feedbackOutboundOrderReady('loaded');
     await feedbackOutboundOrderReady('switched');
     await feedbackOutboundOrderReady('current');
     await feedbackOutboundOrderReady('complete');
     await feedbackOutboundOrderReady('verifying');
-    await feedbackNewOrder();
-    await feedbackSwitchOrder();
 
     expect(jest.mocked(Speech.speak).mock.calls.map(([text]) => text)).toEqual([
       '订单已载入', '切换订单', '当前订单，请继续扫码', '本单已扫完', '订单正在核验，请稍候',
-      '新订单', '切换订单',
     ]);
-    expect(Speech.stop).toHaveBeenCalledTimes(7);
+    expect(Speech.stop).toHaveBeenCalledTimes(5);
   });
 
-  it('only speaks errors and warnings when their callers supply a message', async () => {
-    await feedbackError();
-    await feedbackWarning();
+  it('keeps waiting tactile and distinguishes a rejected scan from a draft with an unknown outcome', async () => {
+    await feedbackWarning('busy');
     expect(Speech.speak).not.toHaveBeenCalled();
     expect(Speech.stop).not.toHaveBeenCalled();
 
-    await feedbackError('保存失败，请重扫');
-    await feedbackWarning('请先扫描订单');
+    await feedbackError('notReceived');
+    await feedbackWarning('draftUnconfirmed');
+    await feedbackError('wrongAccount');
     expect(jest.mocked(Speech.speak).mock.calls.map(([text]) => text)).toEqual([
-      '保存失败，请重扫', '请先扫描订单',
+      '未接收，请重扫', '暂存异常，请核对', '不在当前账套',
     ]);
-    expect(Speech.stop).toHaveBeenCalledTimes(2);
+    expect(Speech.stop).toHaveBeenCalledTimes(3);
   });
 
   it('speaks the order status and archive warehouse as a single utterance', async () => {
@@ -259,24 +261,38 @@ describe('feedback speech scheduling', () => {
     await feedbackOutboundOrderReady('complete');
     await feedbackSalesReturnOrderReady('complete');
     await feedbackSalesReturnSaved(true);
-    await feedbackError('保存失败，请重扫');
-    await feedbackWarning('请先扫描订单');
+    await feedbackError('saveFailed');
+    await feedbackWarning('scanOrderFirst');
     expect(Speech.speak).not.toHaveBeenCalled();
   });
 
-  it('uses the same sound switch for dialog actions and completed deletion', async () => {
+  it('uses the same switch for record, sync, print and backup outcomes', async () => {
     setSoundEnabled(false);
-    await feedbackConfirm();
-    await feedbackCancel();
+    await feedbackQuantityUpdated();
+    await feedbackPrintResult('failed');
+    await feedbackBackupResult('uploaded');
+    await feedbackSyncComplete();
     await feedbackDeleted();
     expect(Speech.speak).not.toHaveBeenCalled();
 
     setSoundEnabled(true);
-    await feedbackCancel();
-    await feedbackConfirm();
+    await feedbackQuantityUpdated();
     await feedbackDeleted();
+    await feedbackWarning('savedPendingSync');
+    await feedbackSyncComplete();
     expect(jest.mocked(Speech.speak).mock.calls.map(([text]) => text)).toEqual([
-      '已取消', '确认', '已删除',
+      '已修改', '已删除', '已保存，待同步', '已同步',
+    ]);
+  });
+
+  it('only announces what the label and backup receipts establish', async () => {
+    for (const status of ['submitted', 'partial', 'pending', 'replacement', 'failed'] as const) {
+      await feedbackPrintResult(status);
+    }
+    for (const status of ['localOnly', 'uploaded', 'failed'] as const) await feedbackBackupResult(status);
+    expect(jest.mocked(Speech.speak).mock.calls.map(([text]) => text)).toEqual([
+      '已提交', '部分标签待处理', '提交结果待核对', '已提交，换贴后请确认', '提交失败',
+      '本机已备份，服务器备份未确认', '已备份到服务器', '备份失败',
     ]);
   });
 });
@@ -296,6 +312,7 @@ describe('feedback with delayed native operations', () => {
   beforeEach(() => {
     jest.resetModules();
     jest.useFakeTimers();
+    require('react-native').AppState.currentState = 'active';
     feedback = require('@/utils/feedback');
     speech = require('expo-speech');
     haptics = require('expo-haptics');
@@ -313,23 +330,23 @@ describe('feedback with delayed native operations', () => {
     jest.mocked(haptics.performAndroidHapticsAsync).mockImplementationOnce(() => vibration.promise);
 
     const oldSuccess = feedback.feedbackSuccess();
-    const error = feedback.feedbackError('保存失败，请重扫');
+    const error = feedback.feedbackError('saveFailed');
     await jest.runAllTimersAsync();
     await error;
     vibration.resolve();
     await oldSuccess;
 
-    expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual(['保存失败，请重扫']);
+    expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual(['保存失败，请查看提示']);
   });
 
   it('cancels an old success that is still waiting for the speech engine to warm up', async () => {
     const voices = deferred<Speech.Voice[]>();
     jest.mocked(speech.getAvailableVoicesAsync).mockImplementationOnce(() => voices.promise);
     const oldSuccess = feedback.feedbackSuccess();
-    await Promise.resolve();
+    await jest.advanceTimersByTimeAsync(0);
     expect(speech.getAvailableVoicesAsync).toHaveBeenCalledTimes(1);
 
-    const warning = feedback.feedbackWarning('请先扫描订单');
+    const warning = feedback.feedbackWarning('scanOrderFirst');
     voices.resolve([]);
     await jest.runAllTimersAsync();
     await Promise.all([oldSuccess, warning]);
@@ -345,7 +362,7 @@ describe('feedback with delayed native operations', () => {
     expect(speech.stop).toHaveBeenCalledTimes(1);
 
     const secondOrder = feedback.feedbackOutboundOrderReady('switched');
-    const latestError = feedback.feedbackError('订单加载失败');
+    const latestError = feedback.feedbackError('orderLoadFailed');
     await jest.runAllTimersAsync();
     expect(speech.stop).toHaveBeenCalledTimes(1);
     expect(speech.speak).not.toHaveBeenCalled();
@@ -353,7 +370,7 @@ describe('feedback with delayed native operations', () => {
     firstStop.resolve();
     await jest.runAllTimersAsync();
     await Promise.all([firstOrder, secondOrder, latestError]);
-    expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual(['订单加载失败']);
+    expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual(['订单加载失败，请查看提示']);
     expect(speech.stop).toHaveBeenCalledTimes(3);
   });
 
@@ -371,10 +388,60 @@ describe('feedback with delayed native operations', () => {
     await Promise.all([first, second]);
     expect(nativeQueue).toEqual(['成功']);
 
-    const error = feedback.feedbackError('保存失败，请重扫');
+    const error = feedback.feedbackError('saveFailed');
     await jest.runAllTimersAsync();
     await error;
-    expect(nativeQueue).toEqual(['保存失败，请重扫']);
+    expect(nativeQueue).toEqual(['保存失败，请查看提示']);
+  });
+
+  it('drops old success speech on draft failure and does not let the next result cut the warning short', async () => {
+    const done: (() => void)[] = [];
+    jest.mocked(speech.speak).mockImplementation((_text, options) => {
+      options?.onStart?.();
+      done.push(() => options?.onDone?.());
+    });
+    const spoken = () => jest.mocked(speech.speak).mock.calls.map(([text]) => text);
+    void feedback.feedbackSuccess();
+    void feedback.feedbackSuccess();
+    await jest.advanceTimersByTimeAsync(200);
+    void feedback.feedbackError('draftUnconfirmed');
+    void feedback.feedbackInventoryComplete();
+    await jest.advanceTimersByTimeAsync(500);
+    done[0]();
+    await jest.advanceTimersByTimeAsync(3000);
+    expect(spoken()).toEqual(['成功', '暂存异常，请核对']);
+    done[1]();
+    await jest.advanceTimersByTimeAsync(300);
+    expect(spoken()).toEqual(['成功', '暂存异常，请核对', '盘点完成']);
+    done[2]();
+  });
+
+  it('does not wait indefinitely for voice discovery and retries discovery on the next request', async () => {
+    const lost = deferred<Speech.Voice[]>();
+    jest.mocked(speech.getAvailableVoicesAsync).mockImplementationOnce(() => lost.promise);
+    void feedback.feedbackSuccess();
+    await jest.advanceTimersByTimeAsync(3000);
+    expect(speech.speak).toHaveBeenCalledTimes(1);
+    void feedback.feedbackError('notReceived');
+    await jest.advanceTimersByTimeAsync(500);
+    expect(speech.getAvailableVoicesAsync).toHaveBeenCalledTimes(2);
+    expect(speech.speak).toHaveBeenLastCalledWith('未接收，请重扫', expect.any(Object));
+    lost.resolve([]);
+  });
+
+  it('does not start a late result in the background', async () => {
+    const { AppState } = require('react-native');
+    const original = AppState.currentState;
+    try {
+      AppState.currentState = 'background';
+      await feedback.feedbackQuerySuccess();
+      await feedback.feedbackError('orderLoadFailed');
+      expect(speech.speak).not.toHaveBeenCalled();
+      expect(haptics.performAndroidHapticsAsync).not.toHaveBeenCalled();
+      expect(haptics.notificationAsync).not.toHaveBeenCalled();
+    } finally {
+      AppState.currentState = original;
+    }
   });
 
   it('coalesces a fast batch into one active and one pending success while vibrating for every saved pack', async () => {
@@ -450,8 +517,7 @@ describe('feedback with delayed native operations', () => {
       done.push(() => options?.onDone?.());
     });
     const saves = Array.from({ length: 20 }, () => feedback.feedbackSuccess());
-    await jest.advanceTimersByTimeAsync(8000);
-    await Promise.all(saves);
+    await jest.advanceTimersByTimeAsync(1800);
     expect(speech.speak).not.toHaveBeenCalled();
     voices.resolve([]);
     await jest.advanceTimersByTimeAsync(200);
@@ -460,6 +526,7 @@ describe('feedback with delayed native operations', () => {
     await jest.advanceTimersByTimeAsync(200);
     expect(speech.speak).toHaveBeenCalledTimes(2);
     done[1]();
+    await Promise.all(saves);
   });
 
   it('waits for an already-playing order completion before stopping a stalled success', async () => {
@@ -541,8 +608,8 @@ describe('feedback with delayed native operations', () => {
       });
       const oldSaves = [feedback.feedbackSuccess(), feedback.feedbackSuccess(), feedback.feedbackSuccess()];
       await jest.advanceTimersByTimeAsync(200);
-      const replacement = outcome === 'error' ? feedback.feedbackError('保存失败，请重扫')
-        : outcome === 'warning' ? feedback.feedbackWarning('请先核对')
+      const replacement = outcome === 'error' ? feedback.feedbackError('saveFailed')
+        : outcome === 'warning' ? feedback.feedbackWarning('ruleConflict')
         : outcome === 'complete' ? feedback.feedbackOutboundOrderComplete()
         : outcome === 'order' ? feedback.feedbackOutboundOrderReady('switched')
         : outcome === 'inactive' ? feedback.pauseFeedbackForAppInactive()
@@ -616,11 +683,11 @@ describe('feedback with delayed native operations', () => {
     await jest.advanceTimersByTimeAsync(200);
     expect(speech.speak).toHaveBeenCalledTimes(1);
 
-    const error = feedback.feedbackError('订单加载失败');
+    const error = feedback.feedbackError('orderLoadFailed');
     await jest.advanceTimersByTimeAsync(200);
     expect(speech.stop).toHaveBeenCalledTimes(2);
     expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual([
-      '本单已扫完', '订单加载失败',
+      '本单已扫完', '订单加载失败，请查看提示',
     ]);
     done.forEach((finish) => finish());
     await jest.runAllTimersAsync();
@@ -700,11 +767,11 @@ describe('feedback with delayed native operations', () => {
     await jest.advanceTimersByTimeAsync(200);
     const next = feedback.feedbackSalesReturnOrderReady('switched');
     await jest.advanceTimersByTimeAsync(200);
-    const error = feedback.feedbackError('退货保存失败，请重扫');
+    const error = feedback.feedbackError('saveFailed');
     await jest.advanceTimersByTimeAsync(200);
     expect(speech.stop).toHaveBeenCalledTimes(2);
     expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual([
-      '本单退货已收齐', '退货保存失败，请重扫',
+      '本单退货已收齐', '保存失败，请查看提示',
     ]);
     done.forEach(finish => finish());
     await jest.runAllTimersAsync();

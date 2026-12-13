@@ -17,6 +17,7 @@ import { buildPackageKey, packageFieldValue } from '@/utils/packageRecognition';
 import {
   INTERNAL_LABEL_RULE_NAME,
   INTERNAL_LABEL_SEPARATOR,
+  InternalLabelAccountMismatchError,
   internalLabelPackageKey,
   isInternalLabelInput,
   isInternalLabelPackageKey,
@@ -90,9 +91,9 @@ import {
   feedbackOutboundOrderComplete,
   feedbackUnpackRequired,
   feedbackUnpackComplete,
+  feedbackPrintResult,
   feedbackDeleted,
   initSoundSetting,
-  useFeedbackCleanup,
 } from '@/utils/feedback';
 import { useToast } from '@/utils/toast';
 import { getISODateTime } from '@/utils/time';
@@ -584,8 +585,13 @@ function assertInternalPackageMatchesSaleDispatch(pkg: InternalLabelPackage, vou
   const specification = normalizeSpecification(pkg.specification);
   const inventoryCode = normalizeInventoryCode(pkg.inventoryCode);
   const lines = voucher.lines.filter(line => normalizeInventoryCode(line.inventoryCode) === inventoryCode);
-  if (!specification || !lines.length || lines.some(line => normalizeSpecification(line.specification) !== specification)) {
-    throw new Error(`跨账套无法核对内部标签 ${pkg.inventoryCode} 的规格，请核对标签和当前 ERP 单据`);
+  const specifications = lines.map(line => normalizeSpecification(line.specification));
+  if (!specification || !lines.length || specifications.some(value => value !== specification)) {
+    const message = `跨账套无法核对内部标签 ${pkg.inventoryCode} 的规格，请核对标签和当前 ERP 单据`;
+    if (specification && specifications.some(value => value && value !== specification)) {
+      throw new InternalLabelAccountMismatchError(message);
+    }
+    throw new Error(message);
   }
 }
 
@@ -1030,17 +1036,24 @@ export default function PDAScanScreen() {
         if (!ownsCurrentOrder()) return;
         if (task.status === 'submitted') {
           notifyPrintStatus(task.last_message || '标签任务已提交同步助手', 'success');
+          // 自动提交已有拆包完成语音。手动重试只报告提交回执，不代表实际出纸。
+          if (options?.retryConfirmed) void feedbackPrintResult('submitted');
           if (options?.closeOnSuccess) setShowPrintTasks(false);
+        } else if (task.status === 'skipped') {
+          notifyPrintStatus('该供应商标签按策略跳过打印', 'warning');
+        } else {
+          notifyPrintStatus(task.status === 'failed'
+            ? `标签任务失败，记录已保留：${task.last_error || '请打开标签任务处理'}`
+            : '标签任务仍在处理中，请查看任务状态', 'warning');
+          void feedbackWarning('unpackPrintPending');
         }
-        else if (task.status === 'skipped') notifyPrintStatus('该供应商标签按策略跳过打印', 'warning');
-        else if (task.status === 'failed') notifyPrintStatus(`标签任务失败，记录已保留：${task.last_error || '请打开标签任务处理'}`, 'warning');
-        else notifyPrintStatus('标签任务仍在处理中，请查看任务状态', 'warning');
       }
     } catch (error) {
       if (ownsCurrentOrder()) {
         await refreshPrintTasks(no, warehouseId, sessionId).catch(logger.warn);
         if (!ownsCurrentOrder()) return;
         notifyPrintStatus(`拆包已保存，标签待处理：${getUnpackSyncFailureMessage(error)}`, 'warning');
+        void feedbackWarning('unpackPrintPending');
       }
     } finally {
       if (isCurrentSession(sessionId)) setRetryingPrintTask((current) => current === pairId ? null : current);
@@ -1234,9 +1247,6 @@ export default function PDAScanScreen() {
       : null;
   }, []);
 
-  // 自动清理震动和提示音
-  useFeedbackCleanup();
-
   // 每次进入／重新加载都有独立访问编号，旧请求不能更新新页面。
   useFocusEffect(
     useCallback(() => {
@@ -1320,7 +1330,7 @@ export default function PDAScanScreen() {
           showToast(message, 'error');
           alertRef.current.showAlert('出库数据加载失败', message,
             [{ text: '稍后' }, { text: '重新加载', onPress: reloadOutbound }], 'error');
-          void feedbackError('出库数据加载失败，请重新加载');
+          void feedbackError('outboundLoadFailed');
         } finally {
           if (isCurrentSession(sessionId)) {
             initializingRef.current = false;
@@ -1572,7 +1582,7 @@ export default function PDAScanScreen() {
       if (!isCurrentSession(sessionId)) return false;
       logger.error('[扫码出库] 切换仓库时保存设置失败:', error);
       showToast('仓库设置保存失败，已取消切换仓库', 'error');
-      void feedbackError();
+      void feedbackError('warehouseSwitchFailed');
       return false;
     }
     if (!isCurrentSession(sessionId)) return false;
@@ -1777,6 +1787,7 @@ export default function PDAScanScreen() {
     if (recoveryOrderNo) {
       if (!getErpAccountByOutboundOrderNo(recoveryOrderNo)) {
         showToast('失败单号无法匹配当前 ERP 账套，请核对单号规则', 'error');
+        void feedbackError('orderAccountMissing');
         return;
       }
       await processScanRef.current(recoveryOrderNo, { orderLookupOnly: true });
@@ -1800,7 +1811,7 @@ export default function PDAScanScreen() {
           `${erpVerificationErrorRef.current || 'ERP验证失败'}，已暂停扫码`,
           'warning'
         );
-        void feedbackError('订单核验失败，请查看提示');
+        void feedbackError('verificationFailed');
         return;
       }
 
@@ -1823,7 +1834,7 @@ export default function PDAScanScreen() {
       markErpVoucherUnverified();
       setErpVoucherRecoveryRequired(true);
       showToast(formatUserFacingErrorMessage(error, '本单记录恢复失败，请重试'), 'error');
-      void feedbackError('订单加载失败，请查看提示');
+      void feedbackError('orderLoadFailed');
     } finally {
       if (isCurrentSession(sessionId)) {
         setIsErpOrderLoading(false);
@@ -2031,7 +2042,7 @@ export default function PDAScanScreen() {
 
       processingRef.current = true;
       setScanProcessing(true);
-      let failureSpeech = '扫码处理失败，请查看提示';
+      let failureEvent: Parameters<typeof feedbackError>[0] = 'scanFailed';
       let materialSaved = false;
       const retainQueuedMaterial = () => {
         if (!options.fromQueue || !isCurrentSession(sessionId)) return;
@@ -2057,7 +2068,7 @@ export default function PDAScanScreen() {
           pausePendingScans();
           logger.warn('[扫码出库] 等待数据库就绪失败，扫码尚未写入:', error);
           showToast('数据库暂未就绪，本次扫码尚未写入，已保留在待处理队列', 'warning');
-          void feedbackWarning('数据库暂未就绪，扫码已暂停');
+          void feedbackWarning('databasePaused');
           return;
         }
         ensureCurrent();
@@ -2101,13 +2112,13 @@ export default function PDAScanScreen() {
             (!activeErpVoucher || !isErpVoucherVerified(activeErpVoucher))) {
           retainQueuedMaterial();
           showToast(erpVerificationErrorRef.current || 'ERP单据未验证，请重新扫描订单或点击刷新', 'error');
-          void feedbackError('订单未核验，请重新扫描订单');
+          void feedbackError('orderUnverified');
           return;
         }
         if (activeErpAccount && !activeErpVoucher && !isOrderNoScan) {
           retainQueuedMaterial();
           showToast('ERP单据尚未验证，请重新扫描订单或点击刷新', 'error');
-          void feedbackError('订单未核验，请重新扫描订单');
+          void feedbackError('orderUnverified');
           return;
         }
         if (activeOrderNo && !isOrderNoScan &&
@@ -2124,7 +2135,7 @@ export default function PDAScanScreen() {
               orderMaterialsKeyRef.current !== buildOrderMaterialsKey(activeOrderNo, activeWarehouse?.id)) {
             retainQueuedMaterial();
             showToast('本单记录未加载，已暂停扫码。请重新扫描订单或点击刷新', 'error');
-            void feedbackError('订单记录未加载，请重新扫描订单');
+            void feedbackError('orderRecordsMissing');
             return;
           }
         }
@@ -2136,13 +2147,13 @@ export default function PDAScanScreen() {
               : `请先扫描订单号\n格式: ${getOutboundOrderRuleHint(outboundOrderRule)}`,
             'error'
           );
-          void feedbackError('请先扫描订单');
+          void feedbackError('scanOrderFirst');
           return;
         }
 
         // 判断是否是订单号格式
         if (isOrderNoScan) {
-          failureSpeech = '订单加载失败，请查看提示';
+          failureEvent = 'orderLoadFailed';
           if (matchedErpAccount) {
             if (
               activeErpVoucher &&
@@ -2353,21 +2364,21 @@ export default function PDAScanScreen() {
             scanAcceptanceOrderRef.current = normalizeOrderNoCandidate(activeOrderNo);
           }
           showToast('出库单未匹配到ERP账套，请检查单号规则', 'error');
-          void feedbackError('订单未匹配账套，请查看提示');
+          void feedbackError('orderAccountMissing');
           return;
         }
 
         // 物料扫描
         if (!activeOrderNo) {
           showToast('请先扫描订单', 'warning');
-          void feedbackWarning('请先扫描订单');
+          void feedbackWarning('scanOrderFirst');
           return;
         }
 
         let workWarehouse = currentWarehouseRef.current;
         if (!workWarehouse) {
           showToast('请选择仓库', 'warning');
-          void feedbackWarning('请先选择仓库');
+          void feedbackWarning('chooseWarehouse');
           setShowWarehousePicker(true);
           return;
         }
@@ -2379,7 +2390,7 @@ export default function PDAScanScreen() {
           workWarehouse.id.trim() === ''
         ) {
           showToast('仓库信息无效，请重新选择仓库', 'error');
-          void feedbackError('仓库信息无效，请重新选择');
+          void feedbackError('warehouseInvalid');
           return;
         }
 
@@ -2448,7 +2459,7 @@ export default function PDAScanScreen() {
 
         if (!parsed) {
           showToast('没有匹配的二维码解析规则，请先在设置中配置', 'error');
-          void feedbackError('二维码规则未匹配，请查看提示');
+          void feedbackError('scanInvalid');
           return;
         }
 
@@ -2458,14 +2469,14 @@ export default function PDAScanScreen() {
 
         if (!normalizedModel) {
           showToast('未识别到型号信息', 'error');
-          void feedbackError('未识别到型号，请查看提示');
+          void feedbackError('modelMissing');
           return;
         }
 
         if (normalizedQuantity === null) {
           logger.warn('[扫码出库] 要求正整数数量', { codeLength: code.length });
           showToast('二维码数量无效，请重新扫描', 'error');
-          void feedbackError('二维码数量无效，请重新扫描');
+          void feedbackError('quantityInvalid');
           return;
         }
 
@@ -2488,7 +2499,7 @@ export default function PDAScanScreen() {
           if (!refreshed) {
             retainQueuedMaterial();
             showToast(erpVerificationErrorRef.current || 'ERP单据实时核验失败，已阻止本次物料扫码', 'error');
-            void feedbackError('订单核验失败，本次未录入');
+            void feedbackError('verificationFailed');
             return;
           }
 
@@ -2617,7 +2628,7 @@ export default function PDAScanScreen() {
               quantity: erpRequiredQuantity,
             });
             showToast(`ERP出库数量无效，仅支持整数件数：${matchedErpLine.specification || normalizedModel}`, 'error');
-            void feedbackError('订单数量无效，本次未录入');
+            void feedbackError('orderQuantityInvalid');
             return;
           }
 
@@ -2631,7 +2642,7 @@ export default function PDAScanScreen() {
             if (isReturnScan) {
               inputRef.current?.showRejection();
               showToast(`本次退货数量 ${normalizedQuantity} 超过待收数量 ${remainingQuantity}，未保存；请核对实际退回包装和ERP退货单`, 'error');
-              void feedbackError('退货数量超出，本次未录入');
+              void feedbackError('returnOverQuantity');
               return;
             }
             if (remainingQuantity <= 0) {
@@ -2714,7 +2725,7 @@ export default function PDAScanScreen() {
           warehouseId: workWarehouse.id,
           warehouseName: workWarehouse.name,
         };
-        failureSpeech = '保存失败，请查看提示';
+        failureEvent = 'saveFailed';
         const materialPayload = {
             id: eventId,
             order_no: activeOrderNo,
@@ -2837,7 +2848,7 @@ export default function PDAScanScreen() {
             { text: '知道了' },
             { text: '去配置规则', onPress: () => routerRef.current.push('/rules') },
           ], 'warning');
-          void feedbackWarning('解析规则冲突，请查看提示');
+          void feedbackWarning('ruleConflict');
           return;
         }
         if (e instanceof RuleSupplierValidationError) {
@@ -2846,7 +2857,7 @@ export default function PDAScanScreen() {
             { text: '知道了' },
             { text: '解析诊断', onPress: () => routerRef.current.push('/rule-diagnostics', { expectedRuleId: e.ruleId }) },
           ], 'warning');
-          void feedbackWarning('供应商归属异常，请查看提示');
+          void feedbackWarning('supplierInvalid');
           return;
         }
         const failedOrderNo = normalizeOrderNoCandidate(code);
@@ -2859,7 +2870,8 @@ export default function PDAScanScreen() {
         const errorMessage = formatUserFacingErrorMessage(e, '扫码处理失败，请重新扫描');
         if (e instanceof SalesReturnScanRejectionError) inputRef.current?.showRejection();
         showToast(materialSaved ? `数据已保存，后续处理失败：${errorMessage}` : `处理失败：${errorMessage}`, materialSaved ? 'warning' : 'error');
-        void (materialSaved ? feedbackWarning('数据已保存，请检查界面提示') : feedbackError(failureSpeech));
+        if (materialSaved) void feedbackWarning('savedNeedsReview');
+        else void feedbackError(e instanceof InternalLabelAccountMismatchError ? 'wrongAccount' : failureEvent);
       } finally {
         if (isCurrentSession(sessionId)) {
           setIsErpOrderLoading(false);
@@ -3045,7 +3057,7 @@ export default function PDAScanScreen() {
               if (!isCurrentSession(sessionId)) return;
               logger.error('删除失败:', error);
               showToast(formatUserFacingErrorMessage(error, '删除失败，请稍后重试'), 'error');
-              void feedbackError('删除失败，请查看提示');
+              void feedbackError('deleteFailed');
             } finally {
               if (isCurrentSession(sessionId)) finishProcessing(100, sessionId);
             }
@@ -3163,6 +3175,7 @@ export default function PDAScanScreen() {
   const acceptOutboundScan = (code: string, confirmedNativePrefix: string | null) => {
     if (initializationError) {
       showToast('出库数据未恢复，请点击右上角重新加载', 'error');
+      void feedbackError('outboundLoadFailed');
       return;
     }
     const candidate = normalizeOrderNoCandidate(code);
@@ -3172,11 +3185,13 @@ export default function PDAScanScreen() {
       scannerFocusBlockedRef.current || (waiting.length > 0 && !(queuePausedRef.current && isOrder));
     if (needsOrderRescanRef.current && !isOrder) {
       showToast('上一张单号因队列已满未接收，请先重扫订单；本包未接收', 'error');
+      void feedbackError('rescanOrderFirst');
       return;
     }
     if (queueRequest && waiting.length >= 100) {
       if (isOrder) needsOrderRescanRef.current = true;
       showToast('已有100条扫码待处理，请等待或先处理异常；本次未接收，请稍后重扫', 'error');
+      void feedbackError('notReceived');
       return;
     }
     if (isOrder) needsOrderRescanRef.current = false;
@@ -3317,7 +3332,7 @@ export default function PDAScanScreen() {
 
     if (!warehouse.id || !savedPayload.orderNo) {
       showToast('拆包数据缺少订单或仓库信息', 'error');
-      void feedbackError('拆包信息不完整，请查看提示');
+      void feedbackError('unpackInvalid');
       return;
     }
 
@@ -3473,10 +3488,10 @@ export default function PDAScanScreen() {
         pendingOutboundUnpackRef.current = null;
         setPendingOutboundUnpack(null);
         setOutboundUnpackNotes('');
-        void feedbackWarning('拆包已保存，请查看提示');
+        void feedbackWarning('unpackSavedNeedsReview');
         resumePendingScanCodes(120, sessionId);
       } else {
-        void feedbackError('拆包失败，请查看提示');
+        void feedbackError(error instanceof InternalLabelAccountMismatchError ? 'wrongAccount' : 'unpackFailed');
       }
     } finally {
       // 只释放这次拆包拥有的操作锁，不解除后来的操作。

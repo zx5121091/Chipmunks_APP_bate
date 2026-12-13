@@ -9,7 +9,6 @@ import { getUiActionColors, getUiModalShadow, getUiPrimaryLight, UI_REDESIGN_TOK
 import { APP_MODAL_MAX_WIDTH, getAppModalWidth } from '@/constants/modal';
 import { withAlpha } from '@/utils/colors';
 import { AppPillToast, AppPillToastType } from './AppPillToast';
-import { feedbackCancel, feedbackConfirm, feedbackDeleted } from '@/utils/feedback';
 import { MotionSurface } from '@/components/AppMotion';
 import { getFeedbackDuration, type FeedbackTimingOptions } from '@/utils/feedbackTiming';
 
@@ -86,11 +85,6 @@ export function CustomAlert({
   const handleButtonPress = (button: AlertButtonType) => {
     if (pressed.current || !visible) return;
     pressed.current = true;
-    if (button.style === 'cancel' || button.text === '取消') {
-      void feedbackCancel();
-    } else if (button.text === '确认' || button.text === '确定') {
-      void feedbackConfirm();
-    }
     onClose();
     button.onPress?.();
   };
@@ -303,9 +297,6 @@ export function useCustomAlert({ duration, persistentErrors }: FeedbackTimingOpt
   }, []);
 
   const showSuccess = useCallback((message: string) => {
-    if (message.includes('已删除')) {
-      void feedbackDeleted();
-    }
     if (shouldUsePill(message)) {
       showPill(message, 'success');
       return;

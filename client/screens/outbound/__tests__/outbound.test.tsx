@@ -11,7 +11,7 @@ import { WarehouseConnectionStatus } from '@/components/WarehouseConnectionStatu
 import { UiPageHeader, UiToolbarButton, UiWorkflowSummary } from '@/components/UiRedesign';
 import { AppModalCard } from '@/components/AppModalCard';
 import { Colors } from '@/constants/theme';
-import { feedbackDuplicate, feedbackError, feedbackSuccess, feedbackWarning, feedbackUnpackRequired, feedbackUnpackComplete, feedbackOutboundOrderComplete, feedbackOutboundOrderReady, feedbackOverQuantity, feedbackNotBound, feedbackSalesReturnOrderReady, feedbackSalesReturnSaved } from '@/utils/feedback';
+import { feedbackDuplicate, feedbackError, feedbackSuccess, feedbackWarning, feedbackPrintResult, feedbackUnpackRequired, feedbackUnpackComplete, feedbackOutboundOrderComplete, feedbackOutboundOrderReady, feedbackOverQuantity, feedbackNotBound, feedbackSalesReturnOrderReady, feedbackSalesReturnSaved } from '@/utils/feedback';
 import { useToast } from '@/utils/toast';
 import { STORAGE_KEYS } from '@/constants/config';
 import { useCustomAlert } from '@/components/CustomAlert';
@@ -80,7 +80,7 @@ jest.mock('@/utils/feedback', () => ({
   feedbackUnpackRequired: jest.fn(), feedbackUnpackComplete: jest.fn(), feedbackOutboundOrderComplete: jest.fn(),
   feedbackOutboundOrderReady: jest.fn(), feedbackDeleted: jest.fn(),
   feedbackSalesReturnOrderReady: jest.fn(), feedbackSalesReturnSaved: jest.fn(),
-  initSoundSetting: jest.fn(), useFeedbackCleanup: jest.fn(),
+  initSoundSetting: jest.fn(), feedbackPrintResult: jest.fn(),
 }));
 jest.mock('@/utils/scanQueue', () => ({
   QueueItemStatus: { PENDING: 'pending', WRITING: 'writing', SUCCESS: 'success', FAILED: 'failed' },
@@ -428,8 +428,13 @@ describe('outbound internal package labels', () => {
     await scan(no);
     await scan(buildInternalLabel(pkg));
     expect(useToast().showToast).toHaveBeenCalledWith(expect.stringContaining('该内部标签版本已失效'), 'error');
+    expect(feedbackError).toHaveBeenLastCalledWith('scanFailed');
     await scan(buildInternalLabel(pkg));
     expect(useToast().showToast).toHaveBeenCalledWith(expect.stringContaining('跨账套无法核对内部标签 A 的规格'), 'error');
+    expect(feedbackError).toHaveBeenLastCalledWith('wrongAccount');
+    jest.mocked(database.requireActiveInternalLabel).mockResolvedValueOnce({ ...pkg, specification: '' });
+    await scan(buildInternalLabel(pkg));
+    expect(feedbackError).toHaveBeenLastCalledWith('scanFailed');
     expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
   });
 
@@ -589,7 +594,7 @@ it('rejects excessive return quantity without opening an outbound unpack modal',
   expect(database.saveSalesReturnWithOrder).not.toHaveBeenCalled();
   expect(database.saveUnpackOperation).not.toHaveBeenCalled();
   expect(feedbackUnpackRequired).not.toHaveBeenCalled();
-  expect(feedbackError).toHaveBeenCalledWith('退货数量超出，本次未录入');
+  expect(feedbackError).toHaveBeenCalledWith('returnOverQuantity');
 });
 
 it('restores persisted return quantities when the legacy work draft has no ERP snapshot and the warehouse stays the same', async () => {
@@ -637,7 +642,7 @@ it.each([
   expect(database.saveSalesReturnWithOrder).toHaveBeenCalledTimes(1);
   expect(mockShowScanRejection).toHaveBeenCalledTimes(calls);
   expect(useToast().showToast).toHaveBeenCalledWith(`处理失败：${error.message}`, 'error');
-  expect(feedbackError).toHaveBeenCalledWith('保存失败，请查看提示');
+  expect(feedbackError).toHaveBeenCalledWith('saveFailed');
   expect(feedbackSalesReturnSaved).not.toHaveBeenCalled();
   expect(root.root.findByType(FlatList).props.data[0].scannedQuantity).toBe(0);
 });
@@ -989,6 +994,7 @@ it('does not assign the next package to an order rejected by a full queue', asyn
   for (let i = 0; i < 100; i++) await scan(`Model A/${i}/1`);
   await scan('IO-2026-09-06-002');
   expect(useToast().showToast).toHaveBeenCalledWith(expect.stringContaining('本次未接收'), 'error');
+  expect(feedbackError).toHaveBeenLastCalledWith('notReceived');
   await act(async () => { release('saved-first'); });
   await tick();
   await pressAlertButton('待处理扫码已暂停', '继续处理');
@@ -996,6 +1002,7 @@ it('does not assign the next package to an order rejected by a full queue', asyn
   await scan('Model A/AMBIGUOUS/1');
   expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(101);
   expect(useToast().showToast).toHaveBeenCalledWith(expect.stringContaining('请先重扫订单'), 'error');
+  expect(feedbackError).toHaveBeenLastCalledWith('rescanOrderFirst');
   await scan(no);
   await scan('Model A/LAST/1');
   expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(102);
@@ -1337,7 +1344,7 @@ it.each([false, true])('reloads committed quantities after legacy acknowledgemen
   expect(scanQueue.acknowledgeRecovered).toHaveBeenCalledTimes(1);
   expect(database.getMaterialsByOrder).toHaveBeenCalledTimes(2);
   expect(root.root.findByType(FlatList).props.data[0]).toMatchObject({ scannedQuantity: 100, status: 'complete' });
-  expect(feedbackWarning).toHaveBeenCalledWith(expect.stringContaining('已保存'));
+  expect(feedbackWarning).toHaveBeenCalledWith(unpack ? 'unpackSavedNeedsReview' : 'savedNeedsReview');
   expect(feedbackSuccess).not.toHaveBeenCalled();
   expect(feedbackOutboundOrderComplete).not.toHaveBeenCalled();
   jest.mocked(database.parseWithRule).mockReturnValue({ standardFields: { model: 'Model A', quantity: '100' }, customFields: {} });
@@ -1386,6 +1393,8 @@ it.each(['failed', 'pending'] as const)('offers manual handling for a %s print t
 
   expect(submitUnpackPrintTask).toHaveBeenCalledTimes(1);
   expect(submitUnpackPrintTask).toHaveBeenCalledWith('pair-existing', undefined, { retryConfirmed: true });
+  expect(feedbackPrintResult).toHaveBeenCalledTimes(1);
+  expect(feedbackPrintResult).toHaveBeenCalledWith('submitted');
   expect(database.saveUnpackOperation).not.toHaveBeenCalled();
   expect(root.root.findAllByType(UiToolbarButton)).toHaveLength(0);
   expect(root.root.findAllByType(AppModalCard)).toHaveLength(0);
@@ -1423,6 +1432,8 @@ it('keeps a manually skipped task result visible instead of treating it as submi
   await pressAlertButton('重试标签任务', '核对并提交');
   expect(root.root.findAllByType(AppModalCard)).toHaveLength(1);
   expect(useToast().showToast).toHaveBeenCalledWith('该供应商标签按策略跳过打印', 'warning');
+  expect(feedbackPrintResult).not.toHaveBeenCalled();
+  expect(feedbackWarning).not.toHaveBeenCalledWith('unpackPrintPending');
 });
 
 it('does not close a new order task list when an old manual retry refresh finishes late', async () => {
@@ -1449,6 +1460,8 @@ it('does not close a new order task list when an old manual retry refresh finish
   await pressAlertButton('拆包标签待处理', '查看标签任务');
   await act(async () => { finishRefresh([{ ...task, status: 'submitted' }]); });
   await tick();
+  expect(feedbackPrintResult).not.toHaveBeenCalled();
+  expect(feedbackWarning).not.toHaveBeenCalledWith('unpackPrintPending');
   expect(root.root.findAllByType(AppModalCard)).toHaveLength(1);
   expect(root.root.findByType(UiToolbarButton).props.label).toBe('核对后重试');
 });
@@ -1481,7 +1494,36 @@ it('keeps an opened task list visible when an automatic unpack submission succee
   await tick();
   expect(root.root.findAllByType(AppModalCard)).toHaveLength(1);
   expect(useToast().showToast).toHaveBeenCalledWith('标签任务已提交同步助手', 'success');
+  expect(feedbackPrintResult).not.toHaveBeenCalled();
+  expect(feedbackWarning).not.toHaveBeenCalledWith('unpackPrintPending');
 });
+
+it.each(['failed', 'pending', 'exception'] as const)(
+  'warns once about a saved split with an unresolved automatic label task (%s)', async outcome => {
+    await scan(no);
+    jest.mocked(database.parseWithRule).mockReturnValue({
+      standardFields: { model: 'Model A', quantity: '4000', traceNo: 'TRACE-AUTO' }, customFields: {},
+    });
+    jest.mocked(database.saveUnpackOperation).mockResolvedValueOnce({
+      pairId: 'pair-waiting', shippedRecord: { new_quantity: '3000' }, remainingRecord: { new_quantity: '1000' },
+    } as Awaited<ReturnType<typeof database.saveUnpackOperation>>);
+    if (outcome === 'exception') jest.mocked(submitUnpackPrintTask).mockRejectedValueOnce(new Error('unknown'));
+    else jest.mocked(submitUnpackPrintTask).mockResolvedValueOnce({
+      pair_id: 'pair-waiting', order_no: no, warehouse_id: warehouse.id, warehouse_name: warehouse.name,
+      shipment_record_id: 'shipped', remainder_record_id: 'remainder', status: outcome, attempt_count: 1,
+      created_at: '', updated_at: '',
+    });
+    await scan('Model A/4000/TRACE-AUTO');
+    await act(async () => { await root.root.findByType(AppModalCard).props.footer.props.onPrimaryPress(); });
+    await tick();
+    expect(database.saveUnpackOperation).toHaveBeenCalledTimes(1);
+    expect(submitUnpackPrintTask).toHaveBeenCalledTimes(1);
+    expect(feedbackPrintResult).not.toHaveBeenCalled();
+    expect(feedbackWarning).toHaveBeenCalledTimes(1);
+    expect(feedbackWarning).toHaveBeenCalledWith('unpackPrintPending');
+    expect(feedbackError).not.toHaveBeenCalled();
+  },
+);
 
 it('reports a resolved failed print task as a warning instead of claiming it was submitted', async () => {
   const task: database.UnpackPrintTask = {
@@ -1502,6 +1544,9 @@ it('reports a resolved failed print task as a warning instead of claiming it was
   await tick();
 
   expect(submitUnpackPrintTask).toHaveBeenCalledWith('pair-failed', undefined, { retryConfirmed: true });
+  expect(feedbackWarning).toHaveBeenCalledTimes(1);
+  expect(feedbackWarning).toHaveBeenCalledWith('unpackPrintPending');
+  expect(feedbackPrintResult).not.toHaveBeenCalled();
   expect(useToast().showToast).toHaveBeenCalledWith(expect.stringContaining('助手拒绝打印任务'), 'warning');
   expect(useToast().showToast).not.toHaveBeenCalledWith(expect.any(String), 'success');
   expect(root.root.findByType(UiToolbarButton).props.label).toBe('核对后重试');
@@ -2128,7 +2173,7 @@ it('announces a failed material save without claiming success or advancing order
 
   await scan('Model A/100');
 
-  expect(feedbackError).toHaveBeenCalledWith('保存失败，请查看提示');
+  expect(feedbackError).toHaveBeenCalledWith('saveFailed');
   expect(feedbackSuccess).not.toHaveBeenCalled();
   expect(feedbackOutboundOrderComplete).not.toHaveBeenCalled();
   expect(root.root.findByType(FlatList).props.data[0].scannedQuantity).toBe(0);
@@ -2263,7 +2308,7 @@ it('handles an early cached live-query rejection without accepting the old cache
   expect(fetchSaleDispatchVoucher).toHaveBeenCalledTimes(3);
   expect(feedbackOutboundOrderReady).not.toHaveBeenCalled();
   expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
-  expect(feedbackError).toHaveBeenCalledWith('订单未核验，请重新扫描订单');
+  expect(feedbackError).toHaveBeenCalledWith('orderUnverified');
   expect(database.upsertOrder).toHaveBeenCalledTimes(previousOrderWrites);
   expect(await AsyncStorage.getItem(STORAGE_KEYS.OUTBOUND_WORK_DRAFT)).toBe(previousDraft);
 });
@@ -2316,7 +2361,7 @@ it('does not restart verification freshness when a prefetched response waits bey
   expect(feedbackOutboundOrderReady).not.toHaveBeenCalled();
   expect(feedbackOutboundOrderComplete).not.toHaveBeenCalled();
   expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
-  expect(feedbackError).toHaveBeenCalledWith('订单加载失败，请查看提示');
+  expect(feedbackError).toHaveBeenCalledWith('orderLoadFailed');
 });
 
 it.each(['IO-2026-11-12-01', 'IO-2026-11-12-001'])(
@@ -3085,7 +3130,7 @@ it('reports live ERP failure before a blocked cache finishes and refuses materia
     await scan(secondNo);
     expect(fetchSaleDispatchVoucher).toHaveBeenCalledTimes(2);
     expect(feedbackOutboundOrderReady).not.toHaveBeenCalled();
-    expect(feedbackError).toHaveBeenCalledWith('订单加载失败，请查看提示');
+    expect(feedbackError).toHaveBeenCalledWith('orderLoadFailed');
     expect(root.root.findByType(WarehouseScanInput).props.processing).toBe(false);
     expect(summaryValue('order')).toBe(no);
     await scan('Model A/100');
@@ -3205,7 +3250,7 @@ it('waits for late material restoration after an early warehouse write failure, 
     await scan('Model A/100');
     expect(feedbackOutboundOrderReady).not.toHaveBeenCalled();
     expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
-    expect(feedbackError).toHaveBeenCalledWith('订单未核验，请重新扫描订单');
+    expect(feedbackError).toHaveBeenCalledWith('orderUnverified');
   } finally {
     jest.mocked(AsyncStorage.setItem).mockImplementation(writeStorage);
   }

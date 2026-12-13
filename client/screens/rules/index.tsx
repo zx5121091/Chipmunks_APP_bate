@@ -44,6 +44,7 @@ import { AppModalActions } from '@/components/AppModalActions';
 import { AppSegmentedOptions } from '@/components/AppSegmentedOptions';
 import { createStyles, RULE_CARD_MIN_HEIGHT } from './styles';
 import { logger } from '@/utils/logger';
+import { feedbackDeleted } from '@/utils/feedback';
 import { Spacing } from '@/constants/theme';
 import { rf } from '@/utils/responsive';
 import { useSafeRouter, useSafeSearchParams } from '@/hooks/useSafeRouter';
@@ -782,6 +783,7 @@ export default function RulesScreen() {
       async () => {
         try {
           await deleteRule(rule.id);
+          void feedbackDeleted();
           showRuleSuccess('规则已删除');
           await loadData();
         } catch (error) {

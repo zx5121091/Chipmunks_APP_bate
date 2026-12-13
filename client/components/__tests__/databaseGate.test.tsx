@@ -11,6 +11,7 @@ import {
   initDatabase,
 } from '@/utils/database';
 import { maybeRunAutoNasBackup } from '@/utils/autoNasBackup';
+import { resumeFeedbackAfterAppActive } from '@/utils/feedback';
 
 jest.mock('../../global.css', () => ({}));
 jest.mock('expo-document-picker', () => ({ getDocumentAsync: jest.fn() }));
@@ -145,6 +146,20 @@ it('starts a new initialization after a native lock error and keeps database lif
   expect(listeners.size).toBe(1);
   expect(maybeRunAutoNasBackup).toHaveBeenCalledWith('app-ready');
   expect(OtaStartup).toHaveBeenCalled();
+});
+
+it('checks backup on resume without waiting for sound initialization to finish', async () => {
+  await mountAndInitialize();
+  const sound = deferred();
+  jest.mocked(resumeFeedbackAfterAppActive).mockReturnValueOnce(sound.promise);
+  try {
+    await act(async () => { listeners.forEach(listener => listener('background')); });
+    await act(async () => { listeners.forEach(listener => listener('active')); });
+    expect(resumeFeedbackAfterAppActive).toHaveBeenCalledTimes(1);
+    expect(maybeRunAutoNasBackup).toHaveBeenCalledWith('app-active');
+  } finally {
+    sound.resolve();
+  }
 });
 
 it('keeps retry available after another initialization failure and admits the app on a later success', async () => {

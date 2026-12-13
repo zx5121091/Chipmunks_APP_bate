@@ -26,8 +26,9 @@ jest.mock('@/components/UiRedesign', () => ({ UiPageHeader: 'Header', UiWorkflow
 jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon' }));
 jest.mock('@/utils/logger', () => ({ logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn() } }));
 jest.mock('@/utils/qrcodeParser', () => ({ isQRCode: jest.fn(() => true), shouldWaitForQRCodeContinuation: jest.fn(() => false) }));
-jest.mock('@/utils/feedback', () => ({ feedbackNotBound: jest.fn(), feedbackQueryFailed: jest.fn(), feedbackQuerySuccess: jest.fn() }));
+jest.mock('@/utils/feedback', () => ({ feedbackError: jest.fn(), feedbackNotBound: jest.fn(), feedbackQueryFailed: jest.fn(), feedbackQuerySuccess: jest.fn() }));
 jest.mock('@/utils/database', () => ({
+  requireActiveInternalLabel: jest.fn(),
   initDatabase: jest.fn(async () => undefined), getActiveRules: jest.fn(async () => []),
   getAllWarehouses: jest.fn(async () => []),
   detectRule: jest.fn(async () => ({ id: 'R' })),
@@ -115,6 +116,23 @@ afterEach(async () => {
   await act(async () => { root.unmount(); });
   jest.useRealTimers();
 });
+it.each([['不匹配', true], ['', false]] as const)('announces a different account only on a definite mismatch (%s)', async (specification, mismatch) => {
+  const { feedbackError, feedbackQueryFailed, feedbackQuerySuccess } = require('@/utils/feedback');
+  require('@/utils/database').requireActiveInternalLabel.mockResolvedValueOnce({
+    accountKey: 'wuxi-duneng', inventoryCode: 'INV', inventoryName: '物料', specification,
+  });
+  jest.mocked(fetchCurrentStockByInventoryCode).mockResolvedValueOnce(stockResult('INV'));
+  await scan('HLS~#~INV~#~10~#~A6Z9H8J4K3R2~#~1');
+  expect(feedbackQuerySuccess).not.toHaveBeenCalled();
+  if (mismatch) {
+    expect(feedbackError).toHaveBeenCalledWith('wrongAccount');
+    expect(feedbackQueryFailed).not.toHaveBeenCalled();
+  } else {
+    expect(feedbackQueryFailed).toHaveBeenCalledTimes(1);
+    expect(feedbackError).not.toHaveBeenCalled();
+  }
+});
+
 it('confirms only an actual account change and preserves current input on reselect', async () => {
   await act(async () => { input().props.onChangeText('SAMPLE'); });
   await selectAccount('上海花栗鼠');

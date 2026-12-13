@@ -11,6 +11,7 @@ import {
 import LabelReprintScreen from '../index';
 import { RelabelKeyboardInsets } from '../RelabelKeyboardInsets';
 import * as db from '@/utils/database';
+import { feedbackError, feedbackPrintResult, feedbackQueryFailed } from '@/utils/feedback';
 import { preflightRelabel } from '@/utils/labelReprint';
 import {
   applyLabelQuantityCorrection, IgnoredLabelReprintScan,
@@ -55,6 +56,7 @@ jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
 jest.mock('@/components/CustomAlert', () => ({ CustomAlert: 'Alert' }));
 jest.mock('@/components/UiRedesign', () => ({ UiToolbarButton: 'Button', UiTabHeader: 'TabHeader' }));
 jest.mock('@/components/WarehouseScanInput', () => ({ WarehouseScanInput: 'Scanner' }));
+jest.mock('@/utils/feedback', () => ({ feedbackPrintResult: jest.fn(), feedbackError: jest.fn(), feedbackQueryFailed: jest.fn() }));
 jest.mock('@/utils/labelReprint', () => ({
   preflightRelabel: jest.fn(),
   prepareLabelReprint: jest.fn(), submitLabelReprint: jest.fn(),
@@ -223,6 +225,7 @@ describe('label reprint page visit', () => {
       expect(StyleSheet.flatten(card.props.style).marginBottom).toBeUndefined();
       expect(StyleSheet.flatten(actions.props.style).transform).toBeUndefined();
       expect(text()).toContain('第 3 份超宽');
+      expect(jest.mocked(feedbackPrintResult).mock.calls).toEqual([['failed']]);
       expect(numberInput('DATE').props.value).toBe('2201');
       expect(submitLabelReprint).not.toHaveBeenCalled();
       const restoreDate = editor.findByProps({ accessibilityLabel: '恢复DATE原值' });
@@ -233,6 +236,7 @@ describe('label reprint page visit', () => {
       await act(async () => { numberInput('DATE').props.onChangeText('2201'); });
       jest.mocked(preflightRelabel).mockResolvedValueOnce({ validatedSession: 's', syncConfig: { ip: 'localhost', port: '1' } });
       await act(async () => { buttons('打印 3 份')[0].props.onPress(); buttons('打印 3 份')[0].props.onPress(); });
+      expect(jest.mocked(feedbackPrintResult).mock.calls).toEqual([['failed'], ['submitted']]);
       expect(jest.mocked(submitLabelReprint).mock.calls.map(([t]) => [t.traceNo, t.record.production_date])).toEqual([
         ['BT212607170031-3', '2201'], ['BT212607170031-4', '2201'], ['BT212607170031-5', '2201'],
       ]);
@@ -321,6 +325,7 @@ describe('label reprint page visit', () => {
     await act(async () => { buttons('确认打印')[0].props.onPress(); });
     expect(createInternalLabelTasks).not.toHaveBeenCalled();
     expect(text()).toContain('ERP 离线');
+    expect(jest.mocked(feedbackPrintResult).mock.calls).toEqual([['failed']]);
     await act(async () => { buttons('确认打印')[0].props.onPress(); });
     expect(createInternalLabelTasks).not.toHaveBeenCalled();
     expect(text()).toContain('ERP 现存量：60');
@@ -464,6 +469,7 @@ describe('label reprint page visit', () => {
     expect(text()).toContain('共打印 3 张');
     await act(async () => { buttons('确认打印')[0].props.onPress(); });
     expect(createInternalLabelTasks).toHaveBeenCalledWith(stock, [200, 200, 77], { allowExistingStock: false });
+    expect(jest.mocked(feedbackPrintResult).mock.calls).toEqual([[middleFails ? 'partial' : 'submitted']]);
     expect(jest.mocked(submitLabelReprint).mock.calls.map(([job]) => job.id)).toEqual(created.map((job) => job.id));
     if (middleFails) {
       expect(root.root.findByType(AppModalCard).props.title).toBe('补打标签任务');
@@ -476,6 +482,7 @@ describe('label reprint page visit', () => {
       });
       expect(jest.mocked(submitLabelReprint).mock.calls.map(([job]) => job.id))
         .toEqual([created[0].id, created[1].id, created[2].id, created[1].id]);
+      expect(jest.mocked(feedbackPrintResult).mock.calls).toEqual([['partial'], ['submitted']]);
     } else {
       const nextForm = root.root.findByType(AppModalCard);
       expect(nextForm.props.title).toBe('新建内部标签');
@@ -675,6 +682,8 @@ describe('label reprint page visit', () => {
     await act(async () => { root.root.findByType(Modal).props.onShow(); });
     await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: stock.inventoryCode } }); });
     expect(text()).toContain('ERP 主仓现存量不唯一');
+    expect(feedbackQueryFailed).toHaveBeenCalledTimes(1);
+    expect(feedbackPrintResult).not.toHaveBeenCalled();
     expect(buttons('确认打印')[0].props.disabled).toBe(true);
     expect(createInternalLabelTasks).not.toHaveBeenCalled();
   });
@@ -702,6 +711,7 @@ describe('label reprint page visit', () => {
     await act(async () => { quantityInput().props.onChangeText('123'); });
     await act(async () => { buttons('确认打印')[0].props.onPress(); });
     expect(text()).toContain('待确认换贴');
+    expect(jest.mocked(feedbackPrintResult).mock.calls).toEqual([['replacement']]);
     expect(activateInternalLabelCorrection).not.toHaveBeenCalled();
     await act(async () => { buttons('确认换贴')[0].props.onPress(); });
     const alert = root.root.findByType('Alert' as unknown as React.ElementType);
@@ -709,6 +719,7 @@ describe('label reprint page visit', () => {
     await act(async () => { alert.props.buttons.find((button: { text: string }) => button.text === '已换贴，启用新版').onPress(); });
     expect(activateInternalLabelCorrection).toHaveBeenCalledWith(expect.objectContaining({ id: replacement.id, status: 'submitted' }));
     expect(text()).toContain('已换贴，新标签已启用');
+    expect(feedbackPrintResult).toHaveBeenCalledTimes(1);
   });
 
   it('waits for quantity confirmation, prints a larger positive integer, then returns to ordinary reprint', async () => {
@@ -1010,6 +1021,8 @@ describe('label reprint page visit', () => {
     expect(root.root.findByType('Alert' as unknown as React.ElementType).props.visible).toBe(false);
     expect(text()).toContain('等待扫码');
     expect(text()).not.toContain('LX32F003F6P6');
+    expect(feedbackPrintResult).not.toHaveBeenCalled();
+    expect(feedbackError).not.toHaveBeenCalled();
     expect(scanner().props.value).toBe('');
     expect(scanner().props.processing).toBe(false);
     await scan('CH334U,250,TRACE-1');
@@ -1020,6 +1033,8 @@ describe('label reprint page visit', () => {
   it('continues to show an unknown structured QR error without printing', async () => {
     jest.mocked(prepareLabelReprint).mockRejectedValueOnce(new Error('未匹配到二维码解析规则'));
     await scan('UNKNOWN/100/LOT');
+    expect(feedbackError).toHaveBeenCalledWith('scanInvalid');
+    expect(feedbackPrintResult).not.toHaveBeenCalled();
     expect(submitLabelReprint).not.toHaveBeenCalled();
     const alert = root.root.findByType('Alert' as unknown as React.ElementType);
     expect(alert.props.visible).toBe(true);
@@ -1052,6 +1067,12 @@ describe('label reprint page visit', () => {
     expect(jest.mocked(submitLabelReprint).mock.calls.map(([job]) => job.id)).toEqual(['PACK-A', 'PACK-B']);
   });
 
+  it('keeps an uncertain print receipt distinct from rejection', async () => {
+    jest.mocked(submitLabelReprint).mockResolvedValueOnce(task('UNKNOWN', { status: 'failed', resultUnknown: true }));
+    await scan('UNKNOWN');
+    expect(jest.mocked(feedbackPrintResult).mock.calls).toEqual([['pending']]);
+  });
+
   it('retries the same task and closes the task modal after submission succeeds', async () => {
     const failed = task('CH334U', { status: 'failed', lastError: '同步助手未连接', retryAllowed: true });
     jest.mocked(submitLabelReprint).mockResolvedValueOnce(failed)
@@ -1068,6 +1089,7 @@ describe('label reprint page visit', () => {
     });
     expect(submitLabelReprint).toHaveBeenNthCalledWith(2, failed,
       expect.objectContaining({ retryConfirmed: true, shouldContinue: expect.any(Function) }));
+    expect(jest.mocked(feedbackPrintResult).mock.calls).toEqual([['failed'], ['submitted']]);
     await act(async () => { await jest.advanceTimersByTimeAsync(220); });
     expect(root.root.findAllByType(Modal)).toHaveLength(0);
     expect(text()).toContain('已提交同步助手');
@@ -1235,7 +1257,9 @@ describe('label reprint page visit', () => {
     await act(async () => { await jest.advanceTimersByTimeAsync(220); });
     expect(root.root.findAllByType(Modal)).toHaveLength(0);
     expect(text()).not.toContain('OLD-SUBMIT');
+    expect(feedbackPrintResult).not.toHaveBeenCalled();
     await act(async () => { newSubmission.resolve(task('NEW-SUBMIT', { status: 'submitted' })); });
+    expect(jest.mocked(feedbackPrintResult).mock.calls).toEqual([['submitted']]);
     expect(text()).toContain('NEW-SUBMIT');
     expect(scanner().props.processing).toBe(false);
   });

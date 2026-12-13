@@ -8,6 +8,7 @@ import { useCustomAlert } from '@/components/CustomAlert';
 import { UiToolbarButton } from '@/components/UiRedesign';
 import * as database from '@/utils/database';
 
+jest.mock('@/utils/feedback', () => ({ feedbackDeleted: jest.fn() }));
 jest.mock('react-native/Libraries/Components/ScrollView/ScrollView', () => {
   const React = require('react') as typeof import('react');
   const MockScrollView = React.forwardRef(function MockScrollView(props: import('react-native').ScrollViewProps, _ref) {

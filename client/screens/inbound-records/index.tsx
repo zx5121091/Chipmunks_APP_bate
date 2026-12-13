@@ -18,7 +18,7 @@ import { useSafeRouter } from '@/hooks/useSafeRouter';
 import { useTheme } from '@/hooks/useTheme';
 import { useHardwareBack } from '@/hooks/useHardwareBack';
 import { useDocumentTarget } from '@/hooks/useDocumentTarget';
-import { feedbackDeleted } from '@/utils/feedback';
+import { feedbackDeleted, feedbackError, feedbackSyncComplete, feedbackWarning } from '@/utils/feedback';
 import { recordDeletionDetail } from '@/utils/recordDeletionDetail';
 import {
   deleteInboundDocument,
@@ -304,7 +304,10 @@ export default function InboundRecordsScreen() {
             showNotice('入库单已删除', 'success');
             void feedbackDeleted();
           } catch {
-            if (ownsPage()) showNotice('删除失败', 'error');
+            if (ownsPage()) {
+              showNotice('删除失败', 'error');
+              void feedbackError('deleteFailed');
+            }
           }
         })();
       },
@@ -331,7 +334,10 @@ export default function InboundRecordsScreen() {
             showNotice('明细已删除', 'success');
             void feedbackDeleted();
           } catch {
-            if (ownsPage()) showNotice('删除失败', 'error');
+            if (ownsPage()) {
+              showNotice('删除失败', 'error');
+              void feedbackError('deleteFailed');
+            }
           }
         })();
       },
@@ -360,6 +366,7 @@ export default function InboundRecordsScreen() {
         if (!ownsPage()) return;
         if (!snapshot) {
           showNotice('该入库单没有可同步明细', 'warning');
+          void feedbackWarning('syncFailed');
           return;
         }
         const scope = { type: 'inbound' as const, no: item.inbound_no, warehouseId: item.warehouse_id, accountKey: item.erp_account_key ?? '' };
@@ -372,12 +379,15 @@ export default function InboundRecordsScreen() {
           if (repaired === 'saved') {
             computerAccepted = true;
             showNotice('电脑此前已接收文件，本机同步状态已补记', 'success');
+            void feedbackSyncComplete();
             await refreshDocumentSummaries();
           } else if (repaired === 'stale') {
             showNotice(receiptWarning(repaired), 'warning');
+            void feedbackWarning('syncNeedsReview');
             await refreshDocumentSummaries();
           } else {
             showNotice('暂时无法补记或核对本机回执，请稍后重试。本次未重新发送文件。', 'warning');
+            void feedbackWarning('syncNeedsReview');
           }
           return;
         }
@@ -385,6 +395,7 @@ export default function InboundRecordsScreen() {
         if (!ownsPage()) return;
         if (!syncConfig?.ip) {
           showNotice('请先在设置中配置电脑同步', 'warning');
+          void feedbackWarning('syncFailed');
           return;
         }
 
@@ -411,18 +422,23 @@ export default function InboundRecordsScreen() {
           if (!ownsPage()) return;
           if (receipt === 'saved') showNotice('入库单已重新同步', 'success');
           else showNotice(receiptWarning(receipt), 'warning');
+          void (receipt === 'saved' ? feedbackSyncComplete() : feedbackWarning('syncNeedsReview'));
         } else {
           const markFailure = writeFailure;
           writeFailure = undefined;
           await markFailure(result.message);
           if (!ownsPage()) return;
           showNotice(`同步失败：${formatSyncErrorMessage(result.message)}`, 'warning');
+          void feedbackError('syncFailed');
         }
 
         await refreshDocumentSummaries();
       } catch (error) {
         if (computerAccepted) {
-          if (ownsPage()) showNotice('电脑已接收文件，请重新打开记录页核对本机状态', 'warning');
+          if (ownsPage()) {
+            showNotice('电脑已接收文件，请重新打开记录页核对本机状态', 'warning');
+            void feedbackWarning('syncNeedsReview');
+          }
           return;
         }
         try {
@@ -432,6 +448,7 @@ export default function InboundRecordsScreen() {
         }
         if (ownsPage()) {
           showNotice('重新同步失败，请检查同步助手', 'error');
+          void feedbackError('syncFailed');
           await refreshDocumentSummaries();
         }
       } finally {

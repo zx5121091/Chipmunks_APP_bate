@@ -64,7 +64,6 @@ import {
   feedbackNotInOrder,
   feedbackOverQuantity,
   feedbackDeleted,
-  useFeedbackCleanup,
 } from '@/utils/feedback';
 import { useToast } from '@/utils/toast';
 import { useScannerSession } from '@/hooks/useScannerSession';
@@ -480,6 +479,7 @@ export default function InboundScreen() {
     const count = scanQueueRef.current.length;
     clearPendingScans();
     showToast(`入库作业已变更，原单有 ${count} 条待处理扫码未计入，请核对后重扫`, 'warning');
+    void feedbackWarning('notReceived');
   }, [clearPendingScans, inboundDraftScope, showToast]);
 
   useEffect(
@@ -727,10 +727,6 @@ export default function InboundScreen() {
       ])
     );
   };
-
-  // 初始化
-  // 自动清理震动和提示音
-  useFeedbackCleanup();
 
   const requestExit = useCallback((proceed: () => void) => {
     const sessionId = sessionIdRef.current;
@@ -1081,7 +1077,7 @@ export default function InboundScreen() {
       const count = scanQueueRef.current.length;
       setPausedScanCount(count);
       showToast(`扫码暂存失败，${count} 条待保存。请点扫码框右侧重试`, 'error');
-      feedbackError();
+      void feedbackError('draftUnconfirmed');
       return;
     }
 
@@ -1137,17 +1133,17 @@ export default function InboundScreen() {
           if (!isQRCode(code, rules)) return;
           if (!draftReadyRef.current || saveInProgressRef.current) {
             showToast('入库作业尚未就绪或正在保存，请稍后重新扫描', 'warning');
-            feedbackWarning();
+            void feedbackWarning('notReceived');
             return;
           }
           if (!activeErpVoucher) {
             showToast('请先从采购入库列表选择ERP单据', 'warning');
-            feedbackWarning();
+            void feedbackWarning('orderUnavailable');
             return;
           }
           if (!currentWarehouse) {
             showToast('请先选择仓库', 'error');
-            feedbackError();
+            void feedbackError('chooseWarehouse');
             return;
           }
           const rule = await detectRule(code, activeRulesRef.current);
@@ -1181,7 +1177,7 @@ export default function InboundScreen() {
           } else {
             logger.warn('[扫码入库] 未检测到匹配的解析规则');
             showToast('没有匹配的二维码解析规则，请先在设置中配置', 'error');
-            feedbackError();
+            void feedbackError('scanInvalid');
             return;
           }
         } catch (e) {
@@ -1225,7 +1221,7 @@ export default function InboundScreen() {
               ],
               'warning'
             );
-            feedbackWarning();
+            void feedbackWarning('ruleConflict');
             return;
           }
           throw e;
@@ -1236,7 +1232,7 @@ export default function InboundScreen() {
             `未识别到物料信息\n内容: ${code.substring(0, 20)}${code.length > 20 ? '...' : ''}`,
             'error'
           );
-          feedbackError();
+          void feedbackError('scanInvalid');
           logger.error('[扫码入库] 无法识别物料信息', { codeLength: code.length });
           return;
         }
@@ -1246,7 +1242,7 @@ export default function InboundScreen() {
         const normalizedVersion = normalizeInboundVersion(parsedRecord.version);
         if (!normalizedModel) {
           showToast('未识别到型号信息', 'error');
-          feedbackError();
+          void feedbackError('modelMissing');
           return;
         }
         const quantity = parseQuantity(parsedRecord.quantity, { min: 1 });
@@ -1254,7 +1250,7 @@ export default function InboundScreen() {
         if (quantity === null) {
           logger.warn('[扫码入库] 要求正整数数量', { codeLength: code.length });
           showToast('二维码数量无效，请重新扫描', 'error');
-          feedbackError();
+          void feedbackError('quantityInvalid');
           return;
         }
 
@@ -1377,7 +1373,7 @@ export default function InboundScreen() {
             { text: '知道了', style: 'cancel' },
             { text: '解析诊断', onPress: () => routerRef.current.push('/rule-diagnostics', { expectedRuleId: e.ruleId }) },
           ], 'warning');
-          feedbackWarning();
+          void feedbackWarning('supplierInvalid');
           return;
         }
         const errorMessage = formatUserFacingErrorMessage(e, '二维码解析失败，请检查标签内容');
@@ -1387,7 +1383,7 @@ export default function InboundScreen() {
           scanQueueLength: scanQueueRef.current.length,
         });
         showToast(`录入失败：${errorMessage}`, 'error');
-        feedbackError();
+        void feedbackError('scanFailed');
       } finally {
         // 处理完成后，检查队列是否有待处理的扫码
         // 注意：使用 setTimeout 让 React 有机会更新状态，避免重复检测失败
@@ -1453,7 +1449,7 @@ export default function InboundScreen() {
     if (processingRef.current || pausedScanScopeRef.current) {
       if (scanQueueRef.current.length >= 100) {
         showToast('扫码队列已满，本次未接收，请处理后重扫', 'error');
-        feedbackError();
+        void feedbackError('notReceived');
         return;
       }
       scanQueueRef.current.push({ code, confirmedNativePrefix });
@@ -1515,7 +1511,7 @@ export default function InboundScreen() {
   const handleSaveInbound = async (allowPartial = false) => {
     if (!currentWarehouse) {
       showToast('请先选择仓库', 'warning');
-      feedbackWarning();
+      void feedbackWarning('chooseWarehouse');
       return;
     }
 
@@ -1525,7 +1521,7 @@ export default function InboundScreen() {
       const recordsSnapshot = scanRecordsRef.current;
       if (recordsSnapshot.length === 0) {
         showToast('暂无扫描记录', 'warning');
-        feedbackWarning();
+        void feedbackWarning('busy');
         return;
       }
 
@@ -1540,7 +1536,7 @@ export default function InboundScreen() {
         const account = selectedAccountKey ? getErpAccountByKey(selectedAccountKey) : null;
         if (!account) {
           showToast('未找到采购入库单所属账套', 'error');
-          feedbackError();
+          void feedbackError('orderAccountMissing');
           return;
         }
 
@@ -1575,7 +1571,7 @@ export default function InboundScreen() {
             ),
             'warning'
           );
-          feedbackWarning();
+          void feedbackWarning('verificationFailed');
           return;
         } finally {
           if (isSessionActive(sessionId)) setCheckingVoucherOnSave(false);
@@ -1737,7 +1733,13 @@ export default function InboundScreen() {
       if (!draftCleared && !statusWarning) {
         showToast('入库已保存，但本机草稿未能清理；请勿重复提交本单', 'warning');
       }
-      void feedbackInboundComplete(fullyComplete);
+      if (!syncResult.success && !syncResult.skipped) {
+        void feedbackWarning(fullyComplete ? 'savedPendingSync' : 'inboundPartialPendingSync');
+      } else if (!draftCleared || statusWarning) {
+        void feedbackWarning('savedNeedsReview');
+      } else {
+        void feedbackInboundComplete(fullyComplete);
+      }
 
       setLeaveAfterSave(true);
     } catch (error) {
@@ -1745,7 +1747,7 @@ export default function InboundScreen() {
       logger.error('[handleSaveInbound] 保存失败:', error);
       const errorMessage = formatUserFacingErrorMessage(error, '入库保存失败，请稍后重试');
       showToast(`保存失败: ${errorMessage}`, 'error');
-      feedbackError();
+      void feedbackError('saveFailed');
     } finally {
       if (isSessionActive(sessionId)) {
         verifyingReceiptRef.current = false;
@@ -1847,7 +1849,7 @@ export default function InboundScreen() {
                 draftReadyRef.current = false;
                 setDraftReady(false);
                 showToast('删除失败，请点击刷新恢复并核对草稿', 'error');
-                feedbackError();
+                void feedbackError('deleteFailed');
                 return;
               }
               if (!isSessionActive(sessionId)) return;

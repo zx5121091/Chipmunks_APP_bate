@@ -23,6 +23,7 @@ import {
   InventorySupplier,
 } from '@/utils/database';
 import { logger } from '@/utils/logger';
+import { feedbackDeleted } from '@/utils/feedback';
 import { createStyles } from './styles';
 import { MotionPresence } from '@/components/AppMotion';
 import { UnassignedSupplierBindings } from './UnassignedSupplierBindings';
@@ -209,6 +210,7 @@ export function SupplierManager({ mode, value, onSelect, onDeleted, onClose, onA
       try {
         await deleteInventorySupplier(supplier.id);
         if (!isActive() || visit !== visitRef.current) return;
+        void feedbackDeleted();
         onDeleted(supplier.name);
         await refreshSuppliers();
       } catch (error) {

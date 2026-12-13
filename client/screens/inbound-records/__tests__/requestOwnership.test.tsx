@@ -52,7 +52,7 @@ jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon', FontAwesome6: 'Icon' }
 jest.mock('react-native-safe-area-context', () => ({
   useSafeAreaInsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
 }));
-jest.mock('@/utils/feedback', () => ({ feedbackDeleted: jest.fn(async () => undefined) }));
+jest.mock('@/utils/feedback', () => ({ feedbackDeleted: jest.fn(), feedbackError: jest.fn(), feedbackWarning: jest.fn(), feedbackSyncComplete: jest.fn() }));
 jest.mock('@/utils/excel', () => ({ formatSyncErrorMessage: jest.fn(), syncExcelToComputer: jest.fn() }));
 jest.mock('@/utils/erpAccounts', () => ({ ERP_ACCOUNTS: [
   { key: 'shanghai-chipmunk', name: '账套 A' }, { key: 'wuxi-duneng', name: '账套 B' },
@@ -666,6 +666,8 @@ describe.each(variants)('$name repeat document sync', variant => {
       expect(variant.update).not.toHaveBeenCalled();
       expect(syncExcelToComputer).not.toHaveBeenCalled();
       expect(root.root.findByType('Notice').props.text).toContain('本次未发送');
+      expect(require('@/utils/feedback').feedbackError).toHaveBeenCalledWith('syncFailed');
+      expect(require('@/utils/feedback').feedbackSyncComplete).not.toHaveBeenCalled();
       expect(button().props.disabled).toBe(false);
       await pressSync();
       expect(syncExcelToComputer).toHaveBeenCalledTimes(1);
@@ -714,13 +716,17 @@ describe.each(variants)('$name repeat document sync', variant => {
   });
 
   it('repairs an acknowledged upload offline without sending the file twice', async () => {
+    const { feedbackWarning, feedbackSyncComplete } = require('@/utils/feedback');
     await mount('pending');
     jest.mocked(variant.update).mockRejectedValueOnce(new Error('storage busy'));
     await pressSync();
     expect(root.root.findByType('Notice').props.text).toContain('电脑已接收文件');
+    expect(feedbackWarning).toHaveBeenCalledWith('syncNeedsReview');
+    expect(feedbackSyncComplete).not.toHaveBeenCalled();
     await AsyncStorage.removeItem(STORAGE_KEYS.SYNC_CONFIG);
     await pressSync();
     expect(root.root.findByType('Notice').props.text).toContain('本机同步状态已补记');
+    expect(feedbackSyncComplete).toHaveBeenCalledTimes(1);
     expect(syncExcelToComputer).toHaveBeenCalledTimes(1);
     expect(variant.update).toHaveBeenCalledTimes(2);
   });

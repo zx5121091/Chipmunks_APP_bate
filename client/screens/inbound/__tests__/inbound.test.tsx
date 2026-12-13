@@ -13,7 +13,7 @@ import { ERP_ACCOUNTS } from '@/utils/erpAccounts';
 import { WarehouseScanInput } from '@/components/WarehouseScanInput';
 import { WarehouseConnectionStatus } from '@/components/WarehouseConnectionStatus';
 import { UiPageHeader, UiToolbarButton } from '@/components/UiRedesign';
-import { feedbackSuccess, feedbackInboundComplete, feedbackError, feedbackWarning, feedbackClear, feedbackClearFailed, feedbackNotBound, feedbackQueryFailed, feedbackQuerySuccess } from '@/utils/feedback';
+import { feedbackSuccess, feedbackInboundStart, feedbackInboundComplete, feedbackError, feedbackWarning, feedbackClear, feedbackClearFailed, feedbackNotBound, feedbackQueryFailed, feedbackQuerySuccess } from '@/utils/feedback';
 import { fetchCurrentStockByInventoryCode } from '@/utils/erpCurrentStock';
 import { useToast } from '@/utils/toast';
 import { useCustomAlert } from '@/components/CustomAlert';
@@ -27,6 +27,7 @@ import { buildRuleConflictDiagnostic, formatRuleConflictDiagnostic } from '@/uti
 import { GEEHY_SCAN_SAMPLES } from '@/utils/testFixtures/geehyScans';
 
 let mockInboundScreenFocused = true;
+const initialAppState = AppState.currentState;
 let mockInboundVoucherCode: string | undefined;
 const mockNavigation = { dispatch: jest.fn() };
 
@@ -94,7 +95,7 @@ jest.mock('@/utils/feedback', () => ({
   feedbackDuplicate: jest.fn(), feedbackClear: jest.fn(), feedbackInboundComplete: jest.fn(),
   feedbackNotBound: jest.fn(), feedbackNotInOrder: jest.fn(), feedbackOverQuantity: jest.fn(),
   feedbackQuerySuccess: jest.fn(), feedbackQueryFailed: jest.fn(), feedbackClearFailed: jest.fn(),
-  useFeedbackCleanup: jest.fn(),
+  feedbackInboundStart: jest.fn(), feedbackDeleted: jest.fn(),
 }));
 jest.mock('@/utils/excel', () => ({ formatSyncErrorMessage: jest.fn(), syncExcelToComputer: jest.fn() }));
 jest.mock('@/utils/erpPurchaseReceive', () => ({
@@ -224,6 +225,7 @@ beforeEach(async () => {
 afterEach(async () => {
   if (root) await act(async () => { root!.unmount(); });
   root = undefined;
+  AppState.currentState = initialAppState;
   jest.useRealTimers();
 });
 
@@ -342,6 +344,7 @@ describe.each([
     jest.mocked(database.detectRule).mockResolvedValue(null);
     await scan('Unknown/100');
     expect(feedbackError).toHaveBeenCalledTimes(1);
+    expect(feedbackError).toHaveBeenCalledWith('scanInvalid');
   });
 });
 
@@ -648,6 +651,8 @@ it('protects an inbound commit and permits departure while the saved receipt is 
   expect(mockNavigation.dispatch).toHaveBeenCalledTimes(1);
   await act(async () => { root!.unmount(); root = undefined; });
   await act(async () => { finishSync({ success: false, message: 'offline' }); });
+  expect(feedbackWarning).not.toHaveBeenCalledWith('savedPendingSync');
+  expect(feedbackInboundComplete).not.toHaveBeenCalled();
   expect(database.addInboundRecordsBatch).toHaveBeenCalledTimes(1);
   expect(database.updateInboundDocumentSyncStatus).toHaveBeenCalledTimes(1);
   expect(mockNavigation.dispatch).toHaveBeenCalledTimes(1);
@@ -1284,6 +1289,7 @@ it('retains failed and queued inbound scans until an explicit retry saves them i
   await act(async () => { rejectWrite(new Error('disk full')); });
   await tick();
 
+  expect(feedbackError).toHaveBeenCalledWith('draftUnconfirmed');
   expect(scanner().props.placeholder).toBe('待保存 3 条，点右侧重试');
   expect(scanner().props.editable).toBe(true);
   expect(scanner().props.actionLabel).toBe('重试保存扫码');
@@ -1468,6 +1474,7 @@ it('locks scanning while saving and commits once when confirmation is tapped twi
 });
 
 async function mountList() {
+  AppState.currentState = 'active';
   await act(async () => { root = TestRenderer.create(<PurchaseReceiveScreen />); });
   await tick();
 }
@@ -1485,6 +1492,7 @@ it('auto-submits a two-digit Shanghai receipt without needing Enter', async () =
   await act(async () => { scanner().props.onChangeText(no); });
   await tick();
   expect(erp.fetchPurchaseReceiveVoucher).toHaveBeenCalledWith(account, no, { bypassCache: true });
+  expect(feedbackInboundStart).toHaveBeenCalledTimes(1);
   expect(useSafeRouter().push).toHaveBeenCalledWith('/inbound', { accountKey: account.key, voucherCode: no });
 });
 
@@ -1501,6 +1509,9 @@ it('keeps the purchase scanner keyboard hidden and clears failed scans before th
   await tick();
   expect(erp.fetchPurchaseReceiveVoucher).toHaveBeenCalledTimes(1);
   expect(scanner().props.value).toBe('');
+  expect(feedbackError).toHaveBeenCalledTimes(1);
+  expect(feedbackError).toHaveBeenCalledWith('orderUnavailable');
+  expect(feedbackInboundStart).not.toHaveBeenCalled();
   expect(useSafeRouter().push).not.toHaveBeenCalled();
   await act(async () => {
     const props = scanner().props;
@@ -1511,6 +1522,7 @@ it('keeps the purchase scanner keyboard hidden and clears failed scans before th
   await tick();
   expect(erp.fetchPurchaseReceiveVoucher).toHaveBeenCalledTimes(2);
   expect(erp.fetchPurchaseReceiveVoucher).toHaveBeenLastCalledWith(account, no, { bypassCache: true });
+  expect(feedbackInboundStart).toHaveBeenCalledTimes(1);
   expect(useSafeRouter().push).toHaveBeenCalledTimes(1);
   expect(scanner().props.value).toBe('');
 });
@@ -1528,6 +1540,8 @@ it('cancels pending auto-submit and old detail results when switching accounts',
   await act(async () => { root!.unmount(); });
   root = undefined;
   await act(async () => { resolveDetail(voucher()); });
+  expect(feedbackInboundStart).not.toHaveBeenCalled();
+  expect(feedbackError).not.toHaveBeenCalled();
   expect(useSafeRouter().push).not.toHaveBeenCalled();
 });
 
@@ -1606,7 +1620,29 @@ it('warns about local receipt failure after a completed inbound file reached the
   await act(async () => { await complete().props.onPress(); });
   expect(database.addInboundRecordsBatch).toHaveBeenCalledTimes(1);
   expect(useCustomAlert().showAlert).toHaveBeenCalledWith('入库已保存', expect.stringContaining('电脑已接收文件'), expect.any(Array), 'warning');
+  expect(feedbackWarning).toHaveBeenCalledWith('savedNeedsReview');
+  expect(feedbackInboundComplete).not.toHaveBeenCalled();
 });
+
+it.each([[100, 'savedPendingSync'], [200, 'inboundPartialPendingSync']] as const)(
+  'announces a saved receipt with pending sync once for ERP quantity %i', async (quantity, event) => {
+    jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(quantity));
+    await AsyncStorage.setItem(STORAGE_KEYS.SYNC_CONFIG, JSON.stringify({ ip: '127.0.0.1' }));
+    jest.mocked(syncExcelToComputer).mockResolvedValueOnce({ success: false, message: 'offline' });
+    await mount();
+    await scan();
+    await act(async () => { await complete().props.onPress(); });
+    if (quantity > 100) {
+      const buttons = jest.mocked(useCustomAlert().showAlert).mock.calls.at(-1)![2]!;
+      await act(async () => { await buttons[1].onPress!(); });
+    }
+    expect(database.addInboundRecordsBatch).toHaveBeenCalledTimes(1);
+    expect(syncExcelToComputer).toHaveBeenCalledTimes(1);
+    expect(feedbackWarning).toHaveBeenCalledTimes(1);
+    expect(feedbackWarning).toHaveBeenCalledWith(event);
+    expect(feedbackInboundComplete).not.toHaveBeenCalled();
+  }
+);
 
 it('does not announce success or leave when partial persistence fails', async () => {
   jest.mocked(database.addInboundRecordsBatch).mockRejectedValueOnce(new Error('disk full'));
@@ -1616,6 +1652,7 @@ it('does not announce success or leave when partial persistence fails', async ()
   const buttons = jest.mocked(useCustomAlert().showAlert).mock.calls.at(-1)![2]!;
   await act(async () => { await buttons[1].onPress!(); });
   expect(feedbackInboundComplete).not.toHaveBeenCalled();
+  expect(feedbackError).toHaveBeenCalledWith('saveFailed');
   expect(useSafeRouter().back).not.toHaveBeenCalled();
   expect(complete().props.disabled).toBe(false);
 });
@@ -1629,8 +1666,14 @@ it.each(['partial', 'complete', undefined] as const)('purchase lookup only reope
   }]);
   await mountList();
   await scan(no);
-  if (status === 'partial') expect(useSafeRouter().push).toHaveBeenCalledWith('/inbound', { accountKey: account.key, voucherCode: no });
-  else expect(useSafeRouter().push).not.toHaveBeenCalled();
+  if (status === 'partial') {
+    expect(useSafeRouter().push).toHaveBeenCalledWith('/inbound', { accountKey: account.key, voucherCode: no });
+    expect(feedbackInboundStart).toHaveBeenCalledTimes(1);
+  } else {
+    expect(useSafeRouter().push).not.toHaveBeenCalled();
+    expect(feedbackInboundStart).not.toHaveBeenCalled();
+    expect(feedbackError).toHaveBeenCalledWith('orderComplete');
+  }
 });
 
 it('drops a previously committed package from stale draft recovery and retains only new scans', async () => {

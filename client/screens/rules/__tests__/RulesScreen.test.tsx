@@ -20,6 +20,7 @@ const mockRouter = { back: jest.fn(), replace: jest.fn(), canGoBack: jest.fn(() 
 const mockDispatch = jest.fn();
 const mockBackHandlers = new Set<() => boolean | null | undefined>();
 const hardwareBack = () => Array.from(mockBackHandlers).reverse().some(handler => handler());
+jest.mock('@/utils/feedback', () => ({ feedbackDeleted: jest.fn() }));
 jest.mock('react-native/Libraries/Components/ScrollView/ScrollView', () => {
   const React = require('react') as typeof import('react');
   const MockScrollView = React.forwardRef(function MockScrollView(props: import('react-native').ScrollViewProps, ref) {

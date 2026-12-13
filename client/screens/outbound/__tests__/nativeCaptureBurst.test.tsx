@@ -55,7 +55,7 @@ jest.mock('@/utils/feedback', () => ({
   feedbackUnpackRequired: jest.fn(), feedbackUnpackComplete: jest.fn(), feedbackOutboundOrderComplete: jest.fn(),
   feedbackOutboundOrderReady: jest.fn(), feedbackDeleted: jest.fn(),
   feedbackSalesReturnOrderReady: jest.fn(), feedbackSalesReturnSaved: jest.fn(),
-  initSoundSetting: jest.fn(), useFeedbackCleanup: jest.fn(),
+  initSoundSetting: jest.fn(), feedbackPrintResult: jest.fn(),
 }));
 jest.mock('@/utils/scanQueue', () => ({
   QueueItemStatus: { PENDING: 'pending', WRITING: 'writing', SUCCESS: 'success', FAILED: 'failed' },
