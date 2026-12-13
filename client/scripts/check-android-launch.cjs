@@ -9,6 +9,9 @@ const prebuild = require.resolve('@expo/prebuild-config/package.json', {
 });
 const imageUtils = require.resolve('@expo/image-utils', { paths: [prebuild] });
 const Jimp = require(require.resolve('jimp-compact', { paths: [imageUtils] }));
+const { dpiValues, getIcon, getAdaptiveIcon, setIconAsync } = require(path.join(
+  path.dirname(prebuild), 'build/plugins/icons/withAndroidIcons.js'
+));
 const { setSplashImageDrawablesAsync } = require(path.join(
   path.dirname(require.resolve('expo-splash-screen/package.json')),
   'plugin/build/withAndroidSplashImages.js'
@@ -17,6 +20,102 @@ const { getAndroidSplashConfig } = require(path.join(
   path.dirname(require.resolve('expo-splash-screen/package.json')),
   'plugin/build/getAndroidSplashConfig.js'
 ));
+
+// Unblend the white matte without changing the source artwork.
+function removeWhiteMatte(logo) {
+  const pixels = logo.bitmap.data;
+  for (let i = 0; i < pixels.length; i += 4) {
+    const white = Math.min(pixels[i], pixels[i + 1], pixels[i + 2]);
+    const alpha = 255 - white;
+    for (let c = 0; c < 3; c++) pixels[i + c] = alpha ? Math.round((pixels[i + c] - white) * 255 / alpha) : 0;
+    pixels[i + 3] = alpha;
+  }
+}
+
+async function generateLauncherSources(root, exp) {
+  const mark = await Jimp.read(path.join(root, exp.icon));
+  removeWhiteMatte(mark);
+  // icon.png already has 10% padding per side. 60 dp gives a 48 dp mark.
+  // Raise the mark by 2 dp so both ends of CHIPMUNKS fit the 66 dp safe circle.
+  const scale = mark.bitmap.width / 60;
+  for (const [dp, background, output] of [
+    [72, 0xffffffff, exp.android.icon],
+    [108, 0x00000000, exp.android.adaptiveIcon.foregroundImage],
+  ]) {
+    const size = Math.round(dp * scale);
+    const inset = Math.round((size - mark.bitmap.width) / 2);
+    const layer = new Jimp(size, size, background);
+    layer.composite(mark, inset, inset - Math.round(2 * scale));
+    await layer.writeAsync(path.join(root, output));
+  }
+}
+
+async function checkLauncher(root, native, temporary, exp) {
+  const { icon, adaptiveIcon } = exp.android;
+  assert.equal(icon, './assets/images/android-icon.png');
+  assert.equal(adaptiveIcon.foregroundImage, './assets/images/android-icon-foreground.png');
+  assert.equal(adaptiveIcon.backgroundColor.toLowerCase(), '#ffffff');
+  const manifest = fs.readFileSync(path.join(native, '../AndroidManifest.xml'), 'utf8');
+  assert.match(manifest, /<application\s[^>]*android:icon="@mipmap\/ic_launcher"/);
+  assert.match(manifest, /<application\s[^>]*android:roundIcon="@mipmap\/ic_launcher_round"/);
+  const colors = fs.readFileSync(path.join(native, 'values/colors.xml'), 'utf8');
+  assert.match(colors, /<color name="iconBackground">#ffffff<\/color>/i);
+
+  const generate = process.argv.includes('--generate-launcher');
+  if (generate) await generateLauncherSources(root, exp);
+  for (const image of [icon, adaptiveIcon.foregroundImage]) {
+    const destination = path.join(temporary, image);
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    fs.copyFileSync(path.join(root, image), destination);
+  }
+  await setIconAsync(temporary, { icon: getIcon(exp), ...getAdaptiveIcon(exp), isAdaptive: true });
+
+  const compare = relative => {
+    const generated = path.join(temporary, 'android/app/src/main/res', relative);
+    const checkedIn = path.join(native, relative);
+    if (generate) {
+      fs.mkdirSync(path.dirname(checkedIn), { recursive: true });
+      fs.copyFileSync(generated, checkedIn);
+    }
+    if (relative.endsWith('.xml')) {
+      const xml = file => fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+      assert.equal(xml(checkedIn), xml(generated), relative);
+    } else {
+      assert.ok(fs.readFileSync(checkedIn).equals(fs.readFileSync(generated)), relative);
+    }
+  };
+  for (const name of ['ic_launcher', 'ic_launcher_round']) compare(`mipmap-anydpi-v26/${name}.xml`);
+  for (const { folderName, scale } of Object.values(dpiValues)) {
+    for (const name of ['ic_launcher', 'ic_launcher_round', 'ic_launcher_foreground']) {
+      compare(`${folderName}/${name}.webp`);
+    }
+    const { bitmap } = await Jimp.read(path.join(native, folderName, 'ic_launcher_foreground.webp'));
+    const size = 108 * scale;
+    assert.equal(bitmap.width, size);
+    assert.equal(bitmap.height, size);
+    let top = size;
+    let firstLetter = size;
+    let lastLetter = 0;
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const i = (y * size + x) * 4;
+        if (!bitmap.data[i + 3]) continue;
+        const radius = Math.hypot(x + 0.5 - size / 2, y + 0.5 - size / 2);
+        assert.ok(radius <= 33 * scale, `${folderName}: launcher crosses safe circle at ${x},${y}`);
+        if (bitmap.data[i + 3] < 64 || bitmap.data[i + 2] <= bitmap.data[i]) continue;
+        top = Math.min(y, top);
+        // The wordmark spans x = 30..78 dp below the squirrel.
+        if (y >= 70 * scale) {
+          firstLetter = Math.min(x, firstLetter);
+          lastLetter = Math.max(x, lastLetter);
+        }
+      }
+    }
+    assert.ok(Math.abs(top / scale - 28) <= 1, `${folderName}: missing or misplaced squirrel`);
+    assert.ok(Math.abs(firstLetter / scale - 30) <= 1 && Math.abs((lastLetter + 1) / scale - 78) <= 1,
+      `${folderName}: missing or clipped CHIPMUNKS`);
+  }
+}
 
 async function main() {
   const root = path.resolve(__dirname, '..');
@@ -50,14 +149,7 @@ async function main() {
 
   if (process.argv.includes('--generate')) {
     const logo = await Jimp.read(path.join(root, 'assets/images/splash-universal.png'));
-    const pixels = logo.bitmap.data;
-    // Remove the white matte and unblend antialiased edges; never alter the original logo.
-    for (let i = 0; i < pixels.length; i += 4) {
-      const white = Math.min(pixels[i], pixels[i + 1], pixels[i + 2]);
-      const alpha = 255 - white;
-      for (let c = 0; c < 3; c++) pixels[i + c] = alpha ? Math.round((pixels[i + c] - white) * 255 / alpha) : 0;
-      pixels[i + 3] = alpha;
-    }
+    removeWhiteMatte(logo);
     await logo.writeAsync(path.join(root, splash.image));
     const darkLogo = logo.clone();
     const darkPixels = darkLogo.bitmap.data;
@@ -130,6 +222,7 @@ async function main() {
       fs.copyFileSync(path.join(root, config.image), destination);
     }
     process.chdir(temporary);
+    await checkLauncher(root, native, temporary, exp);
     await setSplashImageDrawablesAsync(getAndroidSplashConfig(splash), temporary);
     for (const mode of ['', '-night']) {
       for (const density of ['mdpi', 'hdpi', 'xhdpi', 'xxhdpi', 'xxxhdpi']) {
@@ -142,7 +235,7 @@ async function main() {
     assert.ok(path.resolve(temporary).startsWith(prefix));
     fs.rmSync(temporary, { recursive: true, force: true });
   }
-  console.log('PASS: real transparent logos; 10 light/dark density resources; Android 12 safe area; Expo/native parity; ARM64 only');
+  console.log('PASS: adaptive launcher and wordmark in 66dp safe circle; 5 densities; 10 light/dark splash resources; Android 12 safe area; Expo/native parity; ARM64 only');
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

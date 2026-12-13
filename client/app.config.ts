@@ -65,6 +65,11 @@ export default function appConfig({ config }: ConfigContext): ExpoConfig {
     },
     "android": {
       "package": versionConfig.androidPackage,
+      "icon": "./assets/images/android-icon.png",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/images/android-icon-foreground.png",
+        "backgroundColor": "#ffffff"
+      },
       "allowBackup": false,
       "versionCode": versionConfig.versionCode,
       "permissions": [
