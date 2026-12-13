@@ -38,6 +38,7 @@ import {
 import { useTheme } from '@/hooks/useTheme';
 import { Screen } from '@/components/Screen';
 import { UiPageHeader, UiToolbarButton } from '@/components/UiRedesign';
+import { UiReorderButtons } from '@/components/UiReorderButtons';
 import { AppEmptyState } from '@/components/AppEmptyState';
 import { AppModalHeader } from '@/components/AppModalHeader';
 import { AppModalActions } from '@/components/AppModalActions';
@@ -54,6 +55,8 @@ import { useCustomAlert } from '@/components/CustomAlert';
 import { decodeRuleTerminator, displayRuleTerminator } from '@/utils/ruleTerminator';
 import {
   CONDITION_OPERATORS,
+  RULE_SEPARATOR_PRESETS,
+  displayRuleSeparator,
   type ConditionOperator,
   type RuleConditionMode,
   type RuleConditionGroup,
@@ -69,19 +72,6 @@ import { RuleFolderManager } from './RuleFolderManager';
 import { RuleRowActions } from './RuleRowActions';
 import { AppModalFlowActions, createModalFlow } from '@/components/AppModalFlow';
 import { SupplierManager } from '@/screens/inventory-binding/SupplierManager';
-
-const SEPARATOR_VALUES: Record<string, string> = {
-  '{ * }': '{}',
-  '( * )': '()',
-  '[ * ]': '[]',
-  '< * >': '<>',
-  回车换行: '\r\n',
-  换行: '\n',
-  回车: '\r',
-  制表符: '\t',
-  GS: '\x1D',
-  RS: '\x1E',
-};
 
 const EDITOR_SECTIONS = {
   main: '规则',
@@ -294,7 +284,7 @@ export default function RulesScreen() {
       ? (customSeparator === editingRule?.separator ? customSeparator : customSeparator.trim())
       : ruleSeparator === 'special'
         ? customLeftBracket.trim() + customRightBracket.trim()
-        : SEPARATOR_VALUES[ruleSeparator] || ruleSeparator;
+        : ruleSeparator;
   const draft = useMemo(() => {
     let terminator = '';
     let error = '';
@@ -433,42 +423,9 @@ export default function RulesScreen() {
     setCustomLeftBracket('');
     setCustomRightBracket('');
 
-    const separatorToDisplay: Record<string, string> = {
-      '{}': '{ * }',
-      '()': '( * )',
-      '[]': '[ * ]',
-      '<>': '< * >',
-      '\r\n': '回车换行',
-      '\n': '换行',
-      '\r': '回车',
-      '\t': '制表符',
-      '\x1D': 'GS',
-      '\x1E': 'RS',
-    };
-
-    const presetSeparators = [
-      '/',
-      '|',
-      ',',
-      '*',
-      '#',
-      ' ',
-      ';',
-      ':',
-      '{}',
-      '()',
-      '[]',
-      '<>',
-      '\r\n',
-      '\n',
-      '\r',
-      '\t',
-      '\x1D',
-      '\x1E',
-    ];
     const [leftBracket, rightBracket, ...rest] = Array.from(rule.separator);
-    if (presetSeparators.includes(rule.separator)) {
-      setRuleSeparator(separatorToDisplay[rule.separator] || rule.separator);
+    if (RULE_SEPARATOR_PRESETS.includes(rule.separator)) {
+      setRuleSeparator(rule.separator);
       setCustomSeparator('');
     } else if (
       !rest.length && leftBracket?.trim() && rightBracket?.trim() &&
@@ -603,21 +560,8 @@ export default function RulesScreen() {
       return FIELD_LABELS[field] || field;
     };
 
-    const separatorToDisplayFormat: Record<string, string> = {
-      '{}': '{ * }',
-      '()': '( * )',
-      '[]': '[ * ]',
-      '<>': '< * >',
-      '\r\n': '回车换行',
-      '\n': '换行',
-      '\r': '回车',
-      '\t': '制表符',
-      '\x1D': 'GS',
-      '\x1E': 'RS',
-    };
-
-    const separatorForDisplay = separatorToDisplayFormat[finalSeparator] || finalSeparator;
-    const separatorDisplay = finalSeparator === ' ' ? '空格' : `"${separatorForDisplay}"`;
+    const label = displayRuleSeparator(finalSeparator);
+    const separatorDisplay = finalSeparator === ' ' ? label : `"${label}"`;
     const fieldDisplay = selectedFields.map((f) => getFieldDisplayName(f)).join(' → ');
     const autoDescription = `分隔符: ${separatorDisplay} | 字段: ${fieldDisplay}`;
     const fieldPrefixes = Object.fromEntries(
@@ -1228,9 +1172,8 @@ export default function RulesScreen() {
   };
 
   const selectSuggestedSeparator = (separator: string) => {
-    const display = Object.entries(SEPARATOR_VALUES).find(([, value]) => value === separator)?.[0];
-    if (display || ['/', '|', ',', '*', '#', ' ', ';', ':'].includes(separator)) {
-      setRuleSeparator(display ?? separator);
+    if (RULE_SEPARATOR_PRESETS.includes(separator)) {
+      setRuleSeparator(separator);
       setCustomSeparator('');
     } else {
       setRuleSeparator('custom');
@@ -1433,7 +1376,7 @@ export default function RulesScreen() {
                     icon: 'sliders',
                     value:
                       draft.error ||
-                      `${finalEditorSeparator === ' ' ? '空格' : displayRuleTerminator(finalEditorSeparator)} · ${terminatorMode === 'custom' ? '自定义结束符' : '自动处理末尾'}`,
+                      `${displayRuleSeparator(finalEditorSeparator)} · ${terminatorMode === 'custom' ? '自定义结束符' : '自动处理末尾'}`,
                   },
                   { section: 'fields', icon: 'list', value: `${selectedFields.length} 段` },
                   {
@@ -1507,28 +1450,12 @@ export default function RulesScreen() {
             <>
               <Text style={styles.inputLabel}>分隔符 *</Text>
               <View style={styles.separatorOptions}>
-                {[
-                  '/',
-                  '|',
-                  ',',
-                  '*',
-                  '#',
-                  ' ',
-                  ';',
-                  ':',
-                  '回车',
-                  '换行',
-                  '回车换行',
-                  '制表符',
-                  'GS',
-                  'RS',
-                  '{ * }',
-                  '( * )',
-                  '[ * ]',
-                  '< * >',
-                ].map((sep) => (
+                {RULE_SEPARATOR_PRESETS.map((sep) => (
                   <TouchableOpacity
                     key={sep}
+                    accessibilityRole="radio"
+                    accessibilityLabel={`分隔符：${displayRuleSeparator(sep)}`}
+                    accessibilityState={{ checked: ruleSeparator === sep }}
                     style={[
                       styles.separatorBtn,
                       ruleSeparator === sep && styles.separatorBtnActive,
@@ -1547,11 +1474,14 @@ export default function RulesScreen() {
                         ruleSeparator === sep && styles.separatorBtnTextActive,
                       ]}
                     >
-                      {sep === ' ' ? '空格' : sep}
+                      {displayRuleSeparator(sep)}
                     </Text>
                   </TouchableOpacity>
                 ))}
                 <TouchableOpacity
+                  accessibilityRole="radio"
+                  accessibilityLabel="分隔符：自定义"
+                  accessibilityState={{ checked: ruleSeparator === 'custom' }}
                   style={[
                     styles.separatorBtn,
                     ruleSeparator === 'custom' && styles.separatorBtnActive,
@@ -1573,6 +1503,9 @@ export default function RulesScreen() {
                   </Text>
                 </TouchableOpacity>
                 <TouchableOpacity
+                  accessibilityRole="radio"
+                  accessibilityLabel="分隔符：特殊"
+                  accessibilityState={{ checked: ruleSeparator === 'special' }}
                   style={[
                     styles.separatorBtn,
                     ruleSeparator === 'special' && styles.separatorBtnActive,
@@ -1772,28 +1705,12 @@ export default function RulesScreen() {
                         <Text style={styles.selectedFieldIndex}>{index + 1}.</Text>
                         <Text style={styles.selectedFieldName}>{displayName}</Text>
                         <View style={styles.selectedFieldActions}>
-                          <TouchableOpacity
-                            accessibilityRole="button"
-                            accessibilityLabel={`上移第${index + 1}段`}
-                            disabled={index === 0}
-                            style={styles.fieldAction}
-                            onPress={() => moveFieldUp(index)}
-                          >
-                            <AppIcon
-                              name="arrow-up"
-                              size={17}
-                              color={index === 0 ? theme.textMuted : theme.primary}
-                            />
-                          </TouchableOpacity>
-                          <TouchableOpacity
-                            accessibilityRole="button"
-                            accessibilityLabel={`下移第${index + 1}段`}
-                            disabled={index === selectedFields.length - 1}
-                            style={styles.fieldAction}
-                            onPress={() => moveFieldDown(index)}
-                          >
-                            <AppIcon name="arrow-down" size={17} color={theme.primary} />
-                          </TouchableOpacity>
+                          <UiReorderButtons
+                            label={`第${index + 1}段`}
+                            index={index}
+                            count={selectedFields.length}
+                            onMove={direction => direction === -1 ? moveFieldUp(index) : moveFieldDown(index)}
+                          />
                           <TouchableOpacity
                             accessibilityRole="button"
                             accessibilityLabel={`移除第${index + 1}段`}

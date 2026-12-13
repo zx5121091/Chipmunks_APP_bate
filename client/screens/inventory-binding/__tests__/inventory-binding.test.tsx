@@ -10,7 +10,7 @@ import { AppModal } from '@/components/AppModal';
 import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalActions } from '@/components/AppModalActions';
 import { AppPressable } from '@/components/AppPressable';
-import { AnimatedButton } from '@/components/AnimatedButton';
+import { UiPagination } from '@/components/UiPagination';
 import { UiToolbarButton } from '@/components/UiRedesign';
 import { UiInput } from '@/components/UiInput';
 import * as motion from '@/components/AppMotion';
@@ -159,7 +159,9 @@ it('retains the draft across pending searches, displays the latest result and cl
 
 it('keeps the three original actions in a single dialog and returns to the binding page on cancel', async () => {
   expect(visibleModals()).toHaveLength(0);
-  expect(root.root.findAllByType(UiToolbarButton).map(button => button.props.label)).toEqual(['新增', '维护供应商', '数据工具']);
+  expect(root.root.findAllByType(UiToolbarButton).map(button => button.props.label))
+    .toEqual(['新增', '维护供应商', '数据工具', '上一页', '下一页']);
+  expect(root.root.findByType(UiPagination).findAllByType(UiToolbarButton).every(button => button.props.disabled)).toBe(true);
   await openExcelTools();
   expect(visibleModals()).toHaveLength(1);
   const card = visibleModals()[0].findByType(AppModalCard);
@@ -373,14 +375,32 @@ it('shows the actual binding validation failure and keeps the form for correctio
   expect(root.root.findAllByType(AppFormField)).toHaveLength(5);
 });
 
-it('loads only once when changing binding pages', async () => {
-  jest.mocked(database.getInventoryBindingsPage).mockResolvedValueOnce({ items: [binding], total: 25, page: 1, pageSize: 10 });
-  await act(async () => { root.unmount(); root = TestRenderer.create(<InventoryBindingScreen />); });
-  jest.mocked(database.getInventoryBindingsPage).mockClear();
-  jest.mocked(database.getInventoryBindingsPage).mockResolvedValueOnce({ items: [binding], total: 25, page: 2, pageSize: 10 });
-  await act(async () => { root.root.findAllByType(AnimatedButton)[1].props.onPress(); });
-  expect(database.getInventoryBindingsPage).toHaveBeenCalledTimes(1);
-  expect(database.getInventoryBindingsPage).toHaveBeenCalledWith({ page: 2, pageSize: 10, keyword: '' });
+it('paginates only the submitted search and blocks repeated and out-of-range page requests', async () => {
+  const loadPage = jest.mocked(database.getInventoryBindingsPage);
+  const input = root.root.findByType(UiInput);
+  const pager = () => root.root.findByType(UiPagination);
+  const disabled = () => pager().findAllByType(UiToolbarButton).map(button => button.props.disabled);
+  loadPage.mockResolvedValueOnce({ items: [binding], total: 15, page: 1, pageSize: 10 });
+  await act(async () => { input.props.onChangeText(' Pai '); });
+  await act(async () => { input.props.onSubmitEditing(); });
+  expect(pager().props).toMatchObject({ page: 1, totalPages: 2, totalCount: 15 });
+  expect(disabled()).toEqual([true, false]);
+  await act(async () => { input.props.onChangeText('还未提交的新搜索'); });
+  let finish!: (result: database.InventoryBindingPageResult) => void;
+  loadPage.mockClear().mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await pressTool('上一页');
+  await pressTool('下一页');
+  expect(disabled()).toEqual([true, true]);
+  await pressTool('下一页');
+  expect(loadPage).toHaveBeenCalledTimes(1);
+  expect(loadPage).toHaveBeenCalledWith({ page: 2, pageSize: 10, keyword: 'Pai' });
+  await act(async () => { finish({ items: [binding], total: 15, page: 2, pageSize: 10 }); });
+  expect(disabled()).toEqual([false, true]);
+  await pressTool('下一页');
+  expect(loadPage).toHaveBeenCalledTimes(1);
+  await pressTool('上一页');
+  expect(loadPage).toHaveBeenLastCalledWith({ page: 1, pageSize: 10, keyword: 'Pai' });
+  expect(input.props.value).toBe('还未提交的新搜索');
 });
 
 it('exports columns and values in the new order and can import the result unchanged', async () => {

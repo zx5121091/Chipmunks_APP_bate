@@ -104,61 +104,6 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
     listContent: {
       gap: Spacing.xs,
     },
-    paginationBar: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      gap: isCompactScreen ? Spacing.xs : Spacing.sm,
-      marginTop: isCompactScreen ? Spacing.sm : Spacing.md,
-      marginBottom: isCompactScreen ? Spacing.md : Spacing.lg,
-      paddingHorizontal: isCompactScreen ? Spacing.xs : Spacing.sm,
-      paddingVertical: isCompactScreen ? 6 : Spacing.xs,
-      ...getUiSurface(theme),
-    },
-    paginationBtnWrap: {
-      width: isCompactScreen ? 76 : 92,
-      flexShrink: 1,
-      minWidth: 0,
-    },
-    paginationBtn: {
-      minWidth: 0,
-      minHeight: MIN_TOUCH_TARGET,
-      justifyContent: 'center',
-      alignItems: 'center',
-      paddingVertical: isCompactScreen ? Spacing.xs + 2 : Spacing.sm + 2,
-      paddingHorizontal: isCompactScreen ? Spacing.sm : Spacing.md,
-      borderRadius: UI_REDESIGN_TOKENS.radius.control,
-      backgroundColor: theme.backgroundTertiary,
-    },
-    paginationBtnDisabled: {
-      opacity: 0.45,
-    },
-    paginationBtnText: {
-      textAlign: 'center',
-      textAlignVertical: 'center',
-      includeFontPadding: false,
-      fontSize: rf(13),
-      fontWeight: '600',
-      color: theme.textPrimary,
-    },
-    paginationBtnTextDisabled: {
-      color: theme.textMuted,
-    },
-    paginationInfo: {
-      flex: 1,
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
-    paginationInfoText: {
-      fontSize: rf(14),
-      fontWeight: '700',
-      color: theme.textPrimary,
-    },
-    paginationInfoSubText: {
-      marginTop: 2,
-      fontSize: rf(11),
-      color: theme.textMuted,
-    },
     // 绑定卡片
     bindingCard: {
       overflow: 'hidden',
@@ -354,6 +299,18 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       flex: 1,
       minWidth: 0,
     },
+    supplierSearch: {
+      minHeight: UI_REDESIGN_TOKENS.size.inputHeightSmall,
+      paddingRight: 0,
+      gap: 4,
+    },
+    supplierSearchClear: {
+      width: MIN_TOUCH_TARGET,
+      alignSelf: 'stretch',
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    supplierQueryAction: { width: 56 },
     supplierAddButtonWrap: {
       width: 76,
       flexGrow: 0,
@@ -425,8 +382,5 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
     unassignedModel: { fontSize: rf(14), lineHeight: rf(21), fontWeight: '700', color: theme.textPrimary },
     unassignedDetail: { fontSize: rf(12), lineHeight: rf(18), color: theme.textSecondary },
     unassignedError: { fontSize: rf(12), lineHeight: rf(18), color: theme.error },
-    unassignedPagination: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: Spacing.xs },
-    unassignedPageAction: { flexGrow: 0, flexShrink: 0 },
-    unassignedPageButton: { width: 'auto', minWidth: 64, paddingHorizontal: 8 },
   });
 };

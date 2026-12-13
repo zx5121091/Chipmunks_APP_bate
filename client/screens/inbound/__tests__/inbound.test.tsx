@@ -96,7 +96,7 @@ jest.mock('@/utils/feedback', () => ({
   feedbackDuplicate: jest.fn(), feedbackClear: jest.fn(), feedbackInboundComplete: jest.fn(),
   feedbackNotBound: jest.fn(), feedbackNotInOrder: jest.fn(), feedbackOverQuantity: jest.fn(),
   feedbackQuerySuccess: jest.fn(), feedbackQueryFailed: jest.fn(), feedbackClearFailed: jest.fn(),
-  feedbackInboundStart: jest.fn(), feedbackDeleted: jest.fn(),
+  feedbackInboundStart: jest.fn(), feedbackDeleted: jest.fn(), feedbackAccountSwitched: jest.fn(),
 }));
 jest.mock('@/utils/excel', () => ({ formatSyncErrorMessage: jest.fn(), syncExcelToComputer: jest.fn() }));
 jest.mock('@/utils/erpPurchaseReceive', () => ({
@@ -1712,6 +1712,24 @@ it('drops a previously committed package from stale draft recovery and retains o
     { completionStatus: 'complete', expectedSavedIds: [previous.id] });
 });
 
+it.each(['missing voucher', 'loaded voucher'])('keeps the inbound list scroll owner, empty message and batching for a %s', async scenario => {
+  if (scenario === 'missing voucher') mockInboundVoucherCode = '';
+  await mount();
+  const screen = root!.root.findByType('Screen' as never);
+  expect(screen.props.disableAutoScroll).toBe(true);
+  const list = screen.findByType(FlatList).props;
+  expect(list.keyboardShouldPersistTaps).toBe('handled');
+  if (scenario === 'missing voucher') {
+    expect(list.ListEmptyComponent.props).toMatchObject({
+      title: 'ERP单据加载失败', description: '请先从采购入库列表选择ERP单据',
+    });
+    expect(list).toMatchObject({ initialNumToRender: 12, maxToRenderPerBatch: 16, windowSize: 7 });
+  } else {
+    expect(list.ListEmptyComponent.props.title).toBe('ERP单据无明细');
+    expect(list.initialNumToRender).toBeUndefined();
+  }
+});
+
 it('keeps the work list from rendering for unsubmitted scanner text edits', async () => {
   await mount();
   const renderList = jest.spyOn(FlatList.prototype, 'render');
@@ -1724,6 +1742,22 @@ it('keeps the work list from rendering for unsubmitted scanner text edits', asyn
   } finally {
     renderList.mockRestore();
   }
+});
+
+it('keeps the inbound quantity labels and only shows empty details when expanded', async () => {
+  jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(300));
+  await mount();
+  const list = root!.root.findByType(FlatList);
+  const text = () => list.findAllByType(Text).map(node => node.props.children).flat().join('');
+  const toggle = () => list.findAllByType(AppPressable)[0].props.onPress();
+  expect(text()).toContain('应入 300 / 已扫 0');
+  expect(text()).toContain('剩余 300 · 待扫');
+  expect(text()).not.toContain('尚未扫描本物料');
+  await act(async () => { toggle(); });
+  expect(text()).toContain('尚未扫描本物料');
+  await act(async () => { toggle(); });
+  await tick();
+  expect(text()).not.toContain('尚未扫描本物料');
 });
 
 it('renders only the expanded ERP row when its sibling rows stay collapsed', async () => {

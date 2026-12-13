@@ -1,4 +1,5 @@
 import { UiInput } from '@/components/UiInput';
+import { UiSearchInput } from '@/components/UiSearchInput';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { AppModal as Modal } from '@/components/AppModal';
@@ -304,8 +305,11 @@ export function SupplierManager({ mode, value, onSelect, onDeleted, onClose, onA
                       <Text style={styles.supplierHint}>用于打印的供应商名称应与同步助手中的模板名称一致。正在使用的名称不能删除。</Text>
                     </>
                   ) : null}
-                  <UiInput
+                  <UiSearchInput
                     accessibilityLabel="搜索供应商"
+                    containerStyle={styles.supplierSearch}
+                    clearButtonStyle={styles.supplierSearchClear}
+                    clearLabel="清空供应商搜索"
                     value={keyword}
                     editable={!busy}
                     onChangeText={setKeyword}

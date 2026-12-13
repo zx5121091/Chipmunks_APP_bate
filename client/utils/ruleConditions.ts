@@ -138,6 +138,19 @@ export const visualizeScanCharacters = (value: string): string => Array.from(val
     ? `【U+${code.toString(16).toUpperCase().padStart(4, '0')}】` : char;
 }).join('');
 
+// 编辑器按原值选中和保存分隔符。显示名只用于界面和规则说明，不反向解析。
+const separatorLabels = new Map<string, string>([
+  ['/', '/'], ['|', '|'], [',', ','], ['*', '*'], ['#', '#'], [' ', '空格'], [';', ';'], [':', ':'],
+  ['\r', '回车'], ['\n', '换行'], ['\r\n', '回车换行'], ['\t', '制表符'],
+  ['\x1D', 'GS'], ['\x1E', 'RS'],
+  ['{}', '{…}'], ['()', '(…)'], ['[]', '[…]'], ['<>', '<…>'],
+]);
+
+export const RULE_SEPARATOR_PRESETS: readonly string[] = Array.from(separatorLabels.keys());
+
+export const displayRuleSeparator = (separator: string): string =>
+  separatorLabels.get(separator) ?? visualizeScanCharacters(separator).replace(/\n/g, '');
+
 export interface RuleSeparatorSuggestion { value: string; label: string; fieldCount: number }
 
 export const joinRuleDateParts = (parts: string[], separator: string): string[] => {
@@ -164,8 +177,6 @@ export const joinRuleDateParts = (parts: string[], separator: string): string[] 
 export const suggestRuleSeparators = (content: string, configured: readonly string[] = []): RuleSeparatorSuggestion[] => {
   if (!content.trim() || /^(?:https?|s?ftp):\/\//i.test(content.trimStart())) return [];
   const text = content.trim();
-  const labels: Record<string, string> = { '\r\n': '回车换行', '\r': '回车', '\n': '换行', '\t': '制表符',
-    '\x1D': 'GS', '\x1E': 'RS', ' ': '空格', '{}': '{…}', '()': '(…)', '[]': '[…]', '<>': '<…>' };
   const brackets = ['{}', '()', '[]', '<>'];
   const separators = [...brackets, '\r\n', '\n', '\r', '\t', '\x1D', '\x1E', '||', '|', ';', '&', '#', '*', '/', ',', ':', '%', '-', ' ', ...configured];
   // 候选项只表示可能的格式，型号或规格里的标点也可能被拆开。
@@ -185,7 +196,7 @@ export const suggestRuleSeparators = (content: string, configured: readonly stri
     }
     while (parts.length > 1 && !parts[parts.length - 1].trim()) parts.pop();
     if (parts.length < 2 || parts.length > 128) return [];
-    return [{ value, label: labels[value] ?? visualizeScanCharacters(value), fieldCount: parts.length, priority }];
+    return [{ value, label: displayRuleSeparator(value), fieldCount: parts.length, priority }];
   }).sort((a, b) => a.priority - b.priority).slice(0, 8)
     .map(({ value, label, fieldCount }) => ({ value, label, fieldCount }));
 };

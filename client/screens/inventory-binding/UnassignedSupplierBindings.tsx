@@ -1,4 +1,5 @@
-import { UiInput } from '@/components/UiInput';
+import { UiSearchInput } from '@/components/UiSearchInput';
+import { UiPagination } from '@/components/UiPagination';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { FlatList, Keyboard, Text, View } from 'react-native';
 import { AppIcon } from '@/components/AppIcon';
@@ -129,9 +130,9 @@ export function UnassignedSupplierBindings({ closeRef, suppliers, suppliersLoadi
   };
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const paginated = !binding && totalPages > 1;
-  const searchBindings = () => {
+  const searchBindings = (keyword: string) => {
     if (savingRef.current) return;
-    Keyboard.dismiss(); setNotice(''); void load(1, search.trim());
+    Keyboard.dismiss(); setNotice(''); void load(1, keyword.trim());
   };
 
   return <AppModalCard title={binding ? '分配供应商' : '未绑定供应商的物料'}
@@ -142,7 +143,8 @@ export function UnassignedSupplierBindings({ closeRef, suppliers, suppliersLoadi
       primary={binding ? { label: saving ? '保存中' : '保存分配', onPress: save } : undefined}
       primaryDisabled={Boolean(binding && (!selectedSupplier || suppliersLoading || suppliersFailed))} />}>
     {binding ? <>
-      <UiInput accessibilityLabel="搜索可分配的供应商" value={supplierSearch}
+      <UiSearchInput accessibilityLabel="搜索可分配的供应商" value={supplierSearch}
+        containerStyle={styles.supplierSearch} clearButtonStyle={styles.supplierSearchClear} clearLabel="清空可分配供应商搜索"
         onChangeText={setSupplierSearch} editable={!saving} placeholder="搜索供应商" placeholderTextColor={theme.textMuted} autoCorrect={false} />
       <FlatList key="supplier-options" testID="unassigned-supplier-options" style={styles.supplierList} data={suppliersLoading || suppliersFailed ? [] : filteredSuppliers}
         scrollEnabled nestedScrollEnabled showsVerticalScrollIndicator keyboardDismissMode="on-drag"
@@ -166,11 +168,12 @@ export function UnassignedSupplierBindings({ closeRef, suppliers, suppliersLoadi
           {suppliersFailed ? <UiToolbarButton label="重新加载供应商" compact onPress={() => { void onReloadSuppliers(); }} /> : null}</View>} />
     </> : <>
       <View testID="unassigned-search-tools" style={styles.supplierAddRow}>
-        <UiInput accessibilityLabel="搜索未绑定供应商的物料" value={search} onChangeText={setSearch}
-          containerStyle={styles.supplierNameInput} placeholder="搜索型号、编码、版本号" placeholderTextColor={theme.textMuted}
-          autoCorrect={false} returnKeyType="search" onSubmitEditing={searchBindings} />
-        <View style={styles.supplierAddButtonWrap}><UiToolbarButton label="查询" icon="search" compact
-          style={styles.supplierAddButton} onPress={searchBindings} /></View>
+        <UiSearchInput accessibilityLabel="搜索未绑定供应商的物料" value={search} onChangeText={setSearch}
+          containerStyle={[styles.supplierNameInput, styles.supplierSearch]} placeholder="型号、编码、版本号" placeholderTextColor={theme.textMuted}
+          clearButtonStyle={styles.supplierSearchClear} clearLabel="清空未绑定物料搜索" onClear={() => searchBindings('')}
+          autoCorrect={false} returnKeyType="search" onSubmitEditing={() => searchBindings(search)} />
+        <UiToolbarButton label="查询" compact containerStyle={styles.supplierQueryAction}
+          style={styles.supplierAddButton} onPress={() => searchBindings(search)} />
       </View>
       <FlatList key={`unassigned-materials:${page}:${appliedKeyword}`} testID="unassigned-material-list" style={styles.supplierList} data={loading ? [] : items} keyExtractor={item => item.id}
         scrollEnabled nestedScrollEnabled showsVerticalScrollIndicator keyboardDismissMode="on-drag"
@@ -192,13 +195,9 @@ export function UnassignedSupplierBindings({ closeRef, suppliers, suppliersLoadi
         ListEmptyComponent={<View><AppEmptyState compact icon="layers" loading={loading}
           title={loading ? '正在读取物料' : error ? '物料列表加载失败' : appliedKeyword ? '未找到匹配的物料' : '没有未绑定供应商的物料'} />
           {error ? <UiToolbarButton label="重新加载物料" compact onPress={() => { void load(query.current.page, query.current.keyword); }} /> : null}</View>} />
-      {paginated ? <View testID="unassigned-pagination" style={styles.unassignedPagination}>
-        <UiToolbarButton label="上一页" compact disabled={loading || page <= 1} containerStyle={styles.unassignedPageAction}
-          style={styles.unassignedPageButton} onPress={() => { void load(page - 1, query.current.keyword); }} />
-        <Text style={styles.supplierHint}>{page} / {totalPages}</Text>
-        <UiToolbarButton label="下一页" compact disabled={loading || page >= totalPages} containerStyle={styles.unassignedPageAction}
-          style={styles.unassignedPageButton} onPress={() => { void load(page + 1, query.current.keyword); }} />
-      </View> : null}
+      {paginated ? <UiPagination testID="unassigned-pagination" compact page={page}
+        totalPages={totalPages} loading={loading}
+        onPageChange={nextPage => { void load(nextPage, query.current.keyword); }} /> : null}
     </>}
   </AppModalCard>;
 }

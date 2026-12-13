@@ -1,22 +1,12 @@
 import { StyleSheet } from 'react-native';
+import { createWarehouseScanListStyles } from '@/components/WarehouseScanList';
 import { Spacing, BorderRadius, BorderWidth, Theme, Typography } from '@/constants/theme';
 import { UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 
 export const createStyles = (theme: Theme) => StyleSheet.create({
   container: { flex: 1 },
 
-  list: {
-    flex: 1,
-  },
-
-  listContent: {
-    paddingBottom: Spacing.md,
-  },
-
-  listEmptyContent: {
-    flexGrow: 1,
-    justifyContent: 'center',
-  },
+  ...createWarehouseScanListStyles(),
 
   // 聚合项容器
   itemContainer: {
@@ -131,13 +121,4 @@ export const createStyles = (theme: Theme) => StyleSheet.create({
     lineHeight: Typography.small.lineHeight,
   },
 
-  empty: {
-    alignItems: 'center',
-    paddingVertical: Spacing.lg,
-  },
-
-  emptyText: {
-    ...Typography.body,
-    color: theme.textMuted,
-  },
 });

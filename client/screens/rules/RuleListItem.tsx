@@ -6,7 +6,7 @@ import { UiSwitch } from '@/components/UiSwitch';
 import { AppIcon } from '@/components/AppIcon';
 import { useTheme } from '@/hooks/useTheme';
 import { FIELD_LABELS, type QRCodeRule, type QRCodeRuleFolder } from '@/utils/database';
-import { isIgnoredRuleField, type RuleConditionMode } from '@/utils/ruleConditions';
+import { displayRuleSeparator, isIgnoredRuleField, type RuleConditionMode } from '@/utils/ruleConditions';
 import { displayRuleTerminator } from '@/utils/ruleTerminator';
 import { createStyles } from './styles';
 
@@ -14,19 +14,6 @@ const CONDITION_MODE_LABELS: Record<RuleConditionMode, string> = {
   all: '全部满足（且）',
   any: '任意满足（或）',
   mixed: '分组满足（且＋或）',
-};
-
-const SEPARATOR_DISPLAY: Record<string, string> = {
-  '{}': '{*}',
-  '()': '(*)',
-  '[]': '[*]',
-  '<>': '<*>',
-  '\r\n': '回车换行',
-  '\n': '换行',
-  '\r': '回车',
-  '\t': '制表符',
-  '\x1D': 'GS',
-  '\x1E': 'RS',
 };
 
 interface RuleCardContentProps {
@@ -42,7 +29,7 @@ export const RuleCardContent = memo(function RuleCardContent({ rule, styles }: R
       </Text>
       <Text style={styles.ruleSeparator} numberOfLines={1}>
         分隔符：
-        {rule.separator === ' ' ? '空格' : SEPARATOR_DISPLAY[rule.separator] || rule.separator}
+        {displayRuleSeparator(rule.separator)}
         {` · ${rule.fieldOrder?.length || 0} 段`}
         {(rule.matchConditions?.length || 0) > 0
           ? ` · ${rule.matchConditions?.length} 个条件`

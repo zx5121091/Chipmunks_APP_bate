@@ -360,6 +360,52 @@ it('automatically fills recognized prefixes while assigning sample fields', asyn
   expect(sample().props.rule.fieldPrefixes).toEqual({ model: 'PART NO.:', quantity: 'QTY:' });
 });
 
+it.each([
+  ['{}', '{…}', '{MODEL}{100}'],
+  ['\t', '制表符', 'MODEL\t100'],
+  ['\x1D', 'GS', 'MODEL\x1D100'],
+  ['\r\n', '回车换行', 'MODEL\r\n100'],
+  [' ', '空格', 'MODEL 100'],
+] as const)('displays %j consistently and keeps its raw value when saving and editing', async (separator, label, raw) => {
+  await press('新增解析规则');
+  await input('规则名称', '分隔符测试');
+  await act(async () => { sample().props.onSeparatorSelect(separator); });
+  await press('分隔符与结束符');
+  const preset = `分隔符：${label}`;
+  expect(button(preset).props.accessibilityState.checked).toBe(true);
+  await press('分隔符：/');
+  await press(preset);
+  await finishSection();
+  expect(button('分隔符与结束符').findAllByType(Text).map(node => node.props.children))
+    .toContain(`${label} · 自动处理末尾`);
+  await act(async () => { sample().props.onSampleChange(raw); });
+  await act(async () => { sample().props.onAssign(0, 'model', 2); });
+  await act(async () => { sample().props.onAssign(1, 'quantity', 2); });
+  expect(database.inspectQRCodeRule(raw, sample().props.rule)).toMatchObject({ matched: true, values: ['MODEL', '100'] });
+  await act(async () => { await root.root.findByType(AppModalActions).props.onPrimaryPress(); });
+  const saved = jest.mocked(database.addRule).mock.calls[0][0];
+  expect(saved.separator).toBe(separator);
+  expect(saved.description).toContain(label);
+  await editSavedRule({ ...saved, id: 'saved-separator', created_at: '', updated_at: '' });
+  expect(sample().props.rule.separator).toBe(separator);
+  expect(root.root.findAllByType(Text).some(node => Array.isArray(node.props.children) &&
+    node.props.children.join('').startsWith(`分隔符：${label} · 2 段`))).toBe(true);
+  await press('分隔符与结束符');
+  expect(button(preset).props.accessibilityState.checked).toBe(true);
+});
+
+it('keeps a literal GS custom separator distinct from the GS control character', async () => {
+  await editSavedRule({ id: 'literal', name: '自定义字母', separator: 'GS', description: '',
+    fieldOrder: ['model', 'quantity'], isActive: true, created_at: '', updated_at: '' });
+  await press('分隔符与结束符');
+  expect(button('分隔符：自定义').props.accessibilityState.checked).toBe(true);
+  expect(button('分隔符：GS').props.accessibilityState.checked).toBe(false);
+  await finishSection();
+  expect(sample().props.rule.separator).toBe('GS');
+  await act(async () => { await root.root.findByType(AppModalActions).props.onPrimaryPress(); });
+  expect(database.updateRule).toHaveBeenCalledWith('literal', expect.objectContaining({ separator: 'GS' }));
+});
+
 it('saves a recommended percent separator as a custom value and restores it when editing', async () => {
   const content = 'NSI6801EB-DSWFR%H20B55%2634%1000%SOW6%NSI2636068%F%NSI2636068X39%S%NSI6801EB-DSWFRC%';
   await press('新增解析规则');
@@ -677,6 +723,10 @@ it('preserves existing ignored prefixes and remaps conditions when moving fields
   await act(async () => { root.root.findAllByType(TouchableOpacity).find(item => item.findAllByType(Text)
     .some(text => text.props.children === 'Existing'))!.props.onPress(); });
   await press('手动字段顺序');
+  expect(button('上移第1段').props.disabled).toBe(true);
+  expect(button('下移第3段').props.disabled).toBe(true);
+  expect(button('上移第2段').props.disabled).toBe(false);
+  expect(button('下移第2段').props.disabled).toBe(false);
   await press('上移第2段');
   await act(async () => { root.root.findAllByType(Modal).find(item => item.props.visible)!.props.onRequestClose(); });
   expect(sample().props.rule.fieldOrder).toEqual(rule.fieldOrder);

@@ -3,7 +3,8 @@ jest.mock('@react-native-async-storage/async-storage', () =>
 
 import { analyzeQRCodeRuleDetection, detectRule, inspectQRCodeRule, parseWithRule, type QRCodeRule } from '../database';
 import { parseQuantity } from '../quantity';
-import { matchesRuleCondition, nextIgnoredRuleField, visualizeScanCharacters, suggestRuleFieldPrefix, suggestRuleSeparators, type ConditionOperator } from '../ruleConditions';
+import { displayRuleSeparator, matchesRuleCondition, nextIgnoredRuleField, RULE_SEPARATOR_PRESETS,
+  visualizeScanCharacters, suggestRuleFieldPrefix, suggestRuleSeparators, type ConditionOperator } from '../ruleConditions';
 
 const rule: QRCodeRule = {
   id: 'demo', name: 'Demo', description: '', separator: '/',
@@ -11,6 +12,25 @@ const rule: QRCodeRule = {
 };
 
 describe('rule editor diagnostics', () => {
+  it('keeps preset order and uses the same names in suggestions without changing the separator', () => {
+    expect(RULE_SEPARATOR_PRESETS.map(displayRuleSeparator)).toEqual([
+      '/', '|', ',', '*', '#', '空格', ';', ':', '回车', '换行', '回车换行', '制表符', 'GS', 'RS',
+      '{…}', '(…)', '[…]', '<…>',
+    ]);
+    for (const value of RULE_SEPARATOR_PRESETS) {
+      const content = ['{}', '()', '[]', '<>'].includes(value)
+        ? `${value[0]}A${value[1]}${value[0]}10${value[1]}`
+        : `A${value}10`;
+      expect(suggestRuleSeparators(content, [value])).toContainEqual({
+        value, label: displayRuleSeparator(value), fieldCount: 2,
+      });
+    }
+    expect(displayRuleSeparator('||')).toBe('||');
+    expect(displayRuleSeparator('constructor')).toBe('constructor');
+    expect(displayRuleSeparator('|\t\n')).toBe('|【TAB】【LF】');
+    expect(visualizeScanCharacters('A\tB\n')).toBe('A【TAB】B【LF】\n');
+  });
+
   it('recommends separators for real samples without guessing fields', () => {
     expect(suggestRuleSeparators('08-Feb-26 ICW1117A50S3G SOT223 CP GQ06160 2500')[0])
       .toEqual({ value: ' ', label: '空格', fieldCount: 6 });

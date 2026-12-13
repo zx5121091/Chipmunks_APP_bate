@@ -2,7 +2,7 @@ import TestRenderer, { act } from 'react-test-renderer';
 import { AppState, Keyboard, Text, TextInput, TouchableOpacity, Linking, StyleSheet, View, ScrollView } from 'react-native';
 import SettingsToolsScreen from '../index';
 import { describeBackupDiagnostic, readBackupDiagnostic } from '@/utils/backupDiagnostic';
-import { saveSyncConnectionConfig } from '@/utils/syncConnection';
+import { saveSyncConnectionConfig, type SyncConnectionSnapshot } from '@/utils/syncConnection';
 import { verifySyncPairingConnection } from '@/utils/syncPairing';
 
 const mockParams = { section: 'sync' };
@@ -10,7 +10,8 @@ let mockResume!: () => void;
 let mockLeave!: () => void;
 const mockBack = jest.fn();
 const mockLongDiagnosticValue = 'backup-' + 'long-file-name-'.repeat(30) + '.db';
-const mockSnapshot = { config: { ip: '192.168.1.8', port: '8080', pairingKey: 'test-key' }, status: 'success' };
+const savedConfig = { ip: '192.168.1.8', port: '8080', pairingKey: 'test-key' };
+let mockSnapshot: SyncConnectionSnapshot;
 jest.mock('expo-router', () => ({ useFocusEffect: (fn: () => () => void) => require('react').useEffect(() => {
   mockResume = () => { mockLeave = fn(); };
   mockResume();
@@ -48,6 +49,7 @@ const press = async (label: string) => {
 };
 beforeEach(() => {
   jest.clearAllMocks();
+  mockSnapshot = { config: savedConfig, status: 'success' };
   jest.mocked(verifySyncPairingConnection).mockResolvedValue(undefined);
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   jest.mocked(readBackupDiagnostic).mockResolvedValue({ foreground: null, background: null, success: null });
@@ -62,6 +64,39 @@ it.each(['sync', 'nas', 'background'])('returns from %s to the existing settings
 });
 
 const code = (key?: string) => JSON.stringify({ type: 'palm-warehouse-sync', v: 1, ip: '192.168.1.9', port: 8080, ...(key ? { key } : {}) });
+const syncStatus = () => root.root.findAllByType(Text).map(node => node.props.children)
+  .filter(value => ['未配置', '待检测', '检测中', '已连接', '未连接'].includes(value));
+it.each([
+  [null, 'idle', '未配置'],
+  [savedConfig, 'idle', '待检测'],
+  [savedConfig, 'testing', '检测中'],
+  [savedConfig, 'disconnected', '未连接'],
+  [savedConfig, 'error', '未连接'],
+] as const)('uses the saved connection status %j / %s as %s', async (config, status, expected) => {
+  mockParams.section = 'sync';
+  mockSnapshot = { config, status };
+  await act(async () => { root = TestRenderer.create(<SettingsToolsScreen />); });
+  expect(syncStatus()).toEqual([expected]);
+});
+it('does not show the saved connection for an edited IP, port or pairing key', async () => {
+  mockParams.section = 'sync';
+  await act(async () => { root = TestRenderer.create(<SettingsToolsScreen />); });
+  await press('手动配置');
+  const fields = root.root.findAllByType(TextInput);
+  expect(syncStatus()).toEqual(['已连接']);
+  for (const [index, value, original] of [
+    [0, '192.168.1.9', savedConfig.ip], [1, '8081', savedConfig.port], [2, 'new-key', savedConfig.pairingKey],
+  ] as const) {
+    await act(async () => { fields[index].props.onChangeText(value); });
+    expect(syncStatus()).toEqual(['待检测']);
+    await act(async () => { fields[index].props.onChangeText(original); });
+    expect(syncStatus()).toEqual(['已连接']);
+  }
+  await act(async () => { fields[0].props.onChangeText(''); });
+  expect(syncStatus()).toEqual(['未配置']);
+  expect(verifySyncPairingConnection).not.toHaveBeenCalled();
+  expect(saveSyncConnectionConfig).not.toHaveBeenCalled();
+});
 it('connects a scanner code without carrying over the old pairing key', async () => {
   mockParams.section = 'sync';
   await act(async () => { root = TestRenderer.create(<SettingsToolsScreen />); });
@@ -75,7 +110,36 @@ it('does not replace the saved connection if verification fails', async () => {
   await act(async () => { root = TestRenderer.create(<SettingsToolsScreen />); });
   await act(async () => { root.root.findByType('Scanner').props.onChangeText(code('new-key')); });
   expect(saveSyncConnectionConfig).not.toHaveBeenCalled();
+  expect(syncStatus()).toEqual(['未连接']);
   expect(root.root.findAllByType(Text).some(node => node.props.children === '配对密钥不匹配')).toBe(true);
+  await press('手动配置');
+  await act(async () => { root.root.findAllByType(TextInput)[0].props.onChangeText('192.168.1.10'); });
+  expect(syncStatus()).toEqual(['待检测']);
+});
+it('does not reuse an old success after a failed check or hide a later monitor result', async () => {
+  mockParams.section = 'sync';
+  await act(async () => { root = TestRenderer.create(<SettingsToolsScreen />); });
+  await press('手动配置');
+  jest.mocked(verifySyncPairingConnection).mockRejectedValueOnce(Error('无法连接电脑'));
+  await press('检测连接');
+  expect(syncStatus()).toEqual(['未连接']);
+  expect(saveSyncConnectionConfig).not.toHaveBeenCalled();
+  mockSnapshot = { config: savedConfig, status: 'testing' };
+  await act(async () => { root.update(<SettingsToolsScreen />); });
+  expect(syncStatus()).toEqual(['检测中']);
+  mockSnapshot = { config: savedConfig, status: 'success' };
+  await act(async () => { root.update(<SettingsToolsScreen />); });
+  expect(syncStatus()).toEqual(['已连接']);
+  expect(root.root.findAllByType(Text).some(node => node.props.children === '无法连接电脑')).toBe(false);
+});
+it('keeps a configuration write failure separate from the connectivity result', async () => {
+  mockParams.section = 'sync';
+  jest.mocked(saveSyncConnectionConfig).mockRejectedValueOnce(Error('保存失败'));
+  await act(async () => { root = TestRenderer.create(<SettingsToolsScreen />); });
+  await press('手动配置');
+  await press('检测连接');
+  expect(syncStatus()).toEqual(['已连接']);
+  expect(root.root.findAllByType(Text).some(node => node.props.children === '保存失败')).toBe(true);
 });
 it('waits for a complete scanner frame and does not save after leaving the page', async () => {
   mockParams.section = 'sync';
@@ -102,13 +166,15 @@ it('clears a partial pairing scan when leaving and returning to the settings too
   expect(scanner().props.value).toBe('');
   expect(verifySyncPairingConnection).not.toHaveBeenCalled();
 });
-it('ignores duplicate scans while validating and saves camera scans through the same flow', async () => {
+it.each(['first pairing', 'switching computers'])('shows testing and ignores duplicate scans during %s', async scenario => {
   mockParams.section = 'sync';
+  if (scenario === 'first pairing') mockSnapshot = { config: null, status: 'idle' };
   let finish!: () => void;
   jest.mocked(verifySyncPairingConnection).mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
   await act(async () => { root = TestRenderer.create(<SettingsToolsScreen />); });
   await act(async () => { root.root.findByType('Scanner').props.onChangeText(code('new-key')); root.root.findByType('Scanner').props.onChangeText(code('new-key')); });
   expect(verifySyncPairingConnection).toHaveBeenCalledTimes(1);
+  expect(syncStatus()).toEqual(['检测中']);
   await act(async () => { finish(); });
   expect(saveSyncConnectionConfig).toHaveBeenCalledTimes(1);
   await act(async () => { root.root.findByType('Scanner').props.onActionPress(); });
@@ -151,6 +217,7 @@ it('shows validation beside the manual fields and a connection failure beside th
   jest.mocked(verifySyncPairingConnection).mockRejectedValueOnce(Error('无法连接电脑'));
   await press('检测连接');
   expect(alerts().map(node => node.props.children)).toEqual(['无法连接电脑']);
+  expect(syncStatus()).toEqual(['未连接']);
   expect(textOrder().indexOf('无法连接电脑')).toBe(textOrder().indexOf('检测连接') + 1);
   expect(saveSyncConnectionConfig).not.toHaveBeenCalled();
   await press('检测连接');

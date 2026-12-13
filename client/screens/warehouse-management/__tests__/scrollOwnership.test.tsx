@@ -5,6 +5,7 @@ import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalViewport } from '@/components/AppModalViewport';
 import { AppModalActions } from '@/components/AppModalActions';
 import { AnimatedButton } from '@/components/AnimatedButton';
+import { AppIcon } from '@/components/AppIcon';
 import * as database from '@/utils/database';
 
 jest.mock('@/utils/feedback', () => ({ feedbackDeleted: jest.fn() }));
@@ -62,6 +63,40 @@ it('explains the protected ERP warehouse before opening a delete confirmation', 
   await act(async () => { buttons[1].props.onPress(); });
   expect(showConfirm).toHaveBeenCalledWith('确认删除', expect.stringContaining('普通仓'), expect.any(Function), true);
   expect(database.deleteWarehouse).not.toHaveBeenCalled();
+});
+
+it('keeps warehouse arrows on 48 dp targets and saves only moves inside the list', async () => {
+  const size = { width: 320, height: 480, fontScale: 1.3, scale: 1 };
+  Dimensions.set({ window: size, screen: size });
+  jest.mocked(database.getAllWarehouses).mockResolvedValue([
+    { id: 'first', name: '甲仓', is_default: false }, { id: 'last', name: '乙仓', is_default: true },
+  ]);
+  await act(async () => { root = TestRenderer.create(<WarehouseManagementScreen />); });
+  const arrow = (label: string) => root!.root.findAllByType(AnimatedButton)
+    .find(button => button.props.accessibilityLabel === label)!;
+  for (const [label, name, disabled] of [
+    ['上移甲仓', 'arrow-up', true], ['下移甲仓', 'arrow-down', false],
+    ['上移乙仓', 'arrow-up', false], ['下移乙仓', 'arrow-down', true],
+  ] as const) {
+    const button = arrow(label);
+    expect(button.props.disabled).toBe(disabled);
+    expect(StyleSheet.flatten(button.props.containerStyle).width).toBe(48);
+    expect(StyleSheet.flatten(button.props.style).minHeight).toBe(48);
+    const circle = button.props.children;
+    expect(circle.props.children.type).toBe(AppIcon);
+    expect(circle.props.children.props.name).toBe(name);
+    const icon = StyleSheet.flatten(circle.props.style);
+    expect(icon.borderRadius).toBe(icon.width / 2);
+    expect(icon.opacity ?? 1).toBe(disabled ? 0.4 : 1);
+  }
+  await act(async () => { arrow('上移甲仓').props.onPress(); arrow('下移乙仓').props.onPress(); });
+  expect(database.reorderWarehouses).not.toHaveBeenCalled();
+  await act(async () => { await arrow('下移甲仓').props.onPress(); });
+  expect(database.reorderWarehouses).toHaveBeenCalledWith(['last', 'first']);
+  expect(arrow('下移甲仓').props.disabled).toBe(true);
+  expect(arrow('上移乙仓').props.disabled).toBe(true);
+  await act(async () => { await arrow('上移甲仓').props.onPress(); });
+  expect(database.reorderWarehouses).toHaveBeenLastCalledWith(['first', 'last']);
 });
 
 it.each([

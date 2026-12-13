@@ -6,6 +6,7 @@ import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { useTheme } from '@/hooks/useTheme';
 import { scaleControlSize } from '@/utils/responsive';
 import { getSyncConnectionSnapshot, subscribeSyncConnection } from '@/utils/syncConnection';
+import { getSyncStatusDisplay } from '@/components/syncStatusDisplay';
 
 export type WarehouseErpStatus = 'waiting' | 'checking' | 'verified' | 'pending' | 'cached' | 'failed' | 'local';
 
@@ -17,15 +18,6 @@ const erpLabels = {
   cached: { text: '缓存待核验', color: 'warning' },
   failed: { text: '核验失败', color: 'warning' },
   verified: { text: '已核验', color: 'success' },
-} as const;
-
-const syncLabels = {
-  unconfigured: { text: '未配置', color: 'textMuted' },
-  idle: { text: '待检测', color: 'warning' },
-  testing: { text: '检测中', color: 'warning' },
-  success: { text: '已连接', color: 'success' },
-  disconnected: { text: '未连接', color: 'textMuted' },
-  error: { text: '未连接', color: 'textMuted' },
 } as const;
 
 interface WarehouseConnectionStatusProps {
@@ -54,7 +46,7 @@ export function WarehouseConnectionStatus({ erpStatus, verifiedUntil }: Warehous
   const readExpiry = useCallback(() => verifiedUntil !== undefined && Date.now() >= verifiedUntil, [verifiedUntil]);
   const expired = useSyncExternalStore(subscribeToExpiry, readExpiry, readExpiry);
   const erpLabel = erpLabels[erpStatus === 'verified' && expired ? 'pending' : erpStatus];
-  const syncLabel = syncLabels[sync.config ? sync.status : 'unconfigured'];
+  const syncLabel = getSyncStatusDisplay(sync, theme);
 
   return (
     <View style={styles.row}>
@@ -63,7 +55,7 @@ export function WarehouseConnectionStatus({ erpStatus, verifiedUntil }: Warehous
         <Text accessibilityLiveRegion="polite" style={styles.text}>{`ERP单据 ${erpLabel.text}`}</Text>
       </View>
       <View style={styles.item}>
-        <View style={[styles.dot, { backgroundColor: theme[syncLabel.color] }]} />
+        <View style={[styles.dot, { backgroundColor: syncLabel.dotColor }]} />
         <Text accessibilityLiveRegion="polite" style={styles.text}>{`同步助手 ${syncLabel.text}`}</Text>
       </View>
     </View>

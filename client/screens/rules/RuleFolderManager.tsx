@@ -1,14 +1,15 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, Keyboard, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { AppIcon, type AppIconName } from '@/components/AppIcon';
+import { AppIcon } from '@/components/AppIcon';
 import { AppModal as Modal } from '@/components/AppModal';
 import { AppPressable } from '@/components/AppPressable';
 import { AppModalFlowActions, createModalFlow, useModalSteps } from '@/components/AppModalFlow';
 import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalViewport } from '@/components/AppModalViewport';
 import { UiInput, UiListItem } from '@/components/UiRedesign';
-import { BorderRadius, Spacing, Typography, type Theme } from '@/constants/theme';
+import { UiReorderButtons } from '@/components/UiReorderButtons';
+import { Spacing, Typography, type Theme } from '@/constants/theme';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { useTheme } from '@/hooks/useTheme';
 import {
@@ -167,13 +168,6 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
     if (busyRef.current) return;
     setSelectedIds(ids => ids.includes(id) ? ids.filter(value => value !== id) : [...ids, id]);
   };
-  const iconButton = (icon: AppIconName, label: string, onPress: () => void, disabled = false) => (
-    <AppPressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled: disabled || busy }}
-      disabled={disabled || busy} onPress={onPress}
-      style={[styles.iconButton, icon !== 'more-horizontal' && styles.sortIconButton, (disabled || busy) && styles.disabled]}>
-      <AppIcon name={icon} size={18} color={theme.textSecondary} />
-    </AppPressable>
-  );
   const titles: Record<Page, string> = {
     home: '管理解析规则', create: '新建文件夹', 'folder-menu': editingFolder?.name ?? '文件夹操作',
     rename: '重命名文件夹', remove: '解散文件夹', 'sort-folders': '排序文件夹',
@@ -254,7 +248,11 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
     ListEmptyComponent={<Text style={styles.empty}>还没有文件夹，可以先新建，再将已有规则移入。</Text>}
     renderItem={({ item }) => <View style={styles.folderRow}>
       {folderIdentity(item)}
-      {iconButton('more-horizontal', `管理文件夹${item.name}`, () => go('folder-menu', item))}
+      <AppPressable accessibilityRole="button" accessibilityLabel={`管理文件夹${item.name}`}
+        accessibilityState={{ disabled: busy }} disabled={busy} onPress={() => go('folder-menu', item)}
+        style={[styles.iconButton, busy && styles.disabled]}>
+        <AppIcon name="more-horizontal" size={18} color={theme.textSecondary} />
+      </AppPressable>
     </View>} />;
   const folderSortList = <FlatList key="folder-sort" testID="rule-folder-sort-list" data={sortedFolders}
     keyExtractor={item => item.id} style={styles.list} scrollEnabled nestedScrollEnabled showsVerticalScrollIndicator
@@ -262,8 +260,8 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
     renderItem={({ item, index }) => <View style={styles.folderRow}>
       {folderIdentity(item)}
       <View style={styles.sortActions}>
-        {iconButton('chevron-up', `上移文件夹${item.name}`, () => moveFolder(item.id, -1), !orderIsValid || index === 0)}
-        {iconButton('chevron-down', `下移文件夹${item.name}`, () => moveFolder(item.id, 1), !orderIsValid || index === sortedFolders.length - 1)}
+        <UiReorderButtons label={`文件夹${item.name}`} index={index} count={sortedFolders.length}
+          disabled={busy || !orderIsValid} onMove={direction => moveFolder(item.id, direction)} />
       </View>
     </View>} />;
   const rulesList = <FlatList key="rules" testID="rule-folder-select-rules" data={ungroupedRules}
@@ -348,7 +346,6 @@ const createStyles = (theme: Theme) => StyleSheet.create({
   folderName: { ...Typography.smallMedium, color: theme.textPrimary, flex: 1, minWidth: 0 },
   sortActions: { flexDirection: 'row', alignItems: 'center', gap: Spacing.xs, flexShrink: 0 },
   iconButton: { width: MIN_TOUCH_TARGET, minHeight: MIN_TOUCH_TARGET, alignItems: 'center', justifyContent: 'center' },
-  sortIconButton: { borderRadius: BorderRadius.sm, backgroundColor: theme.backgroundTertiary },
   disabled: { opacity: 0.4 },
   count: { ...Typography.caption, color: theme.textMuted, flexShrink: 0 },
   selectRow: { flexDirection: 'row', gap: Spacing.sm, alignItems: 'center', minHeight: 52, paddingVertical: Spacing.sm,

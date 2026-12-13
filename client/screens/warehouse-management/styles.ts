@@ -1,12 +1,12 @@
 import { StyleSheet, type ScaledSize } from 'react-native';
+import { createRowActionStyles } from '@/components/UiReorderButtons';
 import { withAlpha } from '@/utils/colors';
 import { Spacing, BorderRadius, Theme } from '@/constants/theme';
 import { APP_MODAL_MAX_WIDTH } from '@/constants/modal';
 import { getUiSurface, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
-import { MIN_TOUCH_TARGET, rf, scaleControlSize } from '@/utils/responsive';
+import { MIN_TOUCH_TARGET, rf } from '@/utils/responsive';
 
 export const createStyles = (theme: Theme, { fontScale }: ScaledSize) => {
-  const actionSize = scaleControlSize(32);
   const nameWidth = Math.ceil(rf(14) * 4 * Math.max(1, fontScale)) + 4;
   return StyleSheet.create({
     container: {
@@ -61,26 +61,7 @@ export const createStyles = (theme: Theme, { fontScale }: ScaledSize) => {
       alignItems: 'center',
       marginLeft: 'auto',
     },
-    actionButtonWrap: {
-      width: MIN_TOUCH_TARGET,
-    },
-    actionButton: {
-      minHeight: MIN_TOUCH_TARGET,
-      justifyContent: 'center',
-      alignItems: 'center',
-    },
-    // 圆形底只包住图标，外层继续留足 48 dp 可点击范围。
-    actionIcon: {
-      width: actionSize,
-      height: actionSize,
-      borderRadius: actionSize / 2,
-      backgroundColor: theme.backgroundTertiary,
-      justifyContent: 'center',
-      alignItems: 'center',
-    },
-    actionButtonDisabled: {
-      opacity: 0.35,
-    },
+    ...createRowActionStyles(theme),
     defaultBadge: {
       backgroundColor: withAlpha(theme.primary, 0.08),
       paddingHorizontal: Spacing.sm,

@@ -1,6 +1,6 @@
 import TestRenderer, { act } from 'react-test-renderer';
 import { Dimensions, type ScaledSize } from 'react-native';
-import { Colors, type Theme } from '@/constants/theme';
+import { Colors, Spacing, type Theme } from '@/constants/theme';
 import { createStyles as createOrderStyles } from '@/screens/orders/styles';
 import { createStyles as createBindingStyles } from '@/screens/inventory-binding/styles';
 import { useResponsiveStyles } from '../useResponsiveStyles';
@@ -63,14 +63,22 @@ it('switches real order and material-binding compact layouts in both resize dire
   let latest!: ReturnType<typeof createStyles>;
   function Harness() { latest = useResponsiveStyles(theme, createStyles); return null; }
   await act(async () => { root = TestRenderer.create(<Harness />); });
-  expect(latest.orders.scrollContent.paddingBottom).toBe(84);
-  expect(latest.binding.searchBar.minHeight).toBe(48);
+  expect(latest.orders.searchContainer.marginBottom).toBe(Spacing.xs);
+  expect(latest.orders.ordersListContent.paddingBottom).toBe(Spacing.sm);
+  expect(latest.binding.toolbarCard.gap).toBe(Spacing.xs);
+  expect(latest.binding.searchBar.gap).toBe(6);
+  expect(latest.binding.supplierSearch.minHeight).toBe(48);
+  expect(latest.binding.supplierSearchClear.width).toBe(48);
   const narrowOrders = latest.orders;
   const narrowBinding = latest.binding;
 
   await act(async () => { setViewport(1024, 1366); });
-  expect(latest.orders.scrollContent.paddingBottom).toBe(100);
-  expect(latest.binding.searchBar.minHeight).toBe(52);
+  expect(latest.orders.searchContainer.marginBottom).toBe(Spacing.sm);
+  expect(latest.orders.ordersListContent.paddingBottom).toBe(Spacing.md);
+  expect(latest.binding.toolbarCard.gap).toBe(Spacing.sm);
+  expect(latest.binding.searchBar.gap).toBe(Spacing.xs);
+  expect(latest.binding.supplierSearch.minHeight).toBe(48);
+  expect(latest.binding.supplierSearchClear.width).toBe(48);
 
   await act(async () => { setViewport(320, 640); });
   expect(latest.orders).toEqual(narrowOrders);

@@ -53,7 +53,7 @@ import {
   refreshSyncConnection,
   subscribeSyncConnection,
 } from '@/utils/syncConnection';
-import { NETWORK_CONFIG } from '@/constants/config';
+import { getSyncStatusDisplay } from '@/components/syncStatusDisplay';
 import { compareVersions, getUpdateServer } from '@/utils/update';
 import { ApkUpdateManifestError, fetchApkUpdateManifest, resolveApkDownloadUrls } from '@/utils/apkUpdateRoutes';
 import { ApkDownloadError, downloadApkFromRoutes } from '@/utils/apkUpdateDownload';
@@ -241,8 +241,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
     getSyncConnectionSnapshot,
     getSyncConnectionSnapshot
   );
-  const connectionStatus = syncConnection.status;
-  const syncConfig = syncConnection.config || { ip: '', port: NETWORK_CONFIG.DEFAULT_PORT };
+  const syncAssistantStatus = getSyncStatusDisplay(syncConnection, theme);
 
   // 声音开关
   const soundEnabled = useSyncExternalStore(subscribeSoundSetting, isSoundEnabled, isSoundEnabled);
@@ -973,46 +972,6 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
       }, false, '确认恢复');
   };
 
-  // 是否可以同步
-  const syncTarget = syncConfig.ip
-    ? `${syncConfig.ip}:${syncConfig.port || NETWORK_CONFIG.DEFAULT_PORT}`
-    : '未配置';
-  const syncAssistantStatus = useMemo(() => {
-    if (connectionStatus === 'success') {
-      return {
-        title: '同步助手已连接',
-        desc: `电脑端 ${syncTarget} 可接收 Excel 文件`,
-        color: theme.success,
-        icon: 'check-circle' as AppIconName,
-      };
-    }
-
-    if (connectionStatus === 'testing') {
-      return {
-        title: '正在连接同步助手',
-        desc: `正在检测 ${syncTarget}`,
-        color: theme.primary,
-        icon: 'loader' as AppIconName,
-      };
-    }
-
-    if (connectionStatus === 'error' || connectionStatus === 'disconnected') {
-      return {
-        title: '同步助手未连接',
-        desc: '正在自动重试，请确认同步助手已启动，且手机和电脑在同一网络',
-        color: theme.error,
-        icon: 'alert-circle' as AppIconName,
-      };
-    }
-
-    return {
-      title: '配置本地同步助手',
-      desc: '填写电脑 IP 和端口，连接成功后可同步 Excel 到电脑',
-      color: theme.textMuted,
-      icon: 'monitor' as AppIconName,
-    };
-  }, [connectionStatus, syncTarget, theme.error, theme.primary, theme.success, theme.textMuted]);
-
   const erpChecking = Object.values(erpConnectionStates).some(item => item.status === 'checking');
   const erpConnectionSummary = useMemo(() => {
     const availableAccounts = ERP_ACCOUNTS.filter(isErpAccountAvailable);
@@ -1237,8 +1196,8 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
             title="同步助手"
             subtitle="连接电脑，导出记录与打印标签"
             icon="monitor"
-            color={syncAssistantStatus.color}
-            rightText={connectionStatus === 'success' ? '已连接' : connectionStatus === 'testing' ? '检测中' : syncConfig.ip ? '未连接' : '未配置'}
+            color={syncAssistantStatus.textColor}
+            rightText={syncAssistantStatus.text}
             onPress={() => router.push('/settings-tools', { section: 'sync' })}
           />
 

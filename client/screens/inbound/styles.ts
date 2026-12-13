@@ -1,3 +1,5 @@
+import { createErpProgressStyles } from '@/components/ErpProgressCard';
+import { createWarehouseScanListStyles } from '@/components/WarehouseScanList';
 import { StyleSheet } from 'react-native';
 import { Spacing, BorderRadius, BorderWidth, Theme, Typography } from '@/constants/theme';
 import { UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
@@ -7,26 +9,7 @@ import { MIN_TOUCH_TARGET } from '@/utils/responsive';
 export const createStyles = (theme: Theme) => StyleSheet.create({
   container: { flex: 1 },
 
-  list: {
-    flex: 1,
-  },
-
-  listContent: {
-    paddingBottom: Spacing.md,
-  },
-
-  listEmptyContent: {
-    flexGrow: 1,
-    justifyContent: 'center',
-  },
-
-  // 空状态
-  empty: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingVertical: Spacing.xl * 2,
-  },
+  ...createWarehouseScanListStyles({ roomyEmpty: true }),
 
   // 已确认状态的样式
   itemConfirmed: {
@@ -125,83 +108,12 @@ export const createStyles = (theme: Theme) => StyleSheet.create({
     lineHeight: Typography.small.lineHeight,
   },
 
-  erpLineCard: {
-    marginHorizontal: Spacing.sm,
-    marginTop: Spacing.xs,
-    borderRadius: UI_REDESIGN_TOKENS.radius.control,
-    backgroundColor: theme.backgroundDefault,
-    borderWidth: BorderWidth.thin,
-    borderColor: theme.borderLight,
-    overflow: 'hidden',
-  },
-
-  erpLineMain: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: Spacing.md,
-    paddingHorizontal: Spacing.sm,
-    gap: Spacing.xs,
-  },
-
-  erpLineContent: {
-    flex: 1,
-    minWidth: 0,
-  },
-
-  erpLineCode: {
-    ...Typography.smallMedium,
-    color: theme.textPrimary,
-    flex: 1,
-    minWidth: 0,
-    flexShrink: 1,
-  },
-
-  erpLineProgressTrack: {
-    height: 5,
-    flexDirection: 'row',
-    backgroundColor: theme.backgroundTertiary,
-    borderRadius: BorderRadius.full,
-    overflow: 'hidden',
-    marginTop: Spacing.xs,
-  },
-
-  erpLineProgressFill: {
-    minWidth: 0,
-  },
-
-  erpLineMetaRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    justifyContent: 'space-between',
-    gap: Spacing.sm,
-    marginTop: Spacing.xs,
-  },
-
-  erpLineMetaText: {
-    ...Typography.caption,
-    color: theme.textMuted,
-    minWidth: 0,
-    flexShrink: 1,
-  },
-
-  erpLineDetails: {
-    backgroundColor: theme.backgroundTertiary,
-    paddingHorizontal: Spacing.sm,
-    paddingVertical: Spacing.xs,
-  },
+  ...createErpProgressStyles(theme),
 
   erpLineDetailItem: {
     paddingVertical: Spacing.sm,
     paddingHorizontal: Spacing.sm,
     borderBottomWidth: BorderWidth.thin,
     borderBottomColor: theme.borderLight,
-  },
-
-  erpLineEmptyText: {
-    ...Typography.caption,
-    color: theme.textMuted,
-    paddingVertical: Spacing.xs,
-    textAlign: 'center',
   },
 });

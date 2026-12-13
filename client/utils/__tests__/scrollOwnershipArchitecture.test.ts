@@ -6,6 +6,7 @@ type Opening = ts.JsxOpeningElement | ts.JsxSelfClosingElement;
 type Violation = { rule: 'modal-scroll-owner' | 'screen-scroll-owner'; file: string; line: number; owner: string };
 const nativeScrolls = new Set(['ScrollView', 'FlatList', 'SectionList']);
 const customScrolls = new Set([
+  'WarehouseScanList',
   'KeyboardAwareScrollView', 'KeyboardAwareFlatList', 'KeyboardAwareSectionList',
   'KeyboardAwareFormScrollView', 'KeyboardAwareFormFlatList',
 ]);
@@ -113,6 +114,13 @@ it('detects automatic Screen wrapping around a custom vertical form, but accepts
   expect(inspectScrollOwnership(`const element = <Screen disableAutoScroll><KeyboardAwareFormScrollView /></Screen>;`)).toEqual([]);
   expect(inspectScrollOwnership(`const element = <Screen disableAutoScroll={false}><KeyboardAwareFormScrollView /></Screen>;`))
     .toEqual([expect.objectContaining({ rule: 'screen-scroll-owner' })]);
+});
+
+it('keeps the shared scan list in charge of scrolling on a work screen', () => {
+  const source = `import { WarehouseScanList as Rows } from '@/components/WarehouseScanList';
+    const element = <Screen><WarehouseWorkPanel><Rows /></WarehouseWorkPanel></Screen>;`;
+  expect(inspectScrollOwnership(source)).toEqual([expect.objectContaining({ rule: 'screen-scroll-owner' })]);
+  expect(inspectScrollOwnership(source.replace('<Screen>', '<Screen disableAutoScroll>'))).toEqual([]);
 });
 
 it('does not mistake an adjacent portal list for the parent Screen scroll owner', () => {

@@ -1,17 +1,16 @@
 import { receiptWarning, recordAcceptedDocument } from '@/utils/documentSyncReceipt';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
-import { MotionChevron } from '@/components/AppMotion';
-import { MotionCollapse } from '@/components/AppMotion';
+import { ErpProgressCard } from '@/components/ErpProgressCard';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { memo, useState, useCallback, useEffect, useRef, useMemo } from 'react';
-import { View, Text, FlatList, Platform } from 'react-native';
+import { View, Text } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import { useConfirmedRouteExit } from '@/hooks/useConfirmedRouteExit';
 import { useHardwareBack } from '@/hooks/useHardwareBack';
 import { useTheme } from '@/hooks/useTheme';
 import type { Theme } from '@/constants/theme';
 import { Screen } from '@/components/Screen';
-import { AppEmptyState } from '@/components/AppEmptyState';
+import { WarehouseScanList } from '@/components/WarehouseScanList';
 import { AggregatedRecordItem } from '@/components/AggregatedRecordItem';
 import {
   UiPageHeader,
@@ -225,77 +224,34 @@ interface InboundErpLineRowProps {
 const InboundErpLineRow = memo(function InboundErpLineRow({
   item, isExpanded, styles, theme, toggleExpand, handleDeleteRecord,
 }: InboundErpLineRowProps) {
-  const progressRatio =
-    item.requiredQuantity > 0
-      ? Math.min(1, Math.max(0, item.scannedQuantity / item.requiredQuantity))
-      : 0;
-  const statusMeta =
-    item.status === 'complete'
-      ? { label: '完成', color: theme.success }
-      : item.status === 'partial'
-        ? { label: '进行中', color: theme.primary }
-        : item.status === 'pending'
-          ? { label: '待扫', color: theme.textMuted }
-          : { label: item.status === 'over' ? '超出应入数量' : item.status === 'unmatched' ? '已不在本单' : '数量异常', color: theme.error };
-
   return (
-    <View style={styles.erpLineCard}>
-      <TouchableOpacity
-        style={styles.erpLineMain}
-        activeOpacity={0.86}
-        onPress={() => toggleExpand(item.key)}
-      >
-        <View style={styles.erpLineContent}>
-          <Text style={styles.erpLineCode} numberOfLines={2} ellipsizeMode="tail">
-            {item.specification || '物料明细'}
+    <ErpProgressCard
+      operation="inbound"
+      item={item}
+      title={item.specification}
+      isExpanded={isExpanded}
+      toggleExpand={toggleExpand}
+      theme={theme}
+      styles={styles}
+      records={item.scannedRecords}
+      renderDetail={record => (
+        <TouchableOpacity
+          key={record.id}
+          style={styles.erpLineDetailItem}
+          activeOpacity={0.86}
+          onLongPress={() => handleDeleteRecord(record)}
+          delayLongPress={500}
+        >
+          <Text style={styles.detailText}>
+            {record.model}{record.version ? ` / ${record.version}` : ''} · 数量{' '}
+            {record.quantity.toLocaleString()} · {record.saved ? '已保存' : '本次扫描'}
           </Text>
-          <View style={styles.erpLineProgressTrack}>
-            <View
-              style={[
-                styles.erpLineProgressFill,
-                { backgroundColor: statusMeta.color, flex: progressRatio },
-              ]}
-            />
-            <View style={{ flex: 1 - progressRatio }} />
-          </View>
-          <View style={styles.erpLineMetaRow}>
-            <Text style={styles.erpLineMetaText}>
-              应入 {item.requiredQuantity.toLocaleString()} / 已扫{' '}
-              {item.scannedQuantity.toLocaleString()}
-            </Text>
-            <Text style={[styles.erpLineMetaText, { color: statusMeta.color }]}>
-              剩余 {Math.max(0, item.remainingQuantity).toLocaleString()} · {statusMeta.label}
-            </Text>
-          </View>
-        </View>
-        <MotionChevron expanded={Boolean(isExpanded)} collapsed="down" size={17} color={theme.textMuted} />
-      </TouchableOpacity>
-      {<MotionCollapse open={Boolean(isExpanded)}>{isExpanded ? (
-        <View style={styles.erpLineDetails}>
-          {item.scannedRecords.length > 0 ? (
-            item.scannedRecords.map((record) => (
-              <TouchableOpacity
-                key={record.id}
-                style={styles.erpLineDetailItem}
-                activeOpacity={0.86}
-                onLongPress={() => handleDeleteRecord(record)}
-                delayLongPress={500}
-              >
-                <Text style={styles.detailText}>
-                  {record.model}{record.version ? ` / ${record.version}` : ''} · 数量{' '}
-                  {record.quantity.toLocaleString()} · {record.saved ? '已保存' : '本次扫描'}
-                </Text>
-                <Text style={styles.detailText}>
-                  批次: {record.batch || '-'} | 追溯码: {record.traceNo || '-'}
-                </Text>
-              </TouchableOpacity>
-            ))
-          ) : (
-            <Text style={styles.erpLineEmptyText}>尚未扫描本物料</Text>
-          )}
-        </View>
-      ) : null}</MotionCollapse>}
-    </View>
+          <Text style={styles.detailText}>
+            批次: {record.batch || '-'} | 追溯码: {record.traceNo || '-'}
+          </Text>
+        </TouchableOpacity>
+      )}
+    />
   );
 });
 
@@ -2129,27 +2085,9 @@ export default function InboundScreen() {
 
   const erpLineKeyExtractor = useCallback((item: InboundErpLineProgress) => item.key, []);
 
-  const erpListEmpty = useMemo(() => (
-    <AppEmptyState
-      icon="package"
-      title="ERP单据无明细"
-      description="请返回待入库单刷新后重试"
-      compact
-      style={styles.empty}
-    />
-  ), [styles.empty]);
-  const recordListEmpty = useMemo(() => (
-    <AppEmptyState
-      icon="package"
-      title={erpVoucherError ? 'ERP单据加载失败' : '暂无扫描记录'}
-      description={erpVoucherError || '扫码后的待入库记录会显示在这里'}
-      compact
-      style={styles.empty}
-    />
-  ), [erpVoucherError, styles.empty]);
-
   return (
     <Screen
+      disableAutoScroll
       backgroundColor={theme.backgroundRoot}
       statusBarStyle={isDark ? 'light' : 'dark'}
       safeAreaEdges={['top', 'left', 'right']}
@@ -2212,35 +2150,25 @@ export default function InboundScreen() {
               }`}
         >
           {erpVoucher ? (
-            <FlatList
-              style={styles.list}
-              contentContainerStyle={
-                erpLineProgressItems.length === 0 ? styles.listEmptyContent : styles.listContent
-              }
+            <WarehouseScanList
+              styles={styles}
               data={erpLineProgressItems}
               renderItem={renderErpLineProgress}
               keyExtractor={erpLineKeyExtractor}
               extraData={inboundListState}
-              keyboardShouldPersistTaps="handled"
-              removeClippedSubviews={Platform.OS === 'android'}
-              ListEmptyComponent={erpListEmpty}
+              useDefaultBatching
+              emptyTitle="ERP单据无明细"
+              emptyDescription="请返回待入库单刷新后重试"
             />
           ) : (
-            <FlatList
-              style={styles.list}
-              contentContainerStyle={
-                aggregatedRecords.length === 0 ? styles.listEmptyContent : styles.listContent
-              }
+            <WarehouseScanList
+              styles={styles}
               data={aggregatedRecords}
               renderItem={renderAggregatedRecord}
               keyExtractor={aggregatedRecordKeyExtractor}
               extraData={inboundListState}
-              keyboardShouldPersistTaps="handled"
-              initialNumToRender={12}
-              maxToRenderPerBatch={16}
-              windowSize={7}
-              removeClippedSubviews={Platform.OS === 'android'}
-              ListEmptyComponent={recordListEmpty}
+              emptyTitle={erpVoucherError ? 'ERP单据加载失败' : '暂无扫描记录'}
+              emptyDescription={erpVoucherError || '扫码后的待入库记录会显示在这里'}
             />
           )}
 

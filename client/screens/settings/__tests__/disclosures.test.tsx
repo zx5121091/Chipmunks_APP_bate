@@ -2,7 +2,8 @@ import TestRenderer, { act } from 'react-test-renderer';
 import { AppState, Dimensions, StyleSheet, ScrollView, Text, TouchableOpacity, type AppStateStatus } from 'react-native';
 import SettingsScreen from '../index';
 import { AnimatedButton } from '@/components/AnimatedButton';
-import { Colors } from '@/constants/theme';
+import { Colors, getStatusTextColors } from '@/constants/theme';
+import type { SyncConnectionSnapshot } from '@/utils/syncConnection';
 import { UiListItem } from '@/components/UiRedesign';
 import { MotionCollapse } from '@/components/AppMotion';
 import { AppModal } from '@/components/AppModal';
@@ -75,10 +76,10 @@ jest.mock('@/utils/erpAccounts', () => ({
   ERP_ACCOUNTS: [{ key: 'shanghai-chipmunk', name: '测试账套' }],
   isErpAccountAvailable: () => false,
 }));
-jest.mock('@/utils/syncConnection', () => {
-  const snapshot = { status: 'idle', config: null };
-  return { getSyncConnectionSnapshot: () => snapshot, subscribeSyncConnection: () => () => undefined, refreshSyncConnection: jest.fn() };
-});
+let mockSyncSnapshot: SyncConnectionSnapshot;
+jest.mock('@/utils/syncConnection', () => ({
+  getSyncConnectionSnapshot: () => mockSyncSnapshot, subscribeSyncConnection: () => () => undefined, refreshSyncConnection: jest.fn(),
+}));
 jest.mock('expo-updates', () => ({ reloadAsync: jest.fn() }));
 jest.mock('expo-file-system/legacy', () => ({ readAsStringAsync: jest.fn(), EncodingType: { UTF8: 'utf8' } }));
 jest.mock('expo-sharing', () => ({ isAvailableAsync: jest.fn(), shareAsync: jest.fn() }));
@@ -92,6 +93,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   AppState.currentState = 'active';
   mockFocused = true;
+  mockSyncSnapshot = { config: null, status: 'idle' };
 });
 afterEach(async () => {
   if (root) await act(async () => { root!.unmount(); });
@@ -103,6 +105,21 @@ afterEach(async () => {
 const item = (title: string) => root!.root.findAllByType(UiListItem).find(node => node.props.title === title)!;
 const press = (title: string) => item(title).findByType(TouchableOpacity).props.onPress();
 const textVisible = (text: string) => root!.root.findAllByType(Text).some(node => node.props.children === text);
+
+const syncConfig = { ip: '192.0.2.1', port: '8080' };
+const syncColors = getStatusTextColors(Colors.light);
+it.each([
+  [null, 'idle', '未配置', Colors.light.textSecondary],
+  [syncConfig, 'idle', '待检测', Colors.light.textSecondary],
+  [syncConfig, 'testing', '检测中', syncColors.warning],
+  [syncConfig, 'success', '已连接', syncColors.success],
+  [syncConfig, 'disconnected', '未连接', syncColors.error],
+  [syncConfig, 'error', '未连接', syncColors.error],
+] as const)('shows sync assistant %j / %s as %s in settings', async (config, status, rightText, color) => {
+  mockSyncSnapshot = { config, status };
+  await act(async () => { root = TestRenderer.create(<SettingsScreen />); });
+  expect(item('同步助手').props).toMatchObject({ rightText, color });
+});
 
 const confirmManualBackup = async () => {
   await act(async () => { root = TestRenderer.create(<SettingsScreen />); });

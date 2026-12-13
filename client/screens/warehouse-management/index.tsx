@@ -9,6 +9,7 @@ import { AppIcon } from '@/components/AppIcon';
 import { useTheme } from '@/hooks/useTheme';
 import { Screen } from '@/components/Screen';
 import { AnimatedButton } from '@/components/AnimatedButton';
+import { UiReorderButtons } from '@/components/UiReorderButtons';
 import { AppEmptyState } from '@/components/AppEmptyState';
 import { AppModalActions } from '@/components/AppModalActions';
 import { AppModalCard } from '@/components/AppModalCard';
@@ -231,34 +232,12 @@ export default function WarehouseManagementScreen() {
                   )}
                 </View>
                 <View style={styles.warehouseActions}>
-                  <AnimatedButton
-                    accessibilityLabel={`上移${warehouse.name}`}
-                    containerStyle={styles.actionButtonWrap}
-                    style={[
-                      styles.actionButton,
-                      index === 0 && styles.actionButtonDisabled,
-                    ]}
-                    activeScale={0.92}
-                    activeOpacity={0.86}
-                    disabled={index === 0}
-                    onPress={() => handleMoveWarehouse(index, -1)}
-                  >
-                    <View style={styles.actionIcon}><AppIcon name="arrow-up" size={16} color={theme.textMuted} /></View>
-                  </AnimatedButton>
-                  <AnimatedButton
-                    accessibilityLabel={`下移${warehouse.name}`}
-                    containerStyle={styles.actionButtonWrap}
-                    style={[
-                      styles.actionButton,
-                      index === warehouses.length - 1 && styles.actionButtonDisabled,
-                    ]}
-                    activeScale={0.92}
-                    activeOpacity={0.86}
-                    disabled={index === warehouses.length - 1}
-                    onPress={() => handleMoveWarehouse(index, 1)}
-                  >
-                    <View style={styles.actionIcon}><AppIcon name="arrow-down" size={16} color={theme.textMuted} /></View>
-                  </AnimatedButton>
+                  <UiReorderButtons
+                    label={warehouse.name}
+                    index={index}
+                    count={warehouses.length}
+                    onMove={direction => handleMoveWarehouse(index, direction)}
+                  />
                   {!warehouse.is_default && (
                     <AnimatedButton
                       accessibilityLabel={`设为默认仓库：${warehouse.name}`}

@@ -45,6 +45,9 @@ jest.mock('@/hooks/useTheme', () => {
 });
 jest.mock('../styles', () => ({ createStyles: () => ({}) }));
 jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
+jest.mock('react-native-safe-area-context', () => ({
+  useSafeAreaInsets: () => ({ top: 0, right: 0, bottom: 24, left: 0 }),
+}));
 jest.mock('@/components/AppEmptyState', () => ({ AppEmptyState: 'Empty' }));
 jest.mock('@/components/AggregatedRecordItem', () => ({ AggregatedRecordItem: 'Record' }));
 jest.mock('@/components/AppFormField', () => ({ AppFormField: 'Field' }));
@@ -566,6 +569,9 @@ it('loads a negative order as returns and releases each saved partial receipt be
   expect(root.root.findByType(FlatList).props.data[0]).toMatchObject({
     requiredQuantity: 10000, scannedQuantity: 8000, remainingQuantity: 2000, status: 'partial',
   });
+  const progress = root.root.findByType(FlatList).findAllByType(Text).map(node => node.props.children).flat().join('');
+  expect(progress).toContain(`应退 ${(10000).toLocaleString()} / 已收 ${(8000).toLocaleString()}`);
+  expect(progress).toContain(`待收 ${(2000).toLocaleString()} · 进行中`);
   expect(useToast().showToast).toHaveBeenCalledWith(expect.stringContaining('本次已放行'), 'success');
 });
 
@@ -3534,6 +3540,18 @@ it('protects the actual material write even when this scan refreshed an expired 
   await tick();
 });
 
+it('keeps a single scrolling list and reserves the bottom inset before and after loading an order', async () => {
+  const screen = root.root.findByType('Screen' as never);
+  expect(screen.props.disableAutoScroll).toBe(true);
+  expect(screen.props.safeAreaEdges).not.toContain('bottom');
+  expect(screen.props.style.paddingBottom).toBe(24);
+  const list = () => screen.findByType(FlatList).props;
+  expect(list().ListEmptyComponent.props.title).toBe('等待出库单');
+  await scan(no);
+  expect(list().ListEmptyComponent.props.title).toBe('ERP单据无明细');
+  expect(list()).toMatchObject({ keyboardShouldPersistTaps: 'handled', initialNumToRender: 12, windowSize: 7 });
+});
+
 it('keeps the work list from rendering for unsubmitted scanner text edits', async () => {
   await scan(no);
   const alertHook = jest.mocked(useCustomAlert);
@@ -3551,6 +3569,18 @@ it('keeps the work list from rendering for unsubmitted scanner text edits', asyn
     renderList.mockRestore();
     alertHook.mockImplementation(savedHook);
   }
+});
+
+it('shows the combined outbound quantity and original ERP line count on a single card', async () => {
+  const base = voucher(100);
+  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValue({ ...base, lines: [base.lines[0], { ...base.lines[0] }] });
+  await scan(no);
+  const list = root.root.findByType(FlatList);
+  expect(list.findAllByType(AppPressable)).toHaveLength(1);
+  const text = list.findAllByType(Text).map(node => node.props.children).flat().join('');
+  expect(text).toContain('ERP 2 行合并');
+  expect(text).toContain('应出 200 / 已扫 0');
+  expect(text).toContain('剩余 200 · 待扫');
 });
 
 it('renders only the expanded ERP row when its sibling rows stay collapsed', async () => {

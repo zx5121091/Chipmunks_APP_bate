@@ -3,7 +3,7 @@ import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { AppModal as Modal } from '@/components/AppModal';
 import React, { useState, useCallback, useEffect, useRef, useMemo } from 'react';
-import { View, Text, Platform, FlatList, type TextInput } from 'react-native';
+import { View, Text, type TextInput } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import { useConfirmedRouteExit } from '@/hooks/useConfirmedRouteExit';
 import { AppIcon } from '@/components/AppIcon';
@@ -16,7 +16,7 @@ import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalViewport } from '@/components/AppModalViewport';
 import { AppFormField } from '@/components/AppFormField';
 import { IntegerInput } from '@/components/IntegerInput';
-import { AppEmptyState } from '@/components/AppEmptyState';
+import { WarehouseScanList } from '@/components/WarehouseScanList';
 import { AggregatedRecordItem } from '@/components/AggregatedRecordItem';
 import {
   UiPageHeader,
@@ -159,6 +159,8 @@ const getInventoryWarehouseForAccount = (account: ErpAccountConfig): Warehouse =
 
 const getDraftScopeKey = (accountKey: ErpAccountKey, warehouseId: string): string =>
   `${accountKey}::${warehouseId}`;
+
+const ACTUAL_QUANTITY_HINT = '请输入大于 0 的整数';
 
 const createQuantityModalStyles = (theme: Theme) => ({
   modalOverlay: {
@@ -1038,9 +1040,9 @@ export default function InventoryScreen() {
   const handleConfirmQuantity = async () => {
     if (!editingRecord || saveInProgressRef.current || accountSwitchInProgressRef.current) return;
 
-    const qty = parseQuantity(quantityInput, { min: 0 });
+    const qty = parseQuantity(quantityInput, { min: 1 });
     if (qty === null) {
-      setQuantityError('请输入大于或等于 0 的整数');
+      setQuantityError(ACTUAL_QUANTITY_HINT);
       return;
     }
 
@@ -1617,18 +1619,9 @@ export default function InventoryScreen() {
     []
   );
 
-  const recordListEmpty = useMemo(() => (
-    <AppEmptyState
-      icon="package"
-      title="暂无扫描记录"
-      description="盘点扫码后的记录会在这里显示"
-      compact
-      style={styles.empty}
-    />
-  ), [styles.empty]);
-
   return (
     <Screen
+      disableAutoScroll
       backgroundColor={theme.backgroundRoot}
       statusBarStyle={isDark ? 'light' : 'dark'}
       safeAreaEdges={['top', 'left', 'right']}
@@ -1691,21 +1684,14 @@ export default function InventoryScreen() {
 
         {/* 物料列表 */}
         <WarehouseWorkPanel title="扫描记录" count={modelCountLabel}>
-          <FlatList
-            style={styles.list}
-            contentContainerStyle={
-              aggregatedRecords.length === 0 ? styles.listEmptyContent : styles.listContent
-            }
+          <WarehouseScanList
+            styles={styles}
             data={aggregatedRecords}
             renderItem={renderAggregatedRecord}
             keyExtractor={aggregatedRecordKeyExtractor}
             extraData={inventoryListState}
-            keyboardShouldPersistTaps="handled"
-            initialNumToRender={12}
-            maxToRenderPerBatch={16}
-            windowSize={7}
-            removeClippedSubviews={Platform.OS === 'android'}
-            ListEmptyComponent={recordListEmpty}
+            emptyTitle="暂无扫描记录"
+            emptyDescription="盘点扫码后的记录会在这里显示"
           />
 
           {/* 操作按钮 */}
@@ -1764,9 +1750,12 @@ export default function InventoryScreen() {
                     accessibilityLabel="实际数量"
                     value={quantityInput}
                     editable={!saving}
-                    onChangeText={(value) => { setQuantityInput(value); setQuantityError(''); }}
+                    onChangeText={(value) => {
+                      setQuantityInput(value);
+                      setQuantityError(value && parseQuantity(value, { min: 1 }) === null ? ACTUAL_QUANTITY_HINT : '');
+                    }}
                     onSubmitEditing={() => void handleConfirmQuantity()}
-                    placeholder="实际数量"
+                    placeholder={ACTUAL_QUANTITY_HINT}
                     returnKeyType="done"
                   />
                   {quantityError ? (

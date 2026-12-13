@@ -1,3 +1,5 @@
+import { createErpProgressStyles } from '@/components/ErpProgressCard';
+import { createWarehouseScanListStyles } from '@/components/WarehouseScanList';
 import { Dimensions, StyleSheet } from 'react-native';
 import { withAlpha } from '@/utils/colors';
 import { Spacing, BorderRadius, BorderWidth, Theme, Typography } from '@/constants/theme';
@@ -34,18 +36,7 @@ export const createStyles = (theme: Theme) => {
     textAlign: 'center',
   },
 
-  list: {
-    flex: 1,
-  },
-
-  listContent: {
-    paddingBottom: isCompactScreen ? Spacing.sm : Spacing.md,
-  },
-
-  listEmptyContent: {
-    flexGrow: 1,
-    justifyContent: 'center',
-  },
+  ...createWarehouseScanListStyles({ compact: isCompactScreen }),
 
   // 聚合项容器
   itemContainer: {
@@ -121,90 +112,13 @@ export const createStyles = (theme: Theme) => {
     lineHeight: Typography.small.lineHeight,
   },
 
-  erpLineCard: {
-    marginHorizontal: isCompactScreen ? Spacing.xs : Spacing.sm,
-    marginTop: Spacing.xs,
-    borderRadius: UI_REDESIGN_TOKENS.radius.control,
-    backgroundColor: theme.backgroundDefault,
-    borderWidth: BorderWidth.thin,
-    borderColor: theme.borderLight,
-    overflow: 'hidden',
-  },
-
-  erpLineMain: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: isCompactScreen ? Spacing.sm : Spacing.md,
-    paddingHorizontal: isCompactScreen ? Spacing.xs + 2 : Spacing.sm,
-    gap: Spacing.xs,
-  },
-
-  erpLineContent: {
-    flex: 1,
-    minWidth: 0,
-  },
-
-  erpLineCode: {
-    ...Typography.smallMedium,
-    color: theme.textPrimary,
-    flex: 1,
-    minWidth: 0,
-    flexShrink: 1,
-  },
-
-  erpLineMergeHint: {
-    ...Typography.caption,
-    color: theme.textSecondary,
-    marginTop: 2,
-  },
-
-  erpLineProgressTrack: {
-    height: 5,
-    flexDirection: 'row',
-    backgroundColor: theme.backgroundTertiary,
-    borderRadius: BorderRadius.full,
-    overflow: 'hidden',
-    marginTop: Spacing.xs,
-  },
-
-  erpLineProgressFill: {
-    minWidth: 0,
-  },
-
-  erpLineMetaRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    justifyContent: 'space-between',
-    gap: Spacing.sm,
-    marginTop: Spacing.xs,
-  },
-
-  erpLineMetaText: {
-    ...Typography.caption,
-    color: theme.textMuted,
-    minWidth: 0,
-    flexShrink: 1,
-  },
-
-  erpLineDetails: {
-    backgroundColor: theme.backgroundTertiary,
-    paddingHorizontal: isCompactScreen ? Spacing.xs : Spacing.sm,
-    paddingVertical: isCompactScreen ? 6 : Spacing.xs,
-  },
+  ...createErpProgressStyles(theme, isCompactScreen),
 
   erpLineDetailItem: {
     paddingVertical: isCompactScreen ? Spacing.xs + 2 : Spacing.sm,
     paddingHorizontal: isCompactScreen ? Spacing.xs : Spacing.sm,
     borderBottomWidth: 1,
     borderBottomColor: theme.borderLight,
-  },
-
-  erpLineEmptyText: {
-    ...Typography.caption,
-    color: theme.textMuted,
-    paddingVertical: Spacing.xs,
-    textAlign: 'center',
   },
 
   modalOverlay: {
@@ -301,11 +215,6 @@ export const createStyles = (theme: Theme) => {
   unpackNotesInput: {
     minHeight: 76,
     textAlignVertical: 'top',
-  },
-
-  empty: {
-    alignItems: 'center',
-    paddingVertical: Spacing.lg,
   },
 
   pickerItem: {

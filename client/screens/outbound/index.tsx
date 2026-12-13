@@ -1,13 +1,13 @@
 import { UiInput } from '@/components/UiInput';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { useScannerSession } from '@/hooks/useScannerSession';
-import { MotionChevron } from '@/components/AppMotion';
-import { MotionCollapse } from '@/components/AppMotion';
+import { ErpProgressCard } from '@/components/ErpProgressCard';
 import { MotionPresence } from '@/components/AppMotion';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { AppModal as Modal } from '@/components/AppModal';
 import { memo, type ReactElement, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
-import { View, Text, FlatList, Platform, ScrollView, BackHandler } from 'react-native';
+import { View, Text, Platform, ScrollView, BackHandler } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect, useNavigation } from 'expo-router';
 import { useConfirmedRouteExit } from '@/hooks/useConfirmedRouteExit';
 import { workDraftStorage as AsyncStorage } from '@/utils/workDraftIsolation';
@@ -29,6 +29,7 @@ import { useTheme } from '@/hooks/useTheme';
 import type { Theme } from '@/constants/theme';
 import { Screen } from '@/components/Screen';
 import { AppEmptyState } from '@/components/AppEmptyState';
+import { WarehouseScanList } from '@/components/WarehouseScanList';
 import { AggregatedRecordItem } from '@/components/AggregatedRecordItem';
 import { AppFormField } from '@/components/AppFormField';
 import { AppModalActions } from '@/components/AppModalActions';
@@ -697,76 +698,26 @@ const OutboundErpLineRow = memo(function OutboundErpLineRow({
   }, [item.scannedItems]);
   const title = internalSpecification || (hasInternalLabel && item.sourceLineCount === 0
     ? item.inventoryCode : item.specification) || '物料明细';
-  const progressRatio =
-    item.requiredQuantity > 0
-      ? Math.min(1, Math.max(0, item.scannedQuantity / item.requiredQuantity))
-      : 0;
-  const statusMeta =
-    item.status === 'unmatched'
-      ? { label: item.inventoryCode ? '不在本单' : '缺少存货编码', color: theme.error }
-      : item.status === 'invalid'
-        ? { label: '数据异常', color: theme.error }
-      : item.status === 'complete'
-      ? { label: '完成', color: theme.success }
-      : item.status === 'over'
-        ? { label: '超量', color: theme.error }
-        : item.status === 'partial'
-          ? { label: '进行中', color: theme.primary }
-          : { label: '待扫', color: theme.textMuted };
-
   return (
-    <View style={styles.erpLineCard}>
-      <TouchableOpacity
-        style={styles.erpLineMain}
-        activeOpacity={0.86}
-        onPress={() => toggleExpand(item.key)}
-      >
-        <View style={styles.erpLineContent}>
-          <Text style={styles.erpLineCode} numberOfLines={isExpanded && hasInternalLabel ? undefined : 2} ellipsizeMode="tail">
-            {title}
-          </Text>
-          {item.sourceLineCount > 1 ? (
-            <Text style={styles.erpLineMergeHint}>
-              ERP {item.sourceLineCount} 行合并
-            </Text>
-          ) : null}
-          <View style={styles.erpLineProgressTrack}>
-            <View
-              style={[
-                styles.erpLineProgressFill,
-                { backgroundColor: statusMeta.color, flex: progressRatio },
-              ]}
-            />
-            <View style={{ flex: 1 - progressRatio }} />
-          </View>
-          <View style={styles.erpLineMetaRow}>
-            <Text style={styles.erpLineMetaText}>
-              {isSalesReturn ? '应退' : '应出'} {item.requiredQuantity.toLocaleString()} / {isSalesReturn ? '已收' : '已扫'}{' '}
-              {item.scannedQuantity.toLocaleString()}
-            </Text>
-            <Text style={[styles.erpLineMetaText, { color: statusMeta.color }]}>
-              {isSalesReturn ? '待收' : '剩余'} {Math.max(0, item.remainingQuantity).toLocaleString()} · {statusMeta.label}
-            </Text>
-          </View>
-        </View>
-        <MotionChevron expanded={Boolean(isExpanded)} collapsed="down" size={17} color={theme.textMuted} />
-      </TouchableOpacity>
-
-      {<MotionCollapse open={Boolean(isExpanded)}>{isExpanded ? (
-        <View style={styles.erpLineDetails}>
-          {item.scannedItems.length > 0 ? (
-            item.scannedItems.map(renderErpLineDetail)
-          ) : (
-            <Text style={styles.erpLineEmptyText}>暂无已扫明细</Text>
-          )}
-        </View>
-      ) : null}</MotionCollapse>}
-    </View>
+    <ErpProgressCard
+      operation={isSalesReturn ? 'return' : 'outbound'}
+      item={item}
+      title={title}
+      expandTitle={hasInternalLabel}
+      sourceLineCount={item.sourceLineCount}
+      isExpanded={isExpanded}
+      toggleExpand={toggleExpand}
+      theme={theme}
+      styles={styles}
+      records={item.scannedItems}
+      renderDetail={renderErpLineDetail}
+    />
   );
 });
 
 export default function PDAScanScreen() {
   const { theme, isDark } = useTheme();
+  const { bottom } = useSafeAreaInsets();
   const styles = useResponsiveStyles(theme, createStyles);
   const router = useSafeRouter();
   const navigation = useNavigation();
@@ -3647,27 +3598,14 @@ export default function PDAScanScreen() {
     });
   }, [initializationError, isCurrentSession, isErpVoucherVerified, notifyToast, pausePendingScans, trackWrite]);
 
-  const erpListEmpty = useMemo(() => (
-    <AppEmptyState
-      icon="package"
-      title="ERP单据无明细"
-      description="请确认销售出库单是否已有物料行"
-      compact
-      style={styles.empty}
-    />
-  ), [styles.empty]);
-  const recordListEmpty = useMemo(() => (
-    <AppEmptyState
-      icon="package"
-      title={!orderNo ? '等待出库单' : '暂无物料'}
-      description={!orderNo ? '先扫描销售出库单号' : '继续扫描物料二维码'}
-      compact
-      style={styles.empty}
-    />
-  ), [orderNo, styles.empty]);
-
   return (
-    <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
+    <Screen
+      disableAutoScroll
+      backgroundColor={theme.backgroundRoot}
+      statusBarStyle={isDark ? 'light' : 'dark'}
+      safeAreaEdges={['top', 'left', 'right']}
+      style={{ paddingBottom: bottom }}
+    >
       <View style={styles.container}>
         <WarehouseWorkHeader>
           <UiPageHeader
@@ -3754,38 +3692,24 @@ export default function PDAScanScreen() {
             : `${aggregateTotals.modelCount} 型号 / ${aggregateTotals.totalQuantity.toLocaleString()} PCS`}
         >
           {erpVoucher ? (
-            <FlatList
+            <WarehouseScanList
+              styles={styles}
               data={erpLineProgressItems}
               keyExtractor={erpLineKeyExtractor}
               renderItem={renderErpLineProgress}
               extraData={expandedGroups}
-              style={styles.list}
-              contentContainerStyle={
-                erpLineProgressItems.length === 0 ? styles.listEmptyContent : styles.listContent
-              }
-              initialNumToRender={12}
-              maxToRenderPerBatch={16}
-              windowSize={7}
-              removeClippedSubviews={Platform.OS === 'android'}
-              keyboardShouldPersistTaps="handled"
-              ListEmptyComponent={erpListEmpty}
+              emptyTitle="ERP单据无明细"
+              emptyDescription="请确认销售出库单是否已有物料行"
             />
           ) : (
-            <FlatList
+            <WarehouseScanList
+              styles={styles}
               data={aggregateMaterials}
               keyExtractor={aggregatedGroupKeyExtractor}
               renderItem={renderAggregatedGroup}
               extraData={expandedGroups}
-              style={styles.list}
-              contentContainerStyle={
-                scanRecords.length === 0 ? styles.listEmptyContent : styles.listContent
-              }
-              initialNumToRender={12}
-              maxToRenderPerBatch={16}
-              windowSize={7}
-              removeClippedSubviews={Platform.OS === 'android'}
-              keyboardShouldPersistTaps="handled"
-              ListEmptyComponent={recordListEmpty}
+              emptyTitle={!orderNo ? '等待出库单' : '暂无物料'}
+              emptyDescription={!orderNo ? '先扫描销售出库单号' : '继续扫描物料二维码'}
             />
           )}
         </WarehouseWorkPanel>

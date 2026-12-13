@@ -71,6 +71,10 @@ it('keeps ERP verification separate from the shared sync assistant connection', 
   await render({ erpStatus: 'verified' });
   await publish({ config, status: 'disconnected' });
   expect(statusTexts()).toEqual(['ERP单据 已核验', '同步助手 未连接']);
+  await publish({ config, status: 'error' });
+  expect(statusTexts()).toEqual(['ERP单据 已核验', '同步助手 未连接']);
+  const views = root!.root.findAllByType(View).map(node => StyleSheet.flatten(node.props.style));
+  expect(views).toContainEqual(expect.objectContaining({ backgroundColor: Colors.light.error }));
   expect(mockListeners.size).toBe(1);
   await act(async () => root!.unmount());
   root = undefined;

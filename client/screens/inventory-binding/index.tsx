@@ -11,7 +11,7 @@ import * as Sharing from 'expo-sharing';
 import * as XLSX from 'xlsx';
 import { AppIcon } from '@/components/AppIcon';
 import { useTheme } from '@/hooks/useTheme';
-import { AnimatedButton } from '@/components/AnimatedButton';
+import { UiPagination } from '@/components/UiPagination';
 import { Screen } from '@/components/Screen';
 import { AppModalActions } from '@/components/AppModalActions';
 import { AppModalCard } from '@/components/AppModalCard';
@@ -529,16 +529,6 @@ export default function InventoryBindingScreen() {
     await loadBindings(1, '');
   }, [loadBindings]);
 
-  const handlePrevPage = useCallback(async () => {
-    if (currentPage <= 1) return;
-    await loadBindings(currentPage - 1, searchKeyword);
-  }, [currentPage, loadBindings, searchKeyword]);
-
-  const handleNextPage = useCallback(async () => {
-    if (currentPage >= totalPages) return;
-    await loadBindings(currentPage + 1, searchKeyword);
-  }, [currentPage, loadBindings, searchKeyword, totalPages]);
-
   // 空状态组件
   const renderEmptyState = useCallback(
     () => (
@@ -640,57 +630,13 @@ export default function InventoryBindingScreen() {
           }
           ListFooterComponent={
             totalCount > 0 ? (
-              <View style={styles.paginationBar}>
-                <AnimatedButton
-                  containerStyle={styles.paginationBtnWrap}
-                  style={[styles.paginationBtn, currentPage <= 1 && styles.paginationBtnDisabled]}
-                  disabled={currentPage <= 1 || loading}
-                  onPress={() => {
-                    void handlePrevPage();
-                  }}
-                  activeScale={0.95}
-                >
-                  <Text
-                    numberOfLines={1} adjustsFontSizeToFit
-                    style={[
-                      styles.paginationBtnText,
-                      currentPage <= 1 && styles.paginationBtnTextDisabled,
-                    ]}
-                  >
-                    上一页
-                  </Text>
-                </AnimatedButton>
-
-                <View style={styles.paginationInfo}>
-                  <Text style={styles.paginationInfoText}>
-                    {currentPage} / {totalPages}
-                  </Text>
-                  <Text style={styles.paginationInfoSubText}>共 {totalCount} 条</Text>
-                </View>
-
-                <AnimatedButton
-                  containerStyle={styles.paginationBtnWrap}
-                  style={[
-                    styles.paginationBtn,
-                    currentPage >= totalPages && styles.paginationBtnDisabled,
-                  ]}
-                  disabled={currentPage >= totalPages || loading}
-                  onPress={() => {
-                    void handleNextPage();
-                  }}
-                  activeScale={0.95}
-                >
-                  <Text
-                    numberOfLines={1} adjustsFontSizeToFit
-                    style={[
-                      styles.paginationBtnText,
-                      currentPage >= totalPages && styles.paginationBtnTextDisabled,
-                    ]}
-                  >
-                    下一页
-                  </Text>
-                </AnimatedButton>
-              </View>
+              <UiPagination
+                page={currentPage}
+                totalPages={totalPages}
+                totalCount={totalCount}
+                loading={loading}
+                onPageChange={page => { void loadBindings(page, searchKeyword); }}
+              />
             ) : null
           }
         />

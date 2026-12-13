@@ -6,6 +6,7 @@ import { AppModalActions } from '@/components/AppModalActions';
 import { AppModalCard } from '@/components/AppModalCard';
 import { useCustomAlert } from '@/components/CustomAlert';
 import { UiToolbarButton } from '@/components/UiRedesign';
+import { UiSearchInput } from '@/components/UiSearchInput';
 import * as database from '@/utils/database';
 
 jest.mock('@/utils/feedback', () => ({ feedbackDeleted: jest.fn() }));
@@ -199,6 +200,7 @@ it('prevents repeated assignment and every close route while the save is pending
   await mount('manage');
   await openUnassigned();
   await press(`分配供应商 ${unassignedBinding.inventory_code}`);
+  await type('搜索可分配的供应商', '极海');
   await press(`分配给供应商 ${suppliers[0].name}`);
   const save = footer().props.onPrimaryPress;
   await act(async () => { save(); save(); });
@@ -206,6 +208,7 @@ it('prevents repeated assignment and every close route while the save is pending
   expect(card().props.onClose).toBeUndefined();
   expect(footer().props.primaryDisabled).toBe(true);
   expect(footer().props.secondaryDisabled).toBe(true);
+  expect(button('清空可分配供应商搜索').props.disabled).toBe(true);
   await act(async () => { root!.root.findByType(Modal).props.onRequestClose(); footer().props.onSecondaryPress?.(); });
   expect(card().props.title).toBe('分配供应商');
   expect(onClose).not.toHaveBeenCalled();
@@ -304,10 +307,35 @@ it('searches extra versions and paginates unassigned materials without changing 
   await pressTool('下一页');
   expect(database.getInventoryBindingsPage).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2, supplierStatus: 'unassigned' }));
   expect(button('分配供应商 IC.CODE.10')).toBeDefined();
+  const readPage = jest.mocked(database.getInventoryBindingsPage);
+  readPage.mockClear();
   await type('搜索未绑定供应商的物料', ' V2 ');
+  expect(readPage).not.toHaveBeenCalled();
   await pressTool('查询');
   expect(database.getInventoryBindingsPage).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, keyword: 'V2', supplierStatus: 'unassigned' }));
   expect(button('分配供应商 IC.CODE.0')).toBeDefined();
+  await type('搜索未绑定供应商的物料', '尚未提交');
+  await pressTool('下一页');
+  expect(readPage).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2, keyword: 'V2', supplierStatus: 'unassigned' }));
+  await press('清空未绑定物料搜索');
+  expect(input('搜索未绑定供应商的物料').props.value).toBe('');
+  expect(readPage).toHaveBeenLastCalledWith({ page: 1, pageSize: 10, keyword: '', supplierStatus: 'unassigned' });
+  expect(readPage).toHaveBeenCalledTimes(3);
+  expect(database.assignInventoryBindingSupplier).not.toHaveBeenCalled();
+});
+
+it('clears the assignment filter locally without losing the selected supplier', async () => {
+  mockUnassignedRows();
+  await mount('manage');
+  await openUnassigned();
+  await press(`分配供应商 ${unassignedBinding.inventory_code}`);
+  await press('分配给供应商 极海科技');
+  jest.mocked(database.getInventoryBindingsPage).mockClear();
+  await type('搜索可分配的供应商', 'boya');
+  expect(button('分配给供应商 极海科技')).toBeUndefined();
+  await press('清空可分配供应商搜索');
+  expect(button('分配给供应商 极海科技').props.accessibilityState.selected).toBe(true);
+  expect(database.getInventoryBindingsPage).not.toHaveBeenCalled();
   expect(database.assignInventoryBindingSupplier).not.toHaveBeenCalled();
 });
 
@@ -338,7 +366,9 @@ it('filters locally and keeps catalogue maintenance out of the selection form', 
   expect(renderedOptions()).toHaveLength(2);
   await type('搜索供应商', '极海');
   expect(renderedOptions()).toHaveLength(1);
-  await type('搜索供应商', '');
+  expect(root!.root.findByType(UiSearchInput).props.value).toBe('极海');
+  await press('清空供应商搜索');
+  expect(input('搜索供应商').props.value).toBe('');
   expect(footer().props.secondaryLabel).toBeUndefined();
   expect(card().props.title).toBe('选择供应商');
   expect(renderedOptions()).toHaveLength(2);

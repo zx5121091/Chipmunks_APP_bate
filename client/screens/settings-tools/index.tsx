@@ -15,6 +15,7 @@ import { useTheme } from '@/hooks/useTheme';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { useSafeRouter, useSafeSearchParams } from '@/hooks/useSafeRouter';
 import { getSyncConnectionSnapshot, subscribeSyncConnection, refreshSyncConnection, saveSyncConnectionConfig } from '@/utils/syncConnection';
+import { getSyncStatusDisplay } from '@/components/syncStatusDisplay';
 import { getSyncConfigError, normalizeSyncConfig } from '@/utils/heartbeat';
 import { NETWORK_CONFIG, type SyncConfig } from '@/constants/config';
 import { describeBackupDiagnostic, readBackupDiagnostic } from '@/utils/backupDiagnostic';
@@ -35,8 +36,12 @@ export default function SettingsToolsScreen() {
   const [config, setConfig] = useState<SyncConfig>(() => snapshot.config || { ip: '', port: NETWORK_CONFIG.DEFAULT_PORT });
   const [diagnostic, setDiagnostic] = useState<ReturnType<typeof describeBackupDiagnostic> | null>(null);
   const [diagnosticReadFailed, setDiagnosticReadFailed] = useState(false);
-  const [error, setError] = useState('');
-  const [manualError, setManualError] = useState<{ at: 'fields' | 'detect'; message: string } | null>(null);
+  const [pageError, setPageError] = useState('');
+  const [connectionProblem, setConnectionProblem] = useState<{
+    at: 'fields' | 'detect' | 'scan';
+    message: string;
+    snapshotAtFailure?: typeof snapshot;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const [ready, setReady] = useState(mode !== 'sync' || !!snapshot.config);
   const [details, setDetails] = useState(false);
@@ -94,8 +99,8 @@ export default function SettingsToolsScreen() {
     active.current = true;
     busyRef.current = false;
     setBusy(false);
-    setError('');
-    setManualError(null);
+    setPageError('');
+    setConnectionProblem(null);
     setNotice('');
     if (mode === 'nas') {
       void readDiagnostic(false);
@@ -105,7 +110,7 @@ export default function SettingsToolsScreen() {
           if (!dirty.current) setConfig(getSyncConnectionSnapshot().config || { ip: '', port: NETWORK_CONFIG.DEFAULT_PORT });
           setReady(true);
         }
-      }).catch(() => { if (current) { setReady(true); setError('读取连接状态失败，请重新检测'); } });
+      }).catch(() => { if (current) { setReady(true); setPageError('读取连接状态失败，请重新检测'); } });
     }
     const resume = mode === 'nas' ? AppState.addEventListener('change', state => {
       if (state === 'active') void readDiagnostic(false);
@@ -120,37 +125,42 @@ export default function SettingsToolsScreen() {
 
   const change = (key: keyof SyncConfig, value: string) => {
     dirty.current = true;
-    setError('');
-    setManualError(null);
+    setPageError('');
+    setConnectionProblem(null);
     setNotice('');
     setConfig(previous => ({ ...previous, [key]: value }));
   };
   const detect = async (candidate: SyncConfig, source: 'manual' | 'scan') => {
     if (!active.current || busyRef.current || !ready) return;
     if (source === 'manual') Keyboard.dismiss();
-    setError('');
-    setManualError(null);
+    setPageError('');
+    setConnectionProblem(null);
     setNotice('');
     const normalized = normalizeSyncConfig(candidate);
     const validation = getSyncConfigError(normalized);
     if (validation) {
-      if (source === 'manual') setManualError({ at: 'fields', message: validation });
-      else setError(validation);
+      if (source === 'manual') setConnectionProblem({ at: 'fields', message: validation });
+      else setPageError(validation);
       return;
     }
     busyRef.current = true;
     setBusy(true);
     const expectedVisit = visit.current;
+    let verified = false;
     try {
       await verifySyncPairingConnection(normalized);
       if (!active.current || visit.current !== expectedVisit) return;
+      verified = true;
       await saveSyncConnectionConfig(normalized);
       if (active.current && visit.current === expectedVisit) { setConfig(normalized); dirty.current = false; setNotice('已连接电脑，配置已保存'); }
     } catch (failure) {
       if (active.current && visit.current === expectedVisit) {
         const message = failure instanceof Error ? failure.message : '连接失败，请重试';
-        if (source === 'manual') setManualError({ at: 'detect', message });
-        else setError(message);
+        setConnectionProblem({
+          at: source === 'manual' ? 'detect' : 'scan',
+          message,
+          snapshotAtFailure: verified ? undefined : getSyncConnectionSnapshot(),
+        });
       }
     } finally {
       if (active.current && visit.current === expectedVisit) { busyRef.current = false; setBusy(false); }
@@ -160,12 +170,12 @@ export default function SettingsToolsScreen() {
     clearScanTimer();
     setScanText(''); scanRef.current?.clear();
     if (busyRef.current || !active.current) return;
-    setManualError(null);
+    setConnectionProblem(null);
     try {
       const candidate = parseSyncPairingCode(raw);
       setConfig(candidate); dirty.current = true;
       void detect(candidate, 'scan');
-    } catch (failure) { setError(failure instanceof Error ? failure.message : '无法识别连接二维码'); setNotice(''); }
+    } catch (failure) { setPageError(failure instanceof Error ? failure.message : '无法识别连接二维码'); setNotice(''); }
   };
   const scanChanged = (raw: string) => {
     setScanText(raw); clearScanTimer();
@@ -175,20 +185,27 @@ export default function SettingsToolsScreen() {
     scanTimer.current = setTimeout(() => { if (active.current) scan(raw); }, 800);
   };
   const openBatterySettings = async () => {
-    setError('');
+    setPageError('');
     try {
       if (Platform.OS === 'android') {
         try { await IntentLauncher.startActivityAsync('android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS'); return; }
         catch { /* Some PDA systems only provide app settings. */ }
       }
       await Linking.openSettings();
-    } catch { if (active.current) setError('无法打开系统设置，请手动进入系统设置中的应用管理'); }
+    } catch { if (active.current) setPageError('无法打开系统设置，请手动进入系统设置中的应用管理'); }
   };
   const normalized = normalizeSyncConfig(config);
   const saved = snapshot.config;
   const same = normalized.ip === saved?.ip && normalized.port === saved?.port && (normalized.pairingKey || '') === (saved?.pairingKey || '');
-  const connected = same && snapshot.status === 'success';
   const checking = busy || (same && snapshot.status === 'testing');
+  // 新电脑只看本次检测。原电脑有更新的监测结果时，恢复显示最新状态。
+  const snapshotAtFailure = connectionProblem?.snapshotAtFailure;
+  const problem = same && snapshotAtFailure && snapshotAtFailure !== snapshot ? null : connectionProblem;
+  const manualError = problem?.at === 'scan' ? null : problem;
+  const error = pageError || (problem?.at === 'scan' ? problem.message : '');
+  const baseStatus = same ? snapshot.status : 'idle';
+  const status = checking ? 'testing' : problem?.snapshotAtFailure ? 'disconnected' : baseStatus;
+  const syncLabel = getSyncStatusDisplay({ config: normalized, status }, theme);
   const textStyle = { color: theme.textPrimary };
   const mutedStyle = { color: theme.textSecondary };
 
@@ -210,7 +227,7 @@ export default function SettingsToolsScreen() {
 
   return <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'} disableAutoScroll>
     <MotionContent contentKey={camera ? 'camera' : mode} direction="fade" style={{ flex: 1 }}>
-    {camera ? <SyncPairingCamera onClose={() => setCamera(false)} onError={() => { setCamera(false); setError('无法启动相机，请使用 PDA 扫描头，或检查系统相机权限'); }} onScan={raw => { setCamera(false); scan(raw); }} /> : <>
+    {camera ? <SyncPairingCamera onClose={() => setCamera(false)} onError={() => { setCamera(false); setPageError('无法启动相机，请使用 PDA 扫描头，或检查系统相机权限'); }} onScan={raw => { setCamera(false); scan(raw); }} /> : <>
     <UiPageHeader title={title} backLabel="返回设置" onBack={() => {
       if (router.canGoBack()) router.back(); else router.replace('/settings');
     }} />
@@ -226,9 +243,7 @@ export default function SettingsToolsScreen() {
             <Text style={[styles.label, textStyle]}>电脑连接</Text>
             <Text style={[styles.connectionNote, mutedStyle]}>与手机保持在同一网络</Text>
           </View>
-          <Text style={[styles.label, { color: connected ? theme.success : theme.textMuted }]}>
-            {checking ? '检测中…' : connected ? '已连接' : same && saved?.ip ? '未连接' : '待检测'}
-          </Text>
+          <Text style={[styles.label, { color: syncLabel.textColor }]}>{syncLabel.text}</Text>
         </View>
         <Text style={[styles.connectionNote, mutedStyle]}>点击电脑同步助手的服务地址，打开连接二维码。手机与电脑需在同一网络。</Text>
         <WarehouseScanInput inputRef={scanRef} accessibilityLabel="扫描电脑连接二维码" placeholder="扫描电脑连接二维码"

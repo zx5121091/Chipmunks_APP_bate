@@ -27,7 +27,7 @@ import {
   splitContentByRule,
   type QRCodeRule,
 } from '@/utils/database';
-import { visualizeScanCharacters } from '@/utils/ruleConditions';
+import { displayRuleSeparator } from '@/utils/ruleConditions';
 import { formatDateTime } from '@/utils/time';
 import { useCustomAlert } from '@/components/CustomAlert';
 import { rf } from '@/utils/responsive';
@@ -403,7 +403,7 @@ ${remarksContent ? `备注: ${remarksContent}\n` : ''}原始内容: ${record.raw
                 </Text>
               ))}
               <Text style={[styles.rawContentText, { marginTop: Spacing.xs, color: theme.textSecondary }]}>
-                共 {parts.length} 个字段（分隔符: &quot;{separator === ' ' ? '空格' : visualizeScanCharacters(separator)}&quot;）
+                共 {parts.length} 个字段（分隔符: &quot;{displayRuleSeparator(separator)}&quot;）
               </Text>
             </View>
           )}

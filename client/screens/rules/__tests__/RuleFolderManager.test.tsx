@@ -294,6 +294,8 @@ it('blocks saving a draft if the available folders changed while sorting', async
   const props = root.root.findByType(RuleFolderManager).props;
   const nextFolders = [...folders, { ...folders[0], id: 'other', name: '其他', displayOrder: 3 }];
   await act(async () => { root.update(<RuleFolderManager {...props} folders={nextFolders} />); });
+  expect(byLabel('上移文件夹极海').props.accessibilityState.disabled).toBe(true);
+  expect(byLabel('下移文件夹极海').props.accessibilityState.disabled).toBe(true);
   expect(actions().props.primaryDisabled).toBe(true);
   await act(async () => { actions().props.onPrimaryPress(); });
   expect(database.setRuleFoldersDisplayOrder).not.toHaveBeenCalled();

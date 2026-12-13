@@ -903,6 +903,51 @@ it.each([[320, 480, 1.3], [360, 640, 1]])('keeps the actual quantity editor comp
   expect(feedbackQuantityUpdated).toHaveBeenCalledTimes(1);
 });
 
+it('rejects zero on Enter and Save, then lets Enter save a positive quantity to the draft only', async () => {
+  await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
+  await scan();
+  await act(async () => { await jest.advanceTimersByTimeAsync(1); });
+  await openActualQuantityEditor();
+  const card = modalCard('修改实盘数量')!;
+  const input = card.findByType(TextInput);
+  const error = () => card.findAllByType(Text).find(node => node.props.accessibilityRole === 'alert');
+  const before = await AsyncStorage.getItem(DRAFT_KEY);
+
+  await act(async () => { input.props.onChangeText('0'); });
+  expect(error()?.props.children).toBe('请输入大于 0 的整数');
+  await act(async () => { input.props.onSubmitEditing(); });
+  expect(modalCard('修改实盘数量')).toBe(card);
+  expect(await AsyncStorage.getItem(DRAFT_KEY)).toBe(before);
+  await act(async () => { input.props.onChangeText('00'); });
+  await act(async () => { await card.findByType(AppModalActions).props.onPrimaryPress(); });
+  expect(error()?.props.children).toBe('请输入大于 0 的整数');
+  expect(records()[0].records[0].actualQuantity).toBe(10);
+  expect(await AsyncStorage.getItem(DRAFT_KEY)).toBe(before);
+  expect(feedbackQuantityUpdated).not.toHaveBeenCalled();
+
+  await act(async () => { input.props.onChangeText('100'); });
+  expect(error()).toBeUndefined();
+  await act(async () => { input.props.onSubmitEditing(); });
+  expect(records()[0].records[0].actualQuantity).toBe(100);
+  expect(JSON.parse((await AsyncStorage.getItem(DRAFT_KEY))!)[SCOPE][0].actualQuantity).toBe(100);
+  expect(feedbackQuantityUpdated).toHaveBeenCalledTimes(1);
+  expect(reconcileInventoryRecords).not.toHaveBeenCalled();
+  expect(generateCheckNo).not.toHaveBeenCalled();
+  expect(addInventoryCheckRecordsBatch).not.toHaveBeenCalled();
+});
+
+it('preserves a legacy zero in the draft when the quantity editor is cancelled', async () => {
+  const legacy = { id: 'legacy', traceCode: 'OLD', model: 'OLD', quantity: 10, actualQuantity: 0, scanTime: '2026-11-19' };
+  await AsyncStorage.setItem(DRAFT_KEY, JSON.stringify({ [SCOPE]: [legacy] }));
+  await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
+  await openActualQuantityEditor();
+  const card = modalCard('修改实盘数量')!;
+  expect(card.findByType(TextInput).props.value).toBe('0');
+  await act(async () => { card.findByType(AppModalActions).props.onSecondaryPress(); });
+  expect(records()[0].records[0].actualQuantity).toBe(0);
+  expect(JSON.parse((await AsyncStorage.getItem(DRAFT_KEY))!)[SCOPE][0]).toEqual(legacy);
+});
+
 it('keeps the original actual quantity and editor open if saving a quantity adjustment fails', async () => {
   await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
   await scan();
@@ -913,9 +958,9 @@ it('keeps the original actual quantity and editor open if saving a quantity adju
   const error = () => card.findAllByType(Text).find(node => node.props.accessibilityRole === 'alert');
   await act(async () => { input.props.onChangeText(''); });
   await act(async () => { await card.findByType(AppModalActions).props.onPrimaryPress(); });
-  expect(error()?.props.children).toBe('请输入大于或等于 0 的整数');
+  expect(error()?.props.children).toBe('请输入大于 0 的整数');
   expect(records()[0].records[0].actualQuantity).toBe(10);
-  await act(async () => { input.props.onChangeText('0'); });
+  await act(async () => { input.props.onChangeText('1'); });
   expect(error()).toBeUndefined();
   jest.spyOn(AsyncStorage, 'setItem').mockRejectedValueOnce(new Error('disk full'));
   await act(async () => { await card.findByType(AppModalActions).props.onPrimaryPress(); });
@@ -924,10 +969,10 @@ it('keeps the original actual quantity and editor open if saving a quantity adju
   expect(feedbackQuantityUpdated).not.toHaveBeenCalled();
   expect(feedbackError).toHaveBeenCalledWith('saveFailed');
   expect(error()?.props.children).toContain('原数量未修改');
-  expect(input.props.value).toBe('0');
+  expect(input.props.value).toBe('1');
   await act(async () => { await card.findByType(AppModalActions).props.onPrimaryPress(); });
-  expect(records()[0].records[0].actualQuantity).toBe(0);
-  expect(JSON.parse((await AsyncStorage.getItem(DRAFT_KEY))!)[SCOPE][0].actualQuantity).toBe(0);
+  expect(records()[0].records[0].actualQuantity).toBe(1);
+  expect(JSON.parse((await AsyncStorage.getItem(DRAFT_KEY))!)[SCOPE][0].actualQuantity).toBe(1);
 });
 
 it('submits a complete label after the 500ms quiet window without Enter', async () => {
@@ -1116,6 +1161,19 @@ it('discards unsubmitted text and cancels its debounce when leaving', async () =
   expect(mockNavigation.dispatch).toHaveBeenCalledTimes(1);
   expect(scanner().value).toBe('');
   expect(detectRule).not.toHaveBeenCalled();
+});
+
+it('keeps the inventory scroll owner and replaces the empty state with a scanned record', async () => {
+  await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
+  const screen = root.root.findByType('Screen' as never);
+  expect(screen.props.disableAutoScroll).toBe(true);
+  const list = screen.findByType(FlatList);
+  expect(list.props).toMatchObject({ keyboardShouldPersistTaps: 'handled', initialNumToRender: 12, windowSize: 7 });
+  expect(list.props.ListEmptyComponent.props.description).toBe('盘点扫码后的记录会在这里显示');
+  expect(records()).toHaveLength(0);
+  await scan();
+  expect(screen.findByType(FlatList)).toBe(list);
+  expect(records()).toHaveLength(1);
 });
 
 it('keeps the work list from rendering for unsubmitted scanner text edits', async () => {

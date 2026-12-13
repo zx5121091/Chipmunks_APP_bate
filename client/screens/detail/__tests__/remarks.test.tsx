@@ -79,6 +79,17 @@ afterEach(async () => {
   root = undefined;
 });
 
+it.each([
+  ['{}', '{…}', '{型号}{7}'],
+  ['\t', '制表符', '型号\t7'],
+  ['\x1E', 'RS', '型号\x1E7'],
+])('uses the rule editor label for %j while splitting the saved raw content', async (separator, label, raw) => {
+  jest.mocked(getMaterial).mockResolvedValue({ ...material(), raw_content: raw, separator, rule_id: 'removed' });
+  await renderScreen();
+  const lines = textValues().filter(Array.isArray).map(children => children.join(''));
+  expect(lines).toEqual(expect.arrayContaining(['[1] 型号', '[2] 7', `共 2 个字段（分隔符: "${label}"）`]));
+});
+
 it('keeps the saved separator and shows the original field numbers after a rule was removed', async () => {
   jest.mocked(getMaterial).mockResolvedValue({ ...material(), raw_content: '型号||批次||||7',
     separator: '||', rule_id: 'removed' });
