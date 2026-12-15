@@ -10,7 +10,7 @@ import { useAppMotion } from '@/hooks/useAppMotion';
 
 const ITEMS = [
   { name: 'index', label: '工作台', icon: 'home' },
-  { name: 'document-management', label: '单据', icon: 'file-text' },
+  { name: 'document-management', label: '单据', icon: 'documentTab' },
   { name: 'label-reprint', label: '标签打印', icon: 'printer' },
   { name: 'settings', label: '设置', icon: 'settings' },
 ] as const;

@@ -1,6 +1,8 @@
 import TestRenderer, { act } from 'react-test-renderer';
 import { TouchableOpacity } from 'react-native';
+import { Path } from 'react-native-svg';
 import { CommonActions, TabRouter } from 'expo-router/build/react-navigation/routers';
+import { iconGlyphs } from '@/constants/iconGlyphs';
 import { Colors } from '@/constants/theme';
 import { useTheme } from '@/hooks/useTheme';
 import { mainTabRouter } from '@/utils/mainTabRouter';
@@ -89,6 +91,24 @@ describe('main tab navigation', () => {
       renderer!.update(nav.renderBar());
     });
     expect(nav.state().routes[nav.state().index].name).toBe('index');
+  });
+
+  it.each(['light', 'dark'] as const)('shows the document icon state in %s theme', async colorScheme => {
+    const theme = Colors[colorScheme];
+    jest.mocked(useTheme).mockReturnValue({ theme, isDark: colorScheme === 'dark', colorScheme });
+    const nav = await createNavigator();
+    const paths = () => nav.buttons().find(button => button.props.accessibilityLabel === '单据')!
+      .findAllByType(Path);
+    expect(paths()).toHaveLength(1);
+    await nav.press('单据');
+    expect(paths()).toHaveLength(3);
+    expect(paths()[0].props).toMatchObject({
+      d: iconGlyphs.documentTab.fill, fill: theme.primary, fillOpacity: 0.16, stroke: 'none',
+    });
+    expect(paths()[1].props.d).toBe(iconGlyphs.documentTab.outline);
+    expect(paths()[2].props).toMatchObject({ d: iconGlyphs.documentTab.accent, stroke: theme.primary });
+    await nav.press('标签打印');
+    expect(paths()).toHaveLength(1);
   });
 
   it('does not navigate again when the selected page is tapped repeatedly', async () => {

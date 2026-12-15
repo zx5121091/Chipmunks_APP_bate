@@ -46,6 +46,11 @@ export const iconGlyphs = {
     accent: 'M9 21V13H15V21', fill: 'M3 10L12 2.5L21 10V21H3Z',
   },
   'file-text': documentLines,
+  documentTab: {
+    outline: file,
+    accent: 'M8 12H16M8 16H14',
+    fill: 'M6 2.5H14L20 8.5V19.5Q20 21.5 18 21.5H6Q4 21.5 4 19.5V4.5Q4 2.5 6 2.5Z',
+  },
   printer: {
     outline: 'M6 17H4Q2 17 2 15V10Q2 8 4 8H20Q22 8 22 10V15Q22 17 20 17H18M6 8V3H18V8',
     accent: 'M6 14H18V21H6ZM17 11H18', fill: 'M3 8H21V16H18V14H6V16H3Z',
