@@ -15,7 +15,8 @@ export type AppliedUpdate = { id: string; appliedAt: string; notes: string };
 export const updateNotes = (manifest: unknown): string => {
   const wrapper = manifest as { manifest?: unknown } | undefined;
   const value = (wrapper?.manifest || manifest) as { extra?: { warehouseUpdate?: { notes?: string } } } | undefined;
-  return value?.extra?.warehouseUpdate?.notes || '';
+  const notes = value?.extra?.warehouseUpdate?.notes;
+  return typeof notes === 'string' ? notes : '';
 };
 type UpdateIdentity = { updateId?: string | null; createdAt?: Date | null };
 const isCurrentOrOlderUpdate = (candidate: UpdateIdentity, running: UpdateIdentity): boolean => {
@@ -23,14 +24,22 @@ const isCurrentOrOlderUpdate = (candidate: UpdateIdentity, running: UpdateIdenti
   return Boolean(candidate.createdAt && running.createdAt && candidate.createdAt.getTime() <= running.createdAt.getTime());
 };
 
-type PendingState = { isUpdatePending: boolean; downloadedUpdate?: { type?: string; updateId?: string; createdAt?: Date; manifest?: unknown }; currentlyRunning?: UpdateIdentity };
-export function getPendingOtaUpdate(state: PendingState) {
-  const pending = state.downloadedUpdate;
-  if (!state.isUpdatePending || !pending?.updateId || pending.type === 'rollback') return null;
-  return isCurrentOrOlderUpdate(pending, {
-    updateId: state.currentlyRunning?.updateId || Updates.updateId,
-    createdAt: state.currentlyRunning?.createdAt || Updates.createdAt,
-  }) ? null : pending;
+type OtaCandidate = { type?: string; updateId?: string; createdAt?: Date; manifest?: unknown };
+function newerUpdate(candidate?: OtaCandidate, running?: UpdateIdentity) {
+  if (!candidate?.updateId || candidate.type === 'rollback') return null;
+  return isCurrentOrOlderUpdate(candidate, {
+    updateId: running?.updateId || Updates.updateId,
+    createdAt: running?.createdAt || Updates.createdAt,
+  }) ? null : candidate;
+}
+export function getPendingOtaUpdate(state: {
+  isUpdatePending: boolean; downloadedUpdate?: OtaCandidate; currentlyRunning?: UpdateIdentity;
+}) {
+  return state.isUpdatePending ? newerUpdate(state.downloadedUpdate, state.currentlyRunning) : null;
+}
+export function getDownloadingOtaUpdate(state: ReturnType<typeof Updates.useUpdates>) {
+  return state.isDownloading && state.isUpdateAvailable
+    ? newerUpdate(state.availableUpdate, state.currentlyRunning) : null;
 }
 let noticeQueue: Promise<unknown> = Promise.resolve();
 export function claimOtaNotice(kind: 'ready' | 'applied', id: string): Promise<boolean> {
