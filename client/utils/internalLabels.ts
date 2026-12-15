@@ -52,8 +52,9 @@ export async function createInternalLabelTasks(
   if (!quantities.length || quantities.some(quantity => !Number.isSafeInteger(quantity) || quantity <= 0)) {
     throw new Error('每包数量必须是大于 0 的整数');
   }
-  if (quantities.reduce((sum, quantity) => sum + quantity, 0) !== stock.quantity) {
-    throw new Error('分配数量与 ERP 现存量有差额，请核对后再打印');
+  // Other packages may already carry a usable supplier QR or an internal label.
+  if (quantities.reduce((sum, quantity) => sum + quantity, 0) > stock.quantity) {
+    throw new Error('本次建标数量超出 ERP 现存量，请核对后再打印');
   }
   const entries = quantities.map(quantity => {
     const label: InternalLabelPackage = { ...stock, quantity, packageId: generateInternalLabelPackageId(), revision: 1 };

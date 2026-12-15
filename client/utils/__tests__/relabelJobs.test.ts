@@ -52,6 +52,40 @@ it.each(['retry', 'printed'] as const)('resumes uncertain copies with %s and nev
   expect(ids).toEqual((action === 'retry' ? [1, 2, 2, 3] : [1, 2, 3]).map(i => job.id + '-' + i));
 });
 
+it('keeps each LX and APM print template, P/N and QR when resuming two interrupted batches in reverse order', async () => {
+  const batch = (model: string, supplier: string, inventoryCode: string): LabelReprintRecord[] =>
+    [1, 2, 3].map(i => ({
+      model, supplier, inventory_code: inventoryCode, batch: 'LOT', package: 'QFN36', version: 'V1',
+      production_date: '2527', quantity: 20, trace_no: `T-${i}`, source_no: `BOX-${i}`,
+      source_qr: `${model}/LOT/QFN36/V1/20/2527/T-${i}/BOX-${i}`,
+    }));
+  const pending = new Map<string, LabelReprintRecord[]>();
+  const submit = jest.mocked(submitLabelReprint);
+  for (const parts of [
+    batch('LX32F003F6P6', '珠海领芯科技有限公司', 'IC.00000742.00'),
+    batch('APM32F402TBU7', '珠海极海半导体有限公司', 'IC.00000991.00'),
+  ]) {
+    const job = await stageRelabelJob(parts);
+    pending.set(job.id, parts);
+    submit.mockImplementationOnce(async t => ({ ...t, status: 'submitted' }))
+      .mockImplementationOnce(async t => ({ ...t, status: 'failed', resultUnknown: true, lastError: '断线' }));
+    await expect(runRelabelJob(job, 'continue', {})).resolves.toMatchObject({ next: 1, state: 'unknown' });
+    expect(mockValues.get('relabel_records_v1:' + job.id)).toBe(JSON.stringify(parts));
+  }
+
+  const reopened = await loadRelabelJobs();
+  for (const [id, parts] of [...pending].reverse()) {
+    const stored = reopened.find(job => job.id === id)!;
+    await expect(runRelabelJob(stored, 'retry', {})).resolves.toMatchObject({ state: 'done' });
+    expect(preflightRelabel).toHaveBeenLastCalledWith(parts.slice(1), {}, 1);
+    const sent = submit.mock.calls.map(([task]) => task).filter(task => task.id.startsWith(id + '-'));
+    expect(sent).toMatchObject([0, 1, 1, 2].map(i => ({
+      id: `${id}-${i + 1}`, model: parts[i].model, supplier: parts[i].supplier,
+      sourceQr: parts[i].source_qr, record: parts[i],
+    })));
+  }
+});
+
 it('stages the immutable payload and its cursor in one storage change', async () => {
   const job = await stageRelabelJob(records);
   expect(changePortableEntries).toHaveBeenCalledTimes(1);

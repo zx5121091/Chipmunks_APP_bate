@@ -214,7 +214,7 @@ it('persists internal labels, checks their revision and keeps equal-quantity pac
   const printing: typeof import('../labelReprint') = require('../labelReprint');
   const stock = { accountKey: account, warehouseName: warehouse.name, warehouseCode: '001',
     inventoryCode: 'RES.01120042.00', inventoryName: '贴片电阻', specification: '12KΩ,±1%,0402', quantity: 477 } as const;
-  await expect(labels.createInternalLabelTasks(stock, [200, 200])).rejects.toThrow('有差额');
+  await expect(labels.createInternalLabelTasks(stock, [200, 200, 78])).rejects.toThrow('超出 ERP 现存量');
   const [first, second, third] = await labels.createInternalLabelTasks(stock, [200, 200, 77]);
   expect(new Set([first.internalPackageId, second.internalPackageId, third.internalPackageId]).size).toBe(3);
   expect(await labels.findExistingInternalLabelPackage(stock)).toBe(true);

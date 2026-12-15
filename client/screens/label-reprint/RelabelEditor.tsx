@@ -9,7 +9,10 @@ import { IntegerInput } from '@/components/IntegerInput';
 import { UiToolbarButton } from '@/components/UiRedesign';
 import { Spacing } from '@/constants/theme';
 import { getInventoryBindingsByModel } from '@/utils/database';
-import { relabelRows, type RelabelDraft } from '@/utils/relabel';
+import { getApmLabelTemplate } from '@/utils/labelReprint';
+import {
+  isApmPartNumber, needsRelabelTarget, relabelRows, resolveRelabelTarget, type RelabelDraft, type RelabelTarget,
+} from '@/utils/relabel';
 import { useTheme } from '@/hooks/useTheme';
 import { createRelabelStyles, RELABEL_MAX_WIDTH } from './styles';
 import { RelabelKeyboardInsets } from './RelabelKeyboardInsets';
@@ -17,7 +20,7 @@ import { RelabelKeyboardInsets } from './RelabelKeyboardInsets';
 type Props = { draft: RelabelDraft; busy: boolean; error: string;
   onClose: () => void;
   onDraftChange: () => void;
-  onPrint: (values: string[], serialize: boolean, count: string) => void };
+  onPrint: (values: string[], serialize: boolean, count: string, target?: RelabelTarget) => void };
 
 export function RelabelEditor({ draft, busy, error, onClose, onDraftChange, onPrint }: Props) {
   const { theme } = useTheme();
@@ -45,8 +48,12 @@ export function RelabelEditor({ draft, busy, error, onClose, onDraftChange, onPr
   const [values, setValues] = useState(() => draft.fields.map(f => f.initial));
   const [serial, setSerial] = useState(false);
   const [count, setCount] = useState('1');
-  const [bindingResult, setBindingResult] = useState<{ model: string; note: string } | null>(null);
+  const [bindingResult, setBindingResult] = useState<{
+    model: string; version: string; note: string; target?: RelabelTarget;
+  } | null>(null);
+  const [retry, setRetry] = useState(0);
   const modelIndex = draft.fields.findIndex(f => f.field === 'model');
+  const versionIndex = draft.fields.findIndex(f => f.field === 'version');
   const fieldRows = useMemo(() => {
     const rows: number[][] = [];
     let unpaired: number[] | undefined;
@@ -65,18 +72,32 @@ export function RelabelEditor({ draft, busy, error, onClose, onDraftChange, onPr
     });
     return rows;
   }, [draft.fields, modelIndex]);
-  const model = values[modelIndex];
-  const bindingNote = model !== draft.source.model && bindingResult?.model === model ? bindingResult?.note : '';
+  const model = values[modelIndex] ?? '';
+  const version = values[versionIndex] ?? '';
+  const checkTarget = needsRelabelTarget(draft.source, model, version);
+  const current = bindingResult?.model === model && bindingResult.version === version ? bindingResult : null;
+  const bindingNote = current?.note ?? (checkTarget ? '正在核对打印模板…' : '');
+  const target = checkTarget ? current?.target : undefined;
   useEffect(() => {
-    if (!model?.trim() || model === draft.source.model) return;
+    if (!checkTarget && (!model.trim() || model === draft.source.model)) return;
     let active = true;
-    const timer = setTimeout(() => {
-      void getInventoryBindingsByModel(model.trim()).then(rows => {
-        if (active) setBindingResult({ model, note: rows.length ? '' : '该型号尚未绑定存货编码' });
-      }).catch(() => { if (active) setBindingResult({ model, note: '暂时无法查询物料绑定' }); });
+    const timer = setTimeout(async () => {
+      try {
+        if (checkTarget) {
+          const next = await resolveRelabelTarget(model, version, draft.source.quantityEditContext?.rule);
+          const pn = isApmPartNumber(version) ? version : next.inventoryCode;
+          const note = `打印模板：${getApmLabelTemplate(next.supplier)} · ${next.unverifiedPartNumber ? '通用绑定，请核对 ' : ''}P/N ${pn}`;
+          if (active) setBindingResult({ model, version, target: next, note });
+        } else {
+          const rows = await getInventoryBindingsByModel(model.trim());
+          if (active) setBindingResult({ model, version, note: rows.length ? '' : '该型号尚未绑定存货编码' });
+        }
+      } catch (cause) {
+        if (active) setBindingResult({ model, version, note: checkTarget && cause instanceof Error ? cause.message : '暂时无法查询物料绑定' });
+      }
     }, 250);
     return () => { active = false; clearTimeout(timer); };
-  }, [model, draft.source.model]);
+  }, [model, version, draft.source, checkTarget, retry, error]);
   const identifiers = draft.fields.flatMap((f, i) => (f.field === 'traceNo' || f.field === 'sourceNo') && values[i] ? [i] : []);
   const serialize = serial && identifiers.length > 0;
   let preview: string[][] = [];
@@ -85,19 +106,23 @@ export function RelabelEditor({ draft, busy, error, onClose, onDraftChange, onPr
   catch (e) { previewError = e instanceof Error ? e.message : '请核对编号'; }
   const change = (i: number, value: string) => {
     if (busy || values[i] === value) return;
+    if (i === modelIndex || i === versionIndex) setBindingResult(null);
     setValues(old => old.map((v, n) => n === i ? value : v));
     onDraftChange();
   };
   const renderField = (i: number, paired = false) => {
     const f = draft.fields[i];
+    const caption = i === versionIndex && getApmLabelTemplate(draft.source.supplier)
+      ? isApmPartNumber(version) ? 'P/N' : 'VER'
+      : f.caption;
     const changed = values[i] !== f.initial;
-    const input = { value: values[i], accessibilityLabel: f.caption, editable: !busy, selectTextOnFocus: true,
+    const input = { value: values[i], accessibilityLabel: caption, editable: !busy, selectTextOnFocus: true,
       onChangeText: (text: string) => change(i, text), style: [s.input, changed && s.changed] };
     return <View key={i} style={paired ? s.cell : s.full}>
-      <View style={s.line}><Text style={[s.caption, { width: captionWidth }]}>{f.caption}</Text>
+      <View style={s.line}><Text style={[s.caption, { width: captionWidth }]}>{caption}</Text>
         {f.field === 'quantity' ? <IntegerInput {...input} /> :
           <TextInput {...input} autoCapitalize="none" autoCorrect={false} underlineColorAndroid="transparent" />}</View>
-      {changed && <Pressable disabled={busy} accessibilityRole="button" accessibilityLabel={`恢复${f.caption}原值`}
+      {changed && <Pressable disabled={busy} accessibilityRole="button" accessibilityLabel={`恢复${caption}原值`}
         style={s.restoreField} onPress={() => change(i, f.initial)}>
         <Text style={s.note}>原值 {f.initial || '空'} · <Text style={s.restoreText}>恢复</Text></Text>
       </Pressable>}
@@ -114,7 +139,12 @@ export function RelabelEditor({ draft, busy, error, onClose, onDraftChange, onPr
           keyboardShouldPersistTaps="handled" keyboardDismissMode="none"
           showsVerticalScrollIndicator contentContainerStyle={s.grid}>
           {modelIndex >= 0 && renderField(modelIndex)}
-          {bindingNote ? <Text style={s.note}>{bindingNote}</Text> : null}
+          {checkTarget && current && !target ? (
+            <Pressable accessibilityRole="button" accessibilityLabel="重新核对物料绑定" style={s.restoreField}
+              disabled={busy} onPress={() => { setBindingResult(null); setRetry(n => n + 1); onDraftChange(); }}>
+              <Text style={s.error}>{bindingNote} · <Text style={s.restoreText}>重新核对</Text></Text>
+            </Pressable>
+          ) : bindingNote ? <Text accessibilityLiveRegion="polite" style={s.note}>{bindingNote}</Text> : null}
           {fieldRows.map(row => {
             const paired = !singleColumn && row.length === 2;
             return <View key={row[0]} style={paired ? s.pair : s.stack}>
@@ -147,9 +177,9 @@ export function RelabelEditor({ draft, busy, error, onClose, onDraftChange, onPr
                 onDraftChange();
               }} returnKeyType="done" onSubmitEditing={() => Keyboard.dismiss()} style={s.count} />
           </View>}
-          <UiToolbarButton compact primary loading={busy} disabled={busy || !!previewError} label={serialize ? `打印 ${count || '…'} 份` : '打印'}
+          <UiToolbarButton compact primary loading={busy} disabled={busy || !!previewError || (checkTarget && !target)} label={serialize ? `打印 ${count || '…'} 份` : '打印'}
             containerStyle={s.printSlot} style={s.printButton} labelStyle={s.actionText}
-            onPress={() => onPrint(values, serialize, count)} />
+            onPress={() => onPrint(values, serialize, count, target)} />
         </View>
         {!identifiers.length && <Text style={s.note}>此标签没有追溯码或箱号</Text>}
         {(error || previewError) ? <Text accessibilityLiveRegion="polite" style={s.error}>{error || previewError}</Text> : null}

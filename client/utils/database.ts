@@ -5529,7 +5529,7 @@ const requireInternalLabelWithDatabase = async (database: SQLite.SQLiteDatabase,
   const label = JSON.parse(row.label_json) as InternalLabelPackage;
   if (code.revision !== label.revision) {
     if (row.pending_job_id && code.revision === row.issued_revision) {
-      throw new Error('新版标签尚未启用，请在打印任务中确认换贴');
+      throw new Error('新版标签尚未启用，请到「标签打印」页确认换贴');
     }
     throw new Error('这张内部标签的版本已失效，请扫描当前有效标签');
   }
@@ -5540,7 +5540,7 @@ const requireInternalLabelWithDatabase = async (database: SQLite.SQLiteDatabase,
 };
 
 const assertInternalLabelReprintAvailable = (row: InternalLabelPackageRow): void => {
-  if (row.pending_job_id) throw new Error('该包已有待换贴的标签，请在打印任务中确认换贴或取消修改后再补打');
+  if (row.pending_job_id) throw new Error('该包已有待换贴的标签，请到「标签打印」页确认或取消换贴后再补打');
 };
 
 export const requireActiveInternalLabel = async (
@@ -5680,7 +5680,7 @@ export const stageInternalLabelCorrection = async (
   return writeInternalLabelChange('stageInternalLabelCorrection', async database => {
     const { label, row } = await requireInternalLabelWithDatabase(database, originalQr);
     await assertInternalLabelSourcePrintSubmitted(database, label);
-    if (row.pending_job_id) throw new Error('该包已有待换贴的标签，请在打印任务中处理');
+    if (row.pending_job_id) throw new Error('该包已有待换贴的标签，请到「标签打印」页处理');
     const revision = row.issued_revision + 1;
     const task = createTask({ ...label, quantity, revision });
     await insertInternalLabelJob(database, task);
@@ -6844,7 +6844,7 @@ const allocateInternalSplitLabels = async (
 ) => {
   const { label, row } = await requireInternalLabelWithDatabase(database, material.raw_content);
   await assertInternalLabelSourcePrintSubmitted(database, label);
-  if (row.pending_job_id) throw new Error('该包有待换贴的新版标签，请先处理打印任务再拆包');
+  if (row.pending_job_id) throw new Error('该包有待换贴的新版标签，请到「标签打印」页处理后再拆包');
   if (shippedQuantity + remainingQuantity !== label.quantity) {
     throw new Error('当前内部标签数量已变化，请重新扫描后拆包');
   }

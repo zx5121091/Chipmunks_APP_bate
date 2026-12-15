@@ -112,6 +112,37 @@ it('atomically rejects a competing registration while allowing multiple packs in
   expect(new Set(rows.map(row => row.id)).size).toBe(rows.length);
 });
 
+it('registers only the requested packs and keeps their codes valid after a later partial allocation', async () => {
+  const item = { ...stock('RES.PARTIAL'), quantity: 20_000 };
+  const batch = await labels.createInternalLabelTasks(item, Array(10).fill(1_000));
+  expect(batch).toHaveLength(10);
+  expect(new Set(batch.map(task => task.internalPackageId)).size).toBe(10);
+  expect(new Set(batch.map(task => task.id)).size).toBe(10);
+
+  const restocked = { ...item, quantity: 25_000 };
+  await expect(labels.createInternalLabelTasks(restocked, [5_000])).rejects.toThrow('已有内部包装');
+  const [extra] = await labels.createInternalLabelTasks(restocked, [5_000], { allowExistingStock: true });
+  const { tasks } = await labels.loadInternalLabelTasks();
+  expect(tasks.filter(task => task.model === item.inventoryCode)).toHaveLength(11);
+  for (const task of [...batch, extra]) {
+    const quantity = task === extra ? 5_000 : 1_000;
+    await expect(database.requireActiveInternalLabel(task.sourceQr)).resolves.toMatchObject({
+      packageId: task.internalPackageId, quantity, revision: 1,
+    });
+    expect(tasks.find(job => job.id === task.id)).toMatchObject({ quantity, sourceQr: task.sourceQr, status: 'pending' });
+  }
+});
+
+it('rejects empty, invalid or excessive allocations without registering any packs', async () => {
+  const item = stock('RES.INVALID');
+  for (const quantities of [[], [1, 0], [-1], [1.5], [NaN], [Number.MAX_SAFE_INTEGER + 1]]) {
+    await expect(labels.createInternalLabelTasks(item, quantities)).rejects.toThrow();
+  }
+  await expect(labels.createInternalLabelTasks(item, [60, 41], { allowExistingStock: true })).rejects.toThrow('超出 ERP 现存量');
+  expect(await labels.findExistingInternalLabelPackage(item)).toBe(false);
+  expect((await labels.loadInternalLabelTasks()).tasks.some(task => task.model === item.inventoryCode)).toBe(false);
+});
+
 it('requires explicit confirmation for another allocation and keeps account/warehouse scopes independent', async () => {
   const item = stock('RES.EXPLICIT');
   await labels.createInternalLabelTasks(item, [40, 60]);

@@ -142,6 +142,13 @@ class LabelReprintSubmissionError extends Error {
   }
 }
 
+/** These two suppliers share the helper's DEVICE layout and P/N fallback. */
+export function getApmLabelTemplate(supplier: string) {
+  if (supplier === '珠海极海半导体有限公司') return '极海（带 Logo）';
+  if (supplier === '珠海领芯科技有限公司') return '珠海领芯（无 Logo）';
+  return undefined;
+}
+
 /** Every binding version participates; version never selects a supplier. */
 export const resolveLabelReprintSupplier = (
   model: string,
@@ -232,7 +239,7 @@ export const prepareLabelReprint = async (raw: string): Promise<LabelReprintTask
   const supplier = resolveLabelReprintSupplier(model, bindings);
   const inventoryCode = material.inventoryCode || undefined;
   // The Geehy and Leadcore templates use the same P/N fallback for both operations.
-  const usesInventoryPartNumber = supplier === '珠海极海半导体有限公司' || supplier === '珠海领芯科技有限公司';
+  const usesInventoryPartNumber = Boolean(getApmLabelTemplate(supplier));
   const dongweiFieldCount = supplier === DONGWEI_SUPPLIER ? getDongweiRuleFieldCount(rule) : undefined;
   const rongpaiCount = isRongpaiSupplier(supplier) ? getRongpaiFieldCount(getQRCodeRuleSegmentCount(rule), raw) : undefined;
   if (supplier === DONGWEI_SUPPLIER && dongweiFieldCount === undefined) {
