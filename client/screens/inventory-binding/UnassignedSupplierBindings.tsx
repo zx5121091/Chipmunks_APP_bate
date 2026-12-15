@@ -144,7 +144,7 @@ export function UnassignedSupplierBindings({ closeRef, suppliers, suppliersLoadi
       primaryDisabled={Boolean(binding && (!selectedSupplier || suppliersLoading || suppliersFailed))} />}>
     {binding ? <>
       <UiSearchInput accessibilityLabel="搜索可分配的供应商" value={supplierSearch}
-        containerStyle={styles.supplierSearch} clearButtonStyle={styles.supplierSearchClear} clearLabel="清空可分配供应商搜索"
+        containerStyle={styles.supplierSearch} clearLabel="清空可分配供应商搜索"
         onChangeText={setSupplierSearch} editable={!saving} placeholder="搜索供应商" placeholderTextColor={theme.textMuted} autoCorrect={false} />
       <FlatList key="supplier-options" testID="unassigned-supplier-options" style={styles.supplierList} data={suppliersLoading || suppliersFailed ? [] : filteredSuppliers}
         scrollEnabled nestedScrollEnabled showsVerticalScrollIndicator keyboardDismissMode="on-drag"
@@ -170,7 +170,7 @@ export function UnassignedSupplierBindings({ closeRef, suppliers, suppliersLoadi
       <View testID="unassigned-search-tools" style={styles.supplierAddRow}>
         <UiSearchInput accessibilityLabel="搜索未绑定供应商的物料" value={search} onChangeText={setSearch}
           containerStyle={[styles.supplierNameInput, styles.supplierSearch]} placeholder="型号、编码、版本号" placeholderTextColor={theme.textMuted}
-          clearButtonStyle={styles.supplierSearchClear} clearLabel="清空未绑定物料搜索" onClear={() => searchBindings('')}
+          clearLabel="清空未绑定物料搜索" onClear={() => searchBindings('')}
           autoCorrect={false} returnKeyType="search" onSubmitEditing={() => searchBindings(search)} />
         <UiToolbarButton label="查询" compact containerStyle={styles.supplierQueryAction}
           style={styles.supplierAddButton} onPress={() => searchBindings(search)} />

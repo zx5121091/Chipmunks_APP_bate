@@ -18,7 +18,6 @@ export const createStyles = (theme: Theme) =>
       paddingHorizontal: UI_REDESIGN_TOKENS.spacing.pageX,
       paddingBottom: Spacing.sm,
     },
-    clearButton: { minWidth: MIN_TOUCH_TARGET, minHeight: MIN_TOUCH_TARGET, alignItems: 'center', justifyContent: 'center' },
     content: {
       padding: UI_REDESIGN_TOKENS.spacing.pageX,
       width: '100%',

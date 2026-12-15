@@ -3,9 +3,13 @@ import { StyleSheet, Text, TextInput, View } from 'react-native';
 import { Colors } from '@/constants/theme';
 import { UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { useTheme } from '@/hooks/useTheme';
+import { BindingSearchInput } from '@/screens/inventory-binding/BindingSearchInput';
+import { createStyles as createBindingStyles } from '@/screens/inventory-binding/styles';
+import { AppPressable } from '@/components/AppPressable';
 import { UiInput } from '@/components/UiInput';
 
 jest.mock('@/hooks/useTheme', () => ({ useTheme: jest.fn() }));
+jest.mock('@/hooks/useSafeRouter', () => ({ useSafeRouter: () => ({ back: jest.fn() }) }));
 
 describe('UiInput', () => {
   let root: TestRenderer.ReactTestRenderer;
@@ -37,6 +41,39 @@ describe('UiInput', () => {
     await act(async () => { root.update(<UiInput {...props} active secureTextEntry editable={false} />); });
     expect(field().props).toMatchObject({ editable: false, secureTextEntry: true, value: 'abc' });
     expect(shell()).toMatchObject({ borderColor: theme.border, backgroundColor: theme.backgroundInset });
+  });
+
+  it.each(['light', 'dark'] as const)('keeps the material search surface solid and the clear target square in %s mode', async colorScheme => {
+    const theme = Colors[colorScheme];
+    jest.mocked(useTheme).mockReturnValue({ theme, isDark: theme.isDark, colorScheme });
+    const onSubmit = jest.fn();
+    const onClear = jest.fn();
+    await act(async () => {
+      root = TestRenderer.create(<BindingSearchInput theme={theme} styles={createBindingStyles(theme)}
+        onSubmit={onSubmit} onClear={onClear} />);
+    });
+    const original = field();
+    const clearButtons = () => root.root.findAllByType(AppPressable)
+      .filter(button => button.props.accessibilityLabel === '清空物料搜索');
+    expect(clearButtons()).toHaveLength(0);
+    expect(shell().backgroundColor).toBe(theme.backgroundDefault);
+    await act(async () => { original.props.onFocus({}); original.props.onChangeText('11'); });
+    expect(field()).toBe(original);
+    expect(shell()).toMatchObject({ backgroundColor: theme.backgroundDefault, borderColor: theme.accent });
+    const [clear] = clearButtons();
+    expect(StyleSheet.flatten(clear.props.style)).toMatchObject({
+      width: 48, height: 48, alignItems: 'center', justifyContent: 'center', backgroundColor: 'transparent',
+    });
+    expect(clear.findByProps({ name: 'x' }).props.size).toBe(18);
+    await act(async () => { original.props.onBlur({}); });
+    expect(shell()).toMatchObject({ backgroundColor: theme.backgroundDefault, borderColor: theme.primary });
+    await act(async () => { clear.props.onPress(); });
+    expect(field()).toBe(original);
+    expect(field().props.value).toBe('');
+    expect(clearButtons()).toHaveLength(0);
+    expect(shell()).toMatchObject({ backgroundColor: theme.backgroundDefault, borderColor: theme.border });
+    expect(onClear).toHaveBeenCalledTimes(1);
+    expect(onSubmit).not.toHaveBeenCalled();
   });
 
   it('retains the native field when search actions change, and keeps long text bounds', async () => {

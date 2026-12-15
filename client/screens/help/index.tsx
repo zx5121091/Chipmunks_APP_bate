@@ -140,8 +140,6 @@ export default function HelpScreen() {
             accessibilityLabel="搜索使用说明"
             placeholder="搜索操作或问题，如：补打、未绑定"
             value={query}
-            clearButtonStyle={styles.clearButton}
-            clearIconSize={18}
             onClear={() => Keyboard.dismiss()}
             autoCorrect={false}
             autoCapitalize="none"

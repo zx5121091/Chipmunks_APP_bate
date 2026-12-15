@@ -21,13 +21,6 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
     },
     // 搜索框
     searchContainer: { marginBottom: isCompactScreen ? Spacing.xs : Spacing.sm },
-    searchClear: {
-      padding: Spacing.xs,
-      minWidth: MIN_TOUCH_TARGET,
-      minHeight: MIN_TOUCH_TARGET,
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
     // 仓库选择器 + 搜索类型选择器（横向排列）
     filterRow: {
       flexDirection: 'row',

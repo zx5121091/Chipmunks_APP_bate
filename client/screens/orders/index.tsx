@@ -875,7 +875,6 @@ export default function OrdersScreen() {
         {timeFilter !== 'current' && (
           <UiSearchInput
             containerStyle={styles.searchContainer}
-            clearButtonStyle={styles.searchClear}
             placeholder={ORDER_SEARCH_OPTIONS.find(option => option.key === searchType)?.placeholder}
             value={searchText}
             onChangeText={handleSearchInput}

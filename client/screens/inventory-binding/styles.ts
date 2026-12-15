@@ -71,14 +71,6 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       paddingHorizontal: 4,
       paddingVertical: 4,
     },
-    searchIconBtn: {
-      width: 32,
-      height: MIN_TOUCH_TARGET,
-      borderRadius: UI_REDESIGN_TOKENS.radius.control,
-      alignItems: 'center',
-      justifyContent: 'center',
-      backgroundColor: theme.backgroundTertiary,
-    },
     searchSubmitPill: {
       minHeight: MIN_TOUCH_TARGET,
       minWidth: isCompactScreen ? 54 : 60,
@@ -300,15 +292,9 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       minWidth: 0,
     },
     supplierSearch: {
-      minHeight: UI_REDESIGN_TOKENS.size.inputHeightSmall,
+      minHeight: UI_REDESIGN_TOKENS.size.inputHeight,
       paddingRight: 0,
       gap: 4,
-    },
-    supplierSearchClear: {
-      width: MIN_TOUCH_TARGET,
-      alignSelf: 'stretch',
-      alignItems: 'center',
-      justifyContent: 'center',
     },
     supplierQueryAction: { width: 56 },
     supplierAddButtonWrap: {

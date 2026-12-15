@@ -308,7 +308,6 @@ export function SupplierManager({ mode, value, onSelect, onDeleted, onClose, onA
                   <UiSearchInput
                     accessibilityLabel="搜索供应商"
                     containerStyle={styles.supplierSearch}
-                    clearButtonStyle={styles.supplierSearchClear}
                     clearLabel="清空供应商搜索"
                     value={keyword}
                     editable={!busy}

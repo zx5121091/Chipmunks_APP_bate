@@ -1,6 +1,7 @@
 import TestRenderer, { act } from 'react-test-renderer';
 import { Dimensions, type ScaledSize } from 'react-native';
-import { Colors, Spacing, type Theme } from '@/constants/theme';
+import { BorderWidth, Colors, Spacing, type Theme } from '@/constants/theme';
+import { MIN_TOUCH_TARGET } from '@/utils/responsive';
 import { createStyles as createOrderStyles } from '@/screens/orders/styles';
 import { createStyles as createBindingStyles } from '@/screens/inventory-binding/styles';
 import { useResponsiveStyles } from '../useResponsiveStyles';
@@ -67,8 +68,7 @@ it('switches real order and material-binding compact layouts in both resize dire
   expect(latest.orders.ordersListContent.paddingBottom).toBe(Spacing.sm);
   expect(latest.binding.toolbarCard.gap).toBe(Spacing.xs);
   expect(latest.binding.searchBar.gap).toBe(6);
-  expect(latest.binding.supplierSearch.minHeight).toBe(48);
-  expect(latest.binding.supplierSearchClear.width).toBe(48);
+  expect(latest.binding.supplierSearch.minHeight).toBeGreaterThanOrEqual(MIN_TOUCH_TARGET + 2 * BorderWidth.normal);
   const narrowOrders = latest.orders;
   const narrowBinding = latest.binding;
 
@@ -77,8 +77,7 @@ it('switches real order and material-binding compact layouts in both resize dire
   expect(latest.orders.ordersListContent.paddingBottom).toBe(Spacing.md);
   expect(latest.binding.toolbarCard.gap).toBe(Spacing.sm);
   expect(latest.binding.searchBar.gap).toBe(Spacing.xs);
-  expect(latest.binding.supplierSearch.minHeight).toBe(48);
-  expect(latest.binding.supplierSearchClear.width).toBe(48);
+  expect(latest.binding.supplierSearch.minHeight).toBeGreaterThanOrEqual(MIN_TOUCH_TARGET + 2 * BorderWidth.normal);
 
   await act(async () => { setViewport(320, 640); });
   expect(latest.orders).toEqual(narrowOrders);

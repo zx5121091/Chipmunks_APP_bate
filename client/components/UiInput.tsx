@@ -1,7 +1,7 @@
 import { useState, type ReactNode, type Ref } from 'react';
 import { Platform, StyleSheet, TextInput, View, type StyleProp, type TextInputProps, type ViewStyle } from 'react-native';
 import { Spacing, type Theme } from '@/constants/theme';
-import { getUiRedesignIconBackground, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
+import { UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { useTheme } from '@/hooks/useTheme';
 
@@ -27,7 +27,7 @@ export function UiInput({
   return (
     <View style={[
       styles.shell, withActions && styles.withActions, containerStyle,
-      active && { borderColor: theme.primary, backgroundColor: getUiRedesignIconBackground(theme, theme.primary) },
+      active && { borderColor: theme.primary },
       focused && !disabled && styles.focused, invalid && styles.invalid, disabled && styles.disabled,
     ]}>
       {leftElement}

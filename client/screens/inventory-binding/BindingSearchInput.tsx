@@ -22,9 +22,7 @@ export const BindingSearchInput = memo(function BindingSearchInput({ styles, the
     <UiSearchInput
       containerStyle={styles.searchBar}
       active={searchInput.length > 0}
-      clearButtonStyle={styles.searchIconBtn}
       clearLabel="清空物料搜索"
-      clearIconSize={15}
       onClear={() => { void onClear(); }}
       leftElement={
         <AppPressable
