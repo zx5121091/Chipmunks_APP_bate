@@ -51,10 +51,14 @@ import { getSyncConfigError, normalizeSyncConfig } from './heartbeat';
 import { APP_NAME } from '@/constants/version';
 import { ERP_WAREHOUSE_DELETE_MESSAGE, getErpAccountByOutboundOrderNo, isErpManagedWarehouse } from './erpAccounts';
 import {
-  buildInternalLabel, internalLabelPackageKey, isInternalLabelInput, isInternalLabelPackageKey, parseInternalLabel,
+  buildInternalLabel, internalLabelPackageKey, isInternalLabelInput, isInternalLabelPackageKey, parseInternalLabel, shortPackageNumber,
   type InternalLabelPackage, type InternalLabelStock,
 } from './internalLabelCode';
 import type { LabelReprintTask } from './labelReprint';
+import {
+  INTERNAL_LABEL_PAGE_SIZE, managementState, registryJobs, registryPage, registryReferences,
+  type InternalLabelRow as InternalLabelPackageRow, type ManagedInternalLabel,
+} from './internalLabelRegistry';
 import {
   archiveLegacyWorkDrafts, assertWorkDraftRecoveryReady,
   beginWorkDraftIsolation, completeWorkDraftIsolation, isWorkDraftStorageKey, recoverInterruptedWorkDraftIsolation,
@@ -5478,13 +5482,6 @@ const assertPackageIsNotSplitWithDatabase = async (database: SQLite.SQLiteDataba
   if (split) throw new SplitPackageError();
 };
 
-type InternalLabelPackageRow = {
-  label_json: string;
-  state: 'active' | 'split';
-  issued_revision: number;
-  pending_job_id: string | null;
-};
-
 const readInternalLabelPackage = (database: SQLite.SQLiteDatabase, id: string) =>
   database.getFirstAsync<InternalLabelPackageRow>('SELECT * FROM internal_label_packages WHERE id = ?', [id]);
 
@@ -5526,6 +5523,7 @@ const requireInternalLabelWithDatabase = async (database: SQLite.SQLiteDatabase,
   const row = await readInternalLabelPackage(database, code.packageId);
   if (!row) throw new Error('这个内部包号尚未登记，请用新建内部标签生成二维码');
   if (row.state === 'split') throw new SplitPackageError();
+  if (row.state !== 'active') throw new Error('这张内部标签已作废，请勿使用');
   const label = JSON.parse(row.label_json) as InternalLabelPackage;
   if (code.revision !== label.revision) {
     if (row.pending_job_id && code.revision === row.issued_revision) {
@@ -5583,7 +5581,7 @@ function decodeInternalLabelJob(id: string, json: string): LabelReprintTask | nu
   if (!isPlainObject(task) || task.id !== id || !isPlainObject(task.record)) return null;
   const record = task.record;
   if (typeof task.status !== 'string' || !['pending', 'submitting', 'submitted', 'failed'].includes(task.status) ||
-      (task.internalAction !== 'create' && task.internalAction !== 'correction') ||
+      (task.internalAction !== 'create' && task.internalAction !== 'correction' && task.internalAction !== 'reprint') ||
       typeof task.internalPackageId !== 'string' || !task.internalPackageId ||
       typeof task.sourceQr !== 'string' || !task.sourceQr || task.sourceQr !== record.source_qr ||
       typeof task.quantity !== 'number' || !Number.isSafeInteger(task.quantity) || task.quantity <= 0 || task.quantity !== record.quantity ||
@@ -5658,29 +5656,113 @@ export const hasInternalLabelPackageForStock = async (stock: InternalLabelStock)
   return runDatabaseReadWithRetry('hasInternalLabelPackageForStock', () => hasInternalLabelStockWithDatabase(getDb(), stock));
 };
 
+const internalLabelSplitSource = async (database: SQLite.SQLiteDatabase, label: InternalLabelPackage) => {
+  const source = await database.getFirstAsync<{ pair_id: string; unpacked_at: string }>(
+    'SELECT pair_id, unpacked_at FROM unpack_records WHERE package_key = ? LIMIT 1', [internalLabelPackageKey(label.packageId)]);
+  const task = source && await database.getFirstAsync<Pick<UnpackPrintTask, 'status'>>(
+    'SELECT status FROM unpack_print_tasks WHERE pair_id = ?', [source.pair_id]);
+  return { createdAt: source?.unpacked_at ?? '', submitted: task?.status === 'submitted' };
+};
+
 const assertInternalLabelSourcePrintSubmitted = async (
   database: SQLite.SQLiteDatabase,
   label: InternalLabelPackage,
 ): Promise<void> => {
   if (!label.parentPackageId) return;
-  const source = await database.getFirstAsync<{ pair_id: string }>(
-    'SELECT pair_id FROM unpack_records WHERE package_key = ? LIMIT 1', [internalLabelPackageKey(label.packageId)]);
-  const task = source && await database.getFirstAsync<Pick<UnpackPrintTask, 'status'>>(
-    'SELECT status FROM unpack_print_tasks WHERE pair_id = ?', [source.pair_id]);
-  if (task?.status !== 'submitted') {
+  if (!(await internalLabelSplitSource(database, label)).submitted) {
     throw new Error('该标签的原拆包打印任务尚未提交成功，请先在原出库单处理该任务');
   }
+};
+
+export const getInternalLabelsPage = async (account: InternalLabelStock['accountKey'], search = '', page = 1) => {
+  await Promise.allSettled(pendingInternalLabelChanges);
+  await initDatabase();
+  return runDatabaseReadWithRetry('getInternalLabelsPage', () => useDatabaseOnQueue('getInternalLabelsPage', async database => {
+    const query = search.trim();
+    const scanned = query.startsWith('HLS~') ? await requireInternalLabelWithDatabase(database, query) : null;
+    if (scanned && scanned.label.accountKey !== account) throw new Error('这张内部标签不在当前账套');
+    const { rows, total } = await registryPage(database, account, query, page, scanned?.label.packageId);
+    const ids = rows.map(row => row.id);
+    const jobs = await registryJobs(database, ids, decodeInternalLabelJob);
+    const used = await registryReferences(database, ids, PACKAGE_KEY_COLUMNS);
+    const items: ManagedInternalLabel[] = [];
+    for (const row of rows) {
+      const label = JSON.parse(row.label_json) as InternalLabelPackage;
+      if (label.accountKey !== account || label.packageId !== row.id) throw new Error('标签与登记信息不一致');
+      const history = jobs.get(row.id) ?? [];
+      const source = label.parentPackageId ? await internalLabelSplitSource(database, label) : null;
+      const state = managementState(label, row, history, used.get(internalLabelPackageKey(row.id)));
+      if (source && !source.submitted) state.printBlock = '请先在原出库单处理拆包打印';
+      items.push({ label, ...state, createdAt: source?.createdAt ?? history.find(t => t.internalAction === 'create')?.createdAt ?? '' });
+    }
+    return { items, total, totalPages: Math.max(1, Math.ceil(total / INTERNAL_LABEL_PAGE_SIZE)) };
+  }));
+};
+
+const assertManagedPrintAvailable = async (
+  database: SQLite.SQLiteDatabase, label: InternalLabelPackage, row: InternalLabelPackageRow,
+) => {
+  const jobs = await registryJobs(database, [label.packageId], decodeInternalLabelJob);
+  const { printBlock } = managementState(label, row, jobs.get(label.packageId) ?? []);
+  if (printBlock) throw new Error(printBlock);
+};
+
+export const stageInternalLabelReprint = (expected: InternalLabelPackage, create: (label: InternalLabelPackage) => LabelReprintTask) =>
+  writeInternalLabelChange('stageInternalLabelReprint', async database => {
+    const { label, row } = await requireInternalLabelWithDatabase(database, buildInternalLabel(expected));
+    if (label.accountKey !== expected.accountKey) throw new Error('这张内部标签不在当前账套');
+    await assertInternalLabelSourcePrintSubmitted(database, label);
+    await assertManagedPrintAvailable(database, label, row);
+    const task = create(label);
+    if (task.internalAction !== 'reprint' || task.internalPackageId !== label.packageId || task.sourceQr !== buildInternalLabel(label)) {
+      throw new Error('补打任务与登记标签不一致');
+    }
+    await insertInternalLabelJob(database, task);
+    return task;
+  });
+
+export const voidInternalLabels = async (account: InternalLabelStock['accountKey'], labels: InternalLabelPackage[]) => {
+  const ids = [...new Set(labels.map(label => label.packageId))];
+  if (!ids.length || ids.length !== labels.length || ids.length > INTERNAL_LABEL_PAGE_SIZE) throw new Error('请重新勾选本页标签');
+  await writeInternalLabelChange('voidInternalLabels', async database => {
+    const used = await registryReferences(database, ids, PACKAGE_KEY_COLUMNS);
+    const jobs = await registryJobs(database, ids, decodeInternalLabelJob);
+    // Validate the full selection before the first write, also on the Web mock.
+    for (const expected of labels) {
+      const { label, row } = await requireInternalLabelWithDatabase(database, buildInternalLabel(expected));
+      if (label.accountKey !== account || expected.accountKey !== account) throw new Error('不能跨账套删除标签');
+      const id = label.packageId;
+      const history = jobs.get(id) ?? [];
+      const { deleteBlock } = managementState(label, row, history, used.get(internalLabelPackageKey(id)));
+      if (deleteBlock) throw new Error(`${shortPackageNumber(id)} ${deleteBlock}，不能删除`);
+    }
+    for (const id of ids) {
+      // Keep the identity and all receipts. Even a retry opened before this
+      // transaction must not bring back the old code or print it again.
+      for (const task of jobs.get(id) ?? []) {
+        if (task.status !== 'failed' || task.internalCanceled) continue;
+        const canceled = { ...task, internalCanceled: true, retryAllowed: false, lastError: '标签已作废' };
+        await database.runAsync('UPDATE internal_label_print_jobs SET task_json = ? WHERE id = ?', [JSON.stringify(canceled), task.id]);
+      }
+      await database.runAsync('UPDATE internal_label_packages SET state = ? WHERE id = ?', ['void', id]);
+    }
+  });
 };
 
 export const stageInternalLabelCorrection = async (
   originalQr: string,
   quantity: number,
   createTask: (label: InternalLabelPackage) => LabelReprintTask,
+  managementAccount?: InternalLabelStock['accountKey'],
 ): Promise<LabelReprintTask> => {
   return writeInternalLabelChange('stageInternalLabelCorrection', async database => {
     const { label, row } = await requireInternalLabelWithDatabase(database, originalQr);
     await assertInternalLabelSourcePrintSubmitted(database, label);
     if (row.pending_job_id) throw new Error('该包已有待换贴的标签，请到「标签打印」页处理');
+    if (managementAccount) {
+      if (managementAccount !== label.accountKey) throw new Error('这张内部标签不在当前账套');
+      await assertManagedPrintAvailable(database, label, row);
+    }
     const revision = row.issued_revision + 1;
     const task = createTask({ ...label, quantity, revision });
     await insertInternalLabelJob(database, task);
@@ -5722,8 +5804,9 @@ export const checkInternalLabelPrint = async (task: LabelReprintTask): Promise<v
         throw new Error('这项修改任务已失效，请重新扫描当前标签');
       }
     } else {
-      const { row } = await requireInternalLabelWithDatabase(database, task.sourceQr);
+      const { row, label } = await requireInternalLabelWithDatabase(database, task.sourceQr);
       assertInternalLabelReprintAvailable(row);
+      if (task.internalAction === 'reprint') await assertInternalLabelSourcePrintSubmitted(database, label);
     }
   });
 };

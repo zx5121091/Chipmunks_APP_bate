@@ -1076,6 +1076,17 @@ describe('label reprint page visit', () => {
     expect(feedbackPrintResult).toHaveBeenCalledTimes(1);
   });
 
+  it('identifies the physical package and does not offer a canceled managed print for retry', async () => {
+    const removed = task('VOID', { internalPackageId: 'ABCDEF123456F6P012', internalAction: 'reprint',
+      internalCanceled: true, status: 'failed', retryAllowed: false, lastError: '标签已作废' });
+    jest.mocked(loadInternalLabelTasks).mockResolvedValueOnce({ tasks: [removed], unreadableIds: [] });
+    await act(async () => { mockBlur?.(); mockBlur = mockFocus(); });
+    await act(async () => { buttons('打印任务')[0].props.onPress(); });
+    expect(rowText(taskList())).toContain('#F6P012 · ABCDEF123456F6P012');
+    expect(rowText(taskList())).toContain('标签已作废');
+    expect(buttons('核对后重试')).toHaveLength(0);
+  });
+
   it('keeps older pending replacements accessible on the page and never duplicates the actions in the task list', async () => {
     const old = task('OLD', { internalPackageId: 'P001', internalAction: 'correction', status: 'submitted' });
     const others = ['15', '16', '17'].map(day => task('PACK-' + day, {
@@ -1605,7 +1616,7 @@ describe('label reprint page visit', () => {
     await act(async () => { buttons('打印任务')[0].props.onPress(); });
 
     const list = root.root.findByType(AppModalCard).findByProps({ testID: 'label-reprint-task-list' });
-    expect(listRows()).toEqual([internalRow, supplierRow]);
+    expect(listRows()).toEqual([[...internalRow, '#AGE001 · OLDPACKAGE001'], supplierRow]);
     expect(list.findAllByType('Button' as unknown as React.ElementType)).toHaveLength(0);
   });
 

@@ -4,6 +4,7 @@ import {
   hasInternalLabelPackageForStock,
   readInternalLabelPrintTasks,
   registerInternalLabelPackages,
+  stageInternalLabelReprint,
 } from '@/utils/database';
 import { ERP_ACCOUNTS, type ErpAccountKey } from '@/utils/erpAccounts';
 import { fetchCurrentStockByInventoryCode } from '@/utils/erpCurrentStock';
@@ -39,6 +40,9 @@ export async function queryInternalLabelStock(accountKey: ErpAccountKey, invento
 }
 
 export const findExistingInternalLabelPackage = hasInternalLabelPackageForStock;
+
+export const prepareManagedReprint = (label: InternalLabelPackage) =>
+  stageInternalLabelReprint(label, current => createInternalLabelReprintTask(current, 'reprint'));
 
 export async function createInternalLabelTasks(
   stock: InternalLabelStock,

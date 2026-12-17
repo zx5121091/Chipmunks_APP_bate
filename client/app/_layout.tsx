@@ -58,6 +58,7 @@ const STACK_ROUTES = [
   'custom-fields',
   'outbound-order-rules',
   'inventory-binding',
+  'internal-labels',
   'detail',
   'settings-tools',
   'app-updates',

@@ -524,6 +524,21 @@ describe('memory-only reprint transport', () => {
   }, action);
   const singleCopyHealth = () => ({ ...health(), labelReprintInternal: true, labelReprintInternalCreateSingle: true });
 
+  it('requires separate one-copy reprint support and retries the same managed job', async () => {
+    const task = internalTask('reprint');
+    mockFetch.mockResolvedValueOnce(response(singleCopyHealth()));
+    const failed = await submitLabelReprint(task, { syncConfig: config });
+    expect(failed).toMatchObject({ status: 'failed', errorCode: 'UNSUPPORTED_HELPER', resultUnknown: false });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    mockFetch.mockResolvedValueOnce(response({ ...singleCopyHealth(), labelReprintInternalReprintSingle: true }))
+      .mockResolvedValueOnce(response({ ...success(task), copies: 1 }));
+    expect(await submitLabelReprint(failed, { syncConfig: config, retryConfirmed: true }))
+      .toMatchObject({ id: task.id, status: 'submitted', printedCopies: 1 });
+    expect(JSON.parse(mockFetch.mock.calls[2][1].body)).toMatchObject({
+      internal_action: 'reprint', print_job_id: task.id, record: task.record,
+    });
+  });
+
   it('requests one physical label for a new internal package and records its actual receipt', async () => {
     const task = internalTask('create');
     mockFetch.mockResolvedValueOnce(response(singleCopyHealth())).mockResolvedValueOnce(response(success(task)));
@@ -558,6 +573,15 @@ describe('memory-only reprint transport', () => {
     expect(getLabelPrintCopies(result)).toBe(2);
     expect(getLabelPrintCopies({ ...task, status: 'submitted' })).toBe(2);
     expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the original action on receipt recovery even if the previous helper reported two copies', async () => {
+    const task = { ...internalTask('create'), status: 'failed' as const, printedCopies: 2 as const, resultUnknown: true };
+    mockFetch.mockResolvedValueOnce(response(singleCopyHealth()))
+      .mockResolvedValueOnce(response({ ...success(task, true), copies: 2 }));
+    const recovered = await submitLabelReprint(task, { syncConfig: config, retryConfirmed: true });
+    expect(JSON.parse(mockFetch.mock.calls[1][1].body)).toMatchObject({ internal_action: 'create', print_job_id: task.id });
+    expect(recovered).toMatchObject({ status: 'submitted', printedCopies: 2 });
   });
 
   it('does not accept an unexpected new two-copy print as a one-copy creation success', async () => {

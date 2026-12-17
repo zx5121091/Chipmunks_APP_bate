@@ -18,6 +18,7 @@ import { useTheme } from '@/hooks/useTheme';
 import { Spacing } from '@/constants/theme';
 import { ERP_ACCOUNTS, isErpAccountAvailable } from '@/utils/erpAccounts';
 import { feedbackError, feedbackPrintResult } from '@/utils/feedback';
+import { shortPackageNumber } from '@/utils/internalLabelCode';
 import {
   activateInternalLabelCorrection, cancelInternalLabelCorrection, createInternalLabelTasks, loadInternalLabelTasks,
   type InternalLabelStock,
@@ -34,7 +35,7 @@ import { loadRelabelJobs, runRelabelJob, stageRelabelJob, type RelabelJob, type 
 import { preflightRelabel } from '@/utils/labelReprint';
 import { formatPrintTaskTime } from '@/utils/printTaskTime';
 import {
-  buildTaskHistory, needsInternalLabelReplacement, rememberReceipt,
+  buildTaskHistory, needsInternalLabelReplacement, printOutcome, rememberReceipt,
   type HistoryEntry, type LabelReceipt, type TaskSummary,
 } from './taskHistory';
 import { createStyles } from './styles';
@@ -45,18 +46,12 @@ type InternalLabelChange = { task: LabelReprintTask; action: 'activate' | 'cance
 type Notice = { title: string; message: string; retryTask?: LabelReprintTask; internalChange?: InternalLabelChange;
   resume?: { job: RelabelJob; action: ResumeAction } };
 
-// A missing receipt is not evidence that a second print is safe.
-const printOutcome = (task: LabelReprintTask) => {
-  if (task.status === 'submitted') return needsInternalLabelReplacement(task) ? 'replacement' : 'submitted';
-  return task.status === 'failed' && !task.resultUnknown ? 'failed' : 'pending';
-};
-
 const canRetryLabelTask = (task: LabelReprintTask) =>
   !task.internalCanceled && (task.status === 'failed' || task.status === 'pending') && task.retryAllowed !== false;
 
 const describeTaskLabel = (task: LabelReprintTask) => [
   task.record.specification?.trim() || task.model,
-  task.internalPackageId ? `包号：${task.internalPackageId}` : task.batch ? `批次：${task.batch}` : '',
+  task.internalPackageId ? `包号：${task.internalPackageId}（${shortPackageNumber(task.internalPackageId)}）` : task.batch ? `批次：${task.batch}` : '',
   task.internalPackageId ? '' : task.traceNo ? `追溯码：${task.traceNo}` : task.boxNo ? `箱号：${task.boxNo}` : '',
 ].filter(Boolean).join('\n');
 
@@ -747,6 +742,10 @@ export default function LabelReprintScreen() {
           <PrintTaskStatus state={state} style={[styles.status, styles.taskStatus]} />
         </View>
         {pendingReplacement && <Text style={styles.detail}>{`包号：${task.internalPackageId}`}</Text>}
+        {inList && task?.internalPackageId && <Text style={styles.taskMeta}>
+          {pendingReplacement ? shortPackageNumber(task.internalPackageId)
+            : `${shortPackageNumber(task.internalPackageId)} · ${task.internalPackageId}`}
+        </Text>}
         {task && (canRetry || canCancel || showError) ? <View style={styles.taskActions}>
           {canRetry ? <UiToolbarButton {...actionProps} label={task.status === 'pending' ? '核对后提交' : '核对后重试'}
             onPress={() => setNotice({ title: '重试标签任务', retryTask: task,

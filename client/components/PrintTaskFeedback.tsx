@@ -6,7 +6,7 @@ import type { LabelReprintTask } from '@/utils/labelReprint';
 
 export const PRINT_TASK_HINT = '任务回执由同步助手提供，请核对标签是否实际出纸';
 
-type PrintState = UnpackPrintTaskStatus | 'unknown' | 'notPrinted' | 'replacement' | 'activated' | 'canceled';
+type PrintState = UnpackPrintTaskStatus | 'unknown' | 'notPrinted' | 'replacement' | 'activated' | 'canceled' | 'voided';
 type PrintStatus = { label: string; tone: 'success' | 'warning' | 'error' | 'neutral' | 'muted' };
 
 // 回执只表示同步助手的处理结果，实际出纸和换贴仍需人工核对。
@@ -21,10 +21,11 @@ const statuses: Record<PrintState, PrintStatus> = {
   replacement: { label: '已提交打印，待确认换贴', tone: 'warning' },
   activated: { label: '已换贴，新标签已启用', tone: 'success' },
   canceled: { label: '已取消换贴', tone: 'muted' },
+  voided: { label: '标签已作废', tone: 'muted' },
 };
 
 export function getLabelPrintState(task: LabelReprintTask): PrintState {
-  if (task.internalCanceled) return 'canceled';
+  if (task.internalCanceled) return task.internalAction === 'correction' ? 'canceled' : 'voided';
   if (task.status === 'submitted') {
     if (task.internalActivated) return 'activated';
     if (task.internalAction === 'correction') return 'replacement';

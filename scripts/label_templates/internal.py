@@ -152,6 +152,11 @@ def build_native_internal_label(record, _template=None, copies=NATIVE_LABEL_COPI
     text_items.extend(_value_items(values['quantity'], '数量', quantity_y, 40, True, False))
 
     qr = build_reprint_qr_image(values['source_qr'], 188, (536, 42, 778, 356), 564, 106, center_x=657)
+    # Visual lookup only. Keep the original payload, position and four-module quiet zone.
+    short_id = '#' + values['source_qr'].split(INTERNAL_LABEL_SEPARATOR)[3][-6:]
+    font = get_native_chinese_font(bold=True, size_pixels=24)
+    left, _, right, _ = font.getbbox(short_id, anchor='lt')
+    text_items.append((657 - (left + right) // 2, max(316, qr.y + qr.image.height + 6), short_id, True, 24))
     setup = b'SIZE 100 mm,50 mm\r\nGAP 3 mm,0 mm\r\nDIRECTION 1\r\nCLS\r\n'
     return setup + build_native_text_bitmap(
         text_items, ((qr.image, (qr.x, qr.y)),), font_loader=get_native_chinese_font,

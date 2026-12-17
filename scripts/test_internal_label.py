@@ -57,6 +57,7 @@ class InternalLabelTest(unittest.TestCase):
             health = json.loads(server.Health().GET())
         self.assertIs(health['labelReprintInternal'], True)
         self.assertIs(health['labelReprintInternalCreateSingle'], True)
+        self.assertIs(health['labelReprintInternalReprintSingle'], True)
         self.assertNotIn('内部标签', health['labelReprintSuppliers'])
 
     def test_new_internal_creation_prints_one_exact_label_and_records_actual_copy_count(self):
@@ -71,6 +72,19 @@ class InternalLabelTest(unittest.TestCase):
         self.assertEqual(stored['copiesPerLabel'], 1)
         self.assertEqual(stored['physicalLabelCount'], 1)
         self.assertEqual(stored['state'], 'submitted')
+
+    def test_managed_reprint_has_one_copy_per_job_and_preserves_qr(self):
+        record = make_record(package_id='ABCDEF123456F6P012')
+        request = dict(make_request(record), internal_action='reprint')
+        with patch.object(server, 'send_raw_tspl_to_printer', return_value=41) as send, \
+                patch.object(internal, 'build_reprint_qr_image', wraps=internal.build_reprint_qr_image) as qr, \
+                patch.object(internal, 'build_native_text_bitmap', wraps=internal.build_native_text_bitmap) as bitmap:
+            self.assertEqual(server.submit_native_label_reprint(request)['copies'], 1)
+            self.assertTrue(server.submit_native_label_reprint(request)['duplicate'])
+            send.assert_called_once()
+            self.assertEqual(qr.call_args.args[0], record['source_qr'])
+            self.assertEqual(bitmap.call_args.args[0][-1][2], '#F6P012')
+            self.assertTrue(send.call_args.args[1].endswith(b'PRINT 1,1\r\n'))
 
     def test_internal_reprint_still_prints_two_even_if_a_raw_copies_field_is_sent(self):
         with patch.object(server, 'send_raw_tspl_to_printer', return_value=41) as send:
@@ -152,8 +166,9 @@ class InternalLabelTest(unittest.TestCase):
                     receipt = server.submit_native_label_reprint(dict(make_request(make_record()), internal_action=invalid))
                     self.assertEqual(receipt['code'], 'INVALID_REQUEST')
             supplier = {'model': 'TEST', 'quantity': 1, 'supplier': '珠海极海半导体有限公司', 'source_qr': 'plain-supplier-qr'}
-            receipt = server.submit_native_label_reprint(dict(make_request(supplier), internal_action='create'))
-            self.assertEqual(receipt['code'], 'INVALID_REQUEST')
+            for action in ('create', 'reprint'):
+                receipt = server.submit_native_label_reprint(dict(make_request(supplier), internal_action=action))
+                self.assertEqual(receipt['code'], 'INVALID_REQUEST')
             with self.assertRaises(ValueError):
                 server.submit_durable_native_labels([make_record()], 'SPLIT-COPY-OVERRIDE', unpack=True, copies_per_label=1)
             for copies in (0, 3, True, 1.0, '1'):
@@ -175,9 +190,12 @@ class InternalLabelTest(unittest.TestCase):
         text_items, [(qr_image, (qr_x, qr_y))] = bitmap.call_args.args
         self.assertEqual([item[2] for item in text_items], [
             '存货编码：', INVENTORY_CODE, '存货名称：', '贴片电阻', '规格型号：', '12KΩ，±1%，0402', '数量：', '477',
+            '#AAAAAA',
         ])
-        self.assertTrue(text_items[-1][3])
-        self.assertGreater(text_items[-1][4], text_items[1][4])
+        self.assertTrue(text_items[-2][3])
+        self.assertGreater(text_items[-2][4], text_items[1][4])
+        self.assertGreaterEqual(text_items[-1][1], qr_y + qr_image.height + 6)
+        self.assertLessEqual(text_items[-1][1] + text_items[-1][4], 394)
         self.assertGreaterEqual(qr_x, 536)
         self.assertLessEqual(qr_x + qr_image.width, 778)
         self.assertLessEqual(qr_y + qr_image.height, 356)

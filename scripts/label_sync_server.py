@@ -747,7 +747,7 @@ def submit_durable_native_labels(
     if copies_per_label != NATIVE_LABEL_COPIES and (
         unpack or not records or any(not is_internal_label_qr(record.get('source_qr')) for record in records)
     ):
-        raise ValueError('单张打印仅用于新建内部标签，不能用于拆包或供应商标签。')
+        raise ValueError('单张打印仅用于内部标签首打和管理页补打，不能用于拆包或供应商标签。')
     normalized_job_id = normalize_native_print_job_id(print_job_id)
     fingerprint = hashlib.sha256(json.dumps(
         records, ensure_ascii=False, sort_keys=True, separators=(',', ':'), default=str,
@@ -1165,12 +1165,12 @@ def submit_native_label_reprint(payload):
         return reprint_failure('INVALID_LABEL_CONTENT', str(error))
     retry_confirmed = payload.get('retry_confirmed') is True
     internal_action = payload.get('internal_action')
-    if 'internal_action' in payload and internal_action != 'create':
+    if 'internal_action' in payload and internal_action not in ('create', 'reprint'):
         return reprint_failure('INVALID_REQUEST', '内部标签操作类型无效。')
-    if internal_action == 'create' and not is_internal_label_qr(record['source_qr']):
-        return reprint_failure('INVALID_REQUEST', '单张首打仅适用于新建内部标签。')
+    if internal_action and not is_internal_label_qr(record['source_qr']):
+        return reprint_failure('INVALID_REQUEST', '单张打印仅适用于内部标签。')
     if is_internal_label_qr(record['source_qr']):
-        copies_per_label = 1 if internal_action == 'create' else NATIVE_LABEL_COPIES
+        copies_per_label = 1 if internal_action else NATIVE_LABEL_COPIES
         return submit_native_internal_label(record, job_id, retry_confirmed, copies_per_label=copies_per_label)
     fingerprint = hashlib.sha256(json.dumps(
         record, ensure_ascii=False, sort_keys=True, separators=(',', ':'),
@@ -1696,6 +1696,7 @@ class Health:
             'labelReprintSessionId': LABEL_REPRINT_SESSION_ID,
             'labelReprintInternal': True,
             'labelReprintInternalCreateSingle': True,
+            'labelReprintInternalReprintSingle': True,
             'dongweiLabelFieldCounts': list(DONGWEI_LABEL_FIELD_COUNTS),
             'rongpaiLabelFieldCounts': [8, 10],
             'inventoryArchiveApiVersion': 1,

@@ -68,6 +68,102 @@ async function reopenDuringWrite<T>(write: () => Promise<T>) {
   } finally { release(); pause.mockRestore(); }
 }
 
+const account = 'shanghai-chipmunk';
+async function issue(code: string, quantities = [100]) {
+  const tasks = await labels.createInternalLabelTasks(stock(code), quantities);
+  for (const task of tasks) await database.storeInternalLabelPrintTask({ ...task, status: 'submitted', printedCopies: 1 });
+  return tasks;
+}
+
+it('finds labels beyond recent history and scopes scanned codes and literal model searches to one account', async () => {
+  const created = await issue('SEARCH.%_123', Array(32).fill(1));
+  const first = created[0];
+  const result = await database.getInternalLabelsPage(account, 'search.%_123');
+  expect(result).toMatchObject({ total: 32, totalPages: 4 });
+  expect(result.items[0].label.packageId).toBe(created[31].internalPackageId);
+  expect((await database.getInternalLabelsPage(account, 'SEARCH.%_123', 4)).items).toHaveLength(2);
+  const byQr = await database.getInternalLabelsPage(account, first.sourceQr);
+  expect(byQr.items).toHaveLength(1);
+  expect(byQr.items[0]).toMatchObject({ createdAt: first.createdAt, printBlock: '', deleteBlock: '' });
+  const short = '#' + first.internalPackageId!.slice(-6);
+  expect((await database.getInternalLabelsPage(account, short)).items).toEqual(byQr.items);
+  expect((await database.getInternalLabelsPage('wuxi-duneng', 'SEARCH.%_123')).total).toBe(0);
+  await expect(database.getInternalLabelsPage('wuxi-duneng', first.sourceQr)).rejects.toThrow('不在当前账套');
+});
+
+it('retains the same QR for a fresh one-copy reprint and requires replacement before switching versions', async () => {
+  const [created] = await issue('MANAGED.REPRINT');
+  const label = await database.requireActiveInternalLabel(created.sourceQr);
+  const task = await labels.prepareManagedReprint(label);
+  expect(task).toMatchObject({ sourceQr: created.sourceQr, internalAction: 'reprint' });
+  expect(task.id).not.toBe(created.id);
+  await expect(labels.prepareManagedReprint(label)).rejects.toThrow('待打印');
+  await expect(database.voidInternalLabels(account, [label])).rejects.toThrow('待打印');
+  await database.storeInternalLabelPrintTask({ ...task, status: 'submitted', printedCopies: 1 });
+  const correction = await printing.applyLabelQuantityCorrection(printing.createInternalLabelReprintTask(label), 90, account);
+  await database.storeInternalLabelPrintTask({ ...correction, status: 'submitted', printedCopies: 2 });
+  await expect(database.voidInternalLabels(account, [label])).rejects.toThrow('待换贴');
+  await expect(labels.prepareManagedReprint(label)).rejects.toThrow('待换贴');
+  await database.finishInternalLabelCorrection(correction.id, true);
+  await expect(database.voidInternalLabels(account, [label])).rejects.toThrow('版本已失效');
+  expect((await database.getInternalLabelsPage(account, correction.sourceQr)).items[0].label).toMatchObject({ quantity: 90, revision: 2 });
+});
+
+it('rolls back the whole selection on a late draft or business link and voids unused labels without deleting history', async () => {
+  const created = await issue('MANAGED.VOID', [40, 60]);
+  const packs = await Promise.all(created.map(t => database.requireActiveInternalLabel(t.sourceQr)));
+  const key = 'HLS:' + packs[1].packageId;
+  await database.setSystemConfigValue('inventory_check_records_by_erp_account_v1', JSON.stringify({ demo: [{ package_key: key }] }));
+  await expect(database.voidInternalLabels(account, packs)).rejects.toThrow('草稿');
+  await database.setSystemConfigValue('inventory_check_records_by_erp_account_v1', '{}');
+  expect((await database.getInternalLabelsPage(account, 'MANAGED.VOID')).total).toBe(2);
+  sqlite.prepare(`INSERT INTO [盘点记录] (id, check_no, warehouse_id, warehouse_name, scan_model, check_type, check_date, created_at, package_key)
+    VALUES ('demo', 'demo', 'demo', 'demo', 'demo', 'demo', 'demo', 'demo', ?)`).run(key);
+  await expect(database.voidInternalLabels(account, packs)).rejects.toThrow('业务记录');
+  await expect(database.voidInternalLabels('wuxi-duneng', packs)).rejects.toThrow('跨账套');
+  await database.voidInternalLabels(account, [packs[0]]);
+  await expect(printing.prepareLabelReprint(created[0].sourceQr)).rejects.toThrow('已作废');
+  await expect(database.requireActiveInternalLabel(created[1].sourceQr)).resolves.toMatchObject(packs[1]);
+  expect((await labels.loadInternalLabelTasks()).tasks.find(t => t.id === created[0].id)?.status).toBe('submitted');
+});
+
+it('distinguishes equal short numbers and keeps both sides of a split protected', async () => {
+  const [a, b] = ['ABCDEF123456F6P012', 'FEDCBA654321F6P012'].map(packageId => ({
+    ...stock('MANAGED.COLLISION'), packageId, revision: 1,
+  }));
+  await database.registerInternalLabelPackages([a, b].map(label => ({
+    label, task: { ...printing.createInternalLabelReprintTask(label, 'create'), status: 'submitted' },
+  })));
+  const hits = await database.getInternalLabelsPage(account, '#F6P012');
+  expect(hits.items.map(item => item.label.packageId)).toEqual([b.packageId, a.packageId]);
+  const source = printing.createInternalLabelReprintTask(a);
+  expect((await database.getInternalLabelsPage(account, source.sourceQr)).items).toHaveLength(1);
+  sqlite.prepare("UPDATE [内部标签包装] SET state = 'split' WHERE id = ?").run(a.packageId);
+  sqlite.prepare('UPDATE [内部标签包装] SET label_json = ? WHERE id = ?')
+    .run(JSON.stringify({ ...b, parentPackageId: a.packageId }), b.packageId);
+  await expect(database.voidInternalLabels(account, [a])).rejects.toThrow('已拆包');
+  await expect(database.voidInternalLabels(account, [b])).rejects.toThrow('保留追溯');
+  await expect(labels.prepareManagedReprint(b)).rejects.toThrow('拆包打印');
+  const children = await database.getInternalLabelsPage(account, '#F6P012');
+  expect(children.items).toHaveLength(1);
+  expect(children.items[0].deleteBlock).toContain('保留追溯');
+});
+
+it('protects uncertain jobs and cancels definite failed retries when cleaning a batch', async () => {
+  const tasks = await labels.createInternalLabelTasks(stock('MANAGED.FAILED'), [10, 20, 30]);
+  const packs = await Promise.all(tasks.map(t => database.requireActiveInternalLabel(t.sourceQr)));
+  for (const [i, task] of tasks.entries()) {
+    await database.storeInternalLabelPrintTask({ ...task, status: 'failed', retryAllowed: true, resultUnknown: i === 2 });
+  }
+  await expect(database.voidInternalLabels(account, packs)).rejects.toThrow('待核对');
+  await database.voidInternalLabels(account, packs.slice(0, 2));
+  expect((await database.getInternalLabelsPage(account, 'MANAGED.FAILED')).total).toBe(1);
+  await expect(database.checkInternalLabelPrint(tasks[0])).rejects.toThrow('已作废');
+  expect((await labels.loadInternalLabelTasks()).tasks.find(t => t.id === tasks[1].id)).toMatchObject({
+    internalCanceled: true, retryAllowed: false,
+  });
+});
+
 it('restores every pending package when a page reopens during batch registration', async () => {
   const [created, history] = await reopenDuringWrite(() =>
     labels.createInternalLabelTasks(stock('RES.REOPEN'), [40, 60]));

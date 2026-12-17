@@ -279,6 +279,8 @@ it('opens every settings group immediately, including after repeated cross-group
   expect(textVisible('物料绑定')).toBe(true);
   await act(async () => { press('物料绑定'); });
   expect(mockPush).toHaveBeenCalledWith('/inventory-binding');
+  await act(async () => { press('内部标签管理'); });
+  expect(mockPush).toHaveBeenCalledWith('/internal-labels');
 });
 
 it('closes the restore-copy dialog when leaving settings so it does not reopen on return', async () => {

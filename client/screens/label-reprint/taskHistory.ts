@@ -26,6 +26,12 @@ export type HistoryEntry = LabelReceipt | RelabelJob;
 export const needsInternalLabelReplacement = (task: LabelReprintTask) =>
   task.internalAction === 'correction' && !task.internalActivated && !task.internalCanceled;
 
+// A missing receipt is not evidence that a second print is safe.
+export const printOutcome = (task: LabelReprintTask) => {
+  if (task.status === 'submitted') return needsInternalLabelReplacement(task) ? 'replacement' : 'submitted';
+  return task.status === 'failed' && !task.resultUnknown ? 'failed' : 'pending';
+};
+
 // Keep the original order for ties (in particular, packages created in one millisecond).
 // A retry changes the receipt, never the creation time or the job's place in the list.
 function newestFirst<T extends HistoryEntry>(entries: T[]): T[] {

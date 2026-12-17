@@ -63,6 +63,8 @@ export function buildInternalLabel(code: InternalLabelCode): string {
 }
 
 export const internalLabelPackageKey = (packageId: string): string => `${PREFIX}:${packageId}`;
+/** Visual aid only. Matches the internal print template, never the identity used in storage. */
+export const shortPackageNumber = (packageId: string) => '#' + packageId.slice(-6);
 export const isInternalLabelPackageKey = (key?: string | null): boolean => key?.startsWith(`${PREFIX}:`) === true;
 
 export const normalizeInternalLabelSpecification = (value: string): string =>

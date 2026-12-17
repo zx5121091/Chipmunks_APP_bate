@@ -27,6 +27,7 @@ import { isQRCode } from '@/utils/qrcodeParser';
 import { assertRuleSupplierForScan, RuleSupplierValidationError, supplierNameKey } from '@/utils/ruleSupplierValidation';
 import { nextLabelTraceNo, rewriteLabelQrQuantity } from '@/utils/labelQrQuantity';
 import { buildInternalLabel, isInternalLabelInput, type InternalLabelPackage } from '@/utils/internalLabelCode';
+import { trackInternalPrint } from '@/utils/internalLabelRegistry';
 import { logger } from '@/utils/logger';
 import { DONGWEI_SUPPLIER, getDongweiRuleFieldCount } from '@/utils/dongweiLabel';
 import { isRongpaiSupplier, getRongpaiFieldCount } from '@/utils/rongpaiLabel';
@@ -74,7 +75,7 @@ export interface LabelReprintTask {
   retryAllowed?: boolean;
   resultUnknown?: boolean;
   internalPackageId?: string;
-  internalAction?: 'create' | 'correction';
+  internalAction?: 'create' | 'correction' | 'reprint';
   internalActivated?: boolean;
   internalCanceled?: boolean;
   /** Actual receipt count. Submitted tasks from before this field used two copies. */
@@ -192,11 +193,16 @@ export function createInternalLabelReprintTask(label: InternalLabelPackage, inte
   };
 }
 
+// Old receipts can report two copies even for a creation. They affect the
+// display only, never the action or copy count sent on a retry.
+const requestedLabelCopies = (action: LabelReprintTask['internalAction']): 1 | 2 =>
+  action === 'create' || action === 'reprint' ? 1 : 2;
+
 /** Receipt-aware count for task cards and retry prompts, including old two-copy jobs. */
 export function getLabelPrintCopies(task: Pick<LabelReprintTask, 'internalAction' | 'status' | 'printedCopies'>): 1 | 2 {
   if (task.printedCopies === 1 || task.printedCopies === 2) return task.printedCopies;
   if (task.status === 'submitted') return 2;
-  return task.internalAction === 'create' ? 1 : 2;
+  return requestedLabelCopies(task.internalAction);
 }
 
 /** Reads the matching label and prepares one print request. */
@@ -314,7 +320,8 @@ export const parseLabelCorrectionQuantity = (input: string): number => {
 /** Freeze one corrected payload before submission; retry always uses that same task. */
 export const applyLabelQuantityCorrection = async (
   original: LabelReprintTask,
-  newQuantity: number
+  newQuantity: number,
+  managementAccount?: InternalLabelPackage['accountKey'],
 ): Promise<LabelReprintTask> => {
   if (!Number.isSafeInteger(newQuantity) || newQuantity <= 0) {
     throw new LabelReprintValidationError('数量无效', '请输入大于 0 的整数，不允许 0、负数或小数。');
@@ -324,10 +331,11 @@ export const applyLabelQuantityCorrection = async (
   }
   if (newQuantity === original.quantity) return original;
   if (original.internalPackageId) {
-    return stageInternalLabelCorrection(original.sourceQr, newQuantity, label => ({
+    const createCorrection = (label: InternalLabelPackage) => ({
       ...createInternalLabelReprintTask(label, 'correction'),
       quantityCorrection: { originalQuantity: original.quantity, originalTraceNo: '' },
-    }));
+    });
+    return stageInternalLabelCorrection(original.sourceQr, newQuantity, createCorrection, managementAccount);
   }
   const context = original.quantityEditContext;
   if (!context) {
@@ -408,6 +416,7 @@ interface ReprintHealth {
   labelReprintSuppliers?: string[];
   labelReprintInternal?: boolean;
   labelReprintInternalCreateSingle?: boolean;
+  labelReprintInternalReprintSingle?: boolean;
 }
 
 interface ReprintResponse {
@@ -568,8 +577,13 @@ const performSubmission = async (
     if (task.internalPackageId && health.payload.labelReprintInternal !== true) {
       throw new LabelReprintSubmissionError('当前同步助手尚不支持内部包装标签，请更新同步助手。', 'UNSUPPORTED_HELPER');
     }
-    const requestedCopies = task.internalAction === 'create' ? 1 : 2;
-    if (requestedCopies === 1 && health.payload.labelReprintInternalCreateSingle !== true) {
+    const requestedCopies = requestedLabelCopies(task.internalAction);
+    if (task.internalAction === 'reprint' && health.payload.labelReprintInternalReprintSingle !== true) {
+      throw new LabelReprintSubmissionError(
+        '请更新电脑端同步助手，当前版本不支持管理页单张补打。本次未提交打印。', 'UNSUPPORTED_HELPER'
+      );
+    }
+    if (task.internalAction === 'create' && health.payload.labelReprintInternalCreateSingle !== true) {
       throw new LabelReprintSubmissionError(
         '请更新电脑端同步助手，当前版本不支持新建内部标签单张打印。本次未提交打印。', 'UNSUPPORTED_HELPER'
       );
@@ -604,7 +618,7 @@ const performSubmission = async (
           reprint_session_id: sessionId,
           record: task.record,
           retry_confirmed: options.retryConfirmed === true,
-          ...(task.internalAction === 'create' ? { internal_action: 'create' } : {}),
+          ...(requestedCopies === 1 ? { internal_action: task.internalAction } : {}),
         }),
       },
       NETWORK_CONFIG.SYNC_TIMEOUT,
@@ -619,7 +633,7 @@ const performSubmission = async (
         payload?.resultUnknown ?? true
       );
     }
-    const legacyCreateReceipt = requestedCopies === 1 && payload.duplicate === true && payload.copies === 2;
+    const legacyCreateReceipt = task.internalAction === 'create' && payload.duplicate === true && payload.copies === 2;
     if (payload.state !== 'submitted' || payload.jobId !== task.id ||
         (payload.copies !== requestedCopies && !legacyCreateReceipt)) {
       throw new LabelReprintSubmissionError(
@@ -667,6 +681,7 @@ export const submitLabelReprint = (
   if (task.status === 'submitted') return Promise.resolve(task);
   const active = activeSubmissions.get(task.id);
   if (active) return active;
+  const finishTracking = trackInternalPrint(task);
   const request = Promise.resolve()
     .then(async () => {
       const result = await performSubmission(task, options);
@@ -694,6 +709,7 @@ export const submitLabelReprint = (
     })
     .finally(() => {
       if (activeSubmissions.get(task.id) === request) activeSubmissions.delete(task.id);
+      finishTracking();
     });
   activeSubmissions.set(task.id, request);
   return request;

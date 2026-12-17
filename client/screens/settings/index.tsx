@@ -1141,6 +1141,9 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
                 false,
                 `${configStats.inventoryBindings} 条`
               )}
+              {renderMenuCard('内部标签管理', '查询、补打、改量与删除', 'printer', theme.primary, () =>
+                router.push('/internal-labels')
+              )}
               {renderSwitchCard(
                 '操作提示音',
                 '扫码、保存、打印和手动备份等语音反馈',
