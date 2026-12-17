@@ -105,9 +105,9 @@ const scan = async (code = 'MODEL/10/TRACE') => {
 };
 const records = () => root.root.findByType(FlatList).props.data;
 const modalCard = (title: string) => root.root.findAllByType(AppModalCard).find(card => card.props.title === title);
-const expectModelCount = (count: number) => {
-  const label = `${count} 个型号`;
-  expect(root.root.findAllByType(Text).some(text => text.props.children === label)).toBe(true);
+const expectScanCounts = (models: number, pieces: number) => {
+  const label = `${models} 个型号`;
+  expect(root.root.findAllByType(Text).map(node => node.props.children)).toContain(`${label} / ${pieces} 件`);
   expect(root.root.findByType('Summary' as never).props.items).toContainEqual(
     expect.objectContaining({ label: '本次盘点', value: label }),
   );
@@ -220,7 +220,32 @@ it.each([
   })) }));
   await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
   expect(records()).toHaveLength(2);
-  expectModelCount(expectedCount);
+  expectScanCounts(expectedCount, 3);
+});
+
+it('shows two models and ten pieces for six and four saved scans, then updates after deletion', async () => {
+  const entries = Array.from({ length: 10 }, (_, index) => ({
+    id: `draft-${index}`, traceCode: `trace-${index}`, scanTime: '2026-12-17',
+    model: index < 6 ? 'A' : 'B', inventoryCode: index < 6 ? 'INV-A' : 'INV-B',
+    quantity: 3000, sourceNo: 'BOX-1',
+  }));
+  await AsyncStorage.setItem(DRAFT_KEY, JSON.stringify({ [SCOPE]: entries }));
+  await act(async () => { root = TestRenderer.create(<InventoryScreen />); });
+  expectScanCounts(2, 10);
+  expect(records()).toHaveLength(2);
+  const list = root.root.findByType(FlatList);
+  const group = records().find((item: { model: string }) => item.model === 'A');
+  const card = list.props.renderItem({ item: group });
+  expect(card.props.subtitle).toBe('版本: - · 已扫 6 件');
+  const other = records().find((item: { model: string }) => item.model === 'B');
+  expect(list.props.renderItem({ item: other }).props.subtitle).toBe('版本: - · 已扫 4 件');
+  const detail = card.props.renderDetail(group.records[0]);
+  await act(async () => { detail.props.onLongPress(); });
+  await act(async () => { mockAlert.showConfirm.mock.lastCall![2](); });
+  expectScanCounts(2, 9);
+  const updatedGroup = records().find((item: { model: string }) => item.model === 'A');
+  expect(root.root.findByType(FlatList).props.renderItem({ item: updatedGroup }).props.subtitle)
+    .toBe('版本: - · 已扫 5 件');
 });
 
 it('counts equal-quantity internal packs separately, groups by stock code and rejects a repeat scan', async () => {
@@ -246,7 +271,7 @@ it('counts equal-quantity internal packs separately, groups by stock code and re
       expect.objectContaining({ inventoryCode: 'RES.B', model: '隔离芯片', internalSpecification: specification }),
     ]) }),
   ]));
-  expectModelCount(2);
+  expectScanCounts(2, 3);
   const group = records()[0];
   const card = root.root.findByType(FlatList).props.renderItem({ item: group });
   expect(card.props.titleNumberOfLines).toBe(2);
@@ -1171,9 +1196,11 @@ it('keeps the inventory scroll owner and replaces the empty state with a scanned
   expect(list.props).toMatchObject({ keyboardShouldPersistTaps: 'handled', initialNumToRender: 12, windowSize: 7 });
   expect(list.props.ListEmptyComponent.props.description).toBe('盘点扫码后的记录会在这里显示');
   expect(records()).toHaveLength(0);
+  expectScanCounts(0, 0);
   await scan();
   expect(screen.findByType(FlatList)).toBe(list);
   expect(records()).toHaveLength(1);
+  expectScanCounts(1, 1);
 });
 
 it('keeps the work list from rendering for unsubmitted scanner text edits', async () => {

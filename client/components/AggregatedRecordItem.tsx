@@ -13,6 +13,7 @@ type AggregatedRecordItemProps<TRecord> = {
   model: string;
   titleNumberOfLines?: number;
   version?: string;
+  subtitle?: string;
   totalQuantity: number;
   records: readonly TRecord[];
   isExpanded: boolean;
@@ -49,6 +50,7 @@ function AggregatedRecordItemComponent<TRecord>({
   model,
   titleNumberOfLines,
   version,
+  subtitle,
   totalQuantity,
   records,
   isExpanded,
@@ -79,7 +81,7 @@ function AggregatedRecordItemComponent<TRecord>({
         <MotionChevron expanded={Boolean(isExpanded)} collapsed="right" size={14} color={chevronColor} />
         {title}
       </View>
-      <Text style={subtitleStyle}>版本: {version || '-'}</Text>
+      <Text style={subtitleStyle}>{subtitle ?? `版本: ${version || '-'}`}</Text>
     </View>
   );
 
@@ -99,7 +101,7 @@ function AggregatedRecordItemComponent<TRecord>({
               <MotionChevron expanded={Boolean(isExpanded)} collapsed="right" size={14} color={chevronColor} />
               {title}
             </View>
-            <Text style={subtitleStyle}>版本: {version || '-'}</Text>
+            <Text style={subtitleStyle}>{subtitle ?? `版本: ${version || '-'}`}</Text>
           </TouchableOpacity>
         )}
         {renderRight ? (
@@ -123,6 +125,7 @@ export const AggregatedRecordItem = React.memo(
     previous.model === next.model &&
     previous.titleNumberOfLines === next.titleNumberOfLines &&
     previous.version === next.version &&
+    previous.subtitle === next.subtitle &&
     previous.totalQuantity === next.totalQuantity &&
     previous.isExpanded === next.isExpanded &&
     previous.chevronColor === next.chevronColor &&

@@ -1467,6 +1467,9 @@ export default function InventoryScreen() {
   }, [scanRecords]);
   const modelCountLabel = `${modelCount} 个型号`;
 
+  // 每条成功保存的扫码明细算一件，与标签数量和实盘数量无关。
+  const scanCountLabel = `${modelCountLabel} / ${totalDraftCount} 件`;
+
   const inventoryListState = useMemo(
     () => `${[...expandedGroups].join('|')}::${selectedAccount.key}`,
     [expandedGroups, selectedAccount.key]
@@ -1586,6 +1589,7 @@ export default function InventoryScreen() {
           model={item.model}
           titleNumberOfLines={item.internalSpecification ? 2 : undefined}
           version={item.version}
+          subtitle={`版本: ${item.version || '-'} · 已扫 ${item.count} 件`}
           totalQuantity={item.totalQuantity}
           records={item.records}
           isExpanded={isExpanded}
@@ -1683,7 +1687,7 @@ export default function InventoryScreen() {
         />
 
         {/* 物料列表 */}
-        <WarehouseWorkPanel title="扫描记录" count={modelCountLabel}>
+        <WarehouseWorkPanel title="扫描记录" count={scanCountLabel}>
           <WarehouseScanList
             styles={styles}
             data={aggregatedRecords}
