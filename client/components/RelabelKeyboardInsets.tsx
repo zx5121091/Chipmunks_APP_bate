@@ -7,7 +7,7 @@ const AndroidInsetsView = Platform.OS === 'android' && requireOptionalNativeModu
   ? requireNativeView<ViewProps & { onKeyboardOverlap: (event: { nativeEvent: { height: number } }) => void }>(moduleName)
   : null;
 
-/** Absolute, non-interactive probe occupying the stable editor frame. */
+/** Measure in the dialog's stable frame, outside any area reduced by this overlap. */
 export function RelabelKeyboardInsets({ onChange }: { onChange: (height: number) => void }) {
   const probe = useRef<View>(null);
   const { height: windowHeight, width: windowWidth } = useWindowDimensions();

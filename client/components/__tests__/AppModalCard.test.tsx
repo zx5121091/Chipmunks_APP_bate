@@ -89,6 +89,34 @@ async function measureSection(testID: string, height: number) {
   await act(async () => { section.props.onLayout({ nativeEvent: { layout: { height } } }); });
 }
 
+it('pins opted-in actions while the form can fit, falling back to one scroll in very little space', async () => {
+  await act(async () => {
+    root = TestRenderer.create(
+      <AppModalViewport>
+        <AppModalCard title="修改标签数量" pinFooter footer={<Text>确认打印</Text>}>
+          <TextInput value="3" />
+        </AppModalCard>
+      </AppModalViewport>,
+    );
+  });
+  await layout(322);
+  await measureSection('app-modal-card-header', 64);
+  await measureSection('app-modal-card-footer', 72);
+  const input = root!.root.findByType(TextInput);
+  const scroll = root!.root.findByType(ScrollView);
+  const inside = () => scroll.findAllByType(View).filter(node => node.props.testID === 'app-modal-card-footer');
+  await act(async () => { scroll.props.onContentSizeChange(280, 280); });
+  expect(scroll.props.scrollEnabled).toBe(true);
+  expect(inside()).toHaveLength(0);
+  await layout(180);
+  expect(scroll.props.scrollEnabled).toBe(true);
+  expect(inside()).toHaveLength(1);
+  await layout(480);
+  expect(inside()).toHaveLength(0);
+  expect(scroll.props.scrollEnabled).toBe(false);
+  expect(root!.root.findByType(TextInput)).toBe(input);
+});
+
 it('allows the entire card to scroll to its actions in a cramped viewport without remounting inputs', async () => {
   const mounted = jest.fn();
   const unmounted = jest.fn();

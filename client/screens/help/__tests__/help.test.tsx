@@ -111,6 +111,17 @@ it('allows repeated immediate expansion and collapses without animation locks', 
   expect(mockHardwareBack()).toBe(false);
 });
 
+it('distinguishes creating labels for other boxes from replacing a missing or damaged label', () => {
+  const articles = HELP_TOPICS.flatMap(topic => topic.articles);
+  const create = articles.find(article => article.id === 'internal-label-create')!;
+  const manage = articles.find(article => article.id === 'internal-label-management')!;
+  expect(create.steps.join('')).toContain('每张数量填 25000，张数填 4');
+  expect(create.steps.join('')).toContain('加一组');
+  expect(create.note).toContain('已贴好的标签不用重打');
+  expect(create.note).toContain('确认另建并打印');
+  expect(manage.steps.join('')).toContain('丢失或损坏');
+});
+
 it('keeps every shortcut valid and articles searchable by operational aliases', () => {
   const ids = HELP_TOPICS.flatMap((topic) => topic.articles.map((article) => article.id));
   expect(new Set(ids).size).toBe(ids.length);

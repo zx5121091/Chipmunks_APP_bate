@@ -10,12 +10,13 @@ import { UiToolbarButton } from '@/components/UiRedesign';
 import { Spacing } from '@/constants/theme';
 import { getInventoryBindingsByModel } from '@/utils/database';
 import { getApmLabelTemplate } from '@/utils/labelReprint';
+import { selectExistingTextOnFocus } from '@/utils/textInputSelection';
 import {
   isApmPartNumber, needsRelabelTarget, relabelRows, resolveRelabelTarget, type RelabelDraft, type RelabelTarget,
 } from '@/utils/relabel';
 import { useTheme } from '@/hooks/useTheme';
 import { createRelabelStyles, RELABEL_MAX_WIDTH } from './styles';
-import { RelabelKeyboardInsets } from './RelabelKeyboardInsets';
+import { RelabelKeyboardInsets } from '@/components/RelabelKeyboardInsets';
 
 type Props = { draft: RelabelDraft; busy: boolean; error: string;
   onClose: () => void;
@@ -116,12 +117,13 @@ export function RelabelEditor({ draft, busy, error, onClose, onDraftChange, onPr
       ? isApmPartNumber(version) ? 'P/N' : 'VER'
       : f.caption;
     const changed = values[i] !== f.initial;
-    const input = { value: values[i], accessibilityLabel: caption, editable: !busy, selectTextOnFocus: true,
+    const input = { value: values[i], accessibilityLabel: caption, editable: !busy,
       onChangeText: (text: string) => change(i, text), style: [s.input, changed && s.changed] };
     return <View key={i} style={paired ? s.cell : s.full}>
       <View style={s.line}><Text style={[s.caption, { width: captionWidth }]}>{caption}</Text>
-        {f.field === 'quantity' ? <IntegerInput {...input} /> :
-          <TextInput {...input} autoCapitalize="none" autoCorrect={false} underlineColorAndroid="transparent" />}</View>
+        {f.field === 'quantity' ? <IntegerInput {...input} selectTextOnFocus /> :
+          <TextInput {...input} {...selectExistingTextOnFocus(input.value)}
+            autoCapitalize="none" autoCorrect={false} underlineColorAndroid="transparent" />}</View>
       {changed && <Pressable disabled={busy} accessibilityRole="button" accessibilityLabel={`恢复${caption}原值`}
         style={s.restoreField} onPress={() => change(i, f.initial)}>
         <Text style={s.note}>原值 {f.initial || '空'} · <Text style={s.restoreText}>恢复</Text></Text>

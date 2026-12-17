@@ -1,5 +1,5 @@
 import { StyleSheet } from 'react-native';
-import { BorderRadius, BorderWidth, Spacing, Typography, type Theme } from '@/constants/theme';
+import { BorderRadius, BorderWidth, getStatusTextColors, Spacing, Typography, withAlpha, type Theme } from '@/constants/theme';
 import { getUiSurface, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { MIN_TOUCH_TARGET } from '@/utils/responsive';
 
@@ -37,6 +37,7 @@ export const createStyles = (theme: Theme) => StyleSheet.create({
   modalOverlay: { flex: 1, backgroundColor: theme.overlay, justifyContent: 'center', alignItems: 'center', padding: Spacing.md },
   modalViewport: { flex: 1, width: '100%', minHeight: 0, justifyContent: 'center', alignItems: 'center' },
   modalBody: { minHeight: 0, flexShrink: 1 },
+  quantityBody: { minHeight: 0, flexShrink: 1, paddingTop: Spacing.xs, paddingBottom: Spacing.xs },
   taskScroll: { flex: 1, minHeight: 0 },
   taskList: { gap: Spacing.xs },
   taskCard: { paddingHorizontal: Spacing.sm, paddingVertical: Spacing.xs, gap: 2, elevation: 0, shadowOpacity: 0 },
@@ -56,14 +57,24 @@ export const createStyles = (theme: Theme) => StyleSheet.create({
   correctionAction: { flex: 1, flexBasis: 0, minWidth: 0 },
   stackedCorrectionActions: { flexDirection: 'column', gap: Spacing.xs },
   stackedCorrectionAction: { flex: 0, flexBasis: 'auto', alignSelf: 'stretch' },
+  existingLabelNotice: {
+    ...Typography.smallMedium, color: getStatusTextColors(theme).warning, backgroundColor: withAlpha(theme.warning, 0.1),
+    borderLeftWidth: 3, borderLeftColor: theme.warning, paddingHorizontal: Spacing.sm, paddingVertical: Spacing.xs,
+  },
+  compactLabelNotice: { paddingVertical: 0 },
   correctionError: { ...Typography.small, color: theme.error },
   formLabel: { ...Typography.smallMedium, color: theme.textPrimary },
   internalScanner: { marginHorizontal: 0, marginVertical: 0 },
   packageRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm },
+  stockInfo: { flex: 1, minWidth: 0, minHeight: MIN_TOUCH_TARGET, flexDirection: 'row', alignItems: 'center', gap: Spacing.xs },
+  groupRow: { flexDirection: 'row', alignItems: 'flex-end', gap: Spacing.sm },
+  compactGroupActions: { paddingTop: Spacing.md },
+  groupCount: { width: '23%', minWidth: MIN_TOUCH_TARGET },
+  multiply: { ...Typography.bodyMedium, color: theme.textSecondary, lineHeight: UI_REDESIGN_TOKENS.size.inputHeight, textAlign: 'center' },
   packageQuantity: { flex: 1, minWidth: 0 },
-  packageRemoveContainer: { flexGrow: 0, flexShrink: 0, alignSelf: 'center' },
+  packageRemoveContainer: { flexGrow: 0, flexShrink: 0, alignSelf: 'flex-end' },
   packageRemove: { width: 'auto', minWidth: MIN_TOUCH_TARGET, minHeight: MIN_TOUCH_TARGET,
-    height: MIN_TOUCH_TARGET, paddingHorizontal: Spacing.sm },
+    height: UI_REDESIGN_TOKENS.size.inputHeight, paddingHorizontal: Spacing.sm },
 });
 
 export const RELABEL_MAX_WIDTH = 520;

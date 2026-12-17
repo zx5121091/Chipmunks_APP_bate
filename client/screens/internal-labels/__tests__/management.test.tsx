@@ -1,6 +1,9 @@
 import TestRenderer, { act } from 'react-test-renderer';
-import { Dimensions, FlatList, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Dimensions, FlatList, Platform, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Typography } from '@/constants/theme';
 import { AppPressable } from '@/components/AppPressable';
+import { AppModalViewport } from '@/components/AppModalViewport';
+import { RelabelKeyboardInsets } from '@/components/RelabelKeyboardInsets';
 import { UiToolbarButton } from '@/components/UiRedesign';
 import { UiPagination } from '@/components/UiPagination';
 import { WarehouseAccountRow } from '@/components/WarehouseWorkPanel';
@@ -23,9 +26,9 @@ jest.mock('@/hooks/useTheme', () => {
 });
 jest.mock('@/hooks/useSafeRouter', () => ({ useSafeRouter: () => ({ back: jest.fn() }) }));
 jest.mock('react-native-safe-area-context', () => ({
-  useSafeAreaInsets: () => ({ top: 24, bottom: 20, left: 0, right: 0 }),
+  useSafeAreaInsets: () => ({ top: 24, bottom: mockBottomInset, left: 0, right: 0 }),
 }));
-jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
+jest.mock('expo-status-bar', () => ({ StatusBar: () => null }));
 jest.mock('@/components/CustomAlert', () => ({
   useCustomAlert: () => ({ showConfirm: mockConfirm, showToast: mockToast, showError: mockToast, showAlert: mockToast }),
 }));
@@ -52,6 +55,7 @@ const item = { label, deleteBlock: '', printBlock: '', createdAt: '2026-12-17T05
 const result = { items: [item, { ...item, label: { ...label, packageId: 'ABCDEF123456F6P013' }, deleteBlock: '已有业务记录' }],
   total: 12, totalPages: 2 };
 let root: TestRenderer.ReactTestRenderer;
+let mockBottomInset = 20;
 const button = (name: string) => root.root.findAllByType(UiToolbarButton).find(node => node.props.label === name)!;
 const headers = () => root.root.findAllByType(AppPressable).filter(node => node.props.accessibilityState?.expanded !== undefined);
 const checks = () => root.root.findAllByType(AppPressable).filter(node => node.props.accessibilityRole === 'checkbox');
@@ -100,6 +104,22 @@ it('keeps short numbers visible, expands just one row and never selects it by op
   expect(getInternalLabelsPage).toHaveBeenCalledTimes(1);
   expect(submitLabelReprint).not.toHaveBeenCalled();
   expect(voidInternalLabels).not.toHaveBeenCalled();
+});
+
+it('includes a blocked action reason when only the last line would be clipped', async () => {
+  const list = root.root.findByType(FlatList);
+  const scroll = jest.spyOn(list.instance, 'scrollToOffset').mockImplementation(() => undefined);
+  const viewport = { measureInWindow: (done: (x: number, y: number, w: number, h: number) => void) => done(0, 196, 349, 362) };
+  jest.spyOn(list.instance, 'getNativeScrollRef').mockReturnValue(viewport);
+  await toggle(1);
+  const block = root.root.findAllByType(View).find(node =>
+    node.props.collapsable === false && node.props.onLayout && node.findAllByType(UiToolbarButton).length === 3)!;
+  expect(block.findAllByType(Text).some(node => node.props.children.includes('已有业务记录'))).toBe(true);
+  // The 48 dp buttons end at 554, the reason at 576. The viewport ends at 558.
+  block.instance.measureInWindow = (done: (x: number, y: number, w: number, h: number) => void) => done(0, 506, 320, 70);
+  block.props.onLayout();
+  expect(scroll).toHaveBeenCalledWith({ offset: 24, animated: false });
+  expect(button('删除').props.disabled).toBe(true);
 });
 
 it('reveals clipped buttons once and ignores late measurements after a drag or collapse', async () => {
@@ -202,6 +222,9 @@ it.each([[320, 480, 1.3], [349, 558, 1], [349, 558, 1.3], [360, 640, 1]])(
       });
       await waitForPage();
       const summary = () => headers()[0].findAllByType(Text);
+      const selectText = selectPage().findByType(Text);
+      expect(StyleSheet.flatten(selectText.props.style).fontSize).toBeGreaterThanOrEqual(Typography.dialogAction.fontSize);
+      expect(selectText.props.numberOfLines).toBe(1);
       expect(summary().slice(0, 2).map(text => text.props.numberOfLines)).toEqual([1, 1]);
       expect(StyleSheet.flatten(headers()[0].props.style).minHeight).toBeGreaterThanOrEqual(48);
       expect(StyleSheet.flatten(checks()[0].props.style).width).toBeGreaterThanOrEqual(48);
@@ -215,6 +238,29 @@ it.each([[320, 480, 1.3], [349, 558, 1], [349, 558, 1.3], [360, 640, 1]])(
       await act(async () => { Dimensions.set({ window, screen }); });
     }
   });
+
+it.each([0, 20, 48])('keeps an 8 dp gap above the Android bottom inset (%i dp) only while selecting', async inset => {
+  const os = jest.replaceProperty(Platform, 'OS', 'android');
+  const screenBottom = () => StyleSheet.flatten(root.root.findAllByType(View)[0].props.style).paddingBottom;
+  try {
+    mockBottomInset = inset;
+    await toggle();
+    expect(screenBottom()).toBe(inset);
+    expect(batchButtons()).toHaveLength(0);
+    await act(async () => { selectPage().props.onPress(); });
+    const bar = root.root.findByProps({ testID: 'internal-label-batch-actions' });
+    expect(screenBottom()).toBe(inset);
+    expect(StyleSheet.flatten(bar.props.style)).toMatchObject({ flexShrink: 0, marginBottom: 8 });
+    expect(bar.findAllByType(UiToolbarButton).map(node => node.props.label)).toEqual(['取消选择', '批量删除 (1)']);
+    expect(StyleSheet.flatten(root.root.findByType(FlatList).props.style)).toMatchObject({ flex: 1, minHeight: 0 });
+    await act(async () => { button('取消选择').props.onPress(); });
+    expect(screenBottom()).toBe(inset);
+    expect(batchButtons()).toHaveLength(0);
+  } finally {
+    mockBottomInset = 20;
+    os.restore();
+  }
+});
 
 it('only shows the batch bar while selected and clears it without changing the expanded label', async () => {
   expect(batchButtons()).toHaveLength(0);
@@ -290,9 +336,23 @@ it('uses the correction workflow only when the quantity changed and leaves activ
   await toggle();
   await act(async () => { button('改量').props.onPress(); });
   const input = () => root.root.findAllByType(TextInput).find(node => node.props.accessibilityLabel === '正确数量')!;
+  const quantityField = input();
+  expect(quantityField.props.selectTextOnFocus).not.toBe(true);
+  await act(async () => { quantityField.props.onChangeText('1'); });
+  const keyboard = root.root.findByType(RelabelKeyboardInsets);
+  const viewport = root.root.findByType(AppModalViewport);
+  await act(async () => { keyboard.props.onChange(204); });
+  expect(StyleSheet.flatten(viewport.props.style).paddingBottom).toBeGreaterThan(204);
+  expect(viewport.findByProps({ testID: 'app-modal-card-footer' }).findAllByType(UiToolbarButton))
+    .toEqual([button('取消'), button('确认打印')]);
+  await act(async () => { jest.advanceTimersByTime(500); });
+  expect(input()).toBe(quantityField);
+  expect(input().props.value).toBe('1');
   await act(async () => { input().props.onChangeText('12'); });
   await act(async () => { button('确认打印').props.onPress(); });
   expect(submitLabelReprint).not.toHaveBeenCalled();
+  await act(async () => { keyboard.props.onChange(0); });
+  expect(input()).toBe(quantityField);
   await act(async () => { input().props.onChangeText('10'); });
   await act(async () => { button('确认打印').props.onPress(); });
   expect(applyLabelQuantityCorrection).toHaveBeenCalledWith({ internalPackageId: label.packageId }, 10, label.accountKey);

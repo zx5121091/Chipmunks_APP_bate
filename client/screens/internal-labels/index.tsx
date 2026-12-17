@@ -3,17 +3,17 @@ import { FlatList, Keyboard, StyleSheet, Text, View, type TextInput } from 'reac
 import { useFocusEffect } from 'expo-router';
 import { AppIcon } from '@/components/AppIcon';
 import { AppModal } from '@/components/AppModal';
-import { AppModalCard } from '@/components/AppModalCard';
-import { AppModalViewport } from '@/components/AppModalViewport';
 import { MotionChevron, MotionCollapse } from '@/components/AppMotion';
 import { AppPressable } from '@/components/AppPressable';
 import { useCustomAlert } from '@/components/CustomAlert';
 import { IntegerInput } from '@/components/IntegerInput';
+import { LabelQuantityCard } from '@/components/LabelQuantityCard';
 import { Screen } from '@/components/Screen';
 import { UiPagination } from '@/components/UiPagination';
 import { UiToolbarButton } from '@/components/UiRedesign';
 import { UiSearchInput } from '@/components/UiSearchInput';
 import { notifyAccountSwitch, WarehouseAccountRow } from '@/components/WarehouseWorkPanel';
+import { Spacing, Typography } from '@/constants/theme';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { useSafeRouter } from '@/hooks/useSafeRouter';
 import { useTheme } from '@/hooks/useTheme';
@@ -161,11 +161,12 @@ export default function InternalLabelsScreen() {
   const submit = () => { Keyboard.dismiss(); setRequest(previous => ({ ...previous, page: 1, delay: 0 })); };
   const available = data.items.filter(item => !item.deleteBlock).map(item => item.label);
   const checked = available.filter(label => selected.includes(label.packageId));
+  const showBatchBar = checked.length > 0;
   const all = available.length > 0 && checked.length === available.length;
   const locked = loading || busy;
   const button = styles.toolButtonWrap;
 
-  // Opening a card adds buttons. The first check also shrinks the viewport.
+  // Expansion adds the buttons and any restriction below them. The first check also shrinks the viewport.
   // Scroll just enough to keep the tapped row visible, unless the user moved on.
   const revealInList = (id: string, target: typeof actionsRef) => {
     const viewport = listRef.current?.getNativeScrollRef();
@@ -177,8 +178,10 @@ export default function InternalLabelsScreen() {
         if (!active.current || !rowHeight || pendingReveal.current !== id || target.current !== view) return;
         pendingReveal.current = null;
         const overflow = y + rowHeight - (top + height);
-        if (overflow > 0) {
-          listRef.current?.scrollToOffset({ offset: scrollOffset.current + overflow + 6, animated: false });
+        // Keep the actions reachable even if a long reason exceeds the available height.
+        const shift = Math.min(overflow + 6, y - top);
+        if (overflow > 0 && shift > 0) {
+          listRef.current?.scrollToOffset({ offset: scrollOffset.current + shift, animated: false });
         }
       });
     });
@@ -237,17 +240,19 @@ export default function InternalLabelsScreen() {
           </AppPressable>
         </View>
         {expanded && <MotionCollapse open={expanded} style={[styles.bindingExpandedContent, local.details]}>
-          <View ref={actionsRef} collapsable={false} style={styles.toolRow} onLayout={() => revealInList(id, actionsRef)}>
-            <UiToolbarButton label="补打 1 张" accessibilityLabel={`补打 ${short} 一张`} compact primary containerStyle={button}
-              disabled={locked || !!printBlock} onPress={() => { Keyboard.dismiss(); void print(label); }} />
-            <UiToolbarButton label="改量" accessibilityLabel={`修改 ${short} 数量`} compact containerStyle={button}
-              disabled={locked || !!printBlock} onPress={() => { setQuantity(''); setQuantityError(''); setEditing(label); }} />
-            <UiToolbarButton label="删除" accessibilityLabel={`删除 ${short}`} compact danger containerStyle={button}
-              disabled={locked || !!deleteBlock} onPress={() => remove([label])} />
+          <View ref={actionsRef} collapsable={false} style={local.actionBlock} onLayout={() => revealInList(id, actionsRef)}>
+            <View style={styles.toolRow}>
+              <UiToolbarButton label="补打 1 张" accessibilityLabel={`补打 ${short} 一张`} compact primary containerStyle={button}
+                disabled={locked || !!printBlock} onPress={() => { Keyboard.dismiss(); void print(label); }} />
+              <UiToolbarButton label="改量" accessibilityLabel={`修改 ${short} 数量`} compact containerStyle={button}
+                disabled={locked || !!printBlock} onPress={() => { setQuantity(''); setQuantityError(''); setEditing(label); }} />
+              <UiToolbarButton label="删除" accessibilityLabel={`删除 ${short}`} compact danger containerStyle={button}
+                disabled={locked || !!deleteBlock} onPress={() => remove([label])} />
+            </View>
+            {!!(printBlock || deleteBlock) && <Text style={[styles.emptyDesc, { color: theme.warning }]}>
+              {[printBlock, deleteBlock && deleteBlock !== printBlock ? deleteBlock + '，不可删除' : ''].filter(Boolean).join(' · ')}
+            </Text>}
           </View>
-          {!!(printBlock || deleteBlock) && <Text style={[styles.emptyDesc, { color: theme.warning }]}>
-            {[printBlock, deleteBlock && deleteBlock !== printBlock ? deleteBlock + '，不可删除' : ''].filter(Boolean).join(' · ')}
-          </Text>}
           <Text style={styles.emptyDesc}>{label.warehouseName} · {item.createdAt ? formatDateTime(item.createdAt) : '创建时间未记录'}</Text>
           <Text selectable style={styles.emptyDesc}>{id} · V{label.revision}</Text>
         </MotionCollapse>}
@@ -275,7 +280,8 @@ export default function InternalLabelsScreen() {
               pendingReveal.current = null;
               setSelected(all ? [] : available.map(label => label.packageId));
             }}>
-            <Text style={[styles.bindingMetaLabel, { color: locked || !available.length ? theme.textMuted : theme.primary }]}>
+            <Text numberOfLines={1} adjustsFontSizeToFit
+              style={[Typography.dialogAction, { color: locked || !available.length ? theme.textMuted : theme.primary }]}>
               {all ? '取消' : '全选'}
             </Text>
           </AppPressable>
@@ -290,7 +296,7 @@ export default function InternalLabelsScreen() {
             }} />
           </View>
         </View>
-        <FlatList ref={listRef} data={loading ? [] : data.items} renderItem={renderItem} removeClippedSubviews={false}
+        <FlatList ref={listRef} style={local.list} data={loading ? [] : data.items} renderItem={renderItem} removeClippedSubviews={false}
           onScroll={event => { scrollOffset.current = event.nativeEvent.contentOffset.y; }}
           onScrollBeginDrag={() => { pendingReveal.current = null; }}
           keyExtractor={item => item.label.packageId} keyboardShouldPersistTaps="handled"
@@ -300,7 +306,7 @@ export default function InternalLabelsScreen() {
           </View>}
           ListFooterComponent={!loading && data.total > 0 ? <UiPagination page={page} compact totalPages={data.totalPages}
             totalCount={data.total} onPageChange={next => setRequest({ search, page: next, delay: 0 })} loading={locked} /> : null} />
-        {checked.length > 0 && <View style={styles.toolRow} onLayout={() => {
+        {showBatchBar && <View testID="internal-label-batch-actions" style={[styles.toolRow, local.batchBar]} onLayout={() => {
           if (checked.length !== 1) return;
           const id = checked[0].packageId;
           revealInList(id, expandedId === id ? actionsRef : selectedSummaryRef);
@@ -312,34 +318,41 @@ export default function InternalLabelsScreen() {
         </View>}
       </View>
       <AppModal transparent visible={!!editing} initialFocusRef={quantityRef} animationType="fade" onRequestClose={() => setEditing(null)}>
-        {editing && <AppModalViewport style={styles.modalOverlay}>
-          <AppModalCard title="修改标签数量" subtitle="确认后打印两张相同标签" size="auto" onClose={() => setEditing(null)}
+        {editing && (
+          <LabelQuantityCard overlayStyle={styles.modalOverlay} onClose={() => setEditing(null)}
             footer={<View style={styles.toolRow}>
               <UiToolbarButton label="取消" containerStyle={button} onPress={() => setEditing(null)} />
               <UiToolbarButton label="确认打印" primary containerStyle={button} onPress={confirmQuantity} />
             </View>}>
-            <View style={local.stack}>
-              <Text style={styles.emptyTitle}>{editing.inventoryCode} · {numberOf(editing)}</Text>
+            {keyboardOpen => <View style={local.stack}>
+              <Text style={styles.emptyTitle} numberOfLines={keyboardOpen ? 1 : undefined} ellipsizeMode="middle">
+                {editing.inventoryCode} · {numberOf(editing)}
+              </Text>
               <Text style={styles.emptyDesc}>原数量 {editing.quantity} · 只改标签，不改库存和单据</Text>
               <IntegerInput ref={quantityRef} value={quantity} placeholder="请输入正确数量" accessibilityLabel="正确数量"
                 onChangeText={text => { setQuantity(text); setQuantityError(''); }} returnKeyType="done" onSubmitEditing={Keyboard.dismiss} />
               {!!quantityError && <Text style={{ color: theme.error }}>{quantityError}</Text>}
               <Text style={styles.emptyDesc}>包号不变，换贴后到「标签打印」确认。</Text>
-            </View>
-          </AppModalCard>
-        </AppModalViewport>}
+            </View>}
+          </LabelQuantityCard>
+        )}
       </AppModal>
       {alert.AlertComponent}
     </Screen>
   );
 }
 
+// Screen already reserves the system navigation area. Match the list gap on both sides of the actions.
+const actionGap = 8;
 const local = StyleSheet.create({
-  stack: { gap: 8 },
+  stack: { gap: actionGap },
+  list: { flex: 1, minHeight: 0 },
+  batchBar: { flexShrink: 0, marginBottom: actionGap },
   accountRow: { flexDirection: 'row', alignItems: 'center' },
   row: { flexDirection: 'row' },
   summary: { flex: 1, minWidth: 0, minHeight: 56, paddingLeft: 0, paddingVertical: 6, gap: 6 },
   details: { paddingTop: 4 },
+  actionBlock: { gap: Spacing.xs },
   code: { flex: 0 },
   touch: { minHeight: MIN_TOUCH_TARGET, width: MIN_TOUCH_TARGET, alignItems: 'center', justifyContent: 'center' },
   box: { width: 21, height: 21, borderWidth: 1.5, borderRadius: 5, alignItems: 'center', justifyContent: 'center' },

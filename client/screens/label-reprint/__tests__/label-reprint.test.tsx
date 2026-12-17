@@ -1,16 +1,17 @@
 import TestRenderer, { act } from 'react-test-renderer';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Animated, Keyboard, KeyboardAvoidingView, Modal, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { Animated, Keyboard, KeyboardAvoidingView, Modal, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { AppModalCard } from '@/components/AppModalCard';
+import { AppModalViewport } from '@/components/AppModalViewport';
 import { AppPillToast } from '@/components/AppPillToast';
 import { AppPressable } from '@/components/AppPressable';
-import { Spacing } from '@/constants/theme';
+import { Colors, getStatusTextColors, Spacing } from '@/constants/theme';
 import {
   activateInternalLabelCorrection, cancelInternalLabelCorrection, createInternalLabelTasks, findExistingInternalLabelPackage,
   loadInternalLabelTasks, queryInternalLabelStock, type InternalLabelStock,
 } from '@/utils/internalLabels';
 import LabelReprintScreen from '../index';
-import { RelabelKeyboardInsets } from '../RelabelKeyboardInsets';
+import { RelabelKeyboardInsets } from '@/components/RelabelKeyboardInsets';
 import * as db from '@/utils/database';
 import { feedbackAccountSwitched, feedbackError, feedbackPrintResult, feedbackQueryFailed } from '@/utils/feedback';
 import { preflightRelabel } from '@/utils/labelReprint';
@@ -91,6 +92,26 @@ const defer = <T,>() => {
   return { promise, resolve };
 };
 
+// Model Android's two selection points: focus, then the first focused layout.
+// A keyboard resize or a newly visible "恢复" row can put that layout between keys.
+async function typeAcrossLayout(input: TestRenderer.ReactTestInstance, keys: string, layout: () => void) {
+  const initial = input.props.value as string;
+  const nativeSelect = input.props.selectTextOnFocus;
+  const setSelection = jest.fn();
+  await act(async () => {
+    input.props.onFocus?.({ currentTarget: { isFocused: () => true, setSelection } });
+  });
+  const selected = nativeSelect || setSelection.mock.calls.some(([start, end]) => start === 0 && end === initial.length);
+  await act(async () => { input.props.onChangeText((selected ? '' : initial) + keys[0]); });
+  expect(input.props.value).toBe(keys[0]);
+  await act(async () => { layout(); });
+  expect(input.props.value).toBe(keys[0]);
+  const afterLayout = input.props.selectTextOnFocus ? '' : input.props.value;
+  await act(async () => { input.props.onChangeText(afterLayout + keys[1]); });
+  expect(input.props.value).toBe(keys);
+  expect(setSelection).toHaveBeenCalledTimes(initial.length ? 1 : 0);
+}
+
 describe('label reprint page visit', () => {
   let root: TestRenderer.ReactTestRenderer;
   let windowDimensionsSpy: jest.SpyInstance;
@@ -162,15 +183,46 @@ describe('label reprint page visit', () => {
     expect(submitLabelReprint).not.toHaveBeenCalled();
   });
 
-  it('captures one supplier label, keeps the edited form, preflights before printing and stays in relabel mode', async () => {
+  function prepareApmSample() {
     const raw = 'APM32F402TBU7/CYAR3/QFN36/801204300036/478/2527/BT212607170031-3/ZAVTXH3KPS.02';
     const rule: db.QRCodeRule = { id: 'apm', name: '极海', description: '', separator: '/', isActive: true,
       fieldOrder: ['model', 'batch', 'package', 'version', 'quantity', 'productionDate', 'traceNo', 'sourceNo'], created_at: '', updated_at: '' };
-    const rules = jest.spyOn(db, 'getActiveRules').mockResolvedValue([rule]);
     const original = task('APM32F402TBU7', { version: '801204300036', supplier: '珠海极海半导体有限公司', sourceQr: raw,
       quantityEditContext: { rule, fields: db.parseWithRule(raw, rule).standardFields } });
     original.record = { ...original.record, supplier: original.supplier };
     jest.mocked(prepareLabelReprint).mockResolvedValueOnce(original);
+    return { raw, rule, original };
+  }
+
+  it('preserves the first Android letter and digit when relabel inputs resize between keys', async () => {
+    const { raw } = prepareApmSample();
+    const os = jest.replaceProperty(Platform, 'OS', 'android');
+    const lookup = jest.spyOn(db, 'getInventoryBindingsByModel').mockResolvedValue([]);
+    try {
+      await act(async () => { buttons('改标打印')[0].props.onPress(); });
+      await scan(raw);
+      const keyboard = root.root.findByType(RelabelKeyboardInsets);
+      const serialize = root.root.findAll(node => node.props.accessibilityRole === 'checkbox')[0];
+      await act(async () => { serialize.props.onPress(); });
+      for (const [caption, keys, height] of [['DEVICE', 'LX', 180], ['QTY', '82', 205], ['份数', '12', 220]] as const) {
+        const input = numberInput(caption);
+        await typeAcrossLayout(input, keys, () => {
+          keyboard.props.onChange(height);
+          jest.advanceTimersByTime(500);
+        });
+        expect(numberInput(caption)).toBe(input);
+        expect(scanner().props.autoFocus).toBe(false);
+      }
+      expect(lookup).toHaveBeenCalledWith('L');
+      expect(numberInput('DEVICE').props.value).toBe('LX');
+      expect(preflightRelabel).not.toHaveBeenCalled();
+      expect(submitLabelReprint).not.toHaveBeenCalled();
+    } finally { lookup.mockRestore(); os.restore(); }
+  });
+
+  it('captures one supplier label, keeps the edited form, preflights before printing and stays in relabel mode', async () => {
+    const { raw, rule, original } = prepareApmSample();
+    const rules = jest.spyOn(db, 'getActiveRules').mockResolvedValue([rule]);
     try {
       await act(async () => { buttons('改标打印')[0].props.onPress(); });
       await scan(raw);
@@ -447,15 +499,15 @@ describe('label reprint page visit', () => {
     await act(async () => { root.root.findByType(Modal).props.onShow(); });
     await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: stock.inventoryCode } }); });
     await act(async () => { buttons('全部')[0].props.onPress(); });
-    expect(numberInput('本包数量').props.value).toBe('100');
+    expect(numberInput('每张数量').props.value).toBe('100');
     await act(async () => { buttons('确认打印')[0].props.onPress(); });
     expect(createInternalLabelTasks).not.toHaveBeenCalled();
     expect(text()).toContain('ERP 离线');
     expect(jest.mocked(feedbackPrintResult).mock.calls).toEqual([['failed']]);
     await act(async () => { buttons('确认打印')[0].props.onPress(); });
     expect(createInternalLabelTasks).not.toHaveBeenCalled();
-    expect(text()).toContain('ERP 现存量：60');
-    expect(numberInput('本包数量').props.value).toBe('100');
+    expect(text()).toContain('现存 60');
+    expect(numberInput('每张数量').props.value).toBe('100');
     expect(buttons('确认打印')[0].props.disabled).toBe(true);
     await act(async () => { buttons('全部')[0].props.onPress(); });
     await act(async () => { buttons('确认打印')[0].props.onPress(); });
@@ -587,15 +639,128 @@ describe('label reprint page visit', () => {
     return item;
   };
 
+  it('goes straight from a scan to one numeric field and ignores late scanner events while editing', async () => {
+    const stock = { accountKey: 'wuxi-duneng' as const, warehouseCode: '001', warehouseName: '无锡总仓',
+      inventoryCode: 'SMD.00000146.00', inventoryName: '电阻', specification: '0402', quantity: 150000 };
+    windowDimensionsSpy.mockReturnValue({ width: 349, height: 558, scale: 1.375, fontScale: 1 });
+    jest.mocked(queryInternalLabelStock).mockResolvedValue([stock]);
+    await act(async () => { buttons('新建内部标签')[0].props.onPress(); });
+    await act(async () => { root.root.findByType(Modal).props.onShow(); });
+    await act(async () => { choice('无锡笃能').props.onPress(); });
+    const scanProps = stockScanner().props;
+    const oldForm = root.root.findByType(AppModalCard).findByType(ScrollView);
+    await act(async () => { scanProps.onSubmitEditing({ nativeEvent: { text: stock.inventoryCode } }); });
+    expect(root.root.findByType(AppModalCard).findByType(ScrollView)).not.toBe(oldForm);
+    expect(stockScanner()).toBeUndefined();
+    expect(scanner().props.editable).toBe(false);
+    const quantity = numberInput('每张数量');
+    expect(quantity.props).toMatchObject({ value: '', autoFocus: true, keyboardType: 'number-pad', showSoftInputOnFocus: true });
+    expect(numberInput('张数').props.value).toBe('1');
+    expect(text()).toContain('无锡笃能 · 现存 150000');
+    await act(async () => {
+      root.root.findByProps({ testID: 'internal-label-viewport' }).props.onLayout({ nativeEvent: { layout: { height: 522 } } });
+      root.root.findByType(RelabelKeyboardInsets).props.onChange(192);
+      quantity.props.onChangeText('25000');
+    });
+    await act(async () => {
+      scanProps.onChangeText('LATE');
+      scanProps.onSubmitEditing({ nativeEvent: { text: 'LATE' } });
+    });
+    expect(queryInternalLabelStock).toHaveBeenCalledTimes(1);
+    expect(numberInput('每张数量')).toBe(quantity);
+    expect(buttons('确认打印')[0].props.disabled).toBe(false);
+    expect(text()).toContain('合计 25000 PCS · 1 张');
+    expect(buttons('完成输入')).toHaveLength(0);
+    expect(root.root.findByType(AppModalCard).props.style.maxHeight).toBe(330);
+    expect(submitLabelReprint).not.toHaveBeenCalled();
+  });
+
+  it('puts the first numeric row above secondary actions in a short keyboard window without remounting', async () => {
+    windowDimensionsSpy.mockReturnValue({ width: 320, height: 480, scale: 1, fontScale: 1.3 });
+    const stock = await openStock(150000);
+    const quantity = numberInput('每张数量');
+    const count = numberInput('张数');
+    const card = root.root.findByType(AppModalCard);
+    const keyboard = root.root.findByType(RelabelKeyboardInsets);
+    await act(async () => { quantity.props.onChangeText('2'); });
+    await act(async () => {
+      root.root.findByProps({ testID: 'internal-label-viewport' }).props.onLayout({ nativeEvent: { layout: { height: 436 } } });
+      keyboard.props.onChange(180);
+    });
+    expect(card.props.title).toBe(stock.inventoryCode);
+    expect(card.props.subtitle).toContain('现存 150000');
+    expect(card.findAllByProps({ testID: 'internal-label-stock-summary' })).toHaveLength(0);
+    expect(numberInput('每张数量')).toBe(quantity);
+    expect(buttons('加一组')).toHaveLength(1);
+    expect(buttons('换物料')).toHaveLength(1);
+    expect(buttons('确认打印')[0].props.disabled).toBe(false);
+    await act(async () => { count.props.onChangeText('4'); });
+    await act(async () => { keyboard.props.onChange(0); });
+    expect(card.props.title).toBe('新建内部标签');
+    expect(card.findByProps({ testID: 'internal-label-stock-summary' })).toBeDefined();
+    expect(numberInput('每张数量')).toBe(quantity);
+    expect(numberInput('张数')).toBe(count);
+    expect(text()).toContain('合计 8 PCS · 4 张');
+  });
+
+  it('prints four boxes then two more from the same stock without adding rows or reprinting the first four', async () => {
+    const stock = await openStock(150000);
+    const create = jest.mocked(createInternalLabelTasks);
+    const tasks = Array.from({ length: 6 }, (_, n) => task('BOX-' + n, {
+      quantity: 25000, internalAction: 'create', internalPackageId: 'PACK-' + n,
+    }));
+    create.mockResolvedValueOnce(tasks.slice(0, 4)).mockResolvedValueOnce(tasks.slice(4));
+    jest.mocked(findExistingInternalLabelPackage).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    for (const count of [4, 2]) {
+      if (count === 2) await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: stock.inventoryCode } }); });
+      expect(numberInput('张数').props.value).toBe('1');
+      await act(async () => {
+        numberInput('每张数量').props.onChangeText('25000');
+        numberInput('张数').props.onChangeText(String(count));
+      });
+      expect(buttons('全部')[0].props.disabled).toBe(true);
+      expect(numberInput('第 2 组每张数量')).toBeUndefined();
+      expect(text()).toContain(`合计 ${count * 25000} PCS · ${count} 张`);
+      await act(async () => { buttons('确认打印')[0].props.onPress(); });
+      if (count === 2) {
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(submitLabelReprint).toHaveBeenCalledTimes(4);
+        await act(async () => { buttons('确认另建并打印')[0].props.onPress(); });
+      }
+      expect(create).toHaveBeenLastCalledWith(stock, Array(count).fill(25000), { allowExistingStock: count === 2 });
+      expect(stockScanner().props).toMatchObject({ value: '', autoFocus: true });
+    }
+    expect(jest.mocked(submitLabelReprint).mock.calls.map(([job]) => job.id)).toEqual(tasks.map(job => job.id));
+  });
+
+  it('reveals only a newly added group and cancels that scroll when the user drags', async () => {
+    await openStock(150000);
+    const form = root.root.findByType(AppModalCard).findByType(ScrollView);
+    const end = jest.spyOn(form.instance as ScrollView, 'scrollToEnd').mockImplementation(() => undefined);
+    end.mockClear();
+    await act(async () => { buttons('加一组')[0].props.onPress(); });
+    expect(numberInput('第 2 组每张数量').props.autoFocus).toBe(true);
+    await act(async () => {
+      form.props.onContentSizeChange(280, 560);
+      form.props.onContentSizeChange(280, 570);
+    });
+    expect(end).toHaveBeenCalledTimes(1);
+    await act(async () => { buttons('加一组')[0].props.onPress(); });
+    form.props.onScrollBeginDrag();
+    await act(async () => { form.props.onContentSizeChange(280, 630); });
+    expect(end).toHaveBeenCalledTimes(1);
+    end.mockRestore();
+  });
+
   it('labels only 5000 of 15000 and renews duplicate confirmation when the quantity changes', async () => {
     const stock = await openStock(15000);
     jest.mocked(findExistingInternalLabelPackage).mockResolvedValue(true);
     jest.mocked(createInternalLabelTasks).mockResolvedValueOnce([task('INCREMENT', { quantity: 5000, internalAction: 'create' })]);
-    const input = numberInput('本包数量');
+    const input = numberInput('每张数量');
     expect(input.props.value).toBe('');
     expect(buttons('确认打印')[0].props.disabled).toBe(true);
-    await act(async () => { input.props.onFocus(); });
-    expect(stockScanner().props.autoFocus).toBe(false);
+    expect(input.props.autoFocus).toBe(true);
+    expect(stockScanner()).toBeUndefined();
     for (const value of ['0', '15001', '9007199254740992']) {
       await act(async () => { input.props.onChangeText(value); });
       expect(buttons('确认打印')[0].props.disabled).toBe(true);
@@ -624,12 +789,11 @@ describe('label reprint page visit', () => {
     }));
     jest.mocked(createInternalLabelTasks).mockResolvedValueOnce(created);
     jest.mocked(submitLabelReprint).mockResolvedValueOnce({ ...created[0], status: 'failed', retryAllowed: true });
-    await act(async () => { choice('按包分配').props.onPress(); });
-    await act(async () => { buttons('批量添加')[0].props.onPress(); });
-    expect(numberInput('第 1 包数量')).toBeUndefined();
-    const perPack = numberInput('每包数量');
-    const count = numberInput('包装数量');
+    const perPack = numberInput('每张数量');
+    const count = numberInput('张数');
     await act(async () => { perPack.props.onChangeText('3000'); });
+    expect(buttons('确认打印')[0].props.disabled).toBe(false);
+    await act(async () => { count.props.onChangeText(''); });
     expect(buttons('确认打印')[0].props.disabled).toBe(true);
     for (const value of ['0', '100', '99999999999999', '14']) {
       await act(async () => { count.props.onChangeText(value); });
@@ -641,11 +805,11 @@ describe('label reprint page visit', () => {
     await act(async () => { count.props.onChangeText('10'); });
     await act(async () => { count.props.onChangeText('10.3'); });
     expect(count.props.value).toBe('10');
-    expect(text()).toContain('合计 30000 PCS · 10 包 · 10 张');
-    await act(async () => { buttons('添加一包')[0].props.onPress(); });
+    expect(text()).toContain('合计 30000 PCS · 10 张');
+    await act(async () => { buttons('加一组')[0].props.onPress(); });
     expect(buttons('确认打印')[0].props.disabled).toBe(true);
-    await act(async () => { numberInput('第 11 包数量').props.onChangeText('500'); });
-    expect(text()).toContain('合计 30500 PCS · 11 包 · 11 张');
+    await act(async () => { numberInput('第 2 组每张数量').props.onChangeText('500'); });
+    expect(text()).toContain('合计 30500 PCS · 11 张');
     await act(async () => {
       const print = buttons('确认打印')[0].props.onPress;
       print();
@@ -663,42 +827,37 @@ describe('label reprint page visit', () => {
       .toEqual([...created.map(job => job.id), created[0].id]);
   });
 
-  it('keeps separate drafts for the two modes, removes groups and resets on an account change', async () => {
+  it('keeps groups through keyboard changes, supports removing a tail and resets on an account change', async () => {
     windowDimensionsSpy.mockReturnValue({ width: 320, height: 480, scale: 1, fontScale: 1.3 });
     const stock = await openStock(5000);
-    await act(async () => { numberInput('本包数量').props.onChangeText('900'); });
-    await act(async () => { choice('按包分配').props.onPress(); });
-    await act(async () => { numberInput('第 1 包数量').props.onChangeText('500'); });
-    await act(async () => { buttons('批量添加')[0].props.onPress(); });
-    const perPack = numberInput('每包数量');
+    await act(async () => { numberInput('每张数量').props.onChangeText('500'); });
+    await act(async () => { buttons('加一组')[0].props.onPress(); });
+    const perPack = numberInput('第 2 组每张数量');
     await act(async () => {
       perPack.props.onChangeText('1000');
-      numberInput('包装数量').props.onChangeText('4');
+      numberInput('第 2 组张数').props.onChangeText('4');
     });
     const insets = root.root.findByType(RelabelKeyboardInsets);
     await act(async () => { insets.props.onChange(200); });
-    expect(buttons('完成输入')).toHaveLength(1);
-    expect(numberInput('每包数量')).toBe(perPack);
+    expect(buttons('确认打印')[0].props.disabled).toBe(false);
+    expect(numberInput('第 2 组每张数量')).toBe(perPack);
     await act(async () => { insets.props.onChange(0); });
-    expect(text()).toContain('合计 4500 PCS · 5 包 · 5 张');
-    await act(async () => { choice('整包建标').props.onPress(); });
-    expect(numberInput('本包数量').props.value).toBe('900');
-    await act(async () => { choice('按包分配').props.onPress(); });
-    expect(numberInput('包装数量').props.value).toBe('4');
+    expect(text()).toContain('合计 4500 PCS · 5 张');
+    expect(numberInput('第 2 组张数').props.value).toBe('4');
     await act(async () => { buttons('移除')[1].props.onPress(); });
-    expect(text()).toContain('合计 500 PCS · 1 包 · 1 张');
+    expect(text()).toContain('合计 500 PCS · 1 张');
+    await act(async () => { buttons('换物料')[0].props.onPress(); });
     await act(async () => { choice('无锡笃能').props.onPress(); });
-    expect(numberInput('第 1 包数量')).toBeUndefined();
+    expect(numberInput('每张数量')).toBeUndefined();
     expect(stockScanner().props).toMatchObject({ value: stock.inventoryCode, autoFocus: true });
-    expect(text()).not.toContain('ERP 现存量：5000');
-    expect(buttons('确认打印')[0].props.disabled).toBe(true);
+    expect(text()).not.toContain('现存 5000');
+    expect(buttons('确认打印')).toHaveLength(0);
     jest.mocked(queryInternalLabelStock).mockResolvedValueOnce([{ ...stock, accountKey: 'wuxi-duneng', quantity: 6000 }]);
     await act(async () => { stockScanner().props.onActionPress(); });
     expect(queryInternalLabelStock).toHaveBeenLastCalledWith('wuxi-duneng', stock.inventoryCode);
-    expect(text()).toContain('ERP 现存量：6000');
-    expect(numberInput('本包数量').props.value).toBe('');
-    await act(async () => { choice('按包分配').props.onPress(); });
-    expect(numberInput('第 1 包数量').props.value).toBe('');
+    expect(text()).toContain('无锡笃能 · 现存 6000');
+    expect(numberInput('每张数量').props.value).toBe('');
+    expect(numberInput('张数').props.value).toBe('1');
     expect(buttons('确认打印')[0].props.disabled).toBe(true);
     expect(submitLabelReprint).not.toHaveBeenCalled();
   });
@@ -723,37 +882,32 @@ describe('label reprint page visit', () => {
     await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: stock.inventoryCode } }); });
     expect(queryInternalLabelStock).toHaveBeenCalledWith('shanghai-chipmunk', stock.inventoryCode);
     expect(buttons('无锡总仓')).toHaveLength(0);
-    expect(text()).toContain('实际仓库：无锡总仓');
-    expect(text()).toContain('ERP 现存量：477');
+    expect(text()).toContain('现存 477');
     expect(buttons('确认打印')[0].props.disabled).toBe(true);
     const summary = root.root.findByProps({ testID: 'internal-label-stock-summary' });
-    expect(summary.findAllByType(AppPressable)).toEqual([choice('整包建标'), choice('按包分配')]);
-    expect(choice('整包建标').props.accessibilityState.checked).toBe(true);
-    expect(choice('整包建标').props['aria-checked']).toBe(true);
-    await act(async () => { choice('按包分配').props.onPress(); });
-    expect(choice('按包分配').props.accessibilityState.checked).toBe(true);
-    expect(choice('按包分配').props['aria-checked']).toBe(true);
-    expect(choice('整包建标').props['aria-checked']).toBe(false);
-    expect(stockScanner().props.autoFocus).toBe(false);
-    await act(async () => { stockScanner().props.onPressIn(); });
-    expect(stockScanner().props.showSoftInputOnFocus).toBe(true);
-    const firstPackageQuantity = numberInput('第 1 包数量');
+    const detail = () => summary.findAllByType(AppPressable).find(node => node.props.accessibilityState?.expanded !== undefined)!;
+    expect(text()).not.toContain('实际仓库：');
+    await act(async () => { detail().props.onPress(); });
+    expect(text()).toContain('实际仓库：无锡总仓');
+    expect(text()).toContain('存货名称：贴片电阻');
+    expect(text()).toContain('规格型号：12KΩ,±1%,0402');
+    await act(async () => { detail().props.onPress(); });
+    const firstPackageQuantity = numberInput('每张数量');
     expect(firstPackageQuantity.props.keyboardType).toBe('number-pad');
-    await act(async () => { firstPackageQuantity.props.onFocus(); });
-    expect(stockScanner().props.autoFocus).toBe(false);
+    expect(stockScanner()).toBeUndefined();
     await act(async () => { firstPackageQuantity.props.onChangeText('200'); });
     await act(async () => { firstPackageQuantity.props.onChangeText('2 01'); });
     expect(firstPackageQuantity.props.value).toBe('200');
-    expect(text()).toContain('合计 200 PCS · 1 包 · 1 张');
+    expect(text()).toContain('合计 200 PCS · 1 张');
     expect(buttons('确认打印')[0].props.disabled).toBe(false);
-    await act(async () => { buttons('添加一包')[0].props.onPress(); });
+    await act(async () => { buttons('加一组')[0].props.onPress(); });
     expect(buttons('确认打印')[0].props.disabled).toBe(true);
     expect(buttons('移除')[0].props.icon).toBeUndefined();
     expect(StyleSheet.flatten(buttons('移除')[0].props.style)).toMatchObject({ minWidth: 48, minHeight: 48 });
-    await act(async () => { numberInput('第 2 包数量').props.onChangeText('200'); });
-    await act(async () => { buttons('添加一包')[0].props.onPress(); });
-    await act(async () => { numberInput('第 3 包数量').props.onChangeText('77'); });
-    expect(text()).toContain('共打印 3 张');
+    await act(async () => { numberInput('第 2 组每张数量').props.onChangeText('200'); });
+    await act(async () => { buttons('加一组')[0].props.onPress(); });
+    await act(async () => { numberInput('第 3 组每张数量').props.onChangeText('77'); });
+    expect(text()).toContain('合计 477 PCS · 3 张');
     await act(async () => { buttons('确认打印')[0].props.onPress(); });
     expect(createInternalLabelTasks).toHaveBeenCalledWith(stock, [200, 200, 77], { allowExistingStock: false });
     expect(jest.mocked(feedbackPrintResult).mock.calls).toEqual([[middleFails ? 'partial' : 'submitted']]);
@@ -777,9 +931,9 @@ describe('label reprint page visit', () => {
       const nextForm = root.root.findByType(AppModalCard);
       expect(nextForm.props.title).toBe('新建内部标签');
       expect(nextForm.findAllByType(Text).map(node => node.props.children).flat().join('')).toContain('已提交 3 包、3 张标签');
-      expect(numberInput('第 1 包数量')).toBeUndefined();
+      expect(numberInput('每张数量')).toBeUndefined();
       expect(stockScanner().props).toMatchObject({ value: '', autoFocus: true, showSoftInputOnFocus: false });
-      expect(buttons('确认打印')[0].props.disabled).toBe(true);
+      expect(buttons('确认打印')).toHaveLength(0);
     }
   });
 
@@ -848,11 +1002,11 @@ describe('label reprint page visit', () => {
     expect(stockScanner().props).toMatchObject({ value: '', editable: true, autoFocus: true });
     expect(scanner().props.editable).toBe(false);
     expect(buttons('确认另建并打印')).toHaveLength(0);
-    expect(buttons('确认打印')[0].props.disabled).toBe(true);
+    expect(buttons('确认打印')).toHaveLength(0);
     expect(submitLabelReprint).toHaveBeenCalledTimes(1);
 
     await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: second.inventoryCode } }); });
-    expect(numberInput('本包数量').props.value).toBe('');
+    expect(numberInput('每张数量').props.value).toBe('');
     await act(async () => { buttons('全部')[0].props.onPress(); });
     await act(async () => { buttons('确认打印')[0].props.onPress(); });
     expect(query.mock.calls).toEqual([
@@ -906,14 +1060,13 @@ describe('label reprint page visit', () => {
     await act(async () => { buttons('新建内部标签')[0].props.onPress(); });
     await act(async () => { root.root.findByType(Modal).props.onShow(); });
     await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: stock.inventoryCode } }); });
-    await act(async () => { choice('按包分配').props.onPress(); });
-    const input = (index: number) => numberInput(`第 ${index} 包数量`);
+    const input = (index: number) => numberInput(index === 1 ? '每张数量' : `第 ${index} 组每张数量`);
     for (let index = 1; index <= 12; index += 1) {
-      if (index > 1) await act(async () => { buttons('添加一包')[0].props.onPress(); });
+      if (index > 1) await act(async () => { buttons('加一组')[0].props.onPress(); });
       await act(async () => { input(index).props.onChangeText('10'); });
     }
     const originalLastInput = input(12);
-    const originalScanner = stockScanner();
+    expect(stockScanner()).toBeUndefined();
     expect(root.root.findAllByType(KeyboardAvoidingView)).toHaveLength(0);
     const overlay = root.root.findAllByType(View).find(node => node.props.testID === 'internal-label-overlay')!;
     expect(overlay).toBeDefined();
@@ -926,7 +1079,7 @@ describe('label reprint page visit', () => {
     expect(StyleSheet.flatten(body.props.style)).toMatchObject({ flex: 1, minHeight: 0 });
     expect(body.props).toMatchObject({ scrollEnabled: true, keyboardDismissMode: 'none', showsVerticalScrollIndicator: true });
     expect(body.findAllByType('Button' as unknown as React.ElementType).some(node => node.props.label === '确认打印')).toBe(false);
-    expect(text()).toContain('本次建标 12 包，共打印 12 张');
+    expect(text()).toContain('合计 120 PCS · 12 张');
     expect(buttons('确认打印')[0].props.disabled).toBe(false);
     const viewport = root.root.findByProps({ testID: 'internal-label-viewport' });
     await act(async () => { viewport.props.onLayout({ nativeEvent: { layout: { height: 240 } } }); });
@@ -937,13 +1090,12 @@ describe('label reprint page visit', () => {
       insets.props.onChange(300);
     });
     expect(card.props.style.maxHeight).toBe(300);
-    expect(buttons('完成输入')).toHaveLength(1);
+    expect(buttons('确认打印')).toHaveLength(1);
     expect(input(12)).toBe(originalLastInput);
     await act(async () => { insets.props.onChange(0); });
     expect(input(12)).toBe(originalLastInput);
     expect(input(12).props.value).toBe('10');
-    expect(stockScanner()).toBe(originalScanner);
-    expect(stockScanner().props.autoFocus).toBe(false);
+    expect(stockScanner()).toBeUndefined();
     expect(buttons('确认打印')[0].props.disabled).toBe(false);
   });
 
@@ -960,7 +1112,13 @@ describe('label reprint page visit', () => {
     await act(async () => { buttons('确认打印')[0].props.onPress(); });
     expect(createInternalLabelTasks).not.toHaveBeenCalled();
     const footer = root.root.findByProps({ testID: 'app-modal-card-footer' });
-    expect(footer.findByProps({ accessibilityRole: 'alert' }).props.children).toContain('原包装请补打');
+    const notice = footer.findByProps({ accessibilityRole: 'alert' });
+    expect(notice.props.children).toContain('其他包装可以继续建标');
+    expect(notice.props.children).toContain('已贴好的标签不用重打');
+    expect(notice.props.children).not.toContain('补打');
+    expect(StyleSheet.flatten(notice.props.style)).toMatchObject({
+      color: getStatusTextColors(Colors.light).warning, borderLeftColor: Colors.light.warning,
+    });
     expect(StyleSheet.flatten(buttons('确认另建并打印')[0].parent!.props.style).flexDirection).toBe('column');
     expect(StyleSheet.flatten(buttons('确认另建并打印')[0].props.containerStyle))
       .toMatchObject({ flex: 0, flexBasis: 'auto', alignSelf: 'stretch', minWidth: 0 });
@@ -978,19 +1136,18 @@ describe('label reprint page visit', () => {
     await act(async () => { buttons('新建内部标签')[0].props.onPress(); });
     await act(async () => { root.root.findByType(Modal).props.onShow(); });
     await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: stock.inventoryCode } }); });
-    await act(async () => { choice('按包分配').props.onPress(); });
-    await act(async () => { buttons('添加一包')[0].props.onPress(); });
+    await act(async () => { buttons('加一组')[0].props.onPress(); });
     await act(async () => {
-      numberInput('第 1 包数量').props.onChangeText('60');
-      numberInput('第 2 包数量').props.onChangeText('40');
+      numberInput('每张数量').props.onChangeText('60');
+      numberInput('第 2 组每张数量').props.onChangeText('40');
     });
     await act(async () => { buttons('确认打印')[0].props.onPress(); });
     await act(async () => { buttons('确认另建并打印')[0].props.onPress(); });
     expect(createInternalLabelTasks).not.toHaveBeenCalled();
     expect(buttons('确认打印')[0].props.disabled).toBe(true);
-    expect(numberInput('第 1 包数量').props.value).toBe('60');
-    expect(numberInput('第 2 包数量').props.value).toBe('40');
-    await act(async () => { numberInput('第 2 包数量').props.onChangeText('20'); });
+    expect(numberInput('每张数量').props.value).toBe('60');
+    expect(numberInput('第 2 组每张数量').props.value).toBe('40');
+    await act(async () => { numberInput('第 2 组每张数量').props.onChangeText('20'); });
     await act(async () => { buttons('确认打印')[0].props.onPress(); });
     expect(createInternalLabelTasks).not.toHaveBeenCalled();
     await act(async () => { buttons('确认另建并打印')[0].props.onPress(); });
@@ -1000,11 +1157,21 @@ describe('label reprint page visit', () => {
   it('uses full-width footer actions for larger system text without enlarging the modal', async () => {
     windowDimensionsSpy.mockReturnValue({ width: 320, height: 640, scale: 1, fontScale: 1.3 });
     await act(async () => { root.update(<LabelReprintScreen />); });
-    await act(async () => { buttons('新建内部标签')[0].props.onPress(); });
+    await openStock(100);
     expect(StyleSheet.flatten(buttons('确认打印')[0].parent!.props.style).flexDirection).toBe('column');
     expect(StyleSheet.flatten(buttons('确认打印')[0].props.containerStyle).flex).toBe(0);
     // Do not give the footer its own scroll view or a viewport-sized button width.
     expect(StyleSheet.flatten(buttons('确认打印')[0].props.style)).toMatchObject({ width: '100%', minWidth: 0 });
+  });
+
+  it('keeps invalid stock out of quantity entry and lets the user choose another material', async () => {
+    await openStock(0);
+    expect(text()).toContain('ERP 现存量须为大于 0 的整数');
+    expect(numberInput('每张数量')).toBeUndefined();
+    expect(buttons('确认打印')).toHaveLength(0);
+    await act(async () => { buttons('换物料')[0].props.onPress(); });
+    expect(stockScanner().props).toMatchObject({ autoFocus: true, editable: true });
+    expect(createInternalLabelTasks).not.toHaveBeenCalled();
   });
 
   it('does not choose the first row or print when a main-warehouse lookup is ambiguous', async () => {
@@ -1017,7 +1184,7 @@ describe('label reprint page visit', () => {
     expect(text()).toContain('ERP 主仓现存量不唯一');
     expect(feedbackQueryFailed).toHaveBeenCalledTimes(1);
     expect(feedbackPrintResult).not.toHaveBeenCalled();
-    expect(buttons('确认打印')[0].props.disabled).toBe(true);
+    expect(buttons('确认打印')).toHaveLength(0);
     expect(createInternalLabelTasks).not.toHaveBeenCalled();
   });
 
@@ -1208,6 +1375,45 @@ describe('label reprint page visit', () => {
     expect(submitLabelReprint).not.toHaveBeenCalled();
   });
 
+  it('preserves the first Android digits in quantities and counts and selects the old manual code once', async () => {
+    const os = jest.replaceProperty(Platform, 'OS', 'android');
+    try {
+      await openStock(15000);
+      const keyboard = root.root.findByType(RelabelKeyboardInsets);
+      await typeAcrossLayout(numberInput('每张数量'), '52', () => keyboard.props.onChange(190));
+      expect(stockScanner()).toBeUndefined();
+      await typeAcrossLayout(numberInput('张数'), '12', () => keyboard.props.onChange(180));
+      await act(async () => { buttons('加一组')[0].props.onPress(); });
+      await typeAcrossLayout(numberInput('第 2 组每张数量'), '38', () => keyboard.props.onChange(220));
+      await act(async () => { keyboard.props.onChange(0); });
+      await act(async () => { buttons('换物料')[0].props.onPress(); });
+      await act(async () => { stockScanner().props.onPressIn(); });
+      const selectCode = jest.fn();
+      const code = stockScanner().props.value;
+      await act(async () => { stockScanner().props.onFocus({ currentTarget: { isFocused: () => true, setSelection: selectCode } }); });
+      expect(selectCode).toHaveBeenCalledWith(0, code.length);
+      expect(stockScanner().props.selectTextOnFocus).toBe(false);
+      await act(async () => { stockScanner().props.onActionPress(); });
+      expect(numberInput('每张数量').props.autoFocus).toBe(true);
+      expect(stockScanner()).toBeUndefined();
+      expect(submitLabelReprint).not.toHaveBeenCalled();
+    } finally { os.restore(); }
+  });
+
+  it('preserves the first Android digit in a plain correction dialog with a delayed scanner event', async () => {
+    const os = jest.replaceProperty(Platform, 'OS', 'android');
+    try {
+      await openQuantityDialog();
+      await typeAcrossLayout(quantityInput(), '19', () => {
+        scanner().props.onChangeText('LATE');
+        jest.advanceTimersByTime(500);
+      });
+      expect(scanner().props.autoFocus).toBe(false);
+      expect(prepareLabelReprint).toHaveBeenCalledTimes(1);
+      expect(submitLabelReprint).not.toHaveBeenCalled();
+    } finally { os.restore(); }
+  });
+
   it('waits for quantity confirmation, prints a larger positive integer, then returns to ordinary reprint', async () => {
     await openQuantityDialog();
     expect(quantityInput().props.value).toBe('');
@@ -1364,6 +1570,44 @@ describe('label reprint page visit', () => {
     expect(form.findAllByType('Button' as unknown as React.ElementType)).toHaveLength(0);
     await assertRealButtonBounds(buttons('取消')[0].props);
     await assertRealButtonBounds(buttons('确认打印')[0].props);
+  });
+
+  it('keeps quantity actions above the D6 keyboard and retains the first digit without submitting', async () => {
+    windowDimensionsSpy.mockReturnValue({ width: 349, height: 558, scale: 1.375, fontScale: 1 });
+    const model = 'APM32F030C8T6'.repeat(5);
+    const trace = 'OPGD1446827055'.repeat(5);
+    jest.mocked(prepareLabelReprint).mockResolvedValueOnce(task('LONG', { model, traceNo: trace }));
+    await openQuantityDialog();
+    const input = quantityInput();
+    const insets = root.root.findByType(RelabelKeyboardInsets);
+    const viewport = root.root.findByType(AppModalViewport);
+    const card = root.root.findByType(AppModalCard);
+    const scroll = card.findByType(ScrollView);
+    const padding = () => StyleSheet.flatten(viewport.props.style).paddingBottom;
+    await act(async () => { input.props.onChangeText('3'); });
+    await act(async () => { insets.props.onChange(204); });
+    expect(padding()).toBe(204 + Spacing.sm);
+    await act(async () => {
+      viewport.findByProps({ testID: 'app-modal-viewport' }).props.onLayout({ nativeEvent: { layout: { height: 558 - 24 - padding() } } });
+      scroll.props.onContentSizeChange(280, 350);
+    });
+    expect(scroll.props.scrollEnabled).toBe(true);
+    expect(scroll.findAllByProps({ testID: 'app-modal-card-footer' })).toHaveLength(0);
+    expect(card.findByProps({ testID: 'app-modal-card-footer' }).findByProps({ label: '确认打印' })).toBeDefined();
+    const form = card.findByProps({ testID: 'label-quantity-form' });
+    const modelText = () => form.findAllByType(Text).find(node => node.props.children === model)!;
+    expect(modelText().props.numberOfLines).toBe(1);
+    const fields = form.findAll(node => node.type === TextInput || node.type === Text);
+    const traceIndex = fields.findIndex(node => [node.props.children].flat().join('').includes(trace));
+    expect(fields.indexOf(input)).toBeGreaterThanOrEqual(0);
+    expect(traceIndex).toBeGreaterThan(fields.indexOf(input));
+    expect(quantityInput()).toBe(input);
+    expect(quantityInput().props.value).toBe('3');
+    await act(async () => { insets.props.onChange(0); });
+    expect(padding()).toBe(Math.max(Spacing.md, 20));
+    expect(modelText().props.numberOfLines).toBeUndefined();
+    expect(quantityInput()).toBe(input);
+    expect(submitLabelReprint).not.toHaveBeenCalled();
   });
 
   it('sizes the quantity form to its contents and lets the whole card scroll in a short window', async () => {

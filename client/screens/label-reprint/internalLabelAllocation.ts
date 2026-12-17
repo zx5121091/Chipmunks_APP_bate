@@ -21,10 +21,10 @@ export function calculateAllocation(rows: PackageRow[], stockQuantity: number) {
     const count = row.count === undefined ? 1 : positiveInteger(row.count);
     const subtotal = quantity * count;
     if (!quantity || !count) complete = false;
-    if (row.quantity && !quantity) error ||= '每包数量须为大于 0 的整数';
-    if (row.count && !count) error ||= '包数须为大于 0 的整数';
-    if (count > MAX_GROUP_SIZE) error ||= `每组最多 ${MAX_GROUP_SIZE} 包，可分组添加`;
-    if (!Number.isSafeInteger(total + subtotal)) error ||= '数量过大，请核对每包数量和包数';
+    if (row.quantity && !quantity) error ||= '每张数量须为正整数';
+    if (row.count && !count) error ||= '张数须为正整数';
+    if (count > MAX_GROUP_SIZE) error ||= `每组最多 ${MAX_GROUP_SIZE} 张，请加一组`;
+    if (!Number.isSafeInteger(total + subtotal)) error ||= '数量过大，请核对每张数量和张数';
     total += subtotal;
     packCount += count;
     return { firstPack, quantity, count, subtotal };

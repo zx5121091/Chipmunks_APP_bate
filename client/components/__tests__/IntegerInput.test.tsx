@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { TextInput } from 'react-native';
+import { Platform, TextInput } from 'react-native';
 import TestRenderer, { act } from 'react-test-renderer';
 import { IntegerInput } from '../IntegerInput';
 
@@ -48,6 +48,43 @@ describe('IntegerInput', () => {
     await act(async () => { input.props.onChangeText(''); });
     expect(input.props.value).toBe('');
     expect(onAcceptedChange.mock.calls).toEqual([['0123456789'], ['']]);
+  });
+
+  it('selects only the previous Android value on focus, never during typing or a delayed layout', async () => {
+    const os = jest.replaceProperty(Platform, 'OS', 'android');
+    const onFocus = jest.fn();
+    const setSelection = jest.fn();
+    const render = (value: string) => <IntegerInput value={value} onChangeText={jest.fn()} selectTextOnFocus onFocus={onFocus} />;
+    const input = () => renderer!.root.findByType(TextInput);
+    const focus = (focused = true) => input().props.onFocus({ currentTarget: { isFocused: () => focused, setSelection } });
+    try {
+      await act(async () => { renderer = TestRenderer.create(render('250')); });
+      expect(input().props.selectTextOnFocus).toBe(false);
+      focus();
+      expect(setSelection).toHaveBeenCalledWith(0, 3);
+      await act(async () => { renderer!.update(render('8')); });
+      expect(input().props.selectTextOnFocus).toBe(false);
+      expect(setSelection).toHaveBeenCalledTimes(1);
+      focus(false);
+      expect(setSelection).toHaveBeenCalledTimes(1);
+      focus();
+      expect(setSelection).toHaveBeenLastCalledWith(0, 1);
+      await act(async () => { renderer!.update(render('')); });
+      focus();
+      expect(setSelection).toHaveBeenCalledTimes(2);
+      expect(onFocus).toHaveBeenCalledTimes(4);
+    } finally { os.restore(); }
+  });
+
+  it.each(['ios', 'web'] as const)('keeps the original select-on-focus behavior on %s', async platform => {
+    const os = jest.replaceProperty(Platform, 'OS', platform);
+    const onFocus = jest.fn();
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(<IntegerInput value="120" selectTextOnFocus onChangeText={jest.fn()} onFocus={onFocus} />);
+      });
+      expect(renderer!.root.findByType(TextInput).props).toMatchObject({ selectTextOnFocus: true, onFocus });
+    } finally { os.restore(); }
   });
 
   it('keeps the previous value when an edit contains a non-ASCII-digit character', async () => {

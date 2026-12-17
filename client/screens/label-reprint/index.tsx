@@ -7,7 +7,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect } from 'expo-router';
 import { AppIcon } from '@/components/AppIcon';
 import { AppModalCard } from '@/components/AppModalCard';
-import { AppModalViewport } from '@/components/AppModalViewport';
+import { LabelQuantityCard } from '@/components/LabelQuantityCard';
 import { IntegerInput } from '@/components/IntegerInput';
 import { PRINT_TASK_HINT, printRetryMessage, printStatusLabel, PrintTaskStatus } from '@/components/PrintTaskFeedback';
 import { CustomAlert, type AlertButtonType } from '@/components/CustomAlert';
@@ -880,10 +880,8 @@ export default function LabelReprintScreen() {
         accountKey={internalLabelAccount} onAccountChange={setInternalLabelAccount}
         onClose={closeInternalForm} onPrint={printInternalLabels} /> : null}
       {<Modal transparent visible={Boolean(correctionTask)} animationType="fade"
-        initialFocusRef={quantityInputRef} onRequestClose={closeQuantityCorrection}>{correctionTask ? <>
-          <AppModalViewport style={[styles.modalOverlay, taskOverlayPadding]}>
-              <AppModalCard title="修改标签数量" subtitle="确认后打印两张相同标签"
-                size="auto" style={{ maxHeight: modalHeightLimit }}
+        initialFocusRef={quantityInputRef} onRequestClose={closeQuantityCorrection}>{correctionTask ? (
+              <LabelQuantityCard overlayStyle={[styles.modalOverlay, taskOverlayPadding]} maxHeight={modalHeightLimit}
                 onClose={processing ? undefined : closeQuantityCorrection}
                 footer={<View style={styles.correctionActions}>
                   <UiToolbarButton label="取消" disabled={processing} onPress={closeQuantityCorrection}
@@ -892,18 +890,20 @@ export default function LabelReprintScreen() {
                     onPress={() => { void confirmQuantityCorrection(); }}
                     containerStyle={styles.correctionAction} style={styles.boundedAction} />
                 </View>}>
-                <View style={styles.correctionContent} testID="label-quantity-form">
-                  <Text style={styles.model}>{correctionTask.model}</Text>
-                  <Text style={styles.detail}>原数量：{correctionTask.quantity}</Text>
-                  <Text style={styles.detail}>{correctionTask.internalPackageId
-                    ? `包号：${correctionTask.internalPackageId}` : `原追溯码：${correctionTask.traceNo || '无'}`}</Text>
-                  <Text style={styles.sectionTitle}>正确数量</Text>
+                {keyboardOpen => <View style={styles.correctionContent} testID="label-quantity-form">
+                  <Text style={styles.model} numberOfLines={keyboardOpen ? 1 : undefined} ellipsizeMode="middle">{correctionTask.model}</Text>
+                  <View style={styles.packageRow}>
+                    <Text style={styles.formLabel}>正确数量</Text>
+                    <Text style={styles.detail}>原数量：{correctionTask.quantity}</Text>
+                  </View>
                   <IntegerInput ref={quantityInputRef} value={quantityInput}
                     onChangeText={(value) => { setQuantityInput(value); setQuantityError(''); }}
                     accessibilityLabel="正确数量" placeholder="请输入大于 0 的整数"
                     editable={!processing} returnKeyType="done" onSubmitEditing={() => Keyboard.dismiss()} />
                   {quantityError || quantityPreview?.error ? <Text accessibilityLiveRegion="polite"
                     style={styles.correctionError}>{quantityError || quantityPreview?.error}</Text> : null}
+                  <Text style={styles.detail}>{correctionTask.internalPackageId
+                    ? `包号：${correctionTask.internalPackageId}` : `原追溯码：${correctionTask.traceNo || '无'}`}</Text>
                   {quantityPreview?.quantity !== null && quantityPreview?.quantity !== undefined && !quantityPreview.error ? <>
                     {correctionTask.internalPackageId ? null :
                       <Text style={styles.trace}>新追溯码：{quantityPreview.quantity === correctionTask.quantity
@@ -917,10 +917,9 @@ export default function LabelReprintScreen() {
                   <Text style={styles.modalHint}>可大于原数量；只修改标签，不改变库存和订单记录。</Text>
                   {correctionTask.internalPackageId ? <Text style={styles.modalHint}>改量后包号不变，换贴后请在「最近标签任务」中确认。</Text>
                     : correctionTask.traceNo ? <Text style={styles.modalHint}>数量改变时自动分配可用序号。同一原标签补打改量会沿用已分配的新码。</Text> : null}
-                </View>
-              </AppModalCard>
-          </AppModalViewport>
-        </> : null}</Modal>}
+                </View>}
+              </LabelQuantityCard>
+        ) : null}</Modal>}
       {<Modal transparent visible={Boolean(showTasks && !notice)} animationType="fade" onRequestClose={closeTasks}>{showTasks && !notice ? <>
           <View testID="label-reprint-task-overlay" style={[styles.modalOverlay, taskOverlayPadding]}>
             <View style={styles.modalViewport} testID="label-reprint-task-viewport"

@@ -4,9 +4,10 @@ import { Spacing, type Theme } from '@/constants/theme';
 import { UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { useTheme } from '@/hooks/useTheme';
+import { selectExistingTextOnFocus } from '@/utils/textInputSelection';
 
 type IntegerInputProps = Pick<TextInputProps,
-  'accessibilityLabel' | 'editable' | 'onFocus' | 'onSubmitEditing' | 'placeholder' | 'returnKeyType' | 'selectTextOnFocus' | 'style' | 'testID'
+  'accessibilityLabel' | 'autoFocus' | 'editable' | 'onFocus' | 'onSubmitEditing' | 'placeholder' | 'returnKeyType' | 'selectTextOnFocus' | 'style' | 'testID'
 > & {
   ref?: Ref<TextInput>;
   value: string;
@@ -21,6 +22,7 @@ export function IntegerInput({ editable = true, maxDigits, onChangeText, style, 
   return (
     <TextInput
       {...props}
+      {...(props.selectTextOnFocus && selectExistingTextOnFocus(props.value, props.onFocus))}
       editable={editable}
       style={[styles.input, style]}
       placeholderTextColor={theme.textMuted}

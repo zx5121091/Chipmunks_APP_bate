@@ -18,6 +18,8 @@ interface AppModalCardProps {
   onClose?: () => void;
   children: React.ReactNode;
   footer?: React.ReactNode;
+  /** Keep actions outside the card scroll while there is room for the form. */
+  pinFooter?: boolean;
   style?: StyleProp<ViewStyle>;
   bodyStyle?: StyleProp<ViewStyle>;
   size?: AppModalCardSize;
@@ -37,6 +39,7 @@ export function AppModalCard({
   onClose,
   children,
   footer,
+  pinFooter = false,
   style,
   bodyStyle,
   size = 'auto',
@@ -106,7 +109,25 @@ export function AppModalCard({
   // Keep the tree stable when the physical window changes size. If fixed
   // chrome would crowd out the form, scroll the whole card so actions stay reachable.
   const cramped = headerHeight + (footer ? footerHeight : 0) + 96 > cardHeightLimit;
-  const scrollWholeCard = cramped || scrollContentHeight > cardHeightLimit + 1;
+  const pinned = pinFooter && !!footer && !bodyOwnsScroll && !cramped;
+  const scrollEnabled = cramped || scrollContentHeight > cardHeightLimit - (pinned ? footerHeight : 0) + 1;
+  const actions = footer ? (
+    <View
+      testID="app-modal-card-footer"
+      onLayout={reserveListViewport ? undefined : ({ nativeEvent }) => setFooterHeight(nativeEvent.layout.height)}
+      style={{
+        flexShrink: 0,
+        paddingHorizontal: Spacing.md,
+        paddingTop: Spacing.sm,
+        paddingBottom: Spacing.md,
+        borderTopWidth: BorderWidth.thin,
+        borderTopColor: theme.border,
+        backgroundColor: withAlpha(theme.backgroundTertiary, theme.isDark ? 0.18 : 0.34),
+      }}
+    >
+      {footer}
+    </View>
+  ) : null;
 
   return (
     <MotionSurface
@@ -132,10 +153,10 @@ export function AppModalCard({
         {...(bodyOwnsScroll ? {} : {
           contentContainerStyle: { flexGrow: 1 },
           onContentSizeChange: (_width: number, height: number) => setScrollContentHeight(height),
-          scrollEnabled: scrollWholeCard,
-          nestedScrollEnabled: scrollWholeCard,
+          scrollEnabled,
+          nestedScrollEnabled: scrollEnabled,
           keyboardShouldPersistTaps: 'handled' as const,
-          showsVerticalScrollIndicator: scrollWholeCard,
+          showsVerticalScrollIndicator: scrollEnabled,
         })}
       >
         <View
@@ -180,24 +201,9 @@ export function AppModalCard({
           {children}
         </View>
 
-        {footer ? (
-          <View
-            testID="app-modal-card-footer"
-            onLayout={reserveListViewport ? undefined : ({ nativeEvent }) => setFooterHeight(nativeEvent.layout.height)}
-            style={{
-              flexShrink: 0,
-              paddingHorizontal: Spacing.md,
-              paddingTop: Spacing.sm,
-              paddingBottom: Spacing.md,
-              borderTopWidth: BorderWidth.thin,
-              borderTopColor: theme.border,
-              backgroundColor: withAlpha(theme.backgroundTertiary, theme.isDark ? 0.18 : 0.34),
-            }}
-          >
-            {footer}
-          </View>
-        ) : null}
+        {!pinned && actions}
       </ContentContainer>
+      {pinned && actions}
     </MotionSurface>
   );
 }
