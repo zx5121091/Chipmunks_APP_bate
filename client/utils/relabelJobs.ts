@@ -81,7 +81,7 @@ export async function runRelabelJob(snapshot: RelabelJob, action: ResumeAction,
         id: job.id + '-' + (i + 1), model: r.model, version: r.version, batch: r.batch, quantity: r.quantity,
         traceNo: r.trace_no, boxNo: r.source_no, supplier: r.supplier, sourceQr: r.source_qr, record: r,
         createdAt: job.created, updatedAt: job.created, status: 'pending', attemptCount: 0, lastError: '', lastMessage: '',
-      }, { ...options, ...target, retryConfirmed: action === 'retry' && i === snapshot.next });
+      }, { ...options, ...target, notificationAction: 'relabel', retryConfirmed: action === 'retry' && i === snapshot.next });
       if (result.status !== 'submitted') {
         job = { ...job, state: result.resultUnknown || (uncertain && i === snapshot.next) ? 'unknown' : 'ready', message: result.lastError };
         await persistProgress();

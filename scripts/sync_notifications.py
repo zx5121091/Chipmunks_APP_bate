@@ -12,13 +12,20 @@ import threading
 import time
 
 
+_LABEL_TITLES = {
+    'relabel': '改标打印',
+    'reprint': '标签补打',
+    'quantity': '修改数量',
+    'internal_create': '新建内部标签',
+    'label': '标签打印',
+}
 _CATEGORY_OUTCOMES = {
     'inbound': frozenset(('success', 'failure', 'unknown')),
     'outbound': frozenset(('success', 'failure', 'unknown')),
     'inventory': frozenset(('success', 'failure')),
     'order_labels': frozenset(('success', 'failure')),
     'unpack': frozenset(('submitted', 'skipped', 'failure', 'unknown')),
-    'reprint': frozenset(('submitted', 'failure', 'unknown')),
+    **{category: frozenset(('submitted', 'failure', 'unknown')) for category in _LABEL_TITLES},
 }
 _FILE_TITLES = {
     'inbound': '入库记录',
@@ -89,7 +96,7 @@ class _Run:
 
 def _render(item):
     file_title = _FILE_TITLES.get(item.category, '')
-    print_title = '补打标签' if item.category == 'reprint' else '拆包标签'
+    label_title = _LABEL_TITLES.get(item.category)
     if item.document_path or (item.account and item.outcome == 'failure'):
         label = {'inbound': '入库单', 'inventory': '盘点单', 'outbound': '出库单'}[item.category]
         title = f'{item.account} · {label}' if item.account else label
@@ -107,10 +114,12 @@ def _render(item):
                 message += '等'
         return file_title + '同步完成', message
     if item.outcome == 'submitted':
+        if label_title:
+            return label_title + ' · 已提交', f'已提交 {item.label_count} 张标签至打印队列，请核对实际出纸。'
         prefix = f'已完成 {item.jobs} 次任务，' if item.jobs > 1 else ''
         skipped = (f'另有 {item.count} 条标签无可用模板，未打印。'
                    if item.category == 'unpack' and item.count else '')
-        return print_title + '已提交打印', (
+        return '拆包标签已提交打印', (
             prefix + f'已提交 {item.label_count} 张标签至打印队列，请核对实际出纸。' + skipped
         )
     if item.outcome == 'skipped':
@@ -120,14 +129,13 @@ def _render(item):
             prefix + '该供应商未配置标签模板，请核对供应商和模板。'
         )
     if item.outcome == 'unknown':
-        title = (print_title + '出纸结果待核对' if item.category in ('unpack', 'reprint') else
-                 file_title + '同步结果待核对')
-        message = ('打印结果暂时无法确认，请检查打印机和实际出纸，再决定是否重试。'
-                   if item.category in ('unpack', 'reprint') else
-                   '同步结果暂时无法确认，请检查已保存的文件后再决定是否重试。')
-        return title, message
-    title = (print_title + '打印失败' if item.category in ('unpack', 'reprint') else
-             file_title + '同步失败')
+        if label_title or item.category == 'unpack':
+            title = label_title + ' · 出纸待核对' if label_title else '拆包标签出纸结果待核对'
+            return title, '打印结果暂时无法确认，请检查打印机和实际出纸，再决定是否重试。'
+        return file_title + '同步结果待核对', '同步结果暂时无法确认，请检查已保存的文件后再决定是否重试。'
+    if label_title:
+        return label_title + ' · 提交失败', _REASONS[item.reason]
+    title = '拆包标签打印失败' if item.category == 'unpack' else file_title + '同步失败'
     return title, _REASONS[item.reason]
 
 
@@ -140,8 +148,8 @@ class BusinessNotificationDispatcher:
     An operating-system call already in flight cannot safely be cancelled.
     Delivery failures are deliberately independent of the business operation.
 
-    Reprint delivery requires an explicit ``ephemeral_sender`` that performs
-    no logging or storage. Reprints never fall back to the regular sender.
+    Label actions require an explicit ``ephemeral_sender`` that performs
+    no logging or storage. They never fall back to the regular sender.
     """
 
     def __init__(self, *, merge_window_seconds=1.5,
@@ -160,8 +168,8 @@ class BusinessNotificationDispatcher:
                 return
             with self._condition:
                 self._stop_locked()
-                # Reprint has no persistent history. Its callback must not use
-                # the normal tray sender, which also writes notification logs.
+                # Label notifications must not use the normal tray sender,
+                # which also writes notification logs.
                 run = _Run(sender, ephemeral_sender if callable(ephemeral_sender) else None,
                            document_sender if callable(document_sender) else None)
                 self._run = run
@@ -207,7 +215,7 @@ class BusinessNotificationDispatcher:
                 run = self._run
                 if run is None or run.stopped:
                     return
-                if category == 'reprint' and run.ephemeral_sender is None:
+                if category in _LABEL_TITLES and run.ephemeral_sender is None:
                     return
                 now = self._clock()
                 if failed:
@@ -247,9 +255,9 @@ class BusinessNotificationDispatcher:
                     item.jobs = item.count = 0
                     item.document_no = ''.join(c for c in document_no if c.isprintable())[:96]
                     item.model_count = _count(model_count) if model_count is not None else None
-                # Never retain filenames or label identifiers for reprints,
+                # Never retain filenames or identifiers for label actions,
                 # even if an accidental caller supplies one.
-                safe_file_name = '' if category == 'reprint' else _file_name(file_name)
+                safe_file_name = '' if category in _LABEL_TITLES else _file_name(file_name)
                 item.merge(_count(count), _count(label_count), safe_file_name, safe_document_path)
                 if failed:
                     run.failures[key] = now
@@ -278,7 +286,7 @@ class BusinessNotificationDispatcher:
                     continue
                 # Commit this one delivery while the run is still current.
                 # No lifecycle lock is held across the external system call.
-                sender = run.ephemeral_sender if item.category == 'reprint' else run.sender
+                sender = run.ephemeral_sender if item.category in _LABEL_TITLES else run.sender
                 document_sender = run.document_sender if item.document_directory else None
             try:
                 if sender is None:

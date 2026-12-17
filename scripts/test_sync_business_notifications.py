@@ -410,7 +410,7 @@ class BusinessNotificationWiringTest(unittest.TestCase):
             result = self.post(server.LabelReprint())
         self.assertTrue(result['success'])
         reprint.assert_called_once_with({})
-        self.assertEqual(self.events(), [('reprint', 'submitted', {'label_count': 2})])
+        self.assertEqual(self.events(), [('label', 'submitted', {'label_count': 2})])
         self.assertEqual(os.listdir(self.directory), [])
 
     def test_tray_binds_business_sender_and_stops_it_on_normal_or_failed_exit(self):

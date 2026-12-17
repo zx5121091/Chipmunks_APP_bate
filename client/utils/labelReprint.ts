@@ -399,6 +399,8 @@ export const applyLabelQuantityCorrection = async (
 export interface LabelReprintSubmitOptions {
   validatedSession?: string;
   retryConfirmed?: boolean;
+  /** Relabel jobs share the reprint endpoint. This hint never controls the printer. */
+  notificationAction?: 'relabel';
   signal?: AbortSignal;
   shouldContinue?: () => boolean;
   syncConfig?: SyncConfig;
@@ -608,6 +610,8 @@ const performSubmission = async (
       );
     }
     task = { ...task, reprintSessionId: sessionId };
+    const notificationAction = task.internalAction === 'correction' || task.quantityCorrection
+      ? 'quantity' : options.notificationAction ?? 'reprint';
     const { response, payload } = await requestJson<ReprintResponse>(
       `${baseUrl}/label-reprint`,
       {
@@ -618,7 +622,9 @@ const performSubmission = async (
           reprint_session_id: sessionId,
           record: task.record,
           retry_confirmed: options.retryConfirmed === true,
-          ...(requestedCopies === 1 ? { internal_action: task.internalAction } : {}),
+          ...(requestedCopies === 1
+            ? { internal_action: task.internalAction }
+            : { notification_action: notificationAction }),
         }),
       },
       NETWORK_CONFIG.SYNC_TIMEOUT,

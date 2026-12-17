@@ -14,6 +14,7 @@ from openpyxl import load_workbook
 
 from scripts import label_sync_server as server
 from scripts.sync_notifications import BusinessNotificationDispatcher
+from scripts.test_internal_label import make_record as internal_record, make_request as internal_request
 from scripts.test_label_reprint import make_payload
 from scripts.test_sync_business_notifications import workbook_bytes, native_print_result
 
@@ -51,7 +52,7 @@ class ExtraNotificationWiringTest(unittest.TestCase):
 
     def reprint(self, payload=None, *, raw=None, content_type='application/json', length=None):
         if raw is None:
-            raw = json.dumps(make_payload() if payload is None else payload).encode('utf-8')
+            raw = json.dumps(dict(make_payload(), notification_action='reprint') if payload is None else payload).encode('utf-8')
         self.request.headers = {
             'Content-Type': content_type,
             'Content-Length': str(len(raw) if length is None else length),
@@ -176,8 +177,67 @@ class ExtraNotificationWiringTest(unittest.TestCase):
             method.assert_not_called()
         self.assertEqual(os.listdir(self.directory), [])
 
+    def test_supplier_action_hint_affects_only_notification_not_copies_or_deduplication(self):
+        self.spool.side_effect = None
+        self.spool.return_value = 42
+        for index, action in enumerate(('relabel', 'quantity', 'reprint')):
+            with self.subTest(action=action):
+                self.dispatcher.reset_mock()
+                request = dict(make_payload(), print_job_id=f'PRINT-{index}', notification_action=action)
+                receipt = self.reprint(request)
+                self.assertTrue(receipt['success'])
+                self.assertEqual(receipt['copies'], 2)
+                self.assertTrue(self.reprint(dict(request, notification_action='reprint'))['duplicate'])
+                self.assert_event(action, 'submitted', label_count=2)
+        self.assertEqual(self.spool.call_count, 3)
+        self.log.assert_not_called()
+        self.assertEqual(os.listdir(self.directory), [])
+
+    def test_internal_actions_notify_once_per_job_with_the_actual_receipt_count(self):
+        self.spool.side_effect = None
+        self.spool.return_value = 42
+        with patch.object(server, 'NATIVE_PRINT_HISTORY_FILE', os.path.join(self.directory, 'history.json')):
+            for index, (metadata, action, copies) in enumerate((
+                    ({'internal_action': 'create'}, 'internal_create', 1),
+                    ({'internal_action': 'reprint'}, 'reprint', 1),
+                    ({'notification_action': 'quantity'}, 'quantity', 2),
+                    ({'notification_action': 'reprint'}, 'reprint', 2))):
+                with self.subTest(action=action, copies=copies):
+                    self.dispatcher.reset_mock()
+                    request = dict(internal_request(internal_record(), f'INTERNAL-{index}'), **metadata)
+                    self.assertEqual(self.reprint(request)['copies'], copies)
+                    self.assertTrue(self.reprint(request)['duplicate'])
+                    self.assert_event(action, 'submitted', label_count=copies)
+        self.assertEqual(self.spool.call_count, 4)
+
+    def test_legacy_and_unrecognized_hints_use_safe_titles_without_guessing_from_label_content(self):
+        self.spool.side_effect = None
+        self.spool.return_value = 42
+        for job_id, metadata, expected in (
+                ('relabel-old-2', {}, 'relabel'), ('reprint-old', {}, 'label'),
+                ('PRINT-3', {'notification_action': ['private-text']}, 'label'),
+                ('PRINT-4', {'notification_action': 'private-text'}, 'label')):
+            with self.subTest(job_id=job_id):
+                self.dispatcher.reset_mock()
+                result = self.reprint(dict(make_payload(), print_job_id=job_id, **metadata))
+                self.assertTrue(result['success'])
+                self.assert_event(expected, 'submitted', label_count=2)
+
+    def test_relabel_preflight_is_silent_and_uncertain_or_failed_actions_keep_their_own_type(self):
+        raw = json.dumps({'records': [make_payload()['record']]}).encode()
+        self.request.headers = {'Content-Type': 'application/json', 'Content-Length': str(len(raw))}
+        self.request.rfile = io.BytesIO(raw)
+        self.assertTrue(self.post(server.LabelReprintPreflight())['success'])
+        self.dispatcher.publish.assert_not_called()
+        self.reprint(dict(make_payload(), notification_action='relabel', reprint_session_id='old'))
+        self.assert_event('relabel', 'unknown', reason='printer_error')
+        self.dispatcher.reset_mock()
+        self.reprint(dict(make_payload(quantity='-1'), notification_action='quantity'))
+        self.assert_event('quantity', 'failure', reason='invalid_content')
+        self.spool.assert_not_called()
+
     def test_reprint_no_template_is_failure_even_when_retry_is_not_allowed(self):
-        result = self.reprint(make_payload(supplier='private-unknown-supplier'))
+        result = self.reprint(dict(make_payload(supplier='private-unknown-supplier'), notification_action='reprint'))
         self.assertFalse(result['success'])
         self.assertFalse(result['retryAllowed'])
         self.assertEqual(result['code'], 'NO_TEMPLATE')
@@ -186,7 +246,7 @@ class ExtraNotificationWiringTest(unittest.TestCase):
         self.log.assert_not_called()
 
     def test_reprint_invalid_field_is_failure_without_publishing_source(self):
-        result = self.reprint(make_payload(quantity='-1'))
+        result = self.reprint(dict(make_payload(quantity='-1'), notification_action='reprint'))
         self.assertEqual(result['code'], 'INVALID_LABEL_CONTENT')
         self.assert_event('reprint', 'failure', reason='invalid_content')
         self.spool.assert_not_called()
@@ -197,7 +257,7 @@ class ExtraNotificationWiringTest(unittest.TestCase):
         self.spool.return_value = 42
         self.assertTrue(self.reprint()['success'])
         self.dispatcher.reset_mock()
-        result = self.reprint(make_payload(quantity='251'))
+        result = self.reprint(dict(make_payload(quantity='251'), notification_action='reprint'))
         self.assertEqual(result['code'], 'JOB_CONFLICT')
         self.assert_event('reprint', 'failure', reason='invalid_content')
         self.spool.assert_called_once()
@@ -226,7 +286,7 @@ class ExtraNotificationWiringTest(unittest.TestCase):
         self.log.assert_not_called()
 
     def test_reprint_old_session_reports_unknown_without_calling_printer(self):
-        result = self.reprint(dict(make_payload(), reprint_session_id='private-old-session'))
+        result = self.reprint(dict(make_payload(), reprint_session_id='private-old-session', notification_action='reprint'))
         self.assertEqual(result['code'], 'SESSION_CHANGED')
         self.assertTrue(result['resultUnknown'])
         self.assertEqual([(category, outcome) for category, outcome, _ in self.events()], [('reprint', 'unknown')])
@@ -247,7 +307,7 @@ class ExtraNotificationWiringTest(unittest.TestCase):
                 result = self.reprint(**kwargs)
                 self.assertFalse(result['success'])
                 self.assertEqual(result['code'], 'INVALID_REQUEST')
-                self.assert_event('reprint', 'failure', reason='invalid_content')
+                self.assert_event('label', 'failure', reason='invalid_content')
         self.spool.assert_not_called()
         self.log.assert_not_called()
 
@@ -308,7 +368,7 @@ class ExtraNotificationWiringTest(unittest.TestCase):
             self.assertTrue(delivered.wait(2), 'reprint notification was not delivered')
             dispatcher.stop()
         self.assertEqual(len(messages), 1)
-        self.assertIn('补打标签', messages[0][0])
+        self.assertEqual(messages[0][0], '标签补打 · 已提交')
         self.assertIn('2 张', messages[0][1])
         for private in ('CH334U', 'W52609160004006-1', 'REPRINT-1'):
             self.assertNotIn(private, repr(messages))

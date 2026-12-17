@@ -5,6 +5,7 @@ import { AppIcon } from '@/components/AppIcon';
 import { AppModal } from '@/components/AppModal';
 import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalViewport } from '@/components/AppModalViewport';
+import { MotionChevron, MotionCollapse } from '@/components/AppMotion';
 import { AppPressable } from '@/components/AppPressable';
 import { useCustomAlert } from '@/components/CustomAlert';
 import { IntegerInput } from '@/components/IntegerInput';
@@ -46,6 +47,7 @@ export default function InternalLabelsScreen() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [selected, setSelected] = useState<string[]>([]);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
   const [editing, setEditing] = useState<InternalLabelPackage | null>(null);
   const [quantity, setQuantity] = useState('');
   const [quantityError, setQuantityError] = useState('');
@@ -54,6 +56,10 @@ export default function InternalLabelsScreen() {
   const active = useRef(false);
   const quantityRef = useRef<TextInput>(null);
   const listRef = useRef<FlatList<ManagedInternalLabel>>(null);
+  const scrollOffset = useRef(0);
+  const pendingReveal = useRef<string | null>(null);
+  const actionsRef = useRef<View>(null);
+  const selectedSummaryRef = useRef<View>(null);
 
   useFocusEffect(useCallback(() => {
     active.current = true;
@@ -64,6 +70,8 @@ export default function InternalLabelsScreen() {
   useFocusEffect(useCallback(() => {
     let current = true;
     setSelected([]);
+    pendingReveal.current = null;
+    setExpandedId(null);
     setError('');
     setLoading(true);
     const load = async () => {
@@ -156,39 +164,80 @@ export default function InternalLabelsScreen() {
   const all = available.length > 0 && checked.length === available.length;
   const locked = loading || busy;
   const button = styles.toolButtonWrap;
+
+  // Opening a card adds buttons. The first check also shrinks the viewport.
+  // Scroll just enough to keep the tapped row visible, unless the user moved on.
+  const revealInList = (id: string, target: typeof actionsRef) => {
+    const viewport = listRef.current?.getNativeScrollRef();
+    const view = target.current;
+    if (!viewport || !('measureInWindow' in viewport) || !view || pendingReveal.current !== id) return;
+    viewport.measureInWindow((_x, top, _width, height) => {
+      if (!height || target.current !== view) return;
+      view.measureInWindow((_left, y, _w, rowHeight) => {
+        if (!active.current || !rowHeight || pendingReveal.current !== id || target.current !== view) return;
+        pendingReveal.current = null;
+        const overflow = y + rowHeight - (top + height);
+        if (overflow > 0) {
+          listRef.current?.scrollToOffset({ offset: scrollOffset.current + overflow + 6, animated: false });
+        }
+      });
+    });
+  };
+
   const renderItem = ({ item }: { item: ManagedInternalLabel }) => {
     const { label, printBlock, deleteBlock } = item;
     const id = label.packageId;
     const short = numberOf(label);
     const chosen = selected.includes(id);
+    const expanded = expandedId === id;
+    const description = [label.specification, label.inventoryName].filter(Boolean).join(' · ');
     return (
       <View style={[styles.bindingCard, chosen && { borderColor: theme.primary }]}>
-        <View style={styles.bindingHeaderRow}>
+        <View style={local.row} ref={chosen && selected.length === 1 ? selectedSummaryRef : undefined} collapsable={false}>
           <AppPressable accessibilityRole="checkbox" accessibilityLabel={`选择 ${short}`}
+            accessibilityHint={deleteBlock || '勾选后可批量删除'}
+            aria-checked={chosen} aria-disabled={locked || !!deleteBlock}
             accessibilityState={{ checked: chosen, disabled: locked || !!deleteBlock }}
             style={local.touch} disabled={locked || !!deleteBlock}
-            onPress={() => setSelected(previous => previous.includes(id) ? previous.filter(key => key !== id) : [...previous, id])}>
-            <View style={[local.box, { borderColor: deleteBlock ? theme.border : theme.primary,
-              backgroundColor: chosen ? theme.primary : theme.backgroundTertiary }]}>
-              {chosen && <AppIcon name="check" color={theme.buttonPrimaryText} size={16} />}
-            </View>
+            onPress={() => {
+              Keyboard.dismiss();
+              pendingReveal.current = selected.length === 0 ? id : null;
+              setSelected(previous => previous.includes(id) ? previous.filter(key => key !== id) : [...previous, id]);
+            }}>
+            {deleteBlock ? <AppIcon name="lock" size={16} color={theme.textMuted} /> : (
+              <View style={[local.box, { borderColor: theme.primary,
+                backgroundColor: chosen ? theme.primary : theme.backgroundTertiary }]}>
+                {chosen && <AppIcon name="check" color={theme.buttonPrimaryText} size={16} />}
+              </View>
+            )}
           </AppPressable>
-          <View style={button}>
-            <Text style={[styles.bindingModel, { flex: 0 }]}>{label.inventoryCode}</Text>
-            <Text style={styles.bindingMetaLabel}>{label.inventoryName} · {label.specification || '未记录规格'}</Text>
-          </View>
-          <View style={local.number}>
-            <Text style={[styles.emptyTitle, local.numberText, { color: theme.primary }]}>{short}</Text>
-            <Text style={styles.bindingMetaLabel}>数量 {label.quantity}</Text>
-          </View>
+          <AppPressable style={[styles.bindingHeaderRow, local.summary]} feedback="none"
+            accessibilityRole="button" aria-expanded={expanded} accessibilityState={{ expanded, disabled: locked }}
+            accessibilityLabel={`${expanded ? '收起' : '展开'} ${short}，${label.inventoryCode}，${description}，数量 ${label.quantity}`}
+            accessibilityHint={printBlock || deleteBlock || undefined}
+            disabled={locked} onPress={() => {
+              Keyboard.dismiss();
+              pendingReveal.current = expanded ? null : id;
+              setExpandedId(previous => previous === id ? null : id);
+            }}>
+            <View style={button}>
+              <Text style={[styles.bindingModel, local.code]} numberOfLines={expanded ? undefined : 1}>
+                {label.inventoryCode}
+              </Text>
+              <Text style={styles.emptyDesc} numberOfLines={expanded ? undefined : 1}>{description}</Text>
+            </View>
+            <View style={local.number}>
+              <View style={local.shortNumber}>
+                {!!printBlock && <AppIcon name="alert-circle" size={14} color={theme.warning} />}
+                <Text style={[styles.emptyTitle, local.numberText, { color: theme.primary }]}>{short}</Text>
+              </View>
+              <Text style={styles.bindingMetaLabel}>数量 {label.quantity}</Text>
+            </View>
+            <MotionChevron expanded={expanded} collapsed="down" size={16} color={theme.textMuted} />
+          </AppPressable>
         </View>
-        <View style={styles.bindingExpandedContent}>
-          <Text selectable style={styles.emptyDesc}>{id} · V{label.revision}</Text>
-          <Text style={styles.emptyDesc}>{label.warehouseName} · {item.createdAt ? formatDateTime(item.createdAt) : '创建时间未记录'}</Text>
-          {!!(printBlock || deleteBlock) && <Text style={[styles.emptyDesc, { color: theme.warning }]}>
-            {[printBlock, deleteBlock && deleteBlock !== printBlock ? deleteBlock + '，不可删除' : ''].filter(Boolean).join(' · ')}
-          </Text>}
-          <View style={styles.toolRow}>
+        {expanded && <MotionCollapse open={expanded} style={[styles.bindingExpandedContent, local.details]}>
+          <View ref={actionsRef} collapsable={false} style={styles.toolRow} onLayout={() => revealInList(id, actionsRef)}>
             <UiToolbarButton label="补打 1 张" accessibilityLabel={`补打 ${short} 一张`} compact primary containerStyle={button}
               disabled={locked || !!printBlock} onPress={() => { Keyboard.dismiss(); void print(label); }} />
             <UiToolbarButton label="改量" accessibilityLabel={`修改 ${short} 数量`} compact containerStyle={button}
@@ -196,7 +245,12 @@ export default function InternalLabelsScreen() {
             <UiToolbarButton label="删除" accessibilityLabel={`删除 ${short}`} compact danger containerStyle={button}
               disabled={locked || !!deleteBlock} onPress={() => remove([label])} />
           </View>
-        </View>
+          {!!(printBlock || deleteBlock) && <Text style={[styles.emptyDesc, { color: theme.warning }]}>
+            {[printBlock, deleteBlock && deleteBlock !== printBlock ? deleteBlock + '，不可删除' : ''].filter(Boolean).join(' · ')}
+          </Text>}
+          <Text style={styles.emptyDesc}>{label.warehouseName} · {item.createdAt ? formatDateTime(item.createdAt) : '创建时间未记录'}</Text>
+          <Text selectable style={styles.emptyDesc}>{id} · V{label.revision}</Text>
+        </MotionCollapse>}
       </View>
     );
   };
@@ -206,28 +260,39 @@ export default function InternalLabelsScreen() {
       <View style={[styles.container, local.stack]}>
         <UiSearchInput value={search} editable={!busy} onChangeText={changeSearch} onSubmitEditing={submit}
           active={!!search} containerStyle={styles.searchBar} autoCorrect={false} autoCapitalize="none"
-          accessibilityLabel="搜索内部标签" placeholder="型号、编码、包号或扫码" returnKeyType="search"
+          accessibilityLabel="搜索内部标签" placeholder="型号/编码/包号/扫码" returnKeyType="search"
           leftElement={<AppPressable style={styles.backButton} accessibilityLabel="返回上一页" onPress={() => router.back()}>
             <AppIcon name="arrow-left" size={18} color={theme.textPrimary} />
           </AppPressable>}
           rightElement={<AppPressable style={styles.searchSubmitPill} disabled={busy} accessibilityLabel="搜索" onPress={submit}>
             <Text style={styles.searchSubmitPillText}>搜索</Text>
           </AppPressable>} />
-        <WarehouseAccountRow selected={account} busy={busy} onChange={next => {
-          if (next.key === account.key) return;
-          notifyAccountSwitch(alert.showToast, next);
-          if (!isErpAccountAvailable(next)) return;
-          setAccount(next);
-          changeSearch('');
-          Keyboard.dismiss();
-        }} />
-        <View style={styles.toolRow}>
-          <UiToolbarButton label={all ? '取消全选' : '全选本页'} compact containerStyle={button}
-            disabled={locked || !available.length} onPress={() => setSelected(all ? [] : available.map(label => label.packageId))} />
-          <UiToolbarButton label={busy ? '处理中' : `批量删除 (${checked.length})`} compact danger containerStyle={button}
-            disabled={locked || !checked.length} onPress={() => remove(checked)} />
+        <View style={local.accountRow}>
+          <AppPressable accessibilityRole="button" accessibilityLabel={all ? '取消全选' : '全选本页'}
+            accessibilityHint="仅限本页可删除的标签" style={local.touch}
+            disabled={locked || !available.length} onPress={() => {
+              Keyboard.dismiss();
+              pendingReveal.current = null;
+              setSelected(all ? [] : available.map(label => label.packageId));
+            }}>
+            <Text style={[styles.bindingMetaLabel, { color: locked || !available.length ? theme.textMuted : theme.primary }]}>
+              {all ? '取消' : '全选'}
+            </Text>
+          </AppPressable>
+          <View style={button}>
+            <WarehouseAccountRow inline selected={account} busy={busy} onChange={next => {
+              if (next.key === account.key) return;
+              notifyAccountSwitch(alert.showToast, next);
+              if (!isErpAccountAvailable(next)) return;
+              setAccount(next);
+              changeSearch('');
+              Keyboard.dismiss();
+            }} />
+          </View>
         </View>
-        <FlatList ref={listRef} data={loading ? [] : data.items} renderItem={renderItem}
+        <FlatList ref={listRef} data={loading ? [] : data.items} renderItem={renderItem} removeClippedSubviews={false}
+          onScroll={event => { scrollOffset.current = event.nativeEvent.contentOffset.y; }}
+          onScrollBeginDrag={() => { pendingReveal.current = null; }}
           keyExtractor={item => item.label.packageId} keyboardShouldPersistTaps="handled"
           contentContainerStyle={styles.scrollContent} keyboardDismissMode="on-drag"
           ListEmptyComponent={<View style={styles.emptyState}>
@@ -235,6 +300,16 @@ export default function InternalLabelsScreen() {
           </View>}
           ListFooterComponent={!loading && data.total > 0 ? <UiPagination page={page} compact totalPages={data.totalPages}
             totalCount={data.total} onPageChange={next => setRequest({ search, page: next, delay: 0 })} loading={locked} /> : null} />
+        {checked.length > 0 && <View style={styles.toolRow} onLayout={() => {
+          if (checked.length !== 1) return;
+          const id = checked[0].packageId;
+          revealInList(id, expandedId === id ? actionsRef : selectedSummaryRef);
+        }}>
+          <UiToolbarButton label="取消选择" compact containerStyle={button}
+            disabled={locked} onPress={() => { pendingReveal.current = null; setSelected([]); }} />
+          <UiToolbarButton label={busy ? '处理中' : `批量删除 (${checked.length})`} compact danger containerStyle={button}
+            disabled={locked} onPress={() => remove(checked)} />
+        </View>}
       </View>
       <AppModal transparent visible={!!editing} initialFocusRef={quantityRef} animationType="fade" onRequestClose={() => setEditing(null)}>
         {editing && <AppModalViewport style={styles.modalOverlay}>
@@ -261,8 +336,14 @@ export default function InternalLabelsScreen() {
 
 const local = StyleSheet.create({
   stack: { gap: 8 },
+  accountRow: { flexDirection: 'row', alignItems: 'center' },
+  row: { flexDirection: 'row' },
+  summary: { flex: 1, minWidth: 0, minHeight: 56, paddingLeft: 0, paddingVertical: 6, gap: 6 },
+  details: { paddingTop: 4 },
+  code: { flex: 0 },
   touch: { minHeight: MIN_TOUCH_TARGET, width: MIN_TOUCH_TARGET, alignItems: 'center', justifyContent: 'center' },
   box: { width: 21, height: 21, borderWidth: 1.5, borderRadius: 5, alignItems: 'center', justifyContent: 'center' },
-  number: { alignItems: 'flex-end', maxWidth: '38%' },
+  number: { alignItems: 'flex-end', maxWidth: '46%' },
+  shortNumber: { flexDirection: 'row', alignItems: 'center', gap: 3 },
   numberText: { marginTop: 0, fontWeight: '800' },
 });

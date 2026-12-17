@@ -226,22 +226,43 @@ def publish_business_notification(category, outcome, **details):
         pass
 
 
-def publish_reprint_notification(receipt):
+def label_notification_category(payload):
+    """Classify for display only. Never use this hint for templates, copies or job identity."""
+    if not isinstance(payload, dict):
+        return 'label'
+    if payload.get('internal_action') == 'create':
+        return 'internal_create'
+    if payload.get('internal_action') == 'reprint':
+        return 'reprint'
+    action = payload.get('notification_action')
+    if action in ('relabel', 'quantity', 'reprint'):
+        return action
+    # Older clients marked relabel batches in the job ID, but used identical
+    # requests for a plain reprint and an edited quantity. Don't guess from the QR.
+    job_id = payload.get('print_job_id')
+    if isinstance(job_id, str) and job_id.startswith('relabel-'):
+        return 'relabel'
+    return 'label'
+
+
+def publish_reprint_notification(receipt, payload=None):
     """Only transient result summaries; never label fields, IDs or diagnostics."""
     if not isinstance(receipt, dict):
         return
+    category = label_notification_category(payload)
     if receipt.get('success') is True:
-        if (receipt.get('state') == 'submitted' and receipt.get('copies') == NATIVE_LABEL_COPIES
-                and not receipt.get('duplicate')):
-            publish_business_notification('reprint', 'submitted', label_count=NATIVE_LABEL_COPIES)
+        copies = receipt.get('copies')
+        if (receipt.get('state') == 'submitted' and not receipt.get('duplicate')
+                and type(copies) is int and copies in (1, NATIVE_LABEL_COPIES)):
+            publish_business_notification(category, 'submitted', label_count=copies)
     elif receipt.get('resultUnknown') is True:
-        publish_business_notification('reprint', 'unknown', reason='printer_error')
+        publish_business_notification(category, 'unknown', reason='printer_error')
     else:
         code = receipt.get('code')
         reason = ('invalid_content' if code in (
             'INVALID_REQUEST', 'INVALID_LABEL_CONTENT', 'NO_TEMPLATE', 'JOB_CONFLICT',
         ) else 'printer_error' if code == 'PRINT_FAILED' else 'service_error')
-        publish_business_notification('reprint', 'failure', reason=reason)
+        publish_business_notification(category, 'failure', reason=reason)
 
 
 def get_notification_failure_reason(error, printing=False):
@@ -2139,9 +2160,11 @@ class LabelReprint:
         denial = require_sync_pairing()
         if denial is not None:
             return denial
+        payload = None
+
         def respond(receipt):
             if self.notify_print_result:
-                publish_reprint_notification(receipt)
+                publish_reprint_notification(receipt, payload)
             return json_response(receipt)
 
         try:

@@ -49,6 +49,9 @@ it.each(['retry', 'printed'] as const)('resumes uncertain copies with %s and nev
   expect(done.state).toBe('done');
   expect(mockValues.has('relabel_records_v1:' + job.id)).toBe(false);
   const ids = jest.mocked(submitLabelReprint).mock.calls.map(([t]) => t.id);
+  for (const [, options] of jest.mocked(submitLabelReprint).mock.calls) {
+    expect(options?.notificationAction).toBe('relabel');
+  }
   expect(ids).toEqual((action === 'retry' ? [1, 2, 2, 3] : [1, 2, 3]).map(i => job.id + '-' + i));
 });
 

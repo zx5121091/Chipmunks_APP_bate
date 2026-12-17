@@ -182,7 +182,7 @@ class BusinessNotificationDispatcherTest(unittest.TestCase):
         self.deliveries.wait(4)
         self.ephemeral_deliveries.wait(2)
         self.assertEqual(self.deliveries.items[-1][0], '订单标签同步失败')
-        self.assertEqual(self.ephemeral_deliveries.items[-1][0], '补打标签打印失败')
+        self.assertEqual(self.ephemeral_deliveries.items[-1][0], '标签补打 · 提交失败')
 
     def test_new_category_failure_cooldown_expires_after_thirty_seconds(self):
         self.start(ephemeral_sender=self.ephemeral_deliveries)
@@ -217,7 +217,7 @@ class BusinessNotificationDispatcherTest(unittest.TestCase):
             log.assert_not_called()
         self.assertFalse(self.deliveries.items)
         title, message, worker_id = self.ephemeral_deliveries.items[0]
-        self.assertEqual(title, '补打标签已提交打印')
+        self.assertEqual(title, '标签补打 · 已提交')
         self.assertEqual(message, '已提交 2 张标签至打印队列，请核对实际出纸。')
         self.assertNotIn('private', message)
         self.assertNotIn('SECRET', message)
@@ -228,8 +228,9 @@ class BusinessNotificationDispatcherTest(unittest.TestCase):
         for callback in (None, object()):
             with self.subTest(callback=callback):
                 self.start(ephemeral_sender=callback)
-                for outcome in ('submitted', 'failure', 'unknown'):
-                    self.dispatcher.publish('reprint', outcome, label_count=2, reason='printer_error')
+                for category in ('relabel', 'reprint', 'quantity', 'internal_create', 'label'):
+                    for outcome in ('submitted', 'failure', 'unknown'):
+                        self.dispatcher.publish(category, outcome, label_count=2, reason='printer_error')
                 with self.dispatcher._condition:
                     self.assertFalse(self.dispatcher._run.pending)
                     self.assertFalse(self.dispatcher._run.failures)
@@ -285,7 +286,7 @@ class BusinessNotificationDispatcherTest(unittest.TestCase):
         self.advance(.5)
         self.ephemeral_deliveries.wait()
         self.assertEqual(self.ephemeral_deliveries.items[0][:2], (
-            '补打标签已提交打印', '已完成 2 次任务，已提交 6 张标签至打印队列，请核对实际出纸。',
+            '标签补打 · 已提交', '已提交 6 张标签至打印队列，请核对实际出纸。',
         ))
         self.assertFalse(self.deliveries.items)
         self.advance(1)
@@ -300,8 +301,39 @@ class BusinessNotificationDispatcherTest(unittest.TestCase):
         self.ephemeral_deliveries.wait()
         with self.dispatcher._condition:
             self.assertFalse(self.dispatcher._run.pending)
-        self.assertEqual(self.ephemeral_deliveries.items[0][0], '补打标签出纸结果待核对')
+        self.assertEqual(self.ephemeral_deliveries.items[0][0], '标签补打 · 出纸待核对')
         self.assertIn('再决定是否重试', self.ephemeral_deliveries.items[0][1])
+        self.assertFalse(self.deliveries.items)
+
+    def test_print_actions_only_merge_with_the_same_action_and_report_actual_sheet_totals(self):
+        self.start(ephemeral_sender=self.ephemeral_deliveries)
+        for category, copies in (('relabel', 2), ('quantity', 2), ('reprint', 1),
+                                 ('internal_create', 1), ('relabel', 2), ('label', 2)):
+            self.dispatcher.publish(category, 'submitted', label_count=copies,
+                                    file_name='private-label.xlsx', account='private-account')
+        with self.dispatcher._condition:
+            self.assertTrue(all(not item.file_names and not item.account
+                                for item in self.dispatcher._run.pending.values()))
+        self.advance()
+        self.ephemeral_deliveries.wait(5)
+        expected = [('改标打印', 4), ('修改数量', 2), ('标签补打', 1), ('新建内部标签', 1), ('标签打印', 2)]
+        self.assertCountEqual([(title, message) for title, message, _ in self.ephemeral_deliveries.items], [
+            (name + ' · 已提交', f'已提交 {copies} 张标签至打印队列，请核对实际出纸。')
+            for name, copies in expected
+        ])
+        self.assertFalse(self.deliveries.items)
+
+    def test_failed_relabel_and_uncertain_quantity_do_not_hide_a_successful_reprint(self):
+        self.start(ephemeral_sender=self.ephemeral_deliveries)
+        for category in ('relabel', 'quantity', 'reprint'):
+            self.dispatcher.publish(category, 'submitted', label_count=2)
+        self.dispatcher.publish('relabel', 'failure', reason='invalid_content')
+        self.dispatcher.publish('quantity', 'unknown', reason='printer_error')
+        self.ephemeral_deliveries.wait(2)
+        self.advance()
+        self.ephemeral_deliveries.wait(3)
+        self.assertEqual([title for title, _, _ in self.ephemeral_deliveries.items],
+                         ['改标打印 · 提交失败', '修改数量 · 出纸待核对', '标签补打 · 已提交'])
         self.assertFalse(self.deliveries.items)
 
     def test_new_categories_reject_inapplicable_outcomes(self):

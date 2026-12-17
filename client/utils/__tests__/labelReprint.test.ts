@@ -443,6 +443,8 @@ describe('quantity correction before memory-only submission', () => {
       expect(body.print_job_id).toBe(original.id);
       expect(body.record).toEqual(edited.record);
       expect(body.record.trace_no).toBe('W52609160004006-2');
+      expect(body.notification_action).toBe('quantity');
+      expect(body).not.toHaveProperty('internal_action');
       expect(body).not.toHaveProperty('quantityEditContext');
       expect(body).not.toHaveProperty('quantityCorrection');
     }
@@ -457,6 +459,23 @@ describe('quantity correction before memory-only submission', () => {
 });
 
 describe('memory-only reprint transport', () => {
+  it('distinguishes a relabel job from an unchanged quantity without changing label data or copies', async () => {
+    const original = await prepareLabelReprint(raw);
+    const same = await applyLabelQuantityCorrection(original, original.quantity);
+    const relabel = { ...original, id: 'relabel-example-1' };
+    mockFetch.mockResolvedValueOnce(response(health())).mockResolvedValueOnce(response(success(same)))
+      .mockResolvedValueOnce(response(health())).mockResolvedValueOnce(response(success(relabel)));
+    expect(await submitLabelReprint(same, { syncConfig: config })).toMatchObject({ status: 'submitted', printedCopies: 2 });
+    expect(await submitLabelReprint(relabel, { syncConfig: config, notificationAction: 'relabel' }))
+      .toMatchObject({ status: 'submitted', printedCopies: 2 });
+    const bodies = mockFetch.mock.calls.filter(call => call[0].endsWith('/label-reprint')).map(call => JSON.parse(call[1].body));
+    expect(bodies.map(body => body.notification_action)).toEqual(['reprint', 'relabel']);
+    for (const body of bodies) {
+      expect(body.record).toEqual(original.record);
+      expect(body).not.toHaveProperty('internal_action');
+    }
+  });
+
   it('uses only JSON /label-reprint and leaves all storage writers untouched', async () => {
     const task = await prepareLabelReprint(raw);
     mockFetch.mockResolvedValueOnce(response(health())).mockResolvedValueOnce(response(success(task)));
@@ -466,7 +485,7 @@ describe('memory-only reprint transport', () => {
       'http://127.0.0.1:8080/health','http://127.0.0.1:8080/label-reprint',
     ]);
     expect(JSON.parse(mockFetch.mock.calls[1][1].body)).toEqual({
-      print_job_id:task.id,reprint_session_id:'session-1',record:task.record,retry_confirmed:false,
+      print_job_id:task.id,reprint_session_id:'session-1',record:task.record,retry_confirmed:false,notification_action:'reprint',
     });
     expect(AsyncStorage.setItem).not.toHaveBeenCalled();
     expect(AsyncStorage.removeItem).not.toHaveBeenCalled();
@@ -554,7 +573,9 @@ describe('memory-only reprint transport', () => {
     const task = internalTask(action);
     mockFetch.mockResolvedValueOnce(response(singleCopyHealth())).mockResolvedValueOnce(response(success(task)));
     expect(await submitLabelReprint(task, { syncConfig: config })).toMatchObject({ status: 'submitted', printedCopies: 2 });
-    expect(JSON.parse(mockFetch.mock.calls[1][1].body)).not.toHaveProperty('internal_action');
+    const body = JSON.parse(mockFetch.mock.calls[1][1].body);
+    expect(body).not.toHaveProperty('internal_action');
+    expect(body.notification_action).toBe(action === 'correction' ? 'quantity' : 'reprint');
     expect(getLabelPrintCopies(task)).toBe(2);
   });
 

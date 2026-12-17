@@ -17,7 +17,8 @@ const createStyles = (theme: Theme) => {
   const inset = UI_REDESIGN_TOKENS.spacing.pageX;
   return StyleSheet.create({
     header: { ...surface, marginHorizontal: inset, marginTop: Spacing.sm },
-    accounts: { flexDirection: 'row', gap: Spacing.xs, marginHorizontal: inset, marginTop: Spacing.sm },
+    accounts: { flexDirection: 'row', gap: Spacing.xs },
+    accountMargins: { marginHorizontal: inset, marginTop: Spacing.sm },
     panel: { ...surface, flex: 1, minHeight: 0, marginHorizontal: inset, marginBottom: Spacing.sm },
     // Clip list content, never the surface that casts the shadow.
     content: { flex: 1, minHeight: 0, overflow: 'hidden', borderRadius: surface.borderRadius - surface.borderWidth },
@@ -74,14 +75,15 @@ export function notifyAccountSwitch(
   void feedbackAccountSwitched(account.name);
 }
 
-export function WarehouseAccountRow({ selected, busy = false, onChange }: {
+export function WarehouseAccountRow({ selected, busy = false, inline = false, onChange }: {
   selected: ErpAccountConfig;
   busy?: boolean;
+  inline?: boolean;
   onChange: (account: ErpAccountConfig) => void;
 }) {
   const { styles } = useWorkStyles();
   return (
-    <View style={styles.accounts}>
+    <View style={[styles.accounts, !inline && styles.accountMargins]}>
       {ERP_ACCOUNTS.map(account => {
         const active = selected.key === account.key;
         return (
