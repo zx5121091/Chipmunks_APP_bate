@@ -27,7 +27,8 @@
 - 独立进程：`warehouse-ota.service`，只监听 `127.0.0.1:18321`。
 - 程序：`/opt/warehouse-ota`；数据：`/var/lib/warehouse-ota`；发布令牌：`/etc/warehouse-ota.env`。
 - HTTPS 路径：`https://erp.chipmunks.fun/app-updates/`。Nginx 仅增加专用 location，并平滑 reload。
-- 原 ERP 双账套、网关、小程序进程不重启，不修改账套环境文件及滚动 Token。
+- 原 ERP 双账套和网关进程不重启，不修改账套环境文件及滚动 Token。
+- 服务器部署和线上验收脚本从 `%LOCALAPPDATA%\ChipmunksBuildTools\ota\ssh.json` 读取运维连接，使用当前账户的 SSH 已知主机记录核对服务器。重装前请单独加密备份这份连接配置，并保留已核验的主机指纹。它不在 `.cwbuild` 内，日常发布热更新无需 SSH。
 - 下载连接共用约 160000 字节/秒预算，不按单个连接分别计算。
 - 上传先认证并验证资源校验值，所有资源写入后原子替换该运行版本的清单。失败不会替换此前可用清单。
 - 热更新保留规则与验收标准见 [项目开发手册](development/project-handbook.md#热更新服务器保留规则)。发布和清理共用进程间锁，任务结果写入 systemd 日志。

@@ -23,7 +23,10 @@ def main():
                                    env=dict(os.environ, OTA_TOKEN_FILE=str(Path(os.environ['LOCALAPPDATA']) / 'ChipmunksBuildTools/ota/publish-token.bin')))
     with urllib.request.urlopen(urllib.request.Request(publisher.BASE + '/publish/check', headers={'Authorization': 'Bearer ' + token}), timeout=20) as response:
         assert json.load(response).get('canPublish') is True
-    cfg = json.loads(Path('D:/Chipmunks_wx/.local/ssh.json').read_text(encoding='utf-8-sig'))
+    profile = Path(os.environ['LOCALAPPDATA']) / 'ChipmunksBuildTools/ota/ssh.json'
+    cfg = json.loads(profile.read_text(encoding='utf-8-sig'))
+    if cfg['host'] != '47.116.37.183':
+        raise ValueError('Unexpected server; refusing live verification')
     ssh = paramiko.SSHClient(); ssh.load_system_host_keys(); ssh.set_missing_host_key_policy(paramiko.RejectPolicy())
     ssh.connect(cfg['host'], port=cfg.get('port', 22), username=cfg['username'], password=cfg.get('password') or None,
                 key_filename=cfg.get('keyFile') or None, look_for_keys=False, allow_agent=False, timeout=15)

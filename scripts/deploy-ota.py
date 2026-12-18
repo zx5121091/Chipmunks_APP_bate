@@ -15,9 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main():
     # Reuse existing operator SSH profile without copying credentials into repo.
-    profile = Path.home() / 'AppData/Local/ChipmunksBuildTools/ota/ssh.json'
-    if not profile.exists():
-        profile = Path('D:/Chipmunks_wx/.local/ssh.json')
+    profile = Path(os.environ['LOCALAPPDATA']) / 'ChipmunksBuildTools/ota/ssh.json'
     cfg = json.loads(profile.read_text(encoding='utf-8-sig'))
     if cfg['host'] != '47.116.37.183':
         raise ValueError('Unexpected server; refusing deployment')
@@ -41,7 +39,7 @@ def main():
             stream.write(value)
         sftp.chmod(path, mode)
 
-    units = ['palm-warehouse-server', 'palm-warehouse-erp@wuxi-duneng', 'palm-warehouse-erp@shanghai-chipmunk', 'chipmunks-wx']
+    units = ['palm-warehouse-server', 'palm-warehouse-erp@wuxi-duneng', 'palm-warehouse-erp@shanghai-chipmunk']
     def snapshot():
         return {unit: command('systemctl show ' + unit + ' -p MainPID -p ActiveState').strip() for unit in units}
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
