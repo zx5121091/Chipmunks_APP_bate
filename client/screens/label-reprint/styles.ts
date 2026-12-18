@@ -48,8 +48,8 @@ export const createStyles = (theme: Theme) => StyleSheet.create({
   taskText: { flex: 1, minWidth: 0 },
   taskStatus: { maxWidth: '48%', textAlign: 'right', flexShrink: 1 },
   taskActions: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.xs },
-  taskActionSlot: { flexGrow: 0, flexShrink: 1, minWidth: 0, maxWidth: '100%' },
-  taskActionButton: { width: 'auto', minWidth: 0 },
+  // Two recovery actions share this row. Leave room for their gap on narrow screens.
+  taskActionSlot: { maxWidth: '48%' },
   taskEmpty: { alignItems: 'center', justifyContent: 'center', padding: Spacing.md },
   modalHint: { ...Typography.tiny, color: theme.textMuted, marginBottom: Spacing.sm },
   correctionContent: { gap: Spacing.sm, paddingBottom: Spacing.sm },
@@ -66,6 +66,9 @@ export const createStyles = (theme: Theme) => StyleSheet.create({
   formLabel: { ...Typography.smallMedium, color: theme.textPrimary },
   internalScanner: { marginHorizontal: 0, marginVertical: 0 },
   packageRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm },
+  // Keep most of the line for the code or total, even when Android reports a wider label.
+  packageActionSlot: { maxWidth: '35%' },
+  packageAction: { paddingHorizontal: 10 },
   stockInfo: { flex: 1, minWidth: 0, minHeight: MIN_TOUCH_TARGET, flexDirection: 'row', alignItems: 'center', gap: Spacing.xs },
   groupRow: { flexDirection: 'row', alignItems: 'flex-end', gap: Spacing.sm },
   compactGroupActions: { paddingTop: Spacing.md },

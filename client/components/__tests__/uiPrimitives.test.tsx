@@ -1,5 +1,5 @@
 import TestRenderer, { act } from 'react-test-renderer';
-import { ActivityIndicator, Dimensions, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, Animated, Dimensions, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { useTheme } from '@/hooks/useTheme';
 import { Colors, Typography } from '@/constants/theme';
 import { UI_REDESIGN_TOKENS, getUiActionColors, getUiPrimaryLight, getUiSurface } from '@/constants/uiRedesign';
@@ -50,6 +50,35 @@ describe('shared UI visual contracts', () => {
   beforeEach(() => {
     Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
     setTheme('light');
+  });
+
+  it('fits inline toolbar actions to content without shrinking touch targets or changing other compact buttons', async () => {
+    setTheme('light');
+    let root: TestRenderer.ReactTestRenderer | undefined;
+    const press = jest.fn();
+    try {
+      await act(async () => {
+        root = TestRenderer.create(<View>
+          <UiToolbarButton compact fitContent label="换物料" onPress={press} />
+          <UiToolbarButton compact fitContent disabled icon="plus" label="加一组" onPress={press} />
+          <UiToolbarButton compact label="确认打印" containerStyle={{ flex: 1 }} onPress={press} />
+        </View>);
+      });
+      const [change, add, print] = root!.root.findAllByType(UiToolbarButton);
+      const slot = (button: TestRenderer.ReactTestInstance) => StyleSheet.flatten(button.findByType(Animated.View).props.style);
+      const touch = (button: TestRenderer.ReactTestInstance) => button.findByType(AppPressable);
+      for (const button of [change, add]) {
+        expect(slot(button)).toMatchObject({ flexGrow: 0, flexShrink: 1, maxWidth: '100%', minWidth: MIN_TOUCH_TARGET });
+        expect(StyleSheet.flatten(touch(button).props.style)).toMatchObject({
+          width: 'auto', minWidth: MIN_TOUCH_TARGET, minHeight: MIN_TOUCH_TARGET,
+        });
+      }
+      expect(touch(add).props.disabled).toBe(true);
+      expect(slot(print)).toEqual({ flex: 1 });
+      expect(StyleSheet.flatten(touch(print).props.style).width).toBe('100%');
+    } finally {
+      if (root) await act(async () => { root!.unmount(); });
+    }
   });
 
   it('bounds toolbar padding in a fixed-width modal when a small window grows to tablet size', async () => {

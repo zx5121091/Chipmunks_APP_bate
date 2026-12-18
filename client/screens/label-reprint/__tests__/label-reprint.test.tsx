@@ -150,6 +150,27 @@ describe('label reprint page visit', () => {
   const stockScanner = () => scanners().find(({ props }) => props.accessibilityLabel === '存货编码')!;
   const buttons = (label: string) => root.root.findAllByType('Button' as unknown as React.ElementType)
     .filter((node) => node.props.label === label || node.props.accessibilityLabel === label);
+  // The screen mock preserves props but skips AnimatedButton's inner 100% width.
+  const realButtonStyles = async (props: Record<string, unknown>) => {
+    const ActualUiToolbarButton = jest.requireActual('@/components/UiRedesign').UiToolbarButton;
+    let rendered!: TestRenderer.ReactTestRenderer;
+    await act(async () => { rendered = TestRenderer.create(<ActualUiToolbarButton {...props} />); });
+    try {
+      return {
+        slot: StyleSheet.flatten(rendered.root.findByType(Animated.View).props.style),
+        touch: StyleSheet.flatten(rendered.root.findByType(TouchableOpacity).props.style),
+      };
+    } finally {
+      await act(async () => { rendered.unmount(); });
+    }
+  };
+  const checkInlineAction = async (label: string, maxWidth = '35%') => {
+    expect(buttons(label)).toHaveLength(1);
+    const { slot, touch } = await realButtonStyles(buttons(label)[0].props);
+    expect(touch).toMatchObject({ width: 'auto', minWidth: 48, minHeight: 48 });
+    expect(slot).toMatchObject({ flexGrow: 0, maxWidth });
+    expect(slot.width).not.toBe('100%');
+  };
   const choice = (label: string) => root.root.findAllByType(AppPressable)
     .find(node => node.props.accessibilityRole === 'radio' && node.props.accessibilityLabel === label)!;
   const text = () => root.root.findAllByType(Text).map((node) => node.props.children).flat().join('');
@@ -531,6 +552,21 @@ describe('label reprint page visit', () => {
   });
   const quantityInput = () => numberInput('正确数量');
 
+  it('keeps all interrupted relabel actions content-sized in the wrapping task row', async () => {
+    for (const state of ['ready', 'unknown']) {
+      await AsyncStorage.setItem('relabel_job_v1:' + state, JSON.stringify({
+        id: state, model: 'APM32', total: 3, next: 1, state,
+        trace: '', box: '', message: '', created: '2026-10-15T12:00:00.000Z',
+      }));
+    }
+    await act(async () => { buttons('打印任务')[0].props.onPress(); });
+    for (const label of ['已出纸，继续', '核对后重试', '继续打印']) {
+      expect(StyleSheet.flatten(buttons(label)[0].parent!.props.style)).toMatchObject({ flexDirection: 'row', flexWrap: 'wrap' });
+      await checkInlineAction(label, '48%');
+    }
+    expect(submitLabelReprint).not.toHaveBeenCalled();
+  });
+
   it('asks about the exact relabel part and offers a separate acknowledgement without sending another print', async () => {
     await AsyncStorage.setItem('relabel_job_v1:batch', JSON.stringify({
       id: 'batch', model: 'APM32', total: 3, next: 1, state: 'unknown',
@@ -639,6 +675,22 @@ describe('label reprint page visit', () => {
     return item;
   };
 
+  it('keeps the D6 stock and total rows readable beside content-sized actions', async () => {
+    windowDimensionsSpy.mockReturnValue({ width: 349, height: 558, scale: 1.375, fontScale: 1 });
+    const item = await openStock(10455);
+    expect(text()).toContain(item.inventoryCode);
+    expect(text()).toContain('现存 10455');
+    const summary = root.root.findByProps({ testID: 'internal-label-stock-summary' });
+    const info = summary.findByType(AppPressable);
+    expect(StyleSheet.flatten(info.props.style)).toMatchObject({ flex: 1, minWidth: 0 });
+    await checkInlineAction('换物料');
+    await checkInlineAction('加一组');
+    await act(async () => { numberInput('每张数量').props.onChangeText('10000'); });
+    const total = root.root.findByProps({ children: '合计 10000 PCS · 1 张' });
+    expect(StyleSheet.flatten(total.props.style)).toMatchObject({ flex: 1, minWidth: 0 });
+    expect(buttons('确认打印')[0].props.disabled).toBe(false);
+  });
+
   it('goes straight from a scan to one numeric field and ignores late scanner events while editing', async () => {
     const stock = { accountKey: 'wuxi-duneng' as const, warehouseCode: '001', warehouseName: '无锡总仓',
       inventoryCode: 'SMD.00000146.00', inventoryName: '电阻', specification: '0402', quantity: 150000 };
@@ -691,8 +743,9 @@ describe('label reprint page visit', () => {
     expect(card.props.subtitle).toContain('现存 150000');
     expect(card.findAllByProps({ testID: 'internal-label-stock-summary' })).toHaveLength(0);
     expect(numberInput('每张数量')).toBe(quantity);
-    expect(buttons('加一组')).toHaveLength(1);
-    expect(buttons('换物料')).toHaveLength(1);
+    expect(buttons('加一组')[0].parent).toBe(buttons('换物料')[0].parent);
+    await checkInlineAction('加一组');
+    await checkInlineAction('换物料');
     expect(buttons('确认打印')[0].props.disabled).toBe(false);
     await act(async () => { count.props.onChangeText('4'); });
     await act(async () => { keyboard.props.onChange(0); });
@@ -1523,19 +1576,11 @@ describe('label reprint page visit', () => {
   });
 
   it('constrains the real animated button wrappers for the header and quantity modal on a small PDA', async () => {
-    const ActualUiToolbarButton = jest.requireActual('@/components/UiRedesign').UiToolbarButton;
     const assertRealButtonBounds = async (props: Record<string, unknown>, flex = 1) => {
-      let rendered!: TestRenderer.ReactTestRenderer;
-      await act(async () => { rendered = TestRenderer.create(<ActualUiToolbarButton {...props} />); });
-      try {
-        expect(StyleSheet.flatten(rendered.root.findByType(Animated.View).props.style))
-          .toMatchObject({ flex, flexBasis: 0, minWidth: 0 });
-        const touchStyle = StyleSheet.flatten(rendered.root.findByType(TouchableOpacity).props.style);
-        expect(touchStyle).toMatchObject({ width: '100%', minWidth: 0, justifyContent: 'center' });
-        expect(touchStyle.flex).toBeUndefined();
-      } finally {
-        await act(async () => { rendered.unmount(); });
-      }
+      const { slot, touch } = await realButtonStyles(props);
+      expect(slot).toMatchObject({ flex, flexBasis: 0, minWidth: 0 });
+      expect(touch).toMatchObject({ width: '100%', minWidth: 0, justifyContent: 'center' });
+      expect(touch.flex).toBeUndefined();
     };
     const headerActions = buttons('修改数量')[0].parent!;
     expect(StyleSheet.flatten(headerActions.props.style))

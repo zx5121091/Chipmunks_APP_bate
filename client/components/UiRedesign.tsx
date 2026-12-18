@@ -58,6 +58,8 @@ interface UiToolbarButtonProps {
   variant?: UiButtonVariant;
   size?: UiButtonSize;
   compact?: boolean;
+  /** For a short action beside text. Compact changes spacing, fitContent also sizes both button layers. */
+  fitContent?: boolean;
   primary?: boolean;
   danger?: boolean;
   loading?: boolean;
@@ -299,6 +301,7 @@ export function UiToolbarButton({
   variant,
   size = 'default',
   compact,
+  fitContent,
   primary,
   danger,
   loading,
@@ -318,11 +321,12 @@ export function UiToolbarButton({
 
   return (
     <AnimatedButton
-      containerStyle={containerStyle}
+      containerStyle={fitContent ? [styles.toolbarContentSlot, containerStyle] : containerStyle}
       accessibilityLabel={accessibilityLabel}
       style={[
         styles.toolbarButton,
         isCompact ? styles.toolbarButtonCompact : styles.toolbarButtonDefault,
+        fitContent && styles.toolbarContentButton,
         surface,
         resolvedVariant === 'primary' && !color && !disabled && getUiPrimaryLight(theme),
         style,
@@ -516,6 +520,18 @@ const createStyles = (theme: Theme) =>
           : UI_REDESIGN_TOKENS.size.buttonHeightCompactSmall,
       gap: 4,
       paddingHorizontal: 6,
+    },
+    // Under Yoga a 100%-wide touch target can inflate its otherwise unsized wrapper.
+    toolbarContentSlot: {
+      alignSelf: 'center',
+      flexGrow: 0,
+      flexShrink: 1,
+      minWidth: MIN_TOUCH_TARGET,
+      maxWidth: '100%',
+    },
+    toolbarContentButton: {
+      width: 'auto',
+      minWidth: MIN_TOUCH_TARGET,
     },
     toolbarButtonText: {
       ...UI_REDESIGN_TOKENS.typography.button,

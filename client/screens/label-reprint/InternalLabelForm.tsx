@@ -229,8 +229,12 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, account
     </>
   );
 
+  const inlineAction = {
+    compact: true, fitContent: true, disabled: busy,
+    containerStyle: styles.packageActionSlot, style: styles.packageAction,
+  };
   const changeStock = (
-    <UiToolbarButton compact label="换物料" disabled={busy} onPress={() => {
+    <UiToolbarButton {...inlineAction} label="换物料" onPress={() => {
       Keyboard.dismiss();
       setManualEntry(false);
       clearQuery();
@@ -300,7 +304,7 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, account
   });
 
   const addGroupButton = stockValid && !existing && (
-    <UiToolbarButton compact label="加一组" icon="plus" disabled={busy} onPress={addGroup} />
+    <UiToolbarButton {...inlineAction} label="加一组" icon="plus" onPress={addGroup} />
   );
   const total = allocation.error || (canPrint ? `合计 ${allocation.total} PCS · ${allocation.packCount} 张`
     : packages.some(row => !row.count) ? '请输入张数' : '请输入每张数量');

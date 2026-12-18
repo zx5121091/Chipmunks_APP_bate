@@ -722,12 +722,12 @@ export default function LabelReprintScreen() {
       onPress: () => { if (notice.internalChange) void confirmInternalLabelChange(notice.internalChange); } },
   ] : [{ text: '知道了', onPress: closeNotice }];
 
+  const actionProps = { compact: true, fitContent: true, disabled: processing, containerStyle: styles.taskActionSlot };
   const renderTaskReceipt = ({ task, inventoryCode, specification, quantity, state }: LabelReceipt, inList: boolean) => {
     const canRetry = inList && task && canRetryLabelTask(task);
     const pendingReplacement = task && needsInternalLabelReplacement(task);
     const canCancel = !inList && pendingReplacement && task.status !== 'submitting';
     const showError = inList && task && Boolean(task.lastError) && !canRetry;
-    const actionProps = { compact: true, disabled: processing, containerStyle: styles.taskActionSlot, style: styles.taskActionButton };
 
     return (
       <>
@@ -782,9 +782,9 @@ export default function LabelReprintScreen() {
       {inList && job.state !== 'done' && <>{id ? <Text selectable style={styles.detail}>{id}</Text> : null}
         {job.message ? <Text style={styles.correctionError}>{job.message}</Text> : null}
         <View style={styles.taskActions}>{uncertain ? <>
-          <UiToolbarButton compact label="已出纸，继续" disabled={processing} onPress={() => confirm('printed')} />
-          <UiToolbarButton compact label="核对后重试" disabled={processing} onPress={() => confirm('retry')} />
-        </> : <UiToolbarButton compact label="继续打印" disabled={processing} onPress={() => { void printEdited({ job, action: 'continue' }); }} />}</View>
+          <UiToolbarButton {...actionProps} label="已出纸，继续" onPress={() => confirm('printed')} />
+          <UiToolbarButton {...actionProps} label="核对后重试" onPress={() => confirm('retry')} />
+        </> : <UiToolbarButton {...actionProps} label="继续打印" onPress={() => { void printEdited({ job, action: 'continue' }); }} />}</View>
       </>}
     </>;
   };
