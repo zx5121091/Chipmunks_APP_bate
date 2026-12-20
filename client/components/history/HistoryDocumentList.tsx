@@ -1,8 +1,9 @@
 import { memo, useCallback } from 'react';
-import { FlatList, RefreshControl, Text, View } from 'react-native';
+import { RefreshControl, Text, View } from 'react-native';
 import { AppEmptyState } from '@/components/AppEmptyState';
 import { AppIcon } from '@/components/AppIcon';
 import { AppPressable } from '@/components/AppPressable';
+import { DocumentFlatList } from '@/components/history/DocumentFlatList';
 import type { Theme } from '@/constants/theme';
 import type { DocumentDetails } from '@/hooks/useDocumentDetails';
 import { useHistoryRows, type HistoryDetailGroup, type HistoryDetailRow } from '@/hooks/useHistoryRows';
@@ -149,7 +150,8 @@ function HistoryDocumentListView<Document extends HistorySummary, Row extends Hi
   }, [display, onDeleteRecord, renderDocument, renderGroup, styles]);
 
   return (
-    <FlatList<ListRow>
+    <DocumentFlatList<ListRow>
+      style={styles.list}
       data={rows}
       keyExtractor={keyExtractor}
       renderItem={renderItem}
@@ -163,7 +165,8 @@ function HistoryDocumentListView<Document extends HistorySummary, Row extends Hi
         <AppEmptyState icon="inbox" title={`暂无${display.title}`} description={display.emptyDescription} compact />
       )}
       showsVerticalScrollIndicator={false}
-      initialNumToRender={8}
+      initialNumToRender={6}
+      maxToRenderPerBatch={4}
       windowSize={7}
       removeClippedSubviews={false}
     />

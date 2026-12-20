@@ -2,9 +2,10 @@ import { UiSearchInput } from '@/components/UiSearchInput';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { UiPageHeader } from '@/components/UiRedesign';
 import { HistoryScopePicker } from '@/components/history/HistoryScope';
+import { DocumentFlatList } from '@/components/history/DocumentFlatList';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { memo, useState, useCallback, useMemo, useRef, useEffect, useLayoutEffect } from 'react';
-import { View, Text, ActivityIndicator, FlatList, Platform } from 'react-native';
+import { View, Text, ActivityIndicator, Platform } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect } from 'expo-router';
 import { AppIcon } from '@/components/AppIcon';
@@ -17,7 +18,6 @@ import { exportOutboundHistoryToComputer } from '@/utils/outboundHistoryExport';
 import { formatSyncErrorMessage } from '@/utils/excel';
 import { AppEmptyState } from '@/components/AppEmptyState';
 import { createStyles } from './styles';
-import { AnimatedCard } from '@/components/AnimatedCard';
 import {
   getQueryFilteredOrders,
   getQueryOrder,
@@ -135,7 +135,8 @@ export default function OrdersScreen() {
   const [currentOrderNo, setCurrentOrderNo] = useState('');
   const [currentOrder, setCurrentOrder] = useState<Order | null>(null);
   const [currentOrderMaterials, setCurrentOrderMaterials] = useState<MaterialRecord[]>([]);
-  const [currentOrderLoading, setCurrentOrderLoading] = useState(false);
+  // 首次读取仓库也属于加载阶段，避免先显示「暂无当前订单」。
+  const [currentOrderStatus, setCurrentOrderStatus] = useState<'loading' | 'ready' | 'failed'>('loading');
 
   // 展开的订单
   const [expandedOrderId, setExpandedOrderIdState] = useState<string | null>(null);
@@ -343,7 +344,7 @@ export default function OrdersScreen() {
   const loadCurrentOrder = useCallback(async (warehouseId?: string) => {
     const requestId = ++currentOrderRequestRef.current;
     const isCurrent = () => screenActiveRef.current && requestId === currentOrderRequestRef.current;
-    setCurrentOrderLoading(true);
+    setCurrentOrderStatus('loading');
 
     try {
       // 查询历史订单仅切换本页展示，不能修改扫码出库的当前单和草稿。
@@ -354,11 +355,11 @@ export default function OrdersScreen() {
         return;
       }
 
-      setCurrentOrderNo(savedOrderNo);
-
       if (!savedOrderNo) {
+        setCurrentOrderNo('');
         setCurrentOrder(null);
         setCurrentOrderMaterials([]);
+        setCurrentOrderStatus('ready');
         return;
       }
 
@@ -371,17 +372,17 @@ export default function OrdersScreen() {
         return;
       }
 
+      // 单号和查询结果一起展示，等待期间保持同一份加载提示。
+      setCurrentOrderNo(savedOrderNo);
       setCurrentOrder(order);
       setCurrentOrderMaterials(order ? materials : []);
+      setCurrentOrderStatus('ready');
     } catch (error) {
       logger.error('加载当前订单失败:', error);
       if (isCurrent()) {
         setCurrentOrder(null);
         setCurrentOrderMaterials([]);
-      }
-    } finally {
-      if (isCurrent()) {
-        setCurrentOrderLoading(false);
+        setCurrentOrderStatus('failed');
       }
     }
   }, [targetOrderNo]);
@@ -568,7 +569,11 @@ export default function OrdersScreen() {
         }
       };
 
-      void init();
+      void init().catch(error => {
+        if (!isCurrent()) return;
+        logger.error('加载订单仓库失败:', error);
+        setCurrentOrderStatus('failed');
+      });
 
       return () => {
         isMounted = false;
@@ -736,41 +741,34 @@ export default function OrdersScreen() {
     );
   }, [copyOrderField, handleToggleOrder, renderMaterialListRow, styles, theme.primary, theme.textMuted, theme.textSecondary]);
 
-  const renderCurrentOrderCard = useCallback(() => {
-    if (!currentOrder) {
-      return null;
-    }
-
+  // 当前单头没有点按操作，直接复用静态内容，避免切页时创建动画和手势层。
+  const currentOrderCard = useMemo(() => {
+    if (!currentOrder) return null;
     return (
-      <View>
-        <AnimatedCard>
-          <View style={styles.orderItem}>
-            <View style={styles.orderHeader}>
-              <View style={styles.orderHeaderLeft}>
-                <AppIcon name="file-text" size={18} color={theme.textSecondary} />
-                <Text style={[styles.orderNo, styles.orderNoTarget]}>
-                  {currentOrder.order_no}
-                </Text>
-              </View>
-              <Text style={styles.orderDate}>{formatDate(currentOrder.created_at)}</Text>
-            </View>
-
-            <View style={styles.orderContent}>
-              <View style={styles.orderInfo}>
-                {currentOrder.customer_name ? (
-                  <Text style={styles.customerName}>
-                    {currentOrder.operation_type === 'sales_return' ? `销售退货 · ${currentOrder.customer_name}` : currentOrder.customer_name}
-                  </Text>
-                ) : (
-                  <Text style={styles.noCustomer} numberOfLines={1}>
-                    暂无客户名称
-                  </Text>
-                )}
-              </View>
-
-            </View>
+      <View style={styles.orderItem}>
+        <View style={styles.orderHeader}>
+          <View style={styles.orderHeaderLeft}>
+            <AppIcon name="file-text" size={18} color={theme.textSecondary} />
+            <Text style={[styles.orderNo, styles.orderNoTarget]}>
+              {currentOrder.order_no}
+            </Text>
           </View>
-        </AnimatedCard>
+          <Text style={styles.orderDate}>{formatDate(currentOrder.created_at)}</Text>
+        </View>
+
+        <View style={styles.orderContent}>
+          <View style={styles.orderInfo}>
+            {currentOrder.customer_name ? (
+              <Text style={styles.customerName}>
+                {currentOrder.operation_type === 'sales_return' ? `销售退货 · ${currentOrder.customer_name}` : currentOrder.customer_name}
+              </Text>
+            ) : (
+              <Text style={styles.noCustomer} numberOfLines={1}>
+                暂无客户名称
+              </Text>
+            )}
+          </View>
+        </View>
       </View>
     );
   }, [currentOrder, styles, theme.textSecondary]);
@@ -779,7 +777,13 @@ export default function OrdersScreen() {
     renderMaterialListRow(item), [renderMaterialListRow]);
 
   const renderCurrentEmpty = useCallback(() => {
-    if (currentOrderLoading) {
+    if (currentOrderStatus === 'failed') {
+      return (
+        <AppEmptyState icon="alert-circle" title="当前订单加载失败"
+          description="请返回后重试" compact style={styles.emptyContainer} />
+      );
+    }
+    if (currentOrderStatus === 'loading') {
       return (
         <AppEmptyState
           icon="loader"
@@ -838,7 +842,7 @@ export default function OrdersScreen() {
     );
   }, [
     currentOrder,
-    currentOrderLoading,
+    currentOrderStatus,
     currentOrderNo,
     styles.emptyActionBtn,
     styles.emptyActionText,
@@ -861,7 +865,7 @@ export default function OrdersScreen() {
   ), [historyLoading, hasSearchText, hasBatchKeyword, styles.emptyContainer]);
 
   return (
-    <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
+    <Screen disableAutoScroll backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
       <View style={styles.container}>
         {/* 头部 */}
         <UiPageHeader
@@ -949,11 +953,11 @@ export default function OrdersScreen() {
           </View>
 
           {timeFilter === 'current' ? (
-            <FlatList
+            <DocumentFlatList
               data={currentRows}
               keyExtractor={listRowKey}
               renderItem={renderCurrentMaterialItem}
-              ListHeaderComponent={currentOrder ? renderCurrentOrderCard : null}
+              ListHeaderComponent={currentOrderCard}
               style={styles.ordersList}
               contentContainerStyle={listContent}
               keyboardShouldPersistTaps="handled"
@@ -964,7 +968,7 @@ export default function OrdersScreen() {
               ListEmptyComponent={renderCurrentEmpty}
             />
           ) : (
-            <FlatList
+            <DocumentFlatList
               data={historyRows}
               keyExtractor={listRowKey}
               renderItem={renderOrderItem}

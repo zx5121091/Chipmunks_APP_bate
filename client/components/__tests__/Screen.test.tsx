@@ -63,6 +63,23 @@ describe('Screen edge-to-edge layout', () => {
     expect(StyleSheet.flatten(scroll.props.contentContainerStyle)).toMatchObject({ flexGrow: 1, paddingBottom: 24 });
   });
 
+  it('keeps the bottom inset stable when a custom list replaces a loading state', async () => {
+    const Rows = () => <FlatList data={[]} renderItem={() => null} />;
+    const page = (loading: boolean, bottom = true) => (
+      <Screen disableAutoScroll safeAreaEdges={bottom ? ['top', 'bottom'] : ['top']}>
+        {loading ? <Text>加载中</Text> : <Rows />}
+      </Screen>
+    );
+    await act(async () => { renderer = TestRenderer.create(page(true)); });
+    const surface = () => StyleSheet.flatten(renderer.root.findAllByType(View)[0].props.style);
+    expect(surface().paddingBottom).toBe(24);
+    expect(renderer.root.findAllByType(ScrollView)).toHaveLength(0);
+    await act(async () => { renderer.update(page(false)); });
+    expect(surface().paddingBottom).toBe(24);
+    await act(async () => { renderer.update(page(false, false)); });
+    expect(surface().paddingBottom).toBe(0);
+  });
+
   it('preserves the native scroll owner, ref and caller options next to a fixed footer', async () => {
     const scrollRef = React.createRef<ScrollView>();
     await act(async () => {

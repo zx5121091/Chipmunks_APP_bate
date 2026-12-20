@@ -1,5 +1,5 @@
 import TestRenderer, { act } from 'react-test-renderer';
-import { AppState, FlatList, Text, TouchableOpacity } from 'react-native';
+import { AppState, FlatList, ScrollView, Text, TouchableOpacity } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import PurchaseReceiveScreen from '../index';
 import * as erp from '@/utils/erpPurchaseReceive';
@@ -28,7 +28,10 @@ jest.mock('@/hooks/useTheme', () => {
   return { useTheme: () => ({ theme, isDark: false }) };
 });
 jest.mock('../styles', () => ({ createStyles: () => ({}) }));
-jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
+jest.mock('expo-status-bar', () => ({ StatusBar: () => null }));
+jest.mock('react-native-safe-area-context', () => ({
+  useSafeAreaInsets: () => ({ top: 24, right: 0, bottom: 24, left: 0 }),
+}));
 jest.mock('@/components/AppEmptyState', () => ({ AppEmptyState: 'Empty' }));
 jest.mock('@/components/UiRedesign', () => ({ UiPageHeader: 'Header', UiWorkflowSummary: 'Summary' }));
 jest.mock('@/components/WarehouseScanInput', () => ({ WarehouseScanInput: 'ScanInput' }));
@@ -251,6 +254,18 @@ it('keeps a failed refresh visible for a cached empty list until ERP confirms a 
   await act(async () => { root!.root.findByType(UiPageHeader).props.onRightPress(); });
   expect(list().ListHeaderComponent).toBeNull();
   expect(codes()).toEqual(['II-A']);
+});
+
+it('keeps the scan input mounted while the first purchase list loads', async () => {
+  const pending = deferred<Snapshot>();
+  jest.mocked(erp.revalidatePendingPurchaseReceives).mockReturnValueOnce(pending.promise);
+  await mount();
+  const scanner = root!.root.findByType(WarehouseScanInput);
+  expect(root!.root.findAllByType(ScrollView)).toHaveLength(0);
+  await act(async () => { pending.resolve(snapshot('RESOLVED')); });
+  expect(codes()).toEqual(['II-RESOLVED']);
+  expect(root!.root.findByType(WarehouseScanInput)).toBe(scanner);
+  expect(list().refreshControl.props.onRefresh).toEqual(expect.any(Function));
 });
 
 it('ignores a failed request from the previous account after switching', async () => {

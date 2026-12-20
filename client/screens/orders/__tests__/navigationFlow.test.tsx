@@ -7,19 +7,36 @@ import { exportOutboundHistoryToComputer } from '@/utils/outboundHistoryExport';
 import OrdersScreen from '../index';
 import InboundRecordsScreen from '@/screens/inbound-records';
 import InventoryRecordsScreen from '@/screens/inventory-records';
-import { getInboundDocumentSummaries, getInventoryCheckDocumentSummaries, getQueryFilteredOrders, getQueryMaterialsByOrder, getQueryOrder, type Order, type MaterialRecord } from '@/utils/database';
+import { getAllWarehouses, getInboundDocumentSummaries, getInventoryCheckDocumentSummaries, getQueryFilteredOrders, getQueryMaterialsByOrder, getQueryOrder, type Order, type MaterialRecord } from '@/utils/database';
 import { MotionCollapse } from '@/components/AppMotion';
+import { AnimatedCard } from '@/components/AnimatedCard';
 import { STORAGE_KEYS } from '@/constants/config';
+import { APP_MOTION } from '@/constants/motion';
 import { formatDate } from '@/utils/time';
 
 type FocusEntry = { callback: () => void | (() => void); cleanup?: () => void };
 const mockFocusEntries = new Set<FocusEntry>();
 let mockFocused = true;
+let mockReduced = false;
+let mockStackIndex = 0;
+type StackListener = (event: { data: { closing: boolean } }) => void;
+const mockListeners = new Map<string, StackListener>();
+const mockNavigation = {
+  getState: () => ({ index: mockStackIndex }),
+  isFocused: () => mockFocused,
+  addListener: (type: string, listener: StackListener) => {
+    mockListeners.set(type, listener);
+    return () => mockListeners.delete(type);
+  },
+};
+const emitStack = (event: string, closing = false) => mockListeners.get(event)?.({ data: { closing } });
 const mockBack = jest.fn();
 const mockPush = jest.fn();
 const mockAlert = { showConfirm: jest.fn(), showSuccess: jest.fn(), showError: jest.fn(), AlertComponent: null };
 const mockParams: { orderNo?: string; warehouseId?: string } = {};
+jest.mock('@/hooks/useAppMotion', () => ({ useAppMotion: () => mockReduced }));
 jest.mock('expo-router', () => ({
+  useNavigation: () => mockNavigation,
   useFocusEffect: (callback: FocusEntry['callback']) => require('react').useEffect(() => {
     const entry: FocusEntry = { callback };
     mockFocusEntries.add(entry);
@@ -111,6 +128,9 @@ beforeEach(async () => {
   handlers.clear();
   mockFocusEntries.clear();
   mockFocused = true;
+  mockReduced = false;
+  mockStackIndex = 0;
+  mockListeners.clear();
   delete mockParams.orderNo;
   delete mockParams.warehouseId;
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -162,6 +182,78 @@ describe.each([
   { name: 'inbound records', Screen: InboundRecordsScreen, open: '全部仓库', title: '选择仓库' },
   { name: 'inventory records', Screen: InventoryRecordsScreen, open: '全部账套', title: '选择账套' },
 ])('$name back navigation', variant => {
+  it('shows loading and then real rows during the Android slide, before any animation callback', async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(Platform, 'OS')!;
+    Object.defineProperty(Platform, 'OS', { configurable: true, value: 'android' });
+    mockStackIndex = 1;
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const summary = {
+      warehouse_id: 'W1', warehouse_name: '仓库 A', created_at: '2026/10/18 10:00',
+      record_count: 1, model_count: 1, total_quantity: 5, sync_status: 'pending' as const,
+    };
+    try {
+      if (variant.Screen === OrdersScreen) {
+        mockParams.orderNo = order.order_no;
+        jest.mocked(getQueryOrder).mockImplementationOnce(async () => { await pending; return order; });
+      } else if (variant.Screen === InboundRecordsScreen) {
+        jest.mocked(getInboundDocumentSummaries).mockImplementationOnce(async () => {
+          await pending;
+          return Array.from({ length: 1200 }, (_, i) => ({ ...summary, inbound_no: `II-${i}`, in_date: '2026-10-18' }));
+        });
+      } else {
+        jest.mocked(getInventoryCheckDocumentSummaries).mockImplementationOnce(async () => {
+          await pending;
+          return Array.from({ length: 1200 }, (_, i) => ({
+            ...summary, check_no: `PD-${i}`, check_date: '2026-10-18', whole_count: 1, partial_count: 0,
+          }));
+        });
+      }
+      await act(async () => { root = TestRenderer.create(<variant.Screen />); });
+      const read = variant.Screen === OrdersScreen ? getQueryOrder
+        : variant.Screen === InboundRecordsScreen ? getInboundDocumentSummaries : getInventoryCheckDocumentSummaries;
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(textContent(root!)).toContain(variant.open);
+      expect(root!.root.findAllByProps({ accessibilityLabel: '返回上一页' }).length).toBeGreaterThan(0);
+      const list = root!.root.findByType(FlatList);
+      const loading = variant.Screen === OrdersScreen ? '正在加载当前订单'
+        : variant.Screen === InboundRecordsScreen ? '正在加载入库记录' : '正在加载盘点记录';
+      expect(root!.root.findAllByProps({ title: loading, loading: true }).length).toBeGreaterThan(0);
+      expect(list.props).toMatchObject({
+        windowSize: 1, initialNumToRender: 2, maxToRenderPerBatch: 2, updateCellsBatchingPeriod: 32,
+      });
+      await act(async () => { finish(); });
+      expect(root!.root.findAllByProps({ title: loading })).toHaveLength(0);
+      if (variant.Screen === OrdersScreen) {
+        expect(textContent(root!)).toContain('MODEL-A');
+      } else {
+        expect(list.props.data).toHaveLength(1200);
+        const headers = root!.root.findAllByType(TouchableOpacity)
+          .filter(button => button.props.testID === 'history-document-header');
+        expect(headers).toHaveLength(2);
+        expect(textContent(root!)).toContain(variant.Screen === InboundRecordsScreen ? 'II-0' : 'PD-0');
+        expect(list.props.refreshControl).toBeTruthy();
+      }
+      const instance = list.instance;
+      await act(async () => { emitStack('transitionEnd'); });
+      expect(list.props).toMatchObject({ windowSize: 2, maxToRenderPerBatch: 1 });
+      expect(list.props.updateCellsBatchingPeriod).toBeUndefined();
+      const rows = list.props.data;
+      expect(list.instance).toBe(instance);
+      await act(async () => { list.props.onScrollBeginDrag({}); });
+      expect(list.props).toMatchObject({ windowSize: 3, maxToRenderPerBatch: 4 });
+      expect(list.props.data).toBe(rows);
+      expect(list.instance).toBe(instance);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(mockListeners.size).toBe(0);
+      await changeFocus(false);
+      await changeFocus(true);
+      expect(root!.root.findByType(FlatList).instance).toBe(instance);
+    } finally {
+      Object.defineProperty(Platform, 'OS', descriptor);
+    }
+  });
+
   it('keeps the populated history list from rendering when its picker opens and closes', async () => {
     const summary = {
       warehouse_id: 'W1', warehouse_name: '仓库 A', created_at: '2026/10/18 10:00',
@@ -210,6 +302,170 @@ describe.each([
     await pressHardwareBack();
     expect(textContent(root!)).not.toContain(variant.title);
     expect(mockBack).not.toHaveBeenCalled();
+  });
+});
+
+it.each([
+  { name: 'inbound', Screen: InboundRecordsScreen, query: getInboundDocumentSummaries },
+  { name: 'inventory', Screen: InventoryRecordsScreen, query: getInventoryCheckDocumentSummaries },
+])('renders the $name loading list only once while the initial query is pending', async variant => {
+  let finish!: () => void;
+  const pending = new Promise<never[]>(resolve => { finish = () => resolve([]); });
+  jest.mocked(variant.query).mockReturnValueOnce(pending);
+  const render = jest.spyOn(FlatList.prototype, 'render');
+  await act(async () => { root = TestRenderer.create(<variant.Screen />); });
+  const instance = root!.root.findByType(FlatList).instance;
+  expect(variant.query).toHaveBeenCalledTimes(1);
+  expect(render.mock.instances.filter(list => list === instance).length).toBe(1);
+  await act(async () => { finish(); });
+  expect(root!.root.findByType(FlatList).instance).toBe(instance);
+});
+
+describe('Android document entry lifecycle', () => {
+  const descriptor = Object.getOwnPropertyDescriptor(Platform, 'OS')!;
+  const mount = async () => { await act(async () => { root = TestRenderer.create(<OrdersScreen />); }); };
+  const list = () => root!.root.findByType(FlatList);
+  beforeEach(() => {
+    Object.defineProperty(Platform, 'OS', { configurable: true, value: 'android' });
+    mockStackIndex = 1;
+  });
+  afterEach(() => { Object.defineProperty(Platform, 'OS', descriptor); });
+
+  it('keeps offscreen work cancelled when a late appearance arrives after back', async () => {
+    await mount();
+    const back = root!.root.findAllByProps({ accessibilityLabel: '返回上一页' })[0];
+    await act(async () => {
+      back.props.onPress();
+      emitStack('transitionStart', true);
+      emitStack('transitionEnd');
+      jest.advanceTimersByTime(1000);
+    });
+    expect(mockBack).toHaveBeenCalledTimes(1);
+    expect(list().props.windowSize).toBe(1);
+    await act(async () => { root!.unmount(); });
+    root = undefined;
+    expect(mockListeners.size).toBe(0);
+  });
+
+  it('discards callbacks while blurred and falls back if the next appearance has no event', async () => {
+    await mount();
+    await changeFocus(false);
+    await act(async () => {
+      emitStack('blur');
+      emitStack('transitionEnd');
+      jest.advanceTimersByTime(1000);
+    });
+    expect(list().props.windowSize).toBe(1);
+    await changeFocus(true);
+    await act(async () => {
+      emitStack('focus');
+      jest.advanceTimersByTime(APP_MOTION.page);
+    });
+    expect(list().props.windowSize).toBe(1);
+    await act(async () => { jest.advanceTimersByTime(APP_MOTION.page); });
+    expect(list().props).toMatchObject({ windowSize: 2, maxToRenderPerBatch: 1 });
+    expect(mockListeners.size).toBe(0);
+  });
+
+  it('restores the usual window immediately if motion is disabled while entering', async () => {
+    await mount();
+    expect(list().props.windowSize).toBe(1);
+    mockReduced = true;
+    await act(async () => { root!.update(<OrdersScreen />); });
+    expect(list().props.windowSize).toBe(7);
+    expect(mockListeners.size).toBe(0);
+  });
+
+  it('allows an early drag to expand the same list without waiting for transitionEnd', async () => {
+    await mount();
+    const original = list().instance;
+    await act(async () => { list().props.onScrollBeginDrag({}); });
+    await act(async () => { emitStack('transitionEnd'); jest.advanceTimersByTime(1000); });
+    expect(list().props).toMatchObject({ windowSize: 3, maxToRenderPerBatch: 4 });
+    expect(list().props.updateCellsBatchingPeriod).toBeUndefined();
+    expect(list().instance).toBe(original);
+    expect(mockListeners.size).toBe(0);
+  });
+
+  it.each(['header', 'hardware'])('keeps the visible order and list intact throughout %s back', async source => {
+    mockParams.orderNo = order.order_no;
+    await mount();
+    await act(async () => { emitStack('transitionEnd'); });
+    const instance = list().instance;
+    const rows = list().props.data;
+    const render = jest.spyOn(instance, 'render');
+    if (source === 'header') {
+      const back = root!.root.findAllByProps({ accessibilityLabel: '返回上一页' })[0];
+      await act(async () => { back.props.onPress(); });
+    } else {
+      await pressHardwareBack();
+    }
+    await act(async () => { emitStack('transitionStart', true); emitStack('blur'); });
+    await changeFocus(false);
+    await act(async () => { jest.advanceTimersByTime(1000); });
+    expect(mockBack).toHaveBeenCalledTimes(1);
+    expect(list().instance).toBe(instance);
+    expect(list().props.data).toBe(rows);
+    expect(list().props.windowSize).toBe(2);
+    expect(textContent(root!)).toContain('MODEL-A');
+    expect(render).not.toHaveBeenCalled();
+  });
+
+  it('keeps the same loading view through warehouse and order lookup, then shows a static summary', async () => {
+    let finishWarehouse!: () => void;
+    let finishOrder!: () => void;
+    jest.mocked(getAllWarehouses).mockImplementationOnce(() => new Promise(resolve => {
+      finishWarehouse = () => resolve([]);
+    }));
+    mockParams.orderNo = order.order_no;
+    jest.mocked(getQueryOrder).mockImplementationOnce(() => new Promise(resolve => {
+      finishOrder = () => resolve(order);
+    }));
+    await mount();
+    const loading = list().props.ListEmptyComponent;
+    const render = jest.spyOn(list().instance, 'render');
+    await act(async () => { finishWarehouse(); });
+    expect(getQueryOrder).toHaveBeenCalledTimes(1);
+    expect(list().props.ListEmptyComponent).toBe(loading);
+    expect(render).not.toHaveBeenCalled();
+    await act(async () => { finishOrder(); });
+    expect(textContent(root!)).toContain(order.order_no);
+    expect(textContent(root!)).toContain('MODEL-A');
+    expect(root!.root.findAllByType(AnimatedCard)).toHaveLength(0);
+  });
+
+  it('does not flash an empty-order action while the initial warehouse is unresolved', async () => {
+    let finish!: () => void;
+    jest.mocked(getAllWarehouses).mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve([]);
+    }));
+    await mount();
+    expect(root!.root.findAllByProps({ title: '正在加载当前订单' }).length).toBeGreaterThan(0);
+    expect(textContent(root!)).not.toContain('去扫码出库');
+    const original = list().instance;
+    await act(async () => { finish(); });
+    expect(root!.root.findAllByProps({ title: '暂无当前订单' }).length).toBeGreaterThan(0);
+    expect(list().instance).toBe(original);
+  });
+
+  it.each(['warehouse', 'order'])('ends the spinner with a clear error when the first %s query fails', async source => {
+    mockParams.orderNo = order.order_no;
+    if (source === 'warehouse') jest.mocked(getAllWarehouses).mockRejectedValueOnce(new Error('unavailable'));
+    else jest.mocked(getQueryOrder).mockRejectedValueOnce(new Error('unavailable'));
+    await mount();
+    expect(root!.root.findAllByProps({ title: '当前订单加载失败' }).length).toBeGreaterThan(0);
+    expect(root!.root.findAllByProps({ title: '正在加载当前订单' })).toHaveLength(0);
+    expect(textContent(root!)).not.toContain('去扫码出库');
+  });
+
+  it('renders immediately with reduced motion and never hides an existing list', async () => {
+    mockReduced = true;
+    await mount();
+    const initial = root!.root.findByType(FlatList).instance;
+    expect(mockListeners.size).toBe(0);
+    mockReduced = false;
+    await act(async () => { root!.update(<OrdersScreen />); });
+    expect(root!.root.findByType(FlatList).instance).toBe(initial);
   });
 });
 

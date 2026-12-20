@@ -29,7 +29,10 @@ jest.mock('@/hooks/useTheme', () => ({
   useTheme: () => ({ theme: require('@/constants/theme').Colors.light, isDark: false }),
 }));
 jest.mock('../styles', () => ({ createStyles: () => ({}) }));
-jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
+jest.mock('react-native-safe-area-context', () => ({
+  useSafeAreaInsets: () => ({ top: 24, right: 0, bottom: 24, left: 0 }),
+}));
+jest.mock('expo-status-bar', () => ({ StatusBar: () => null }));
 jest.mock('@/components/AppEmptyState', () => ({ AppEmptyState: 'Empty' }));
 jest.mock('@/components/AggregatedRecordItem', () => ({ AggregatedRecordItem: 'Record' }));
 jest.mock('@/components/AppFormField', () => ({ AppFormField: 'Field' }));

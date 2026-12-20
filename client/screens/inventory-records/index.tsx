@@ -273,7 +273,7 @@ export default function InventoryRecordsScreen() {
   }, [showConfirm, capturePageOwner, reloadAfterDelete, removeCachedRow, selectedAccountKey, showNotice]);
 
   return (
-    <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
+    <Screen disableAutoScroll backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
       <View style={styles.container}>
         <UiPageHeader
           title={historyDisplay.title}

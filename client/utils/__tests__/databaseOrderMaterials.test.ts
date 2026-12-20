@@ -155,20 +155,26 @@ it('does no binding query for coded or empty orders and preserves invalid-input 
   expect(mockReads).toHaveLength(0);
 });
 
-it('reads return sources only once during a normal traced outbound commit', async () => {
+it('checks split labels and reads return sources once each during a normal traced outbound commit', async () => {
   const sample = GEEHY_SCAN_SAMPLES[0];
   await database.addMaterialWithOrder({
     id: 'burst-normal-outbound', order_no: 'IO-2026-11-03-08', customer_name: 'Fixture customer',
     model: sample.model, batch: 'NYORY', quantity: sample.quantity, traceNo: sample.traceNo,
     raw_content: sample.raw, inventory_code: 'C0', warehouse_id: 'W1', warehouse_name: 'Fixture warehouse',
   });
-  const sourceReads = mockReads.filter(read => read.sql.includes('FROM [销售退货记录]') || read.sql.includes('FROM [拆包记录]'));
-  expect(sourceReads).toHaveLength(1);
-  const [{ sql, params }] = sourceReads;
-  expect(sql).toContain('FROM [销售退货记录]');
-  expect(sql).toContain('FROM [拆包记录]');
-  expect(sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params).map(row => row.detail).join('\n'))
-    .not.toMatch(/SCAN (?:r|u)\b/);
+  // The split-label check protects cross-warehouse remainders. The separate
+  // return-source query also references split labels through its subquery.
+  const returnReads = mockReads.filter(read => read.sql.includes('FROM [销售退货记录]'));
+  const splitReads = mockReads.filter(read => read.sql.includes('FROM [拆包记录]') && !returnReads.includes(read));
+  expect(returnReads).toHaveLength(1);
+  expect(returnReads[0].sql).toContain('FROM [拆包记录]');
+  expect(splitReads).toHaveLength(1);
+  expect(splitReads[0].params).toEqual([sample.traceNo, sample.traceNo]);
+  for (const { sql, params } of [...splitReads, ...returnReads]) {
+    const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params).map(row => row.detail).join('\n');
+    expect(plan).not.toMatch(/SCAN (?:r\b|u\b|拆包记录|销售退货记录)/);
+    expect(plan).toMatch(/USING (?:COVERING )?INDEX/);
+  }
 });
 
 it('uses indexed trace lookups for legacy padded return and unpack identifiers', () => {

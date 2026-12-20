@@ -68,6 +68,34 @@ describe.each(['light', 'dark'] as const)('%s document text', mode => {
   });
 });
 
+it.each(['PCS', '实盘'] as const)('keeps each %s statistic in one wrapping text block with its label', async unit => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const theme = Colors.light;
+  const styles = historyStyles(theme);
+  let root: TestRenderer.ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      root = TestRenderer.create(<HistoryDocumentContent
+        item={{ sync_status: 'pending', model_count: 0, record_count: 26, total_quantity: 12345678 }}
+        number="SIM-1" date="2026/12/20" accountLabel="模拟账套" icon={unit === 'PCS' ? 'log-in' : 'check-square'}
+        quantityLabel={unit} isExpanded={false} detailLoading={false} syncing={false} resyncDocument={jest.fn()}
+        theme={theme} styles={styles}>{null}</HistoryDocumentContent>);
+    });
+    const blocks = root!.root.findAllByType(Text).filter(node => node.props.style === styles.statItem);
+    expect(blocks).toHaveLength(3);
+    expect(blocks.map(node => {
+      expect(node.props.numberOfLines).toBeUndefined();
+      const [value, newline, label] = node.props.children;
+      expect(newline).toBe('\n');
+      expect(value.props.style).toBe(styles.statValue);
+      expect(label.props.style).toBe(styles.statLabel);
+      return [value.props.children, label.props.children];
+    })).toEqual([[0, '型号'], [26, '明细'], ['12,345,678', unit]]);
+  } finally {
+    if (root) await act(async () => { root!.unmount(); });
+  }
+});
+
 it('keeps document numbers, models and dates consistent as the viewport changes', () => {
   const original = { window: Dimensions.get('window'), screen: Dimensions.get('screen') };
   try {

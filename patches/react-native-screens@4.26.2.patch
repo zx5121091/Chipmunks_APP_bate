@@ -1,0 +1,20 @@
+diff --git a/android/src/main/java/com/swmansion/rnscreens/Screen.kt b/android/src/main/java/com/swmansion/rnscreens/Screen.kt
+--- a/android/src/main/java/com/swmansion/rnscreens/Screen.kt
++++ b/android/src/main/java/com/swmansion/rnscreens/Screen.kt
+@@ -476,11 +476,9 @@
+                 if (parent is SwipeRefreshLayout && child is ImageView) {
+-                    // SwipeRefreshLayout class which has CircleImageView as a child,
+-                    // does not handle `startViewTransition` properly.
+-                    // It has a custom `getChildDrawingOrder` method which returns
+-                    // wrong index if we called `startViewTransition` on the views on new arch.
+-                    // We add a simple View to bump the number of children to make it work.
+-                    // TODO: find a better way to handle this scenario
+-                    it.addView(View(context), i)
++                    // Keep the extra child during removal, but never shift the spinner.
++                    // If a measure runs before Fabric removes the scroll view, inserting
++                    // before the spinner caches index 2 for the two remaining children.
++                    // Appending preserves both the cached index and React's child indices.
++                    it.addView(View(context))
+                 } else {
+                     child?.let { view -> it.startViewTransition(view) }
+                 }

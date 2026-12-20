@@ -10,6 +10,13 @@ config.resolver.assetExts = [...new Set([...config.resolver.assetExts, 'wasm'])]
 // Windows native bundling uses paths relative to client; keep hoisted dependencies visible.
 if (process.env.EXPO_NO_METRO_WORKSPACE_ROOT === '1') {
   config.watchFolders = [...new Set([...config.watchFolders, path.resolve(__dirname, '../node_modules')])];
+
+  // Keep Windows expo-updates asset generation in-process. Its short-lived
+  // Metro server can exit while the transformer worker pool is shutting down.
+  if (process.platform === 'win32' && process.argv[2] === 'android'
+    && path.basename(process.argv[1] || '') === 'createUpdatesResources.js') {
+    config.maxWorkers = 1;
+  }
 }
 
 // 安全地获取 Expo 的默认排除列表

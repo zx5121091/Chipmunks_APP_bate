@@ -54,8 +54,9 @@ export const Screen = ({
   const insets = useSafeAreaInsets();
   const hasTop = safeAreaEdges.includes('top');
   const hasBottom = safeAreaEdges.includes('bottom');
-  const hasOwnScroll = containsScrollable(children);
-  const useScrollContainer = !disableAutoScroll && !hasOwnScroll;
+  // Custom lists and loading placeholders cannot be detected by inspecting JSX children.
+  const hasOwnScroll = disableAutoScroll || containsScrollable(children);
+  const useScrollContainer = !hasOwnScroll;
   const bottomInset = hasBottom ? insets.bottom : 0;
 
   // 保留原生组件及其 ref，只补普通点击/拖动行为，不替换成键盘感知组件。

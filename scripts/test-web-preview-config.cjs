@@ -12,11 +12,12 @@ const root = path.dirname(client);
 let passed = 0;
 const test = (name, run) => { run(); passed++; console.log(`PASS ${name}`); };
 
-function config(session) {
+function config(session, runtime = {}) {
   const connect = () => ({ middleware: [], use(fn) { this.middleware.push(fn); return this; } });
   const context = {
     __dirname: client, module: { exports: {} }, process: {
       env: session ? { CHIPMUNKS_WEB_PREVIEW_SESSION: session, CHIPMUNKS_WEB_PREVIEW_PROJECT: 'test-project' } : {}, stdout: { write() {} },
+      ...runtime,
     },
     require(name) {
       if (name === 'expo/metro-config') return { getDefaultConfig: () => ({
@@ -36,6 +37,19 @@ function config(session) {
 const ordinary = config();
 const managed = config('fixture-session');
 const blocked = (value, file) => value.resolver.blockList.some((rule) => rule.test(file));
+
+test('only the Windows Android Expo updates manifest uses a single Metro worker', () => {
+  const runtime = {
+    platform: 'win32',
+    env: { EXPO_NO_METRO_WORKSPACE_ROOT: '1' },
+    argv: ['node', path.join(client, 'utils', 'build', 'createUpdatesResources.js'), 'android'],
+  };
+  assert.equal(config(null, runtime).maxWorkers, 1);
+  assert.equal(config(null, { ...runtime, platform: 'linux' }).maxWorkers, ordinary.maxWorkers);
+  assert.equal(config(null, { ...runtime, argv: ['node', 'cli.js', 'export:embed'] }).maxWorkers, ordinary.maxWorkers);
+  assert.equal(config(null, { ...runtime, argv: ['node', runtime.argv[1], 'ios'] }).maxWorkers, ordinary.maxWorkers);
+  assert.equal(config(null, { ...runtime, env: {} }).maxWorkers, ordinary.maxWorkers);
+});
 
 test('ordinary builds retain server workspace and native source visibility', () => {
   assert(ordinary.watchFolders.includes(path.join(root, 'server')));

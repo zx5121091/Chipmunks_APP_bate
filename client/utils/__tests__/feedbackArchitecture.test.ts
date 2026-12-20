@@ -21,6 +21,7 @@ it('keeps speech and vibration behind the shared feedback entry point', () => {
       }
     }
   }
-  ['app', 'components', 'screens', 'hooks', 'utils', 'contexts'].forEach(inspect);
+  ['app', 'components', 'screens', 'hooks', 'utils'].forEach(inspect);
+  if (fs.existsSync(path.join(client, 'contexts'))) inspect('contexts');
   expect(bypasses).toEqual([]);
 });

@@ -9,6 +9,7 @@ export const createStyles = (theme: Theme) =>
       flex: 1,
     },
     header: { marginVertical: Spacing.xs },
+    list: { flex: 1, minHeight: 0 },
     listContent: {
       paddingHorizontal: UI_REDESIGN_TOKENS.spacing.pageX,
       paddingTop: Spacing.xs,
@@ -116,8 +117,9 @@ export const createStyles = (theme: Theme) =>
     },
     statItem: {
       flex: 1,
-      alignItems: 'center',
-      justifyContent: 'center',
+      minWidth: 0,
+      textAlign: 'center',
+      textAlignVertical: 'center',
       minHeight: 36,
     },
     statValue: {
@@ -127,8 +129,8 @@ export const createStyles = (theme: Theme) =>
     },
     statLabel: {
       ...Typography.formHint,
+      lineHeight: Typography.formHint.lineHeight + 1,
       color: theme.textSecondary,
-      marginTop: 1,
     },
     statDivider: {
       width: BorderWidth.thin,

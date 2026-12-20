@@ -1,4 +1,5 @@
 import TestRenderer, { act, type ReactTestRendererJSON } from 'react-test-renderer';
+import { ScrollView } from 'react-native';
 import StockQueryScreen from '../index';
 import { detectRule, getActiveRules, getAllWarehouses, getInventoryCodeByModel, initDatabase, type QRCodeRule } from '@/utils/database';
 import { isQRCode, shouldWaitForQRCodeContinuation } from '@/utils/qrcodeParser';
@@ -19,7 +20,10 @@ jest.mock('expo-router', () => ({ useFocusEffect: (callback: () => (() => void) 
 jest.mock('@/hooks/useSafeRouter', () => ({ useSafeRouter: () => mockRouter }));
 jest.mock('@/hooks/useTheme', () => { const theme = {}; return { useTheme: () => ({ theme, isDark: false }) }; });
 jest.mock('../styles', () => ({ createStyles: () => ({}) }));
-jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
+jest.mock('expo-status-bar', () => ({ StatusBar: () => null }));
+jest.mock('react-native-safe-area-context', () => ({
+  useSafeAreaInsets: () => ({ top: 24, right: 0, bottom: 24, left: 0 }),
+}));
 jest.mock('@/components/AppPressable', () => ({ AppPressable: 'AccountButton' }));
 jest.mock('@/components/WarehouseScanInput', () => ({ WarehouseScanInput: 'ScanInput' }));
 jest.mock('@/components/AppEmptyState', () => ({ AppEmptyState: 'Empty' }));
@@ -202,6 +206,20 @@ it('keeps a complete package on the rule path when its first field is a stock co
   expect(detectRule).toHaveBeenCalledWith(raw, []);
   expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledTimes(1);
   expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledWith(expect.anything(), 'INV');
+});
+
+it('preserves the scanner and its viewport while querying stock and showing the result', async () => {
+  const pending = deferred<CurrentStockQueryResult>();
+  jest.mocked(fetchCurrentStockByInventoryCode).mockReturnValueOnce(pending.promise);
+  const scanner = input();
+  const code = 'IC.00000742.00';
+  await scan(code);
+  expect(input().props.processing).toBe(true);
+  expect(root.root.findAllByType(ScrollView)).toHaveLength(0);
+  expect(input()).toBe(scanner);
+  await act(async () => { pending.resolve(stockResult(code)); });
+  expect(visibleScreen()).toContain(`${code}规格`);
+  expect(input()).toBe(scanner);
 });
 
 it('ignores ordinary barcodes, incomplete codes and models without interrupting a direct stock query', async () => {

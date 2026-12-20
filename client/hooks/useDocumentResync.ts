@@ -23,7 +23,11 @@ export function useDocumentResync<Document, Filter>({
 }: Options<Document, Filter>) {
   const pending = useRef(new Set<string>());
   const [syncingKeys, setSyncingKeys] = useState<ReadonlySet<string>>(new Set());
-  const refreshSyncingKeys = useCallback(() => setSyncingKeys(new Set(pending.current)), []);
+  const refreshSyncingKeys = useCallback(() => {
+    // 首次聚焦通常没有同步任务，沿用原来的空集合，避免重新渲染整张加载列表。
+    const next = new Set(pending.current);
+    setSyncingKeys(previous => previous.size === 0 && next.size === 0 ? previous : next);
+  }, []);
 
   const handleResyncDocument = useCallback(async (item: Document) => {
     const key = getDocumentKey(item);

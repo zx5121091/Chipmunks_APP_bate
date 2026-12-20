@@ -47,6 +47,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\prepare-build-envi
 
 脚本由本机独立执行，不依赖 Codex 对话、Token 或扣子沙箱。电脑需要保持运行；图形窗口关闭时可选择继续后台运行。
 
+### 首次构建报错
+
+在 `logs/android-build` 打开对应时间的日志，先看 `* What went wrong:` 下的第一条错误。`gradlew.bat failed (exit 1)` 只表示 Gradle 已退出。
+
+- 如果 NDK 安装失败或缺少 `source.properties`，先核对日志中的 SDK 路径与完整 NDK 版本。当前工程使用 `27.1.12297006`，`expo-sqlite` 还需要 `27.0.12077973`。如果下载中断后只留下 `.installer`，等构建结束，把这个残缺版本目录移到 SDK 外备份，再用 [SDK Manager](https://developer.android.com/studio/projects/install-ndk) 在同一个 SDK 内安装报错的版本。保留其他完整版本，无需清空 Gradle 缓存。
+- 如果只有 `:app:createReleaseUpdatesResources` 报 `0xC0000005`，构建工具会自动串行重试一次。若仍失败，请保留本次构建日志。即使已经写出 `app.manifest`，仍需确认 Gradle 成功退出、内置清单时间正确且最终 APK 校验通过。
+- 如果 `lintVitalAnalyzeRelease` 报 `Metaspace`，请在本次 Gradle 守护进程日志中核对 `MaxMetaspaceSize=1024m`。APK 构建脚本为 Gradle 指定 2 GiB 堆上限和 1 GiB 元空间上限。直接修改 `client/android/gradle.properties` 会改变热更新兼容性指纹。
+
 ## 脚本执行的操作
 
 - 同步最新前端源码和依赖锁文件到独立的短路径构建缓存，源项目、数据库、服务器配置不会被清理或修改。

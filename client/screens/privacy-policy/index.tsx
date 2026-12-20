@@ -3,7 +3,6 @@ import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { createElement, useEffect, useState } from 'react';
 import { ActivityIndicator, AppState, Linking, Platform, StyleSheet, Text, View } from 'react-native';
 import { AppIcon } from '@/components/AppIcon';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 import { Screen } from '@/components/Screen';
 import { UiPageHeader } from '@/components/UiRedesign';
@@ -22,7 +21,6 @@ import { MIN_TOUCH_TARGET } from '@/utils/responsive';
 export default function PrivacyPolicyScreen() {
   const { theme, isDark } = useTheme();
   const styles = useResponsiveStyles(theme, createStyles);
-  const insets = useSafeAreaInsets();
   const router = useSafeRouter();
   const [loadFailed, setLoadFailed] = useState(false);
   const [reloadKey, setReloadKey] = useState(() => Date.now());
@@ -66,7 +64,6 @@ export default function PrivacyPolicyScreen() {
       backgroundColor={theme.backgroundRoot}
       statusBarStyle={isDark ? 'light' : 'dark'}
       disableAutoScroll
-      style={{ paddingBottom: insets.bottom }}
     >
       <UiPageHeader
         title="隐私政策"

@@ -288,7 +288,7 @@ export default function InboundRecordsScreen() {
   }, [showConfirm, capturePageOwner, reloadAfterDelete, removeCachedRow, selectedWarehouseId, showNotice]);
 
   return (
-    <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
+    <Screen disableAutoScroll backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
       <View style={styles.container}>
         <UiPageHeader
           title={historyDisplay.title}

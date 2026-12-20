@@ -6,7 +6,7 @@ import { buildInboundSheets, buildInboundExportFileNameFromNo } from '@/utils/in
 import { buildInventorySheets, buildInventoryExportFileNameFromNo } from '@/utils/inventoryExport';
 import { Fragment } from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
-import { ActivityIndicator, FlatList, Platform, StyleSheet, Text } from 'react-native';
+import { ActivityIndicator, FlatList, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 import { MotionCollapse } from '@/components/AppMotion';
 import InboundRecordsScreen from '../index';
@@ -30,6 +30,7 @@ const mockAlert = {
 jest.mock('@react-native-async-storage/async-storage', () =>
   jest.requireActual('@react-native-async-storage/async-storage/jest/async-storage-mock'));
 jest.mock('expo-router', () => ({
+  useNavigation: () => ({ getState: () => ({ index: 0 }) }),
   useFocusEffect: (callback: () => void | (() => void)) => require('react').useEffect(() => {
     mockFocusCallback = callback;
     mockFocusCleanup = callback() || undefined;
@@ -44,7 +45,7 @@ jest.mock('@/hooks/useTheme', () => {
   const theme = require('@/constants/theme').Colors.light;
   return { useTheme: () => ({ theme, isDark: false }) };
 });
-jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
+jest.mock('expo-status-bar', () => ({ StatusBar: () => null }));
 jest.mock('@/components/AppEmptyState', () => ({ AppEmptyState: 'Empty' }));
 jest.mock('@/components/AppPillToast', () => ({ AppPillToast: 'Notice' }));
 jest.mock('@/components/CustomAlert', () => ({
@@ -55,7 +56,7 @@ jest.mock('@/components/CustomAlert', () => ({
 }));
 jest.mock('@expo/vector-icons', () => ({ Feather: 'Icon', FontAwesome6: 'Icon' }));
 jest.mock('react-native-safe-area-context', () => ({
-  useSafeAreaInsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
+  useSafeAreaInsets: () => ({ top: 24, right: 0, bottom: 24, left: 0 }),
 }));
 jest.mock('@/utils/feedback', () => ({ feedbackDeleted: jest.fn(), feedbackError: jest.fn(), feedbackWarning: jest.fn(), feedbackSyncComplete: jest.fn() }));
 jest.mock('@/utils/excel', () => ({ formatSyncErrorMessage: (message: string) => message, syncExcelToComputer: jest.fn() }));
@@ -411,6 +412,24 @@ describe.each(variants)('$name document request ownership', variant => {
     }
   });
 
+  it('keeps the refresh list in one viewport from initial load to rapid back', async () => {
+    const pending = deferred<Row[]>();
+    jest.mocked(variant.query).mockReturnValueOnce(pending.promise);
+    await act(async () => { root = TestRenderer.create(<variant.Screen />); });
+    const initial = list(root);
+    for (let parent = initial.parent; parent; parent = parent.parent) {
+      expect(parent.type).not.toBe(ScrollView);
+    }
+    expect(StyleSheet.flatten(root.root.findAllByType(View)[0].props.style).paddingBottom).toBe(24);
+    expect(StyleSheet.flatten(initial.props.style)).toMatchObject({ flex: 1, minHeight: 0 });
+    expect(initial.props.refreshControl.props.onRefresh).toEqual(expect.any(Function));
+    await act(async () => { mockFocusCleanup?.(); });
+    await act(async () => { pending.resolve([document('late')]); });
+    expect(list(root)).toBe(initial);
+    expect(initial.props.data).toHaveLength(0);
+    expect(variant.read).not.toHaveBeenCalled();
+  });
+
   it('virtualizes a long history and an expanded document with many scans in the same list', async () => {
     const documents = Array.from({ length: 1200 }, (_, index) => document(String(index)));
     const records = Array.from({ length: 400 }, (_, index) => ({
@@ -421,7 +440,12 @@ describe.each(variants)('$name document request ownership', variant => {
     await act(async () => { root = TestRenderer.create(<variant.Screen />); });
 
     const collapsed = list(root).props.data;
+    for (let parent = list(root).parent; parent; parent = parent.parent) {
+      expect(parent.type).not.toBe(ScrollView);
+    }
     expect(collapsed).toBe(documents);
+    expect(list(root).props).toMatchObject({ initialNumToRender: 6, maxToRenderPerBatch: 4 });
+    expect(documentHeaders(root)).toHaveLength(6);
     expect(variant.read).not.toHaveBeenCalled();
     expect(list(root).props.removeClippedSubviews).toBe(false);
     const summary = list(root).props.renderItem({ item: documents[0] });

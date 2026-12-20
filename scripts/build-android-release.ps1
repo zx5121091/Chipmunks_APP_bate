@@ -32,12 +32,65 @@ function Invoke-Checked {
     Get-Command $Program -ErrorAction Stop | Out-Null
     $global:LASTEXITCODE = 0
     $previous = $ErrorActionPreference
+    $isGradle = [IO.Path]::GetFileName($Program) -eq 'gradlew.bat'
+    $failedTasks = @()
+    $updatesCrash = $false
+    $multipleFailures = $false
+    $hint = $null
     $ErrorActionPreference = 'Continue'
     try {
-        & $Program @Arguments 2>&1 | ForEach-Object { Write-Host (Protect-BuildOutput $_) }
+        & $Program @Arguments 2>&1 | ForEach-Object {
+            $line = Protect-BuildOutput $_
+            Write-Host $line
+            # Only expose recognized task names and version numbers in the GUI summary.
+            if ($isGradle -and -not $hint) {
+                if ($line -match "^Execution failed for task '(:[A-Za-z0-9_:.-]+)'\.") {
+                    $failedTasks += $Matches[1]
+                } elseif ($line -match '^FAILURE: Build completed with \d+ failures') {
+                    $multipleFailures = $true
+                } elseif ($failedTasks -contains ':app:createReleaseUpdatesResources' -and
+                    $line -match "^\s*> Process 'command 'cmd(?:\.exe)?'' finished with non-zero exit value -1073741819(?: \(NTSTATUS 0xC0000005\))?\s*$") {
+                    $updatesCrash = $true
+                } elseif ($line -match '\[CXX1101\] NDK at .+[\\/](\d+\.\d+\.\d+) did not have a source\.properties file') {
+                    $hint = "Android NDK $($Matches[1]) 安装不完整，缺少 source.properties。请用 SDK Manager 重新安装该版本。"
+                } elseif ($line -match '^"Install NDK \(Side by side\) (\d+\.\d+\.\d+) v\.[\d.]+" failed\.') {
+                    $hint = "Android NDK $($Matches[1]) 安装失败。请检查下载日志并用 SDK Manager 重新安装该版本。"
+                } elseif ($line -match '(?:^\s*>\s*|OutOfMemoryError:\s*)Metaspace\s*$') {
+                    $hint = 'Gradle 的 JVM 元空间（Metaspace）不足，请检查 MaxMetaspaceSize 设置。'
+                }
+            }
+        }
         $code = $LASTEXITCODE
     } finally { $ErrorActionPreference = $previous }
-    if ($code -ne 0) { throw "$Program failed (exit $code). See the build log." }
+    if ($code -ne 0) {
+        if ($updatesCrash -and -not $multipleFailures -and $failedTasks.Count -eq 1 -and -not $hint) {
+            $hint = ':app:createReleaseUpdatesResources 生成 Expo 更新资源时进程异常退出（0xC0000005）。'
+            if ($code -eq 1) {
+                $errorRecord = [InvalidOperationException]::new("$Program failed (exit $code). $hint")
+                $errorRecord.Data['ExpoUpdatesAccessViolation'] = $true
+                throw $errorRecord
+            }
+        }
+        if (-not $hint -and $failedTasks.Count) { $hint = "Gradle 任务 $($failedTasks[0]) 失败，请查看构建日志。" }
+        if (-not $hint) { $hint = 'See the build log.' }
+        throw "$Program failed (exit $code). $hint"
+    }
+}
+
+function Invoke-ReleaseGradle {
+    param([string[]]$Arguments)
+    $startedAtMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    try {
+        Invoke-Checked '.\gradlew.bat' $Arguments
+    } catch {
+        if (-not $_.Exception.Data['ExpoUpdatesAccessViolation']) { throw }
+        Write-Host "[GRADLE] $($_.Exception.Message) 将串行重试一次并重新生成清单。"
+        # Keep --rerun and verify the manifest against the successful attempt only.
+        $retryArgs = @($Arguments | Where-Object { $_ -notlike '--max-workers=*' }) + @('--max-workers=1', '--no-parallel')
+        $startedAtMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        Invoke-Checked '.\gradlew.bat' $retryArgs
+    }
+    return $startedAtMs
 }
 
 function Assert-FreshEmbeddedUpdateManifest {
@@ -438,6 +491,9 @@ try {
     Invoke-Checked $node @('client/scripts/check-android-backup.cjs')
     # Expo can otherwise reuse app.manifest even when the embedded JS bundle changed.
     $gradleArgs = @(':app:createReleaseUpdatesResources', '--rerun', ':app:assembleRelease', '-PreactNativeArchitectures=arm64-v8a', '--max-workers=2', '--console=plain', '-Dorg.gradle.internal.http.connectionTimeout=20000', '-Dorg.gradle.internal.http.socketTimeout=30000')
+    # A cold release build exhausts 512 MiB of metaspace in Android Lint.
+    # Scope this to the build JVM so the native OTA fingerprint stays unchanged.
+    $gradleArgs += '-Dorg.gradle.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=1024m'
     # Keep GUI cancellation inside its process job instead of reusing a CMD-owned daemon.
     if ($NonInteractive) { $gradleArgs += '--no-daemon' }
     $uri = [Uri]'https://dl.google.com'
@@ -447,8 +503,7 @@ try {
         Write-Host 'Using the existing system proxy for this build only.'
     }
     Set-Location -LiteralPath (Join-Path $buildRoot 'client/android')
-    $buildStartedAtMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    Invoke-Checked '.\gradlew.bat' $gradleArgs
+    $buildStartedAtMs = Invoke-ReleaseGradle $gradleArgs
     $apk = Join-Path $buildRoot 'client/android/app/build/outputs/apk/release/app-release.apk'
     if (-not (Test-Path -LiteralPath $apk)) { throw 'Gradle returned without producing app-release.apk.' }
     Write-Host '[4/5] Verifying APK signature, package, version and CPU architecture...'

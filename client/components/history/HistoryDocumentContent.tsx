@@ -104,21 +104,22 @@ function HistoryDocumentContentView<T extends HistorySummary>({
 
       <DocumentMetadata completion={completion} syncLabel={syncMeta.label}
         syncColor={syncMeta.text} date={date} account={accountLabel} theme={theme} />
+      {/* 每列只排版一个原生文本块，保留数值和标签的字号以及长数量换行。 */}
       <View style={styles.statsRow}>
-        <View style={styles.statItem}>
-          <Text style={styles.statValue}>{item.model_count}</Text>
+        <Text style={styles.statItem}>
+          <Text style={styles.statValue}>{item.model_count}</Text>{'\n'}
           <Text style={styles.statLabel}>型号</Text>
-        </View>
+        </Text>
         <View style={styles.statDivider} />
-        <View style={styles.statItem}>
-          <Text style={styles.statValue}>{item.record_count}</Text>
+        <Text style={styles.statItem}>
+          <Text style={styles.statValue}>{item.record_count}</Text>{'\n'}
           <Text style={styles.statLabel}>明细</Text>
-        </View>
+        </Text>
         <View style={styles.statDivider} />
-        <View style={styles.statItem}>
-          <Text style={styles.statValue}>{formatHistoryQuantity(item.total_quantity)}</Text>
+        <Text style={styles.statItem}>
+          <Text style={styles.statValue}>{formatHistoryQuantity(item.total_quantity)}</Text>{'\n'}
           <Text style={styles.statLabel}>{quantityLabel}</Text>
-        </View>
+        </Text>
       </View>
 
       {children}

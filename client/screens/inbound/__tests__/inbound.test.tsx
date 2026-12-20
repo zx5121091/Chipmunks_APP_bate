@@ -683,12 +683,12 @@ it('reopens the actual stored rows after leaving a scan whose write acknowledgem
   expect(database.detectRule).toHaveBeenCalledTimes(2);
 });
 
-it('silently ignores even short one-dimensional stock scans without clearing the previous result', async () => {
+it('ignores ordinary barcodes and incomplete inventory codes without clearing the previous result', async () => {
   await act(async () => { root = TestRenderer.create(<StockQueryScreen />); });
   await tick();
   await scan();
   jest.clearAllMocks();
-  for (const code of ['1', '123', 'IC.00000305.01', 'ABC-123', '123\r\n']) {
+  for (const code of ['1', '123', 'IC.00000305.0', 'ABC-123', '123\r\n']) {
     await act(async () => { scanner().props.onChangeText(code); });
     await tick();
     await act(async () => { scanner().props.onSubmitEditing(); });
@@ -702,6 +702,21 @@ it('silently ignores even short one-dimensional stock scans without clearing the
   expect(feedbackNotBound).not.toHaveBeenCalled();
   expect(feedbackClear).not.toHaveBeenCalled();
   expect(root!.root.findAllByType(Text).some(text => text.props.children === 'A')).toBe(true);
+});
+
+it('queries a complete inventory code once even if Enter follows automatic submission', async () => {
+  const code = 'IC.00000305.01';
+  jest.mocked(fetchCurrentStockByInventoryCode).mockResolvedValueOnce({ ...stockQueryResult(), inventoryCode: code });
+  await act(async () => { root = TestRenderer.create(<StockQueryScreen />); });
+  await tick();
+  await act(async () => { scanner().props.onChangeText(code); });
+  await tick();
+  await act(async () => { scanner().props.onSubmitEditing(); });
+  await tick();
+  expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledTimes(1);
+  expect(fetchCurrentStockByInventoryCode).toHaveBeenCalledWith(account, code);
+  expect(database.detectRule).not.toHaveBeenCalled();
+  expect(feedbackQuerySuccess).toHaveBeenCalledTimes(1);
 });
 
 it.each(ERP_ACCOUNTS)('queries only the selected account $key and announces one success per query', async selected => {

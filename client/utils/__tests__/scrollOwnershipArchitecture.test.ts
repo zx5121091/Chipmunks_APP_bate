@@ -6,7 +6,7 @@ type Opening = ts.JsxOpeningElement | ts.JsxSelfClosingElement;
 type Violation = { rule: 'modal-scroll-owner' | 'screen-scroll-owner'; file: string; line: number; owner: string };
 const nativeScrolls = new Set(['ScrollView', 'FlatList', 'SectionList']);
 const customScrolls = new Set([
-  'WarehouseScanList',
+  'WarehouseScanList', 'HistoryDocumentList', 'DocumentFlatList',
   'KeyboardAwareScrollView', 'KeyboardAwareFlatList', 'KeyboardAwareSectionList',
   'KeyboardAwareFormScrollView', 'KeyboardAwareFormFlatList',
 ]);
@@ -58,6 +58,21 @@ function inspectScrollOwnership(source: string, filename = 'fixture.tsx'): Viola
     ts.forEachChild(owner, visit);
     return found;
   };
+  // Screen can see native JSX children only. A loading branch without a list
+  // would change the page parent from View to ScrollView and remount its inputs.
+  const alwaysHasNativeScroll = (node: ts.Node): boolean => {
+    if (ts.isParenthesizedExpression(node)) return alwaysHasNativeScroll(node.expression);
+    if (ts.isJsxExpression(node)) return !!node.expression && alwaysHasNativeScroll(node.expression);
+    if (ts.isConditionalExpression(node)) {
+      return alwaysHasNativeScroll(node.whenTrue) && alwaysHasNativeScroll(node.whenFalse);
+    }
+    const current = opening(node);
+    if (current) {
+      if (tag(current) === 'Modal' || tag(current) === 'AppModal') return false;
+      if (nativeScrolls.has(tag(current)) && vertical(current)) return true;
+    }
+    return (ts.isJsxElement(node) || ts.isJsxFragment(node)) && node.children.some(alwaysHasNativeScroll);
+  };
   const violations: Violation[] = [];
   const visitOwner = (node: ts.Node) => {
     const current = opening(node);
@@ -67,7 +82,7 @@ function inspectScrollOwnership(source: string, filename = 'fixture.tsx'): Viola
         const scrolls = descendants(node);
         const modalConflict = name === 'AppModalCard' && scrolls.length > 0 && staticValue(current, 'scrollMode') !== 'body';
         const screenConflict = name === 'Screen' && staticValue(current, 'disableAutoScroll') !== true &&
-          scrolls.some(item => customScrolls.has(tag(item))) && !scrolls.some(item => nativeScrolls.has(tag(item)));
+          scrolls.length > 0 && !alwaysHasNativeScroll(node);
         if (modalConflict || screenConflict) violations.push({
           rule: modalConflict ? 'modal-scroll-owner' : 'screen-scroll-owner',
           file: filename,
@@ -116,11 +131,22 @@ it('detects automatic Screen wrapping around a custom vertical form, but accepts
     .toEqual([expect.objectContaining({ rule: 'screen-scroll-owner' })]);
 });
 
-it('keeps the shared scan list in charge of scrolling on a work screen', () => {
-  const source = `import { WarehouseScanList as Rows } from '@/components/WarehouseScanList';
-    const element = <Screen><WarehouseWorkPanel><Rows /></WarehouseWorkPanel></Screen>;`;
+it.each(['WarehouseScanList', 'HistoryDocumentList', 'DocumentFlatList'])('keeps %s in charge of scrolling through wrappers', name => {
+  const source = `import { ${name} as Rows } from '@/components/lists';
+    const element = <Screen><View><Filter><Rows /></Filter></View></Screen>;`;
   expect(inspectScrollOwnership(source)).toEqual([expect.objectContaining({ rule: 'screen-scroll-owner' })]);
   expect(inspectScrollOwnership(source.replace('<Screen>', '<Screen disableAutoScroll>'))).toEqual([]);
+});
+
+it('requires a stable scroll owner during loading, including when the list is conditional', () => {
+  for (const body of ['busy ? <Loader /> : <FlatList />', 'ready && <FlatList />']) {
+    const source = `const page = <Screen><View><Input />{${body}}</View></Screen>;`;
+    expect(inspectScrollOwnership(source)).toEqual([expect.objectContaining({ rule: 'screen-scroll-owner' })]);
+    expect(inspectScrollOwnership(source.replace('<Screen>', '<Screen disableAutoScroll>'))).toEqual([]);
+  }
+  expect(inspectScrollOwnership(`const page = <Screen>
+    {current ? (<FlatList />) : <><View><SectionList /></View></>}
+  </Screen>;`)).toEqual([]);
 });
 
 it('does not mistake an adjacent portal list for the parent Screen scroll owner', () => {

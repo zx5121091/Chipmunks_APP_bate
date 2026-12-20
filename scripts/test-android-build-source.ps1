@@ -5,7 +5,7 @@ $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($buildScript, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 Add-Type -AssemblyName System.IO.Compression
-foreach ($name in @('Assert-BuildSources', 'Sync-BuildSourceFolder', 'Assert-FreshEmbeddedUpdateManifest', 'Get-ApkLaunchFiles',
+foreach ($name in @('Protect-BuildOutput', 'Invoke-Checked', 'Invoke-ReleaseGradle', 'Assert-BuildSources', 'Sync-BuildSourceFolder', 'Assert-FreshEmbeddedUpdateManifest', 'Get-ApkLaunchFiles',
     'Test-AndroidBuildCacheEntry', 'Assert-AndroidBuildCacheOwnership', 'Open-AndroidBuildCache')) {
     $definition = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $false))
     if ($definition.Count -ne 1) { throw "Expected one build helper: $name" }
@@ -119,6 +119,59 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $source 'client/android'), (Join-Path $source 'server'), $cache -Force | Out-Null
     foreach ($file in @('package.json', 'client/package.json', 'server/package.json')) { [IO.File]::WriteAllText((Join-Path $source $file), '{}') }
     foreach ($file in @('pnpm-workspace.yaml', 'pnpm-lock.yaml', '.npmrc')) { [IO.File]::WriteAllText((Join-Path $source $file), '') }
+
+    $gradleStub = Join-Path $fixture 'gradlew.bat'
+    Test-Case 'Gradle reports incomplete NDK version without copying local paths into the summary' {
+        [IO.File]::WriteAllLines($gradleStub, @('@echo off', 'echo ^> [CXX1101] NDK at C:\private path\ndk\27.0.12077973 did not have a source.properties file 1>&2', 'exit /b 1'))
+        $message = $null
+        try { Invoke-Checked $gradleStub @() } catch { $message = $_.Exception.Message }
+        Assert-True ($message -like '*exit 1*NDK 27.0.12077973*source.properties*' -and $message -notlike '*private path*') "Unexpected summary: $message"
+    }
+    Test-Case 'Gradle identifies a failed NDK install and a JVM metaspace failure' {
+        [IO.File]::WriteAllLines($gradleStub, @('@echo off', 'echo "Install NDK (Side by side) 27.0.12077973 v.27.0.12077973" failed.', 'exit /b 1'))
+        Assert-Throws { Invoke-Checked $gradleStub @() } 'NDK 27.0.12077973'
+        [IO.File]::WriteAllLines($gradleStub, @('@echo off', 'echo ^> Metaspace 1>&2', 'exit /b 1'))
+        Assert-Throws { Invoke-Checked $gradleStub @() } 'MaxMetaspaceSize'
+    }
+    Test-Case 'Gradle success and unrelated failures retain their original exit behavior' {
+        [IO.File]::WriteAllLines($gradleStub, @('@echo off', 'echo ^> Metaspace', 'exit /b 0'))
+        Invoke-Checked $gradleStub @()
+        [IO.File]::WriteAllLines($gradleStub, @('@echo off', 'echo Configured max metaspace is 512 MiB', 'exit /b 7'))
+        Assert-Throws { Invoke-Checked $gradleStub @() } 'failed (exit 7). See the build log.'
+    }
+
+    Push-Location -LiteralPath $fixture
+    try {
+        $releaseArgs = @(':app:createReleaseUpdatesResources', '--rerun', ':app:assembleRelease', '--max-workers=2')
+        $taskError = "echo Execution failed for task ':app:createReleaseUpdatesResources'."
+        $crash = "echo ^> Process 'command 'cmd'' finished with non-zero exit value -1073741819 ^(NTSTATUS 0xC0000005^) 1>&2"
+        Test-Case 'Only the failed updates command is retried once with serialized Gradle and a fresh manifest cutoff' {
+            [IO.File]::WriteAllLines($gradleStub, @('@echo off', '>>retry.txt echo %*', 'if exist first.flag exit /b 0',
+                'echo first>first.flag', $taskError, $crash, 'exit /b 1'))
+            $started = Invoke-ReleaseGradle $releaseArgs
+            $calls = @(Get-Content -LiteralPath 'retry.txt')
+            Assert-True ($calls.Count -eq 2 -and $calls[0] -eq ($releaseArgs -join ' ')) 'Wrong initial Gradle invocation.'
+            Assert-True ($calls[1] -eq ':app:createReleaseUpdatesResources --rerun :app:assembleRelease --max-workers=1 --no-parallel') 'Retry lost a task or changed its order.'
+            $first = [DateTimeOffset]::new((Get-Item -LiteralPath 'first.flag').LastWriteTimeUtc).ToUnixTimeMilliseconds()
+            Assert-True ($started -is [long] -and $started -ge $first) 'Manifest freshness was measured from the failed attempt.'
+        }
+        Test-Case 'Two consecutive resource crashes fail with the Windows code and stop' {
+            [IO.File]::WriteAllLines($gradleStub, @('@echo off', 'echo call>>twice.txt', $taskError, $crash, 'exit /b 1'))
+            Assert-Throws { Invoke-ReleaseGradle $releaseArgs } '0xC0000005'
+            Assert-True (@(Get-Content -LiteralPath 'twice.txt').Count -eq 2) 'Expected exactly one retry.'
+        }
+        Test-Case 'Other tasks, normal errors and multiple failures do not retry' {
+            foreach ($scenario in @(
+                @('echo call>>other.txt', "echo Execution failed for task ':app:compileReleaseKotlin'.", $crash),
+                @('echo call>>other.txt', $taskError, "echo ^> Process 'command 'cmd'' finished with non-zero exit value 1"),
+                @('echo call>>other.txt', 'echo FAILURE: Build completed with 2 failures.', $taskError, $crash)
+            )) {
+                [IO.File]::WriteAllLines($gradleStub, (@('@echo off') + $scenario + @('exit /b 1')))
+                Assert-Throws { Invoke-ReleaseGradle $releaseArgs } 'exit 1'
+            }
+            Assert-True (@(Get-Content -LiteralPath 'other.txt').Count -eq 3) 'Unrelated Gradle failures must not retry.'
+        }
+    } finally { Pop-Location }
 
     Test-Case 'optional patches are not required build inputs' { Assert-BuildSources $source }
     Test-Case 'an unmarked directory is never claimed or mutated by the APK build' {
