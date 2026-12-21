@@ -1,4 +1,5 @@
-import { Animated, Modal, Text } from 'react-native';
+import { Animated, Modal, Platform, StyleSheet, Text, TextInput } from 'react-native';
+import { SafeAreaFrameContext } from 'react-native-safe-area-context';
 import TestRenderer, { act } from 'react-test-renderer';
 import { AppModal } from '../AppModal';
 
@@ -68,4 +69,48 @@ it('skips focus while closing, restores focus on quick reopen, and waits for a f
   expect(focus).toHaveBeenCalledTimes(1);
   await act(async () => { root!.root.findByType(Modal).props.onShow({ nativeEvent: {} }); });
   expect(focus).toHaveBeenCalledTimes(2);
+});
+
+const overlayStyle = { paddingHorizontal: 4 };
+function modalInWindow(width: number, height: number, visible = true) {
+  return (
+    <SafeAreaFrameContext.Provider value={{ x: 0, y: 0, width, height }}>
+      <AppModal transparent visible={visible} animationType="fade" style={overlayStyle}>
+        <TextInput testID="modal-input" />
+      </AppModal>
+    </SafeAreaFrameContext.Provider>
+  );
+}
+
+it('keeps an Android dialog centered from its first frame when Fabric initially excludes the system bars', async () => {
+  jest.replaceProperty(Platform, 'OS', 'android');
+  // Redmi: 96 px status bar + 44 px navigation bar. The native dialog is edge-to-edge.
+  const scale = 2.75;
+  await act(async () => { root = TestRenderer.create(modalInWindow(1080 / scale, 2400 / scale)); });
+  const modal = root!.root.findByType(Modal);
+  const style = StyleSheet.flatten(modal.props.style);
+  expect(style).toMatchObject({ flex: 0, width: 1080 / scale, height: 2400 / scale, paddingHorizontal: 4 });
+  expect(root!.root.findByType(TextInput)).toBeDefined();
+});
+
+it('uses the live Android window through resize and quick reopens without remounting the input', async () => {
+  jest.replaceProperty(Platform, 'OS', 'android');
+  await act(async () => { root = TestRenderer.create(modalInWindow(349, 558)); });
+  const input = root!.root.findByType(TextInput);
+  const read = () => StyleSheet.flatten(root!.root.findByType(Modal).props.style);
+  expect(read()).toMatchObject({ width: 349, height: 558 });
+  await act(async () => { root!.update(modalInWindow(558, 320)); });
+  expect(read()).toMatchObject({ width: 558, height: 320 });
+  expect(root!.root.findByType(TextInput)).toBe(input);
+  await act(async () => { root!.update(modalInWindow(558, 320, false)); });
+  expect(read()).toMatchObject({ width: 558, height: 320 });
+  await act(async () => { root!.update(modalInWindow(320, 480)); });
+  expect(read()).toMatchObject({ width: 320, height: 480 });
+  expect(root!.root.findByType(TextInput)).toBe(input);
+});
+
+it.each(['web', 'ios', 'android'] as const)('preserves native sizing on %s without a usable Android frame', async platform => {
+  jest.replaceProperty(Platform, 'OS', platform);
+  await act(async () => { root = TestRenderer.create(modalInWindow(360, platform === 'android' ? 0 : 700)); });
+  expect(root!.root.findByType(Modal).props.style).toBe(overlayStyle);
 });

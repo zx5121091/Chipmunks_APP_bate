@@ -1,5 +1,6 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, type RefObject } from 'react';
-import { Animated, Modal, type ModalProps } from 'react-native';
+import { use, useCallback, useLayoutEffect, useMemo, useRef, type RefObject } from 'react';
+import { Animated, Modal, Platform, type ModalProps } from 'react-native';
+import { SafeAreaFrameContext } from 'react-native-safe-area-context';
 import { ModalMotionContext, useMotionPresence, useRetainedValue } from '@/components/AppMotion';
 import { useOverlayPresence } from '@/hooks/useOverlayActivity';
 
@@ -8,7 +9,9 @@ type AppModalProps = ModalProps & {
 };
 
 /** Owns visual dismissal even when business state/selected record is cleared immediately. */
-export function AppModal({ visible = true, children, animationType, onRequestClose, onShow, initialFocusRef, ...props }: AppModalProps) {
+export function AppModal({
+  visible = true, children, animationType, onRequestClose, onShow, initialFocusRef, style, ...props
+}: AppModalProps) {
   const { present, progress } = useMotionPresence(Boolean(visible));
   useOverlayPresence(present);
   const last = useRetainedValue(Boolean(visible) && children != null, children);
@@ -26,6 +29,14 @@ export function AppModal({ visible = true, children, animationType, onRequestClo
     onShow?.(event);
   }, [initialFocusRef, onShow, visible]);
 
+  // Android Fabric first subtracts the system bars, then reports the full edge-to-edge dialog.
+  // Use the measured activity frame from Expo Router for both passes. Each overlay still owns its padding.
+  const frame = present && Platform.OS === 'android' ? use(SafeAreaFrameContext) : null;
+  const windowStyle = useMemo<ModalProps['style']>(() => {
+    if (!frame || frame.width <= 0 || frame.height <= 0) return style;
+    return [{ flex: 0, width: frame.width, height: frame.height }, style];
+  }, [frame, style]);
+
   const motionStyle = useMemo(() => ({
     flex: 1,
     opacity: progress,
@@ -35,7 +46,7 @@ export function AppModal({ visible = true, children, animationType, onRequestClo
   }), [animationType, present, progress]);
 
   if (!present) return null;
-  return <Modal {...props} visible animationType="none"
+  return <Modal {...props} visible animationType="none" style={windowStyle}
     onShow={initialFocusRef ? handleShow : onShow}
     onRequestClose={event => { if (visible) onRequestClose?.(event); }}>
     <ModalMotionContext.Provider value={progress}>

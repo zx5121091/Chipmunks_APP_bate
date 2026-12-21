@@ -1,6 +1,7 @@
 import TestRenderer, { act } from 'react-test-renderer';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Animated, Keyboard, KeyboardAvoidingView, Modal, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { SafeAreaFrameContext } from 'react-native-safe-area-context';
 import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalViewport } from '@/components/AppModalViewport';
 import { AppPillToast } from '@/components/AppPillToast';
@@ -53,6 +54,7 @@ jest.mock('@/hooks/useTheme', () => {
   return { useTheme: () => ({ theme, isDark: false }) };
 });
 jest.mock('react-native-safe-area-context', () => ({
+  ...jest.requireActual('react-native-safe-area-context'),
   useSafeAreaInsets: () => ({ top: 24, bottom: 20, left: 0, right: 0 }),
 }));
 jest.mock('@/components/Screen', () => ({ Screen: 'Screen' }));
@@ -770,6 +772,37 @@ describe('label reprint page visit', () => {
       expect(stockScanner()).toBeUndefined();
       expect(numberInput('每张数量').props.autoFocus).toBe(true);
     } finally { dismiss.mockRestore(); }
+  });
+
+  it('uses the Android window before onShow and keeps it through lookup, 全部 and separate confirmation', async () => {
+    const os = jest.replaceProperty(Platform, 'OS', 'android');
+    const frame = { x: 0, y: 0, width: 1080 / 2.75, height: 2400 / 2.75 };
+    const stock = sampleStock(100);
+    try {
+      windowDimensionsSpy.mockReturnValue({ ...frame, scale: 2.75, fontScale: 1 });
+      jest.mocked(queryInternalLabelStock).mockResolvedValueOnce([stock]);
+      jest.mocked(findExistingInternalLabelPackage).mockResolvedValueOnce(true);
+      await act(async () => {
+        root.update(<SafeAreaFrameContext.Provider value={frame}><LabelReprintScreen /></SafeAreaFrameContext.Provider>);
+      });
+      await act(async () => { buttons('新建内部标签')[0].props.onPress(); });
+      const dialog = root.root.findByType(Modal);
+      const firstStyle = dialog.props.style;
+      expect(StyleSheet.flatten(firstStyle)).toMatchObject({ height: frame.height, width: frame.width });
+      await act(async () => { dialog.props.onShow(); });
+      await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: stock.inventoryCode } }); });
+      const input = numberInput('每张数量');
+      await act(async () => { buttons('全部')[0].props.onPress(); });
+      expect(input.props.value).toBe('100');
+      await act(async () => { buttons('确认打印')[0].props.onPress(); });
+      expect(buttons('确认另建并打印')).toHaveLength(1);
+      expect(numberInput('每张数量')).toBe(input);
+      expect(root.root.findByType(Modal).props.style).toBe(firstStyle);
+      expect(createInternalLabelTasks).not.toHaveBeenCalled();
+      expect(submitLabelReprint).not.toHaveBeenCalled();
+    } finally {
+      os.restore();
+    }
   });
 
   it('preserves the close slot and dialog height while checking existing packages and asking for separate confirmation', async () => {
