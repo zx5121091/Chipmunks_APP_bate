@@ -22,7 +22,7 @@ export function RuleRowActions({ visible, title, detail, options, onClose, onPre
   return <AppModal visible={visible} transparent animationType="fade" onRequestClose={() => flow.requestBack(onPrevious)}>
     <AppModalViewport style={{ paddingHorizontal: Spacing.md, paddingTop: insets.top + Spacing.md,
       paddingBottom: insets.bottom + Spacing.md, backgroundColor: theme.overlay }}>
-      <AppModalCard size="auto" title={title} onClose={flow.headerClose}
+      <AppModalCard size="auto" title={title} onClose={flow.headerClose} closeDisabled={flow.busy}
         footer={onPrevious ? <AppModalFlowActions flow={flow} onPrevious={onPrevious} /> : undefined}>
         <View style={{ gap: Spacing.sm }}>
           {!!detail && <Text style={{ ...Typography.caption, color: theme.textSecondary }}>{detail}</Text>}

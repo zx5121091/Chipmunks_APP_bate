@@ -903,7 +903,14 @@ it.each([[320, 480, 1.3], [360, 640, 1]])('keeps the actual quantity editor comp
 
   const input = card.findByType(TextInput);
   expect(input.props.keyboardType).toBe('number-pad');
+  const feedback = card.findByProps({ testID: 'app-modal-error-space' });
+  const space = StyleSheet.flatten(feedback.props.style).minHeight;
+  await act(async () => { input.props.onChangeText('0'); });
+  expect(feedback.findByProps({ accessibilityRole: 'alert' }).props.children).toBe('请输入大于 0 的整数');
+  expect(StyleSheet.flatten(feedback.props.style).minHeight).toBe(space);
   await act(async () => { input.props.onChangeText('7'); });
+  expect(feedback.findAllByProps({ accessibilityRole: 'alert' })).toHaveLength(0);
+  expect(StyleSheet.flatten(feedback.props.style).minHeight).toBe(space);
   await act(async () => { input.props.onChangeText('8\n'); });
   expect(input.props.value).toBe('7');
   await measure(viewport, 180);

@@ -1,11 +1,20 @@
 import { createContext, useState, type ReactNode } from 'react';
-import { View, type StyleProp, type ViewStyle } from 'react-native';
+import { StyleSheet, View, useWindowDimensions, type StyleProp, type ViewStyle } from 'react-native';
 
 /** Actual window height inside overlay padding; keyboard visibility does not change this frame. */
 export const AppModalAvailableHeight = createContext<number | undefined>(undefined);
 
 export function AppModalViewport({ children, style }: { children: ReactNode; style?: StyleProp<ViewStyle> }) {
-  const [availableHeight, setAvailableHeight] = useState<number>();
+  const { height: windowHeight } = useWindowDimensions();
+  const [availableHeight, setAvailableHeight] = useState(() => {
+    // Use the overlay's own insets for the first frame. Native layout remains authoritative.
+    const overlay = StyleSheet.flatten(style);
+    const top = overlay?.paddingTop ?? overlay?.paddingVertical ?? overlay?.padding;
+    const bottom = overlay?.paddingBottom ?? overlay?.paddingVertical ?? overlay?.padding;
+    return typeof top === 'number' && typeof bottom === 'number'
+      ? Math.max(0, windowHeight - top - bottom)
+      : undefined;
+  });
   return (
     <View style={[{ flex: 1 }, style]}>
       <View

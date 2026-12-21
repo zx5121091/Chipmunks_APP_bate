@@ -129,6 +129,12 @@ it.each([
   expect(StyleSheet.flatten(surface.props.style).maxHeight).toBe(240);
   const footer = card.props.footer as React.ReactElement<React.ComponentProps<typeof AppModalActions>>;
   expect(footer.props.primaryLabel).toBe('保存');
-  await act(async () => { await footer.props.onPrimaryPress(); });
+  let finish!: (id: string) => void;
+  jest.mocked(database.addWarehouse).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await act(async () => { footer.props.onPrimaryPress(); });
+  expect(card.props.closeDisabled).toBe(true);
+  expect(card.props.footer.props.primaryLabel).toBe('保存中');
+  expect(name()).toBe(beforeResize);
+  await act(async () => { finish('NEW'); });
   expect(database.addWarehouse).toHaveBeenCalledWith({ name: '苏州仓库', description: '长描述与业务字段保持原值', is_default: false });
 });

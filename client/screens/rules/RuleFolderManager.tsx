@@ -6,6 +6,7 @@ import { AppModal as Modal } from '@/components/AppModal';
 import { AppPressable } from '@/components/AppPressable';
 import { AppModalFlowActions, createModalFlow, useModalSteps } from '@/components/AppModalFlow';
 import { AppModalCard } from '@/components/AppModalCard';
+import { AppModalError } from '@/components/AppModalError';
 import { AppModalViewport } from '@/components/AppModalViewport';
 import { UiInput, UiListItem } from '@/components/UiRedesign';
 import { UiReorderButtons } from '@/components/UiReorderButtons';
@@ -298,28 +299,28 @@ export function RuleFolderManager({ visible, rules, folders, currentFolderId, on
   const listPage = page === 'home' || page === 'sort-folders' || page === 'rules' || page === 'destination';
   return <Modal visible={visible} transparent animationType="fade" onRequestClose={requestBack}>
     <AppModalViewport style={[styles.overlay, { paddingTop: insets.top + Spacing.md, paddingBottom: insets.bottom + Spacing.md }]}>
-      {listPage ? <AppModalCard title={titles[page]} onClose={closeFlow} size="list" stableListHeight
+      {listPage ? <AppModalCard title={titles[page]} onClose={closeFlow} closeDisabled={flow.busy} size="list" stableListHeight
         scrollMode="body" bodyStyle={styles.listBody}
         footer={listError ? <View>
           <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.error}>{listError}</Text>
           {footer}
         </View> : footer}>
         {page === 'home' ? folderList : page === 'sort-folders' ? folderSortList : page === 'rules' ? rulesList : destinationList}
-      </AppModalCard> : <AppModalCard title={titles[page]} onClose={closeFlow} size="auto" footer={footer}>
+      </AppModalCard> : <AppModalCard title={titles[page]} onClose={closeFlow} closeDisabled={flow.busy} size="auto" footer={footer}>
         {page === 'folder-menu' ? <View style={styles.formFields}>
           <UiListItem title="重命名" icon="edit-2" color={theme.primary} disabled={!folderMenuAvailable} onPress={() => go('rename', editingFolder)} />
           <UiListItem title="解散文件夹" icon="trash-2" color={theme.error} danger disabled={!folderMenuAvailable}
             onPress={() => go('remove', editingFolder)} />
           {!folderMenuAvailable ? <Text style={styles.error}>文件夹已不存在，请返回列表</Text> : null}
         </View> : page === 'remove' ? <>
-          {!!error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
           <Text style={styles.bodyText}>解散“{editingFolder?.name}”后，其中的 {countFor(editingFolder?.id ?? null)} 条规则会移到未分组，规则内容和启用状态保持不变。</Text>
+          <AppModalError message={error} style={styles.formError} />
         </> : <View style={styles.formFields}>
           <Text style={styles.rowTitle}>文件夹名称</Text>
           <UiInput accessibilityLabel="文件夹名称" placeholder="例如：东微常用标签" value={name}
             onChangeText={value => { setName(value); setError(''); }} maxLength={60} editable={!busy}
             autoCapitalize="none" autoCorrect={false} containerStyle={nameError ? styles.invalidInput : undefined} />
-          {nameError ? <Text accessibilityRole="alert" style={styles.error}>{nameError}</Text> : null}
+          <AppModalError message={nameError} style={styles.formError} />
         </View>}
       </AppModalCard>}
     </AppModalViewport>
@@ -357,6 +358,7 @@ const createStyles = (theme: Theme) => StyleSheet.create({
   error: { ...Typography.caption, color: theme.error, paddingVertical: Spacing.sm },
   notice: { ...Typography.caption, color: theme.success, paddingVertical: Spacing.sm },
   formFields: { gap: Spacing.sm },
+  formError: { ...Typography.caption, color: theme.error },
   invalidInput: { borderColor: theme.error },
   bodyText: { ...Typography.body, color: theme.textSecondary },
 });

@@ -1456,7 +1456,7 @@ export default function SettingsScreen({ updatesOnly = false, tabSelected = true
             subtitle={restartMessage}
             style={styles.restartModalContent}
             bodyStyle={styles.restartModalBody}
-            size="auto"
+            size="form" stretchBody={false} pinFooter
             footer={
               <AppModalActions
                 containerStyle={styles.modalActions}

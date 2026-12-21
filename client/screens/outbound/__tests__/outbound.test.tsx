@@ -16,7 +16,7 @@ import { useToast } from '@/utils/toast';
 import { STORAGE_KEYS } from '@/constants/config';
 import { useCustomAlert } from '@/components/CustomAlert';
 import { buildRuleConflictDiagnostic, formatRuleConflictDiagnostic } from '@/utils/ruleConflictDiagnosis';
-import { BackHandler, FlatList, ScrollView, Text, View } from 'react-native';
+import { BackHandler, FlatList, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { DEFAULT_OUTBOUND_ORDER_RULE } from '@/utils/outboundOrderRule';
 import { OUTBOUND_VERIFICATION_TTL_MS } from '@/utils/outboundProgress';
 import { scanQueue, QueueItemStatus, type QueueItem } from '@/utils/scanQueue';
@@ -3343,9 +3343,8 @@ describe('outbound back navigation', () => {
   });
   afterEach(() => { backSubscription.mockRestore(); });
 
-  it.each(['header', 'hardware'])('closes the warehouse picker before %s back without losing the loaded order', async source => {
+  it.each([['header', 2], ['hardware', 20]] as const)('closes the warehouse picker before %s back without losing the loaded order', async (source, stockroomCount) => {
     await act(async () => { root.unmount(); });
-    const stockroomCount = 20;
     const stockrooms = [warehouse, shanghaiWarehouse, ...Array.from({ length: stockroomCount - 2 }, (_, i) => ({
       ...warehouse, id: `EXTRA-${i + 1}`, name: `测试仓${i + 1}`, is_default: false,
     }))];
@@ -3377,8 +3376,16 @@ describe('outbound back navigation', () => {
     const footer = card.findAllByType(View).find(view => view.props.testID === 'app-modal-card-footer');
     expect(footer?.findAllByType(Text).some(text => text.props.children === '关闭')).toBe(true);
     expect(pickerList.findAllByType(Text).some(text => text.props.children === '关闭')).toBe(false);
-    await act(async () => { pickerList.props.onContentSizeChange(250, stockroomCount * 48); });
-    expect(card.props.bodyContentHeight).toBe(stockroomCount * 48);
+    expect(card.props.stableListHeight).toEqual({ rows: stockroomCount, layout: 'compact' });
+    expect(pickerList.props.onContentSizeChange).toBeUndefined();
+    const height = () => StyleSheet.flatten(root.root.findByType(AppModalCard).findByType(motion.MotionSurface).props.style).height;
+    const initialHeight = height();
+    expect(initialHeight).toBeGreaterThan(0);
+    await act(async () => { card.props.footer.props.onPrimaryPress(); });
+    await act(async () => { await jest.advanceTimersByTimeAsync(220); });
+    expect(root.root.findAllByType(AppModalCard)).toHaveLength(0);
+    await act(async () => { openPicker!(true); });
+    expect(height()).toBe(initialHeight);
     const previousDraft = await AsyncStorage.getItem(STORAGE_KEYS.OUTBOUND_WORK_DRAFT);
     jest.mocked(useCustomAlert().showAlert).mockClear();
     await act(async () => {

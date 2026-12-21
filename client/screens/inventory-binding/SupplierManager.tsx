@@ -246,7 +246,7 @@ export function SupplierManager({ mode, value, onSelect, onDeleted, onClose, onA
             isActive={isActive} onBack={returnToManagement} onClose={onClose} onAssigned={bindingAssigned} /> : <AppModalCard
             title={managing ? '维护供应商' : '选择供应商'}
             subtitle={managing ? '物料和解析规则共用供应商名录，导入物料的新名称也会自动加入' : '点名称即可选用。新增时请输入完整供应商名称。'}
-            onClose={requestClose}
+            onClose={requestClose} closeDisabled={flow.busy}
             style={styles.modalContent}
             bodyStyle={styles.supplierBody}
             size="list"

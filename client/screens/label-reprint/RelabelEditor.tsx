@@ -135,7 +135,7 @@ export function RelabelEditor({ draft, busy, error, onClose, onDraftChange, onPr
       onLayout={({ nativeEvent }) => { if (nativeEvent.layout.width > 0) setMeasuredWidth(nativeEvent.layout.width); }}>
       <MotionSurface style={[s.card, keyboardOverlap > 0 && { marginBottom: keyboardOverlap }]}>
         <View style={s.header}>
-          <AppModalHeader title="改标打印" compact onClose={busy ? undefined : onClose} />
+          <AppModalHeader title="改标打印" compact onClose={onClose} closeDisabled={busy} />
         </View>
         <ScrollView testID="relabel-fields" style={s.scroll}
           keyboardShouldPersistTaps="handled" keyboardDismissMode="none"

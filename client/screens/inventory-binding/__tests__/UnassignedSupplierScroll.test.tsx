@@ -1,5 +1,5 @@
 import TestRenderer, { act } from 'react-test-renderer';
-import { Dimensions, FlatList, ScrollView, StyleSheet, TextInput, View } from 'react-native';
+import { Dimensions, FlatList, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalViewport } from '@/components/AppModalViewport';
 import { AppModalActions } from '@/components/AppModalActions';
@@ -24,7 +24,7 @@ const materials: database.InventoryBinding[] = Array.from({ length: 7 }, (_, ind
   versions: ['V1', 'V2'], created_at: '2026-11-14',
 }));
 const suppliers: database.InventorySupplier[] = Array.from({ length: 18 }, (_, index) => ({
-  id: `supplier-${index + 1}`, name: `供应商${index + 1}`, binding_count: 0, created_at: '2026-11-14',
+  id: `supplier-${index + 1}`, name: index === 17 ? '供应商全名'.repeat(10) : `供应商${index + 1}`, binding_count: 0, created_at: '2026-11-14',
 }));
 let root: TestRenderer.ReactTestRenderer | undefined;
 const assigned = jest.fn();
@@ -83,13 +83,19 @@ it.each([
   const supplierList = root!.root.findByType(FlatList);
   assertListOwnsScrolling(supplierList);
   expect(supplierList.props.data).toHaveLength(18);
+  const selection = root!.root.findByType(AppModalCard);
+  const search = selection.findByProps({ accessibilityLabel: '搜索可分配的供应商' });
+  expect(selection.props.subtitleLines).toBe(2);
   const lastSupplier = supplierList.props.renderItem({ item: suppliers[17], index: 17, separators: {} });
   await act(async () => { lastSupplier.props.onPress(); });
+  expect(selection.props.subtitleLines).toBe(2);
+  expect(selection.findByProps({ accessibilityLabel: '搜索可分配的供应商' })).toBe(search);
   await act(async () => {
     root!.root.findByProps({ accessibilityLabel: '搜索可分配的供应商' }).props.onChangeText('其他名称');
   });
   expect(supplierList.props.data).toHaveLength(0);
   expect(root!.root.findByType(AppModalCard).props.subtitle).toContain(suppliers[17].name);
+  expect(supplierList.findAllByType(Text).some(row => [row.props.children].flat().includes(suppliers[17].name))).toBe(true);
   const footer = root!.root.findByType(AppModalActions);
   expect(footer.props.primaryDisabled).toBe(false);
   expect(footer.props.primaryLabel).toBe('保存分配');

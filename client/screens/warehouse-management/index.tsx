@@ -305,7 +305,7 @@ export default function WarehouseManagementScreen() {
         <AppModalViewport style={styles.modalOverlay}>
             <AppModalCard
               title={editingWarehouse ? '编辑仓库' : '添加仓库'}
-              onClose={saving ? undefined : () => setModalVisible(false)}
+              onClose={() => setModalVisible(false)} closeDisabled={saving}
               style={styles.modalContent}
               bodyStyle={styles.modalBody}
               size="auto"
@@ -315,7 +315,7 @@ export default function WarehouseManagementScreen() {
                   secondaryLabel="取消"
                   onSecondaryPress={() => setModalVisible(false)}
                   secondaryDisabled={saving}
-                  primaryLabel={saving ? '保存中...' : '保存'}
+                  primaryLabel={saving ? '保存中' : '保存'}
                   onPrimaryPress={handleSave}
                   primaryDisabled={saving}
                 />

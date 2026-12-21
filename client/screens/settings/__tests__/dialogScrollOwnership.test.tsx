@@ -88,7 +88,7 @@ it.each([
   await act(async () => { blocked.props.onPress(); });
   expect(select).toHaveBeenCalledTimes(1);
   expect(footer().props).toMatchObject({ primaryDisabled: true, secondaryDisabled: true });
-  expect(root!.root.findByType(AppModalCard).props.onClose).toBeUndefined();
+  expect(root!.root.findByType(AppModalCard).props.closeDisabled).toBe(true);
   await act(async () => { root!.update(dialog(archives[11].id, false, '恢复失败，请核对副本')); });
   expect(list.props.ListHeaderComponent.props.children).toBe('恢复失败，请核对副本');
   expect(footer().props.primaryDisabled).toBe(false);
@@ -162,7 +162,7 @@ it.each([
   expect(root!.root.findByType(AppModalActions).props.onPrimaryPress).toBe(onDownload);
 });
 
-it('fits one restore copy to its measured contents while bounding longer lists', async () => {
+it('keeps a single restore copy compact and stable through selection, restore and failure', async () => {
   const viewport = { width: 360, height: 640, scale: 1, fontScale: 1 };
   Dimensions.set({ window: viewport, screen: viewport });
   const styles = createStyles(Colors.light, viewport.width, viewport.height);
@@ -173,16 +173,28 @@ it('fits one restore copy to its measured contents while bounding longer lists',
   const card = () => root!.root.findByType(AppModalCard);
   const surface = () => root!.root.findByType('ModalSurface' as React.ElementType);
   const list = root!.root.findByType(FlatList);
-  await act(async () => {
-    list.props.onContentSizeChange(280, 72);
-    root!.root.findByProps({ testID: 'app-modal-card-header' }).props.onLayout({ nativeEvent: { layout: { height: 80 } } });
-    root!.root.findByProps({ testID: 'app-modal-card-footer' }).props.onLayout({ nativeEvent: { layout: { height: 64 } } });
-  });
-  expect(card().props).toMatchObject({ size: 'list', bodyContentHeight: 72, scrollMode: 'body' });
-  expect(StyleSheet.flatten(surface().props.style).height).toBeLessThan(300);
+  const initialHeight = StyleSheet.flatten(surface().props.style).height;
+  expect(initialHeight).toBeLessThan(300);
+  expect(initialHeight).toBeGreaterThan(220);
+  expect(list.props.onContentSizeChange).toBeUndefined();
+  for (const id of ['app-modal-card-header', 'app-modal-card-footer']) {
+    expect(card().findByProps({ testID: id }).props.onLayout).toBeUndefined();
+  }
+  for (const restoring of [true, false]) {
+    await act(async () => {
+      root!.update(<DraftArchiveDialog styles={styles} archives={archives.slice(0, 1)} selectedId={archives[0].id}
+        restoring={restoring} error={restoring ? undefined : '恢复失败，请核对副本'} onClose={jest.fn()} onSelect={jest.fn()} onRestore={jest.fn()} />);
+    });
+    expect(StyleSheet.flatten(surface().props.style).height).toBe(initialHeight);
+    expect(card().props.closeDisabled).toBe(restoring);
+    expect(root!.root.findByType(FlatList)).toBe(list);
+  }
   let ancestor = list.parent;
   while (ancestor) { expect(ancestor.type).not.toBe(ScrollView); ancestor = ancestor.parent; }
-  await act(async () => { list.props.onContentSizeChange(280, 1400); });
+  await act(async () => {
+    root!.root.findByProps({ testID: 'app-modal-viewport' }).props.onLayout({ nativeEvent: { layout: { height: 240 } } });
+  });
   const size = StyleSheet.flatten(surface().props.style);
+  expect(size.height).toBe(240);
   expect(size.height).toBeLessThanOrEqual(size.maxHeight);
 });

@@ -816,7 +816,6 @@ export default function PDAScanScreen() {
   const [outboundWarehouseOrderRules, setOutboundWarehouseOrderRules] =
     useState<OutboundWarehouseSampleRuleMap>({});
   const [showWarehousePicker, setShowWarehousePicker] = useState(false);
-  const [warehousePickerContentHeight, setWarehousePickerContentHeight] = useState<number>();
 
   // 当前订单
   const [orderNo, setOrderNo] = useState('');
@@ -3806,7 +3805,7 @@ export default function PDAScanScreen() {
               compactHeader
               size="list"
               scrollMode="body"
-              bodyContentHeight={warehousePickerContentHeight}
+              stableListHeight={{ rows: warehouses.length, layout: 'compact' }}
               footer={
                 <AppModalActions primaryLabel="关闭" containerStyle={styles.modalActions}
                   onPrimaryPress={() => setShowWarehousePicker(false)} />
@@ -3816,7 +3815,6 @@ export default function PDAScanScreen() {
                 testID="outbound-warehouse-picker-list"
                 style={styles.modalScroll}
                 showsVerticalScrollIndicator
-                onContentSizeChange={(_width, contentHeight) => setWarehousePickerContentHeight(contentHeight)}
               >
                 {warehouses.map((wh) => (
                   <TouchableOpacity

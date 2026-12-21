@@ -882,7 +882,7 @@ export default function LabelReprintScreen() {
       {<Modal transparent visible={Boolean(correctionTask)} animationType="fade"
         initialFocusRef={quantityInputRef} onRequestClose={closeQuantityCorrection}>{correctionTask ? (
               <LabelQuantityCard overlayStyle={[styles.modalOverlay, taskOverlayPadding]} maxHeight={modalHeightLimit}
-                onClose={processing ? undefined : closeQuantityCorrection}
+                onClose={closeQuantityCorrection} closeDisabled={processing}
                 footer={<View style={styles.correctionActions}>
                   <UiToolbarButton label="取消" disabled={processing} onPress={closeQuantityCorrection}
                     containerStyle={styles.correctionAction} style={styles.boundedAction} />
@@ -891,7 +891,6 @@ export default function LabelReprintScreen() {
                     containerStyle={styles.correctionAction} style={styles.boundedAction} />
                 </View>}>
                 {keyboardOpen => <View style={styles.correctionContent} testID="label-quantity-form">
-                  <Text style={styles.model} numberOfLines={keyboardOpen ? 1 : undefined} ellipsizeMode="middle">{correctionTask.model}</Text>
                   <View style={styles.packageRow}>
                     <Text style={styles.formLabel}>正确数量</Text>
                     <Text style={styles.detail}>原数量：{correctionTask.quantity}</Text>
@@ -900,6 +899,7 @@ export default function LabelReprintScreen() {
                     onChangeText={(value) => { setQuantityInput(value); setQuantityError(''); }}
                     accessibilityLabel="正确数量" placeholder="请输入大于 0 的整数"
                     editable={!processing} returnKeyType="done" onSubmitEditing={() => Keyboard.dismiss()} />
+                  <Text style={styles.model} numberOfLines={keyboardOpen ? 1 : undefined} ellipsizeMode="middle">{correctionTask.model}</Text>
                   {quantityError || quantityPreview?.error ? <Text accessibilityLiveRegion="polite"
                     style={styles.correctionError}>{quantityError || quantityPreview?.error}</Text> : null}
                   <Text style={styles.detail}>{correctionTask.internalPackageId
@@ -930,7 +930,7 @@ export default function LabelReprintScreen() {
               <AppModalCard title="打印任务" subtitle={PRINT_TASK_HINT}
                 size="list" stableListHeight stretchBody scrollMode="body"
                 style={{ maxHeight: taskModalHeight }} bodyStyle={styles.modalBody}
-                onClose={processing ? undefined : closeTasks} footer={<UiToolbarButton label="稍后" disabled={processing} onPress={closeTasks} />}>
+                onClose={closeTasks} closeDisabled={processing} footer={<UiToolbarButton label="稍后" disabled={processing} onPress={closeTasks} />}>
                 <ScrollView style={styles.taskScroll} contentContainerStyle={styles.taskList}
                   testID="label-reprint-task-list" keyboardShouldPersistTaps="handled"
                   scrollEnabled showsVerticalScrollIndicator keyboardDismissMode="on-drag">

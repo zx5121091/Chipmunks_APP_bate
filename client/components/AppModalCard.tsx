@@ -4,7 +4,9 @@ import { MotionSurface } from '@/components/AppMotion';
 import { useTheme } from '@/hooks/useTheme';
 import { BorderWidth, Spacing } from '@/constants/theme';
 import { getUiModalShadow, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
-import { APP_MODAL_MAX_WIDTH, getAppModalAvailableHeight, getAppModalMaxHeight, getAppModalWidth } from '@/constants/modal';
+import {
+  APP_MODAL_MAX_WIDTH, APP_MODAL_STABLE_LIST_MAX_HEIGHT, getAppModalAvailableHeight, getAppModalMaxHeight, getAppModalWidth,
+} from '@/constants/modal';
 import { AppModalAvailableHeight } from '@/components/AppModalViewport';
 import { withAlpha } from '@/utils/colors';
 import { AppModalHeader } from './AppModalHeader';
@@ -14,10 +16,14 @@ type AppModalCardSize = 'auto' | 'compact' | 'form' | 'largeForm' | 'list';
 interface AppModalCardProps {
   title: string;
   subtitle?: string;
+  /** Only cap changing summaries when the full value is also in the scrollable body. */
+  subtitleLines?: number;
   compactHeader?: boolean;
   onClose?: () => void;
+  closeDisabled?: boolean;
   children: React.ReactNode;
   footer?: React.ReactNode;
+  compactFooter?: boolean;
   /** Keep actions outside the card scroll while there is room for the form. */
   pinFooter?: boolean;
   style?: StyleProp<ViewStyle>;
@@ -26,30 +32,30 @@ interface AppModalCardProps {
   stretchBody?: boolean;
   /** With a bounded-height card, let inner content own scrolling without a same-axis ScrollView ancestor. */
   scrollMode?: 'card' | 'body';
-  /** Optional measured scroll-content height for a compact list with default body padding. */
-  bodyContentHeight?: number;
-  /** Reserve a responsive viewport for a body-owned list whose content loads or refreshes in place. */
-  stableListHeight?: boolean;
+  /** Reserve a viewport. Only use a row count for a short list known before it opens. */
+  stableListHeight?: boolean | 'available' | { rows: number; layout: 'compact' | 'detailed' };
 }
 
 export function AppModalCard({
   title,
   subtitle,
+  subtitleLines,
   compactHeader,
   onClose,
+  closeDisabled,
   children,
   footer,
+  compactFooter = false,
   pinFooter = false,
   style,
   bodyStyle,
   size = 'auto',
   stretchBody,
   scrollMode = 'card',
-  bodyContentHeight,
   stableListHeight = false,
 }: AppModalCardProps) {
   const { theme } = useTheme();
-  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  const { width: windowWidth, height: windowHeight, fontScale } = useWindowDimensions();
   const measuredHeight = useContext(AppModalAvailableHeight);
   const effectiveHeight = getAppModalAvailableHeight(windowHeight, measuredHeight);
   const maxHeight = getAppModalMaxHeight(effectiveHeight, StyleSheet.flatten(style)?.maxHeight);
@@ -59,13 +65,20 @@ export function AppModalCard({
 
   const modalWidth = getAppModalWidth(windowWidth);
   const bodyOwnsScroll = scrollMode === 'body';
-  const reserveListViewport = size === 'list' && bodyOwnsScroll && stableListHeight;
+  const reserveListViewport = size === 'list' && bodyOwnsScroll && stableListHeight !== false;
   const listHeightLimit = Math.min(windowHeight * 0.82, 680, maxHeight);
   let preferredListHeight = listHeightLimit;
-  if (reserveListViewport) {
-    preferredListHeight = Math.min(Math.max(windowHeight * 0.66, 420), 560);
-  } else if (typeof bodyContentHeight === 'number' && Number.isFinite(bodyContentHeight)) {
-    preferredListHeight = Math.max(0, bodyContentHeight) + headerHeight + (footer ? footerHeight : 0) + Spacing.sm + Spacing.md;
+  if (reserveListViewport && stableListHeight !== 'available') {
+    preferredListHeight = Math.min(Math.max(windowHeight * 0.66, 420), APP_MODAL_STABLE_LIST_MAX_HEIGHT);
+    if (typeof stableListHeight === 'object') {
+      // Budget for the header, actions and padding once. Wrapped rows scroll inside
+      // this frame, so late layout events cannot move the card or its actions.
+      const detailed = stableListHeight.layout === 'detailed';
+      const frame = detailed ? 216 : 144;
+      const row = detailed ? 72 : 48;
+      const estimate = (frame + Math.max(1, stableListHeight.rows) * row) * Math.max(1, fontScale);
+      preferredListHeight = Math.min(preferredListHeight, Math.ceil(estimate));
+    }
   }
 
   const computedSizeStyle: ViewStyle = (() => {
@@ -118,8 +131,8 @@ export function AppModalCard({
       style={{
         flexShrink: 0,
         paddingHorizontal: Spacing.md,
-        paddingTop: Spacing.sm,
-        paddingBottom: Spacing.md,
+        paddingTop: compactFooter ? 0 : Spacing.sm,
+        paddingBottom: compactFooter ? Spacing.xs : Spacing.md,
         borderTopWidth: BorderWidth.thin,
         borderTopColor: theme.border,
         backgroundColor: withAlpha(theme.backgroundTertiary, theme.isDark ? 0.18 : 0.34),
@@ -171,7 +184,8 @@ export function AppModalCard({
             borderBottomColor: theme.borderLight,
           }}
         >
-          <AppModalHeader title={title} subtitle={subtitle} compact={compactHeader} onClose={onClose} />
+          <AppModalHeader title={title} subtitle={subtitle} subtitleLines={subtitleLines} compact={compactHeader}
+            onClose={onClose} closeDisabled={closeDisabled} />
         </View>
 
         <View

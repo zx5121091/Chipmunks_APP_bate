@@ -83,8 +83,9 @@ export function OtaStartup({ startedAt }: { startedAt?: string }) {
       bottom={insets.bottom + 96} />
     <AppModal visible={Boolean(notice?.kind === 'ready' && valid && eligible)} transparent onRequestClose={close}>
     <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: 'rgba(0,0,0,0.45)' }}>
-      <AppModalCard title="热更新已准备好" onClose={applying ? undefined : close}
-        footer={<AppModalActions primaryLabel={applying ? '正在应用…' : '立即应用'} onPrimaryPress={applyUpdate}
+      <AppModalCard title="热更新已准备好" onClose={close} closeDisabled={applying}
+        size="form" stretchBody={false} pinFooter
+        footer={<AppModalActions primaryLabel={applying ? '正在应用' : '立即应用'} onPrimaryPress={applyUpdate}
           primaryDisabled={applying} secondaryLabel="稍后" onSecondaryPress={close} secondaryDisabled={applying} />}>
         <Text style={{ color: theme.textPrimary }}>{notice?.notes || '更新已下载，应用后将重新加载并返回工作台。'}</Text>
         <Text style={{ color: theme.textSecondary, marginTop: 12 }}>更新编号：{notice?.id.slice(0, 8)}</Text>

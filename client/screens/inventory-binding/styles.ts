@@ -330,6 +330,7 @@ export const createStyles = (theme: Theme, viewport = Dimensions.get('window')) 
       minWidth: 0,
       gap: 2,
     },
+    supplierCheckSlot: { width: 18, flexShrink: 0 },
     supplierOptionName: {
       flexShrink: 1,
       flexGrow: 1,

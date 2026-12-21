@@ -664,8 +664,11 @@ it('blocks page removal and back while saving the inline editor, then releases a
   await openRuleFromDiagnostics();
   let reject!: (error: Error) => void;
   jest.mocked(database.updateRule).mockReturnValueOnce(new Promise((_resolve, fail) => { reject = fail; }));
+  const header = root.root.findByType(AppModalHeader);
   let save!: Promise<void>;
   await act(async () => { save = root.root.findByType(AppModalActions).props.onPrimaryPress(); });
+  expect(root.root.findByType(AppModalHeader)).toBe(header);
+  expect(header.props.closeDisabled).toBe(true);
   expect(root.root.findByType(AppModalActions).props.primaryDisabled).toBe(true);
   expect(jest.mocked(usePreventRemove)).toHaveBeenLastCalledWith(true, expect.any(Function));
   await act(async () => {
@@ -675,6 +678,8 @@ it('blocks page removal and back while saving the inline editor, then releases a
   expect(mockRouter.back).not.toHaveBeenCalled();
   expect(sample().props.rule.name).toBe('需要调整的规则');
   await act(async () => { reject(new Error('保存失败')); await save; });
+  expect(root.root.findByType(AppModalHeader)).toBe(header);
+  expect(header.props.closeDisabled).toBe(false);
   expect(jest.mocked(usePreventRemove)).toHaveBeenLastCalledWith(false, expect.any(Function));
   await act(async () => { root.root.findByType(AppModalActions).props.onSecondaryPress(); });
   expect(mockRouter.back).toHaveBeenCalledTimes(1);

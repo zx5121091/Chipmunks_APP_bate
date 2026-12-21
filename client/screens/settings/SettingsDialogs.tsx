@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { FlatList, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { AppModalCard } from '@/components/AppModalCard';
 import { AppModalActions } from '@/components/AppModalActions';
@@ -22,21 +22,19 @@ export function DraftArchiveDialog({ styles, archives, selectedId, restoring, er
   onRestore: () => void;
 }) {
   const { theme } = useTheme();
-  const [contentHeight, setContentHeight] = useState<number>();
   const list = useRef<FlatList<IsolatedWorkDraft>>(null);
   useEffect(() => {
     if (error) list.current?.scrollToOffset({ offset: 0, animated: false });
   }, [error]);
   return <AppModalViewport style={styles.updateModalOverlay}>
-    <AppModalCard title="恢复前作业副本" size="list" bodyContentHeight={contentHeight} stretchBody scrollMode="body"
+    <AppModalCard title="恢复前作业副本" size="list" stableListHeight={{ rows: archives.length, layout: 'detailed' }} stretchBody scrollMode="body"
       subtitle="副本不会自动写回业务记录。请先核对单据和实物，再恢复未完成作业。"
-      onClose={restoring ? undefined : onClose}
+      onClose={onClose} closeDisabled={restoring}
       footer={<AppModalActions primaryLabel={restoring ? '正在恢复' : '恢复副本'}
         onPrimaryPress={onRestore} primaryDisabled={restoring || !selectedId}
         secondaryLabel="稍后" secondaryDisabled={restoring} onSecondaryPress={onClose} />}>
       <FlatList ref={list} testID="restore-work-copy-list" style={styles.modalScrollArea} data={archives}
         ListHeaderComponent={error ? <Text accessibilityRole="alert" style={styles.dialogError}>{error}</Text> : null}
-        onContentSizeChange={(_width, height) => setContentHeight(height)}
         scrollEnabled showsVerticalScrollIndicator keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag"
         keyExtractor={item => item.id}
         renderItem={({ item }) => <UiListItem title={formatDateTimeExport(item.createdAt)}

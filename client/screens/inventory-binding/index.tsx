@@ -655,7 +655,7 @@ export default function InventoryBindingScreen() {
         <AppModalViewport style={[styles.modalOverlay, supplierModalMode ? { display: 'none' } : null]}>
           <AppModalCard
             title={editingBinding ? '编辑绑定' : '添加绑定'}
-            onClose={saving ? undefined : () => setModalVisible(false)}
+            onClose={() => setModalVisible(false)} closeDisabled={saving}
             style={styles.modalContent}
             bodyStyle={styles.modalBody}
             size="largeForm"
@@ -667,7 +667,7 @@ export default function InventoryBindingScreen() {
                 secondaryLabel="取消"
                 onSecondaryPress={() => setModalVisible(false)}
                 secondaryDisabled={saving}
-                primaryLabel={saving ? '保存中...' : '保存'}
+                primaryLabel={saving ? '保存中' : '保存'}
                 onPrimaryPress={handleSave}
                 primaryDisabled={saving}
               />

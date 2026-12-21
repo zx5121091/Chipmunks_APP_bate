@@ -314,11 +314,23 @@ describe('label reprint page visit', () => {
         dismissKeyboard.mockRestore();
       }
       expect(text()).toContain('ZAVTXH3KPS.04');
-      jest.mocked(preflightRelabel).mockRejectedValueOnce(Error('第 3 份超宽'));
+      const preflight = defer<void>();
+      jest.mocked(preflightRelabel).mockImplementationOnce(async () => {
+        await preflight.promise;
+        throw new Error('第 3 份超宽');
+      });
+      const closeTarget = () => editor.findAllByType(AppPressable).find(node => node.props.accessibilityLabel === '关闭')!;
+      const initialClose = closeTarget();
       const dismissOnPrint = jest.spyOn(Keyboard, 'dismiss');
       try {
         await act(async () => { buttons('打印 3 份')[0].props.onPress(); });
         expect(dismissOnPrint).toHaveBeenCalledTimes(1);
+        expect(closeTarget()).toBe(initialClose);
+        expect(initialClose.props.disabled).toBe(true);
+        expect(numberInput('DATE')).toBe(field);
+        await act(async () => { preflight.resolve(); });
+        expect(closeTarget()).toBe(initialClose);
+        expect(initialClose.props.disabled).toBe(false);
       } finally {
         dismissOnPrint.mockRestore();
       }
@@ -665,15 +677,224 @@ describe('label reprint page visit', () => {
     expect(stockScanner().props.value).toBe('');
   });
 
+  const sampleStock = (quantity: number): InternalLabelStock => ({
+    accountKey: 'shanghai-chipmunk', warehouseCode: '001', warehouseName: '无锡总仓',
+    inventoryCode: 'IC.00000742.00', inventoryName: '芯片', specification: 'QFN32', quantity,
+  });
+
   const openStock = async (quantity: number) => {
-    const item: InternalLabelStock = { accountKey: 'shanghai-chipmunk', warehouseCode: '001', warehouseName: '无锡总仓',
-      inventoryCode: 'IC.00000742.00', inventoryName: '芯片', specification: 'QFN32', quantity };
+    const item = sampleStock(quantity);
     jest.mocked(queryInternalLabelStock).mockResolvedValue([item]);
     await act(async () => { buttons('新建内部标签')[0].props.onPress(); });
     await act(async () => { root.root.findByType(Modal).props.onShow(); });
     await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: item.inventoryCode } }); });
     return item;
   };
+
+  const internalCardHeight = () => {
+    const card = root.root.findByType(AppModalCard);
+    const surface = card.findAllByType(View).find(node => StyleSheet.flatten(node.props.style)?.overflow === 'hidden')!;
+    return StyleSheet.flatten(surface.props.style).height as number;
+  };
+
+  it('keeps the D6 dialog still across separate header, footer and body measurements, including stale lookup events', async () => {
+    windowDimensionsSpy.mockReturnValue({ width: 349, height: 558, scale: 1.375, fontScale: 1 });
+    const item = sampleStock(10455);
+    jest.mocked(queryInternalLabelStock).mockResolvedValueOnce([item]);
+    await act(async () => { buttons('新建内部标签')[0].props.onPress(); });
+    await act(async () => { root.root.findByType(Modal).props.onShow(); });
+    const viewport = root.root.findByProps({ testID: 'internal-label-viewport' });
+    await act(async () => { viewport.props.onLayout({ nativeEvent: { layout: { height: 522 } } }); });
+    const card = root.root.findByType(AppModalCard);
+    const measure = async (id: string, height: number) => {
+      const section = card.findByProps({ testID: 'app-modal-card-' + id });
+      await act(async () => { section.props.onLayout?.({ nativeEvent: { layout: { height } } }); });
+    };
+    const lookupSize = card.findByType(ScrollView).props.onContentSizeChange;
+    const heights = [internalCardHeight()];
+    await measure('header', 59);
+    await measure('footer', 71);
+    await act(async () => { lookupSize?.(280, 173); });
+    heights.push(internalCardHeight());
+    await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: item.inventoryCode } }); });
+    const quantity = numberInput('每张数量');
+    const formSize = card.findByType(ScrollView).props.onContentSizeChange;
+    await measure('footer', 124);
+    heights.push(internalCardHeight());
+    await act(async () => { formSize(280, 151); });
+    heights.push(internalCardHeight());
+    await act(async () => { lookupSize?.(280, 160); });
+    heights.push(internalCardHeight());
+    expect(heights).toEqual(Array(heights.length).fill(heights[0]));
+
+    const keyboard = root.root.findByType(RelabelKeyboardInsets);
+    await act(async () => { keyboard.props.onChange(192); });
+    const openHeight = internalCardHeight();
+    expect(openHeight).toBe(330);
+    await act(async () => { buttons('全部')[0].props.onPress(); });
+    await act(async () => { formSize(280, 126); });
+    expect(internalCardHeight()).toBe(openHeight);
+    expect(quantity.props.value).toBe('10455');
+    await act(async () => { keyboard.props.onChange(0); });
+    await act(async () => { formSize(280, 151); });
+    expect(internalCardHeight()).toBe(heights[0]);
+    expect(numberInput('每张数量')).toBe(quantity);
+    expect(StyleSheet.flatten(card.parent!.props.style).justifyContent).toBe('flex-start');
+    expect(submitLabelReprint).not.toHaveBeenCalled();
+  });
+
+  it('keeps the manual code focused through a pending lookup and hands it directly to the numeric input', async () => {
+    const pending = defer<InternalLabelStock[]>();
+    const item = sampleStock(10455);
+    jest.mocked(queryInternalLabelStock).mockReturnValueOnce(pending.promise);
+    await act(async () => { buttons('新建内部标签')[0].props.onPress(); });
+    await act(async () => { root.root.findByType(Modal).props.onShow(); });
+    await act(async () => { stockScanner().props.onPressIn(); });
+    const manual = stockScanner();
+    await act(async () => { manual.props.onChangeText(item.inventoryCode); });
+    await act(async () => { root.root.findByType(RelabelKeyboardInsets).props.onChange(170); });
+    const dismiss = jest.spyOn(Keyboard, 'dismiss');
+    try {
+      await act(async () => { manual.props.onActionPress(); });
+      expect(dismiss).not.toHaveBeenCalled();
+      expect(stockScanner()).toBe(manual);
+      expect(manual.props).toMatchObject({ editable: true, showSoftInputOnFocus: true, actionDisabled: true });
+      await act(async () => {
+        manual.props.onChangeText('LATE');
+        manual.props.onSubmitEditing({ nativeEvent: { text: 'LATE' } });
+      });
+      expect(manual.props.value).toBe(item.inventoryCode);
+      expect(queryInternalLabelStock).toHaveBeenCalledTimes(1);
+      await act(async () => { pending.resolve([item]); });
+      expect(dismiss).not.toHaveBeenCalled();
+      expect(stockScanner()).toBeUndefined();
+      expect(numberInput('每张数量').props.autoFocus).toBe(true);
+    } finally { dismiss.mockRestore(); }
+  });
+
+  it('preserves the close slot and dialog height while checking existing packages and asking for separate confirmation', async () => {
+    const pending = defer<boolean>();
+    jest.mocked(findExistingInternalLabelPackage).mockReturnValueOnce(pending.promise);
+    await openStock(100);
+    await act(async () => { buttons('全部')[0].props.onPress(); });
+    const card = root.root.findByType(AppModalCard);
+    const height = internalCardHeight();
+    const closeButton = () => card.findAllByType(AppPressable).find(node => node.props.accessibilityLabel === '关闭');
+    const close = closeButton()!;
+    expect(close).toBeDefined();
+    const print = buttons('确认打印')[0].props.onPress;
+    await act(async () => { print(); print(); });
+    expect(findExistingInternalLabelPackage).toHaveBeenCalledTimes(1);
+    expect(closeButton()).toBe(close);
+    expect(close.props.disabled).toBe(true);
+    await act(async () => { card.props.onClose(); });
+    expect(stockScanner()).toBeUndefined();
+    expect(internalCardHeight()).toBe(height);
+    await act(async () => { pending.resolve(true); });
+    expect(closeButton()).toBe(close);
+    expect(close.props.disabled).toBeFalsy();
+    expect(buttons('确认另建并打印')).toHaveLength(1);
+    expect(card.findByProps({ accessibilityRole: 'alert' })).toBeDefined();
+    expect(internalCardHeight()).toBe(height);
+    expect(createInternalLabelTasks).not.toHaveBeenCalled();
+    expect(submitLabelReprint).not.toHaveBeenCalled();
+  });
+
+  it('keeps the D6 stock and first numeric row in order across keyboard insets, full quantity and the existing-stock notice', async () => {
+    windowDimensionsSpy.mockReturnValue({ width: 349, height: 558, scale: 1.375, fontScale: 1 });
+    jest.mocked(findExistingInternalLabelPackage).mockResolvedValueOnce(true);
+    const item = await openStock(10455);
+    const card = root.root.findByType(AppModalCard);
+    const viewport = root.root.findByProps({ testID: 'internal-label-viewport' });
+    const keyboard = card.parent!.findByType(RelabelKeyboardInsets);
+    const input = numberInput('每张数量');
+    const summary = card.findByProps({ testID: 'internal-label-stock-summary' });
+    const addGroup = buttons('加一组')[0];
+    const assertRow = () => {
+      expect(card.props.title).toBe('新建内部标签');
+      expect(card.findByProps({ testID: 'internal-label-stock-summary' })).toBe(summary);
+      expect(numberInput('每张数量')).toBe(input);
+      expect(card.findByProps({ testID: 'app-modal-card-footer' })).toBeDefined();
+      const fields = card.findByType(ScrollView).findAll(node => node.type === Text || node.type === TextInput);
+      const description = fields.find(node => node.props.children === item.inventoryName + ' · ' + item.specification);
+      if (description) expect(fields.indexOf(description)).toBeGreaterThan(fields.indexOf(input));
+    };
+    await act(async () => { viewport.props.onLayout({ nativeEvent: { layout: { height: 514 } } }); });
+    assertRow();
+    for (const overlap of [170, 192, 204, 195, 193, 204]) {
+      await act(async () => { keyboard.props.onChange(overlap); });
+      expect(internalCardHeight()).toBe(514 - overlap);
+      const footer = card.findByProps({ testID: 'app-modal-card-footer' });
+      expect(footer.findByProps({ label: '加一组' })).toBe(addGroup);
+      expect(StyleSheet.flatten(footer.props.style).paddingTop).toBe(0);
+      assertRow();
+    }
+    await act(async () => { buttons('全部')[0].props.onPress(); });
+    assertRow();
+    await act(async () => { keyboard.props.onChange(0); });
+    const height = internalCardHeight();
+    assertRow();
+    await act(async () => { buttons('确认打印')[0].props.onPress(); });
+    assertRow();
+    expect(internalCardHeight()).toBe(height);
+    expect(input.props.value).toBe('10455');
+    expect(buttons('确认另建并打印')).toHaveLength(1);
+    expect(createInternalLabelTasks).not.toHaveBeenCalled();
+    await act(async () => { input.props.onChangeText('1000'); });
+    assertRow();
+    expect(buttons('确认另建并打印')).toHaveLength(0);
+  });
+
+  it('lets actions scroll with the form in a very short window and pins them again without losing the input', async () => {
+    windowDimensionsSpy.mockReturnValue({ width: 320, height: 480, scale: 1, fontScale: 1.3 });
+    await openStock(100);
+    const card = root.root.findByType(AppModalCard);
+    const viewport = root.root.findByProps({ testID: 'internal-label-viewport' });
+    const input = numberInput('每张数量');
+    const scroll = card.findByType(ScrollView);
+    const keyboard = root.root.findByType(RelabelKeyboardInsets);
+    await act(async () => { input.props.onChangeText('30'); });
+    await act(async () => {
+      viewport.props.onLayout({ nativeEvent: { layout: { height: 436 } } });
+      keyboard.props.onChange(226);
+    });
+    expect(internalCardHeight()).toBe(210);
+    expect(scroll.findByProps({ label: '确认打印' })).toBe(buttons('确认打印')[0]);
+    expect(scroll.findByProps({ label: '取消' })).toBe(buttons('取消')[0]);
+    expect(card.findAllByType(ScrollView)).toHaveLength(1);
+    await act(async () => { keyboard.props.onChange(0); });
+    expect(card.findByType(ScrollView)).toBe(scroll);
+    expect(scroll.findAllByProps({ label: '确认打印' })).toHaveLength(0);
+    expect(buttons('确认打印')).toHaveLength(1);
+    expect(numberInput('每张数量')).toBe(input);
+    expect(input.props.value).toBe('30');
+  });
+
+  it('returns to scanning after a manual lookup failure and ignores a response after closing', async () => {
+    const pending = defer<InternalLabelStock[]>();
+    jest.mocked(queryInternalLabelStock).mockResolvedValueOnce([]).mockResolvedValueOnce([sampleStock(0)])
+      .mockReturnValueOnce(pending.promise);
+    await act(async () => { buttons('新建内部标签')[0].props.onPress(); });
+    await act(async () => { root.root.findByType(Modal).props.onShow(); });
+    const height = internalCardHeight();
+    await act(async () => { stockScanner().props.onPressIn(); });
+    await act(async () => { stockScanner().props.onChangeText('MISSING'); });
+    await act(async () => { stockScanner().props.onActionPress(); });
+    expect(text()).toContain('没有可用的主仓现存量');
+    expect(stockScanner().props).toMatchObject({ value: 'MISSING', showSoftInputOnFocus: false, autoFocus: true });
+    expect(internalCardHeight()).toBe(height);
+    await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: 'EMPTY' } }); });
+    expect(text()).toContain('须为大于 0 的整数');
+    expect(numberInput('每张数量')).toBeUndefined();
+    await act(async () => { buttons('换物料')[0].props.onPress(); });
+    await act(async () => { stockScanner().props.onPressIn(); });
+    await act(async () => { stockScanner().props.onSubmitEditing({ nativeEvent: { text: 'PENDING' } }); });
+    await act(async () => { buttons('取消')[0].props.onPress(); });
+    await act(async () => { pending.resolve([sampleStock(100)]); });
+    expect(root.root.findAllByType(AppModalCard)).toHaveLength(0);
+    expect(scanner().props.editable).toBe(true);
+    expect(createInternalLabelTasks).not.toHaveBeenCalled();
+  });
 
   it('keeps the D6 stock and total rows readable beside content-sized actions', async () => {
     windowDimensionsSpy.mockReturnValue({ width: 349, height: 558, scale: 1.375, fontScale: 1 });
@@ -1130,6 +1351,7 @@ describe('label reprint page visit', () => {
     const body = card.findAllByType(ScrollView)[0];
     expect(body.props.testID).toBe('internal-label-form');
     expect(StyleSheet.flatten(body.props.style)).toMatchObject({ flex: 1, minHeight: 0 });
+    expect(StyleSheet.flatten(body.props.contentContainerStyle).paddingBottom).toBe(Spacing.xs);
     expect(body.props).toMatchObject({ scrollEnabled: true, keyboardDismissMode: 'none', showsVerticalScrollIndicator: true });
     expect(body.findAllByType('Button' as unknown as React.ElementType).some(node => node.props.label === '确认打印')).toBe(false);
     expect(text()).toContain('合计 120 PCS · 12 张');
@@ -1617,6 +1839,33 @@ describe('label reprint page visit', () => {
     await assertRealButtonBounds(buttons('确认打印')[0].props);
   });
 
+  it('keeps the same correction field and disabled close target through a failed quantity change', async () => {
+    const pending = defer<void>();
+    jest.mocked(applyLabelQuantityCorrection).mockImplementationOnce(async () => {
+      await pending.promise;
+      throw new Error('数量修改失败');
+    });
+    await openQuantityDialog();
+    const field = quantityInput();
+    const card = root.root.findByType(AppModalCard);
+    const close = () => card.findAllByType(AppPressable).find(button => button.props.accessibilityLabel === '关闭')!;
+    const target = close();
+    const height = card.props.style.height;
+    await act(async () => { field.props.onChangeText('33'); });
+    await act(async () => { buttons('确认打印')[0].props.onPress(); });
+    expect(close()).toBe(target);
+    expect(target.props.disabled).toBe(true);
+    expect(card.props.style.height).toBe(height);
+    await act(async () => { pending.resolve(); });
+    expect(close()).toBe(target);
+    expect(target.props.disabled).toBe(false);
+    expect(card.props.style.height).toBe(height);
+    expect(quantityInput()).toBe(field);
+    expect(field.props.value).toBe('33');
+    expect(text()).toContain('数量修改失败');
+    expect(submitLabelReprint).not.toHaveBeenCalled();
+  });
+
   it('keeps quantity actions above the D6 keyboard and retains the first digit without submitting', async () => {
     windowDimensionsSpy.mockReturnValue({ width: 349, height: 558, scale: 1.375, fontScale: 1 });
     const model = 'APM32F030C8T6'.repeat(5);
@@ -1628,10 +1877,20 @@ describe('label reprint page visit', () => {
     const viewport = root.root.findByType(AppModalViewport);
     const card = root.root.findByType(AppModalCard);
     const scroll = card.findByType(ScrollView);
+    const frame = viewport.findByProps({ testID: 'label-quantity-frame' });
+    const frameHeight = () => StyleSheet.flatten(frame.props.style).height;
+    const initialHeight = frameHeight();
     const padding = () => StyleSheet.flatten(viewport.props.style).paddingBottom;
+    const bottom = padding();
+    expect(frame.findByType(RelabelKeyboardInsets)).toBe(insets);
+    expect(card.findAllByType(RelabelKeyboardInsets)).toHaveLength(0);
     await act(async () => { input.props.onChangeText('3'); });
-    await act(async () => { insets.props.onChange(204); });
-    expect(padding()).toBe(204 + Spacing.sm);
+    for (const overlap of [170, 192, 204]) {
+      await act(async () => { insets.props.onChange(overlap); });
+      expect(padding()).toBe(bottom);
+      expect(frameHeight()).toBe(initialHeight);
+      expect(card.props.style.height).toBeCloseTo(initialHeight - overlap - Spacing.sm);
+    }
     await act(async () => {
       viewport.findByProps({ testID: 'app-modal-viewport' }).props.onLayout({ nativeEvent: { layout: { height: 558 - 24 - padding() } } });
       scroll.props.onContentSizeChange(280, 350);
@@ -1646,16 +1905,19 @@ describe('label reprint page visit', () => {
     const traceIndex = fields.findIndex(node => [node.props.children].flat().join('').includes(trace));
     expect(fields.indexOf(input)).toBeGreaterThanOrEqual(0);
     expect(traceIndex).toBeGreaterThan(fields.indexOf(input));
+    expect(fields.indexOf(modelText())).toBeGreaterThan(fields.indexOf(input));
     expect(quantityInput()).toBe(input);
     expect(quantityInput().props.value).toBe('3');
     await act(async () => { insets.props.onChange(0); });
-    expect(padding()).toBe(Math.max(Spacing.md, 20));
+    expect(padding()).toBe(bottom);
+    expect(frameHeight()).toBe(initialHeight);
+    expect(card.props.style.height).toBe(initialHeight);
     expect(modelText().props.numberOfLines).toBeUndefined();
     expect(quantityInput()).toBe(input);
     expect(submitLabelReprint).not.toHaveBeenCalled();
   });
 
-  it('sizes the quantity form to its contents and lets the whole card scroll in a short window', async () => {
+  it('keeps the quantity frame fixed through validation and scrolls to actions in a short window', async () => {
     await openQuantityDialog();
     expect(root.root.findAllByType(KeyboardAvoidingView)).toHaveLength(0);
     await act(async () => { quantityInput().props.onChangeText('350'); });
@@ -1663,14 +1925,24 @@ describe('label reprint page visit', () => {
     const viewport = root.root.findByProps({ testID: 'app-modal-viewport' });
     await act(async () => { viewport.props.onLayout({ nativeEvent: { layout: { height: 240 } } }); });
     const card = root.root.findByType(AppModalCard);
-    expect(card.props.style.height).toBeUndefined();
+    expect(card.props.style.height).toBe(240);
+    for (const value of ['', '0', '1', '350']) {
+      await act(async () => { originalInput.props.onChangeText(value); });
+      expect(card.props.style.height).toBe(240);
+      expect(quantityInput()).toBe(originalInput);
+    }
     expect(card.props.stretchBody).toBeUndefined();
     expect(card.props.scrollMode).toBeUndefined();
     expect(card.findAllByType(ScrollView)).toHaveLength(1);
     const scroll = card.findByType(ScrollView);
     expect(scroll.props.testID).toBe('app-modal-card-scroll');
-    await act(async () => { scroll.props.onContentSizeChange(280, 370); });
+    await act(async () => {
+      card.findByProps({ testID: 'app-modal-card-header' }).props.onLayout({ nativeEvent: { layout: { height: 92 } } });
+      card.findByProps({ testID: 'app-modal-card-footer' }).props.onLayout({ nativeEvent: { layout: { height: 80 } } });
+      scroll.props.onContentSizeChange(280, 370);
+    });
     expect(scroll.props.scrollEnabled).toBe(true);
+    expect(scroll.findByProps({ testID: 'app-modal-card-footer' })).toBeDefined();
     const form = card.findByProps({ testID: 'label-quantity-form' });
     expect(StyleSheet.flatten(form.props.style).flex).toBeUndefined();
     expect(form.findAllByType(ScrollView)).toHaveLength(0);
@@ -1688,7 +1960,7 @@ describe('label reprint page visit', () => {
     await openQuantityDialog();
     const viewport = root.root.findByProps({ testID: 'app-modal-viewport' });
     await act(async () => { viewport.props.onLayout({ nativeEvent: { layout: { height: 240 } } }); });
-    expect(root.root.findByType(AppModalCard).props.style.height).toBeUndefined();
+    expect(root.root.findByType(AppModalCard).props.style.height).toBe(240);
 
     await act(async () => { buttons('取消')[0].props.onPress(); });
     await act(async () => { await jest.advanceTimersByTimeAsync(220); });

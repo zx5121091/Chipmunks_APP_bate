@@ -1,4 +1,5 @@
 import { StyleSheet } from 'react-native';
+import { APP_MODAL_STABLE_LIST_MAX_HEIGHT } from '@/constants/modal';
 import { BorderRadius, BorderWidth, getStatusTextColors, Spacing, Typography, withAlpha, type Theme } from '@/constants/theme';
 import { getUiSurface, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
 import { MIN_TOUCH_TARGET } from '@/utils/responsive';
@@ -36,8 +37,11 @@ export const createStyles = (theme: Theme) => StyleSheet.create({
   emptyDescription: { ...Typography.small, color: theme.textMuted, textAlign: 'center' },
   modalOverlay: { flex: 1, backgroundColor: theme.overlay, justifyContent: 'center', alignItems: 'center', padding: Spacing.md },
   modalViewport: { flex: 1, width: '100%', minHeight: 0, justifyContent: 'center', alignItems: 'center' },
+  internalLabelViewport: { maxHeight: APP_MODAL_STABLE_LIST_MAX_HEIGHT, justifyContent: 'flex-start' },
   modalBody: { minHeight: 0, flexShrink: 1 },
-  quantityBody: { minHeight: 0, flexShrink: 1, paddingTop: Spacing.xs, paddingBottom: Spacing.xs },
+  quantityBody: { minHeight: 0, flexShrink: 1, paddingTop: Spacing.xs, paddingBottom: 0 },
+  stockBody: { paddingTop: 0 },
+  quantityContent: { gap: Spacing.xs, paddingBottom: Spacing.xs },
   taskScroll: { flex: 1, minHeight: 0 },
   taskList: { gap: Spacing.xs },
   taskCard: { paddingHorizontal: Spacing.sm, paddingVertical: Spacing.xs, gap: 2, elevation: 0, shadowOpacity: 0 },

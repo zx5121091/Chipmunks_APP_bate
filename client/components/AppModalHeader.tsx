@@ -1,6 +1,6 @@
 import { AppPressable as TouchableOpacity } from '@/components/AppPressable';
 
-import { Text, View } from 'react-native';
+import { Text, View, useWindowDimensions } from 'react-native';
 import { AppIcon } from '@/components/AppIcon';
 import { useTheme } from '@/hooks/useTheme';
 import { Spacing, Typography } from '@/constants/theme';
@@ -9,12 +9,16 @@ import { MIN_TOUCH_TARGET } from '@/utils/responsive';
 interface AppModalHeaderProps {
   title: string;
   subtitle?: string;
+  subtitleLines?: number;
   compact?: boolean;
   onClose?: () => void;
+  closeDisabled?: boolean;
 }
 
-export function AppModalHeader({ title, subtitle, compact, onClose }: AppModalHeaderProps) {
+export function AppModalHeader({ title, subtitle, subtitleLines, compact, onClose, closeDisabled }: AppModalHeaderProps) {
   const { theme } = useTheme();
+  const { fontScale } = useWindowDimensions();
+  const subtitleLineHeight = 18;
 
   return (
     <View
@@ -30,18 +34,22 @@ export function AppModalHeader({ title, subtitle, compact, onClose }: AppModalHe
         <Text style={{ ...Typography.title, color: theme.textPrimary }}>{title}</Text>
         {subtitle ? (
           <Text
+            numberOfLines={subtitleLines}
+            accessibilityLabel={subtitleLines ? subtitle : undefined}
             style={{
               ...Typography.caption,
               color: theme.textSecondary,
               marginTop: 4,
-              lineHeight: 18,
+              lineHeight: subtitleLineHeight,
+              ...(subtitleLines ? { height: Math.ceil(subtitleLineHeight * fontScale) * subtitleLines, includeFontPadding: false } : null),
             }}
           >
             {subtitle}
           </Text>
         ) : null}
       </View>
-      {onClose ? (
+      {/* Keep the same touch target when a busy flow temporarily blocks closing. */}
+      {onClose || closeDisabled ? (
         <TouchableOpacity
           style={{
             width: MIN_TOUCH_TARGET,
@@ -52,9 +60,11 @@ export function AppModalHeader({ title, subtitle, compact, onClose }: AppModalHe
           activeOpacity={0.86}
           accessibilityLabel="关闭"
           accessibilityRole="button"
-          onPress={onClose}
+          accessibilityState={{ disabled: !!closeDisabled }}
+          disabled={closeDisabled}
+          onPress={closeDisabled ? undefined : onClose}
         >
-          <AppIcon name="x" size={20} color={theme.textSecondary} />
+          <AppIcon name="x" size={20} color={closeDisabled ? theme.textMuted : theme.textSecondary} />
         </TouchableOpacity>
       ) : null}
     </View>

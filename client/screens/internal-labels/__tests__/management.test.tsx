@@ -341,8 +341,12 @@ it('uses the correction workflow only when the quantity changed and leaves activ
   await act(async () => { quantityField.props.onChangeText('1'); });
   const keyboard = root.root.findByType(RelabelKeyboardInsets);
   const viewport = root.root.findByType(AppModalViewport);
+  const frame = viewport.findByProps({ testID: 'label-quantity-frame' });
+  const originalHeight = StyleSheet.flatten(frame.props.style).height;
+  const overlay = StyleSheet.flatten(viewport.props.style);
   await act(async () => { keyboard.props.onChange(204); });
-  expect(StyleSheet.flatten(viewport.props.style).paddingBottom).toBeGreaterThan(204);
+  expect(StyleSheet.flatten(viewport.props.style)).toEqual(overlay);
+  expect(StyleSheet.flatten(frame.props.style).height).toBe(originalHeight);
   expect(viewport.findByProps({ testID: 'app-modal-card-footer' }).findAllByType(UiToolbarButton))
     .toEqual([button('取消'), button('确认打印')]);
   await act(async () => { jest.advanceTimersByTime(500); });
@@ -351,7 +355,9 @@ it('uses the correction workflow only when the quantity changed and leaves activ
   await act(async () => { input().props.onChangeText('12'); });
   await act(async () => { button('确认打印').props.onPress(); });
   expect(submitLabelReprint).not.toHaveBeenCalled();
+  expect(StyleSheet.flatten(frame.props.style).height).toBe(originalHeight);
   await act(async () => { keyboard.props.onChange(0); });
+  expect(StyleSheet.flatten(frame.props.style).height).toBe(originalHeight);
   expect(input()).toBe(quantityField);
   await act(async () => { input().props.onChangeText('10'); });
   await act(async () => { button('确认打印').props.onPress(); });

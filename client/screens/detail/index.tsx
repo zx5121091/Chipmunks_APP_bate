@@ -11,6 +11,7 @@ import { useTheme } from '@/hooks/useTheme';
 import { useSafeRouter, useSafeSearchParams } from '@/hooks/useSafeRouter';
 import { Screen } from '@/components/Screen';
 import { AppModalCard } from '@/components/AppModalCard';
+import { AppModalError } from '@/components/AppModalError';
 import { AppModalViewport } from '@/components/AppModalViewport';
 import { AppModalActions } from '@/components/AppModalActions';
 import { AppFormField } from '@/components/AppFormField';
@@ -437,8 +438,8 @@ ${remarksContent ? `备注: ${remarksContent}\n` : ''}原始内容: ${record.raw
         }}>{notesEditorVisible ? <>
           <AppModalViewport style={styles.modalOverlay}>
             <AppModalCard title="补充退货备注" size="auto"
-              onClose={notesSaving ? undefined : () => setNotesEditorVisible(false)}
-              footer={<AppModalActions primaryLabel={notesSaving ? '保存中...' : '保存'}
+              onClose={() => setNotesEditorVisible(false)} closeDisabled={notesSaving}
+              footer={<AppModalActions primaryLabel={notesSaving ? '保存中' : '保存'}
                 onPrimaryPress={() => { void saveReturnNotes(); }} primaryDisabled={notesSaving}
                 secondaryLabel="关闭" onSecondaryPress={() => setNotesEditorVisible(false)} secondaryDisabled={notesSaving}
                 containerStyle={styles.modalActions} />}>
@@ -447,7 +448,7 @@ ${remarksContent ? `备注: ${remarksContent}\n` : ''}原始内容: ${record.raw
                     value={notesDraft} onChangeText={setNotesDraft} editable={!notesSaving}
                     placeholder="填写本笔退货的补充说明" placeholderTextColor={theme.textMuted} multiline />
                 </AppFormField>
-                {notesSaveError ? <Text style={[styles.fieldValueLong, { color: theme.error }]}>{notesSaveError}</Text> : null}
+                <AppModalError message={notesSaveError} style={{ ...styles.fieldValueLong, color: theme.error }} />
             </AppModalCard>
           </AppModalViewport>
         </> : null}</Modal>}

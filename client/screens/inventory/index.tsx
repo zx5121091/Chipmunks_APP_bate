@@ -13,6 +13,7 @@ import { Spacing, Typography, type Theme } from '@/constants/theme';
 import { Screen } from '@/components/Screen';
 import { AppModalActions } from '@/components/AppModalActions';
 import { AppModalCard } from '@/components/AppModalCard';
+import { AppModalError } from '@/components/AppModalError';
 import { AppModalViewport } from '@/components/AppModalViewport';
 import { AppFormField } from '@/components/AppFormField';
 import { IntegerInput } from '@/components/IntegerInput';
@@ -180,7 +181,7 @@ const createQuantityModalStyles = (theme: Theme) => ({
     marginTop: 0,
   },
   quantityInput: { minHeight: MIN_TOUCH_TARGET },
-  quantityError: { ...Typography.formHint, color: theme.error, marginTop: Spacing.xs },
+  quantityError: { ...Typography.formHint, color: theme.error },
 });
 
 export default function InventoryScreen() {
@@ -1762,9 +1763,7 @@ export default function InventoryScreen() {
                     placeholder={ACTUAL_QUANTITY_HINT}
                     returnKeyType="done"
                   />
-                  {quantityError ? (
-                    <Text accessibilityRole="alert" style={quantityModalStyles.quantityError}>{quantityError}</Text>
-                  ) : null}
+                  <AppModalError message={quantityError} style={quantityModalStyles.quantityError} />
                 </AppFormField>
               )}
             </AppModalCard>

@@ -206,6 +206,7 @@ it('prevents repeated assignment and every close route while the save is pending
   await act(async () => { save(); save(); });
   expect(database.assignInventoryBindingSupplier).toHaveBeenCalledTimes(1);
   expect(card().props.onClose).toBeUndefined();
+  expect(card().props.closeDisabled).toBe(true);
   expect(footer().props.primaryDisabled).toBe(true);
   expect(footer().props.secondaryDisabled).toBe(true);
   expect(button('清空可分配供应商搜索').props.disabled).toBe(true);
@@ -479,12 +480,14 @@ it('shows loading and prevents mutation or selection until the supplier list has
   await mount('manage');
   expect(root!.root.findByType(AppEmptyState).props).toMatchObject({ loading: true, title: '正在读取供应商' });
   expect(card().props).toMatchObject({ size: 'list', stableListHeight: true, scrollMode: 'body' });
-  expect(card().props.bodyContentHeight).toBeUndefined();
+  const loadingCard = card();
   expect(tool('添加').props.disabled).toBe(true);
   await type('供应商名称', '新供应商');
   await pressTool('添加');
   expect(database.addInventorySupplier).not.toHaveBeenCalled();
   await act(async () => { pending.resolve(suppliers); });
+  expect(card()).toBe(loadingCard);
+  expect(card().props).toMatchObject({ stableListHeight: true, scrollMode: 'body' });
   expect(tool('添加').props.disabled).toBe(false);
   expect(renderedOptions()).toHaveLength(2);
 });
@@ -527,6 +530,7 @@ it('prevents repeated save and all close routes while adding', async () => {
   expect(tool('添加').props.disabled).toBe(true);
   expect(input('供应商名称').props.editable).toBe(false);
   expect(card().props.onClose).toBeUndefined();
+  expect(card().props.closeDisabled).toBe(true);
   expect(footer().props.primaryDisabled).toBe(true);
   await act(async () => { close(); footer().props.onPrimaryPress(); input('供应商名称').props.onSubmitEditing(); });
   expect(onClose).not.toHaveBeenCalled();

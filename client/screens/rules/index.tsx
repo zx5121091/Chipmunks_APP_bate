@@ -1287,7 +1287,7 @@ export default function RulesScreen() {
                     : '添加规则'
                   : EDITOR_SECTIONS[editorSection]
               }
-              onClose={editorFlow.headerClose}
+              onClose={editorFlow.headerClose} closeDisabled={editorFlow.busy}
             />
           </View>
         </View>
@@ -1902,7 +1902,7 @@ export default function RulesScreen() {
               secondaryLabel="取消"
               onSecondaryPress={() => editorFlow.back()}
               secondaryDisabled={saving}
-              primaryLabel={saving ? '保存中...' : '保存'}
+              primaryLabel={saving ? '保存中' : '保存'}
               onPrimaryPress={handleSaveRule}
               primaryDisabled={saving}
             />
@@ -1939,7 +1939,7 @@ export default function RulesScreen() {
           <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}
             safeAreaEdges={['top', 'left', 'right']} disableAutoScroll>
             <View style={styles.ruleEditorHeader}>
-              <AppModalHeader title="编辑规则" onClose={editorFlow.headerClose} />
+              <AppModalHeader title="编辑规则" onClose={editorFlow.headerClose} closeDisabled={editorFlow.busy} />
             </View>
             <View style={styles.emptyContainer}>
               {loading ? <ActivityIndicator accessibilityLabel="正在加载解析规则" color={theme.primary} /> : null}

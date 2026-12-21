@@ -46,6 +46,24 @@ it.each(['compact', 'form', 'largeForm', 'list', 'auto'] as const)('caps %s card
   if (size !== 'auto' && size !== 'list') expect(cardStyle().height).toBeLessThanOrEqual(248);
 });
 
+it('uses the actual overlay insets before the first layout and still honors a smaller native frame', async () => {
+  dimensions = { width: 320, height: 480, scale: 2, fontScale: 1.3 };
+  await act(async () => {
+    root = TestRenderer.create(
+      <AppModalViewport style={[{ padding: 16 }, { paddingVertical: 12, paddingTop: 24 }]}>
+        <AppModalCard title="编辑仓库"><TextInput /></AppModalCard>
+      </AppModalViewport>,
+    );
+  });
+  const input = root!.root.findByType(TextInput);
+  expect(cardStyle().maxHeight).toBe(444);
+  await layout(444);
+  expect(cardStyle().maxHeight).toBe(444);
+  await layout(221);
+  expect(cardStyle().maxHeight).toBe(221);
+  expect(root!.root.findByType(TextInput)).toBe(input);
+});
+
 it('has no keyboard avoidance wrapper while still responding to physical window resizing', async () => {
   await act(async () => { root = TestRenderer.create(form()); });
   const preferredHeight = cardStyle().height;
@@ -243,32 +261,58 @@ it('gives the list preset a definite body viewport and keeps default card sizing
 });
 
 it('keeps short list dialogs compact while capping long content to the available viewport', async () => {
-  const list = (height: number) => <AppModalViewport style={{ flex: 1 }}>
-    <AppModalCard title="标签任务" size="list" scrollMode="body" bodyContentHeight={height}>
+  const list = (rows: number) => <AppModalViewport style={{ flex: 1 }}>
+    <AppModalCard title="选择仓库" size="list" compactHeader scrollMode="body" stableListHeight={{ rows, layout: 'compact' }}
+      footer={<Text>关闭</Text>}>
       <ScrollView style={{ flex: 1, minHeight: 0 }}><Text>任务</Text></ScrollView>
     </AppModalCard>
   </AppModalViewport>;
-  await act(async () => { root = TestRenderer.create(list(90)); });
-  await measureSection('app-modal-card-header', 80);
+  await act(async () => { root = TestRenderer.create(list(2)); });
+  for (const id of ['app-modal-card-header', 'app-modal-card-footer']) {
+    expect(card().findByProps({ testID: id }).props.onLayout).toBeUndefined();
+  }
   const compactHeight = cardStyle().height;
   expect(compactHeight).toBeGreaterThan(90);
   expect(compactHeight).toBeLessThan(300);
-  await act(async () => { root!.update(list(900)); });
+  await layout(600);
+  expect(cardStyle().height).toBe(compactHeight);
+  await act(async () => { root!.update(list(20)); });
   expect(cardStyle().height).toBeGreaterThan(compactHeight);
   expect(cardStyle().height).toBeLessThanOrEqual(cardStyle().maxHeight);
   await layout(240);
   expect(cardStyle()).toMatchObject({ height: 240, maxHeight: 240 });
 });
 
+it('fills the bounded viewport for a large-text form without resizing to content or replacing its input', async () => {
+  const dialog = (height: number) => (
+    <AppModalViewport style={{ flex: 1 }}>
+      <AppModalCard title="新建内部标签" size="list" stableListHeight="available" scrollMode="body"
+        style={{ maxHeight: 480 }} footer={<Text>确认打印</Text>}>
+        <ScrollView><TextInput /><View style={{ height }} /></ScrollView>
+      </AppModalCard>
+    </AppModalViewport>
+  );
+  await act(async () => { root = TestRenderer.create(dialog(100)); });
+  const input = root!.root.findByType(TextInput);
+  expect(cardStyle().height).toBe(480);
+  await act(async () => { root!.update(dialog(800)); });
+  expect(cardStyle().height).toBe(480);
+  for (const height of [300, 0, 520]) {
+    await layout(height);
+    expect(cardStyle().height).toBe(Math.min(480, height));
+    expect(root!.root.findByType(TextInput)).toBe(input);
+  }
+});
+
 it('keeps the stable list frame sized to the window throughout loading and refresh', async () => {
   const suppliers = Array.from({ length: 18 }, (_, index) => `供应商${index + 1}`);
-  const dialog = (status: string, rows: string[], measuredHeight?: number) => (
+  const dialog = (status: string, rows: string[], rowHeight?: number) => (
     <AppModalViewport style={{ flex: 1 }}>
       <AppModalCard title="维护供应商" subtitle={status || undefined} size="list" stableListHeight scrollMode="body"
-        bodyContentHeight={measuredHeight} footer={<Text>完成</Text>}>
+        footer={<Text>完成</Text>}>
         <FlatList data={rows} style={{ flex: 1, minHeight: 0 }}
-          ListEmptyComponent={<Text>{status}</Text>}
-          renderItem={({ item }) => <Text>{item}</Text>} />
+          ListEmptyComponent={<Text style={{ height: rowHeight }}>{status}</Text>}
+          renderItem={({ item }) => <Text style={{ height: rowHeight }}>{item}</Text>} />
       </AppModalCard>
     </AppModalViewport>
   );

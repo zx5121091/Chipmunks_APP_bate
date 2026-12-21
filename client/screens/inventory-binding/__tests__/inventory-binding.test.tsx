@@ -367,10 +367,18 @@ it.each([
 });
 
 it('shows the actual binding validation failure and keeps the form for correction', async () => {
-  jest.mocked(database.addInventoryBinding).mockRejectedValueOnce(new Error('该型号及版本已关联销售退货，不能更改存货编码'));
+  let fail!: (error: Error) => void;
+  jest.mocked(database.addInventoryBinding).mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
   await pressTool('新增');
   await fillBinding();
+  const card = visibleModals()[0].findByType(AppModalCard);
+  const field = card.findAllByType(AppFormField)[0];
   await act(async () => { root.root.findByType(AppModalActions).props.onPrimaryPress(); });
+  expect(card.props.closeDisabled).toBe(true);
+  expect(card.findAllByType(AppFormField)[0]).toBe(field);
+  await act(async () => { fail(new Error('该型号及版本已关联销售退货，不能更改存货编码')); });
+  expect(card.props.closeDisabled).toBe(false);
+  expect(card.findAllByType(AppFormField)[0]).toBe(field);
   expect(useCustomAlert().showError).toHaveBeenCalledWith('该型号及版本已关联销售退货，不能更改存货编码');
   expect(root.root.findAllByType(AppFormField)).toHaveLength(5);
 });

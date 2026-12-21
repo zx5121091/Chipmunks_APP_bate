@@ -10,6 +10,7 @@ import { UiToolbarButton } from '@/components/UiRedesign';
 import { WarehouseChoice } from '@/components/WarehouseChoice';
 import { WarehouseScanInput } from '@/components/WarehouseScanInput';
 import { notifyAccountSwitch } from '@/components/WarehouseWorkPanel';
+import { APP_MODAL_STABLE_LIST_MAX_HEIGHT } from '@/constants/modal';
 import { Spacing } from '@/constants/theme';
 import { ERP_ACCOUNTS, isErpAccountAvailable, type ErpAccountKey } from '@/utils/erpAccounts';
 import { feedbackPrintResult, feedbackQueryFailed } from '@/utils/feedback';
@@ -29,6 +30,10 @@ type Props = {
   onPrint: (stock: InternalLabelStock, quantities: number[], allowExistingStock: boolean) => Promise<string | undefined>;
 };
 
+function hasUsableQuantity(stock: InternalLabelStock | null) {
+  return stock !== null && Number.isSafeInteger(stock.quantity) && stock.quantity > 0;
+}
+
 export function InternalLabelForm({ styles, overlayPadding, modalHeight, accountKey, onAccountChange, onClose, onPrint }: Props) {
   const { fontScale } = useWindowDimensions();
   const { showToast, ToastContainer } = useToast({ bottom: Spacing.sm });
@@ -43,7 +48,6 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, account
   const [printing, setPrinting] = useState(false);
   const [error, setError] = useState('');
   const [existing, setExisting] = useState(false);
-  const [bodyHeight, setBodyHeight] = useState<number>();
   const [viewportHeight, setViewportHeight] = useState<number>();
   const [keyboardOverlap, setKeyboardOverlap] = useState(0);
   const formScroll = useRef<ScrollView>(null);
@@ -60,19 +64,24 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, account
   }, []);
 
   const allocation = calculateAllocation(packages, stock?.quantity ?? 0);
-  const stockValid = Number.isSafeInteger(stock?.quantity) && (stock?.quantity ?? 0) > 0;
+  const stockValid = hasUsableQuantity(stock);
   const canPrint = allocation.ready;
   const accountName = ERP_ACCOUNTS.find(account => account.key === accountKey)?.name;
   const stockInfo = `${accountName} · 现存 ${stock && Number.isFinite(stock.quantity) ? stock.quantity : '—'}`;
   const busy = querying || printing;
+  const largeText = fontScale > 1.15;
   // Give the longer explicit override a full row instead of shrinking its label.
-  const stackFooterActions = existing || (fontScale > 1.15 && !keyboardOverlap);
+  const stackFooterActions = existing || (largeText && !keyboardOverlap);
   const footerActionStyle = [styles.correctionAction, stackFooterActions && styles.stackedCorrectionAction];
-  const cardMaxHeight = Math.min(modalHeight, Math.max(0, (viewportHeight ?? modalHeight) - keyboardOverlap));
-  const shortWindow = cardMaxHeight < 320 || (keyboardOverlap > 0 && fontScale > 1.15);
-  // In a shorter dialog use the title area for the stock, so the numeric row stays first.
+  const frameHeight = viewportHeight ?? APP_MODAL_STABLE_LIST_MAX_HEIGHT;
+  const cardMaxHeight = Math.min(modalHeight, Math.max(0, frameHeight - keyboardOverlap));
+  // Keep stock, inputs and "加一组" in place through the D6's typical 310–330 dp keyboard viewport.
+  const shortWindow = cardMaxHeight < 305 || (largeText && (keyboardOverlap > 0 || cardMaxHeight < 420));
   const compactEntry = stockValid && keyboardOverlap > 0 && shortWindow;
-  const compactNotice = existing && cardMaxHeight < 430;
+  const compactFooter = stockValid && keyboardOverlap > 0 && !shortWindow && !existing;
+  const compactNotice = existing && (cardMaxHeight < 460 || largeText);
+  // In very short windows even the pinned controls can crowd out the focused input.
+  const scrollActions = Math.min(modalHeight, frameHeight) < 320 || cardMaxHeight < (largeText ? 260 : 240);
 
   function resetConfirmation() {
     setExisting(false);
@@ -126,21 +135,25 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, account
     if (!scannerReady || selectingQuantity.current || !requestedCode || queryingRef.current || printingRef.current) return;
     queryingRef.current = true;
     setQuerying(true);
-    setManualEntry(false);
     setInventoryCode(requestedCode);
     clearQuery();
-    Keyboard.dismiss();
     try {
       const result = await readStock(requestedCode);
-      if (mountedRef.current) selectStock(result);
+      if (!mountedRef.current) return;
+      if (!hasUsableQuantity(result)) Keyboard.dismiss();
+      selectStock(result);
     } catch (cause) {
       if (mountedRef.current) {
+        Keyboard.dismiss();
         setError(cause instanceof Error ? cause.message : '查询 ERP 现存量失败');
         void feedbackQueryFailed();
       }
     } finally {
       queryingRef.current = false;
-      if (mountedRef.current) setQuerying(false);
+      if (mountedRef.current) {
+        setManualEntry(false);
+        setQuerying(false);
+      }
     }
   }
 
@@ -208,10 +221,10 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, account
           }} />)}
       </View>
       <Text style={styles.formLabel}>存货编码</Text>
-      {/* Remount on touch to open the keyboard even if the hardware scanner already owns focus. */}
+      {/* Keep the manual input focused until the numeric input takes over. The query guard rejects late edits/submits. */}
       <WarehouseScanInput key={manualEntry ? 'manual' : 'scan'} value={inventoryCode}
         accessibilityLabel="存货编码" placeholder="扫描或输入存货编码" active focusInModal
-        autoFocus={scannerReady} editable={scannerReady && !busy}
+        autoFocus={scannerReady} editable={scannerReady && !printing && (!querying || manualEntry)}
         showSoftInputOnFocus={manualEntry} autoCapitalize="none" returnKeyType="search"
         {...(manualEntry ? selectExistingTextOnFocus(inventoryCode) : { selectTextOnFocus: true })}
         containerProps={{ style: styles.internalScanner }}
@@ -254,13 +267,11 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, account
         </AppPressable>
         {changeStock}
       </View>
-      {detailsOpen ? <View style={styles.labelSummary}>
+      {detailsOpen && <View style={styles.labelSummary}>
         <Text style={styles.detail}>实际仓库：{stock.warehouseName}</Text>
         <Text style={styles.detail}>存货名称：{stock.inventoryName || '—'}</Text>
         <Text style={styles.detail}>规格型号：{stock.specification || '—'}</Text>
-      </View> : !keyboardOverlap && !compactNotice && <Text style={styles.detail} numberOfLines={1}>
-        {[stock.inventoryName, stock.specification].filter(Boolean).join(' · ')}
-      </Text>}
+      </View>}
       {!stockValid && <Text style={styles.correctionError}>该仓库的 ERP 现存量须为大于 0 的整数才能建标。</Text>}
     </View>
   );
@@ -337,40 +348,45 @@ export function InternalLabelForm({ styles, overlayPadding, modalHeight, account
     <AppModal transparent visible animationType="fade" onShow={() => setScannerReady(true)}
       onRequestClose={() => keyboardOverlap > 0 ? Keyboard.dismiss() : close()}>
       <View testID="internal-label-overlay" style={[styles.modalOverlay, overlayPadding]}>
-        <View style={styles.modalViewport} testID="internal-label-viewport" onLayout={({ nativeEvent }) => {
+        {/* Keep the top edge and IME probe fixed. Only the card's lower edge follows the keyboard. */}
+        <View style={[styles.modalViewport, styles.internalLabelViewport]} testID="internal-label-viewport" onLayout={({ nativeEvent }) => {
           setViewportHeight(nativeEvent.layout.height);
         }}>
-          <View style={[styles.modalViewport, { marginBottom: keyboardOverlap }]}>
-            <AppModalCard title={compactEntry && stock ? stock.inventoryCode : '新建内部标签'}
-              subtitle={compactEntry ? stockInfo : lastReceipt || undefined} compactHeader size="list"
-              bodyContentHeight={bodyHeight} stretchBody scrollMode="body" bodyStyle={stock ? styles.quantityBody : styles.modalBody}
-              style={{ maxHeight: cardMaxHeight }} onClose={printing ? undefined : close} footer={footer}>
-              {/* A fresh scroll view for each step drops the previous offset and the scanner's native focus. */}
-              <ScrollView key={stock ? 'quantity' : 'lookup'} ref={formScroll} style={styles.taskScroll}
-                contentContainerStyle={stock ? styles.labelSummary : styles.correctionContent}
-                testID="internal-label-form" keyboardShouldPersistTaps="handled" scrollEnabled
-                showsVerticalScrollIndicator keyboardDismissMode="none"
-                onScrollBeginDrag={() => { revealAddedGroup.current = false; }}
-                onContentSizeChange={(_width, height) => {
-                  setBodyHeight(height);
-                  if (stock && revealAddedGroup.current) {
-                    revealAddedGroup.current = false;
-                    // Short windows place secondary actions after the inputs. Let native focus reveal the new input there.
-                    if (!compactEntry) formScroll.current?.scrollToEnd({ animated: false });
-                  }
-                }}>
-                {stock ? <>
-                  {!compactEntry && summary}
-                  {groups}
-                  {shortWindow && !existing && <View style={[styles.packageRow, compactEntry && styles.compactGroupActions]}>
-                    {compactEntry && changeStock}
-                    {addGroupButton}
-                  </View>}
-                </> : lookup}
-              </ScrollView>
-              <ToastContainer />
-            </AppModalCard>
-          </View>
+          <AppModalCard title={compactEntry && stock ? stock.inventoryCode : '新建内部标签'}
+            subtitle={compactEntry ? stockInfo : lastReceipt || undefined} compactHeader size="list"
+            stableListHeight={largeText ? 'available' : true} stretchBody scrollMode="body"
+            compactFooter={compactFooter}
+            bodyStyle={stock ? [styles.quantityBody, !largeText && !compactEntry && styles.stockBody] : styles.modalBody}
+            style={{ maxHeight: cardMaxHeight }} onClose={close} closeDisabled={printing} footer={scrollActions ? null : footer}>
+            {/* A fresh scroll view for each step drops the previous offset and the scanner's native focus. */}
+            <ScrollView key={stock ? 'quantity' : 'lookup'} ref={formScroll} style={styles.taskScroll}
+              contentContainerStyle={stock ? styles.quantityContent : styles.correctionContent}
+              testID="internal-label-form" keyboardShouldPersistTaps="handled" scrollEnabled
+              showsVerticalScrollIndicator keyboardDismissMode="none"
+              onScrollBeginDrag={() => { revealAddedGroup.current = false; }}
+              onContentSizeChange={() => {
+                if (stock && revealAddedGroup.current) {
+                  revealAddedGroup.current = false;
+                  // Short windows place secondary actions after the inputs. Let native focus reveal the new input there.
+                  if (!shortWindow && !scrollActions) formScroll.current?.scrollToEnd({ animated: false });
+                }
+              }}>
+              {stock ? <>
+                {!compactEntry && summary}
+                {groups}
+                {/* The optional description must not move the numeric inputs when the keyboard or notice changes. */}
+                {!detailsOpen && !keyboardOverlap && !compactNotice && <Text style={styles.detail} numberOfLines={1}>
+                  {[stock.inventoryName, stock.specification].filter(Boolean).join(' · ')}
+                </Text>}
+                {shortWindow && !existing && <View style={[styles.packageRow, compactEntry && styles.compactGroupActions]}>
+                  {compactEntry && changeStock}
+                  {addGroupButton}
+                </View>}
+              </> : lookup}
+              {scrollActions && footer}
+            </ScrollView>
+            <ToastContainer />
+          </AppModalCard>
           <RelabelKeyboardInsets onChange={setKeyboardOverlap} />
         </View>
       </View>

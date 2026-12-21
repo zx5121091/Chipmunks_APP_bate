@@ -137,8 +137,9 @@ export function UnassignedSupplierBindings({ closeRef, suppliers, suppliersLoadi
 
   return <AppModalCard title={binding ? '分配供应商' : '未绑定供应商的物料'}
     subtitle={binding ? selectedSupplier ? `将分配给：${selectedSupplier.name}` : '选择供应商后保存，仅修改当前物料的供应商' : '可以补充分配，也可以继续保留未绑定'}
+    subtitleLines={binding ? 2 : undefined}
     size="list" stableListHeight stretchBody scrollMode="body" style={styles.modalContent} bodyStyle={styles.unassignedBody}
-    onClose={requestClose}
+    onClose={requestClose} closeDisabled={flow.busy}
     footer={<AppModalFlowActions flow={flow} onPrevious={previous} containerStyle={styles.modalActions} backLabel={binding ? '取消' : '上一步'}
       primary={binding ? { label: saving ? '保存中' : '保存分配', onPress: save } : undefined}
       primaryDisabled={Boolean(binding && (!selectedSupplier || suppliersLoading || suppliersFailed))} />}>
@@ -151,6 +152,9 @@ export function UnassignedSupplierBindings({ closeRef, suppliers, suppliersLoadi
         keyboardShouldPersistTaps="handled" keyExtractor={item => item.id} initialNumToRender={12}
         ListHeaderComponent={<View style={styles.unassignedSummary}>
           {error ? <Text accessibilityRole="alert" style={styles.unassignedError}>{error}</Text> : null}
+          {selectedSupplier && !filteredSuppliers.includes(selectedSupplier) ? (
+            <Text style={styles.unassignedDetail}>将分配给：{selectedSupplier.name}</Text>
+          ) : null}
           <Text style={styles.unassignedModel}>{binding.scan_model}</Text>
           <Text style={styles.unassignedDetail}>存货编码：{binding.inventory_code}</Text>
           <Text style={styles.unassignedDetail}>版本号：{getBindingVersions(binding).join('、') || '未设置'}</Text>
@@ -160,7 +164,9 @@ export function UnassignedSupplierBindings({ closeRef, suppliers, suppliersLoadi
           style={[styles.supplierOption, supplierId === item.id && { backgroundColor: theme.backgroundTertiary }]}
           onPress={() => { if (!savingRef.current) { Keyboard.dismiss(); setSupplierId(item.id); setError(''); } }}>
           <Text style={styles.supplierOptionName}>{item.name}</Text>
-          {supplierId === item.id ? <AppIcon name="check" size={18} color={theme.primary} /> : null}
+          <View style={styles.supplierCheckSlot}>
+            {supplierId === item.id ? <AppIcon name="check" size={18} color={theme.primary} /> : null}
+          </View>
         </AppPressable>}
         ListEmptyComponent={<View><AppEmptyState compact icon="truck" loading={suppliersLoading}
           title={suppliersLoading ? '正在读取供应商' : suppliersFailed ? '供应商加载失败' : supplierSearch.trim() ? '未找到匹配的供应商' : '暂无供应商'}

@@ -147,7 +147,8 @@ test('ready reminder directly applies once after saving, without navigating to s
   expect(checkpointDatabaseToDisk).toHaveBeenCalledTimes(1);
   expect(Updates.reloadAsync).not.toHaveBeenCalled();
   expect(await AsyncStorage.getItem('warehouse.ota.return-home')).toBeNull();
-  expect(actions(tree).props).toMatchObject({ primaryLabel: '正在应用…', primaryDisabled: true, secondaryDisabled: true });
+  expect(actions(tree).props).toMatchObject({ primaryLabel: '正在应用', primaryDisabled: true, secondaryDisabled: true });
+  expect(tree.root.findByType(AppModalCard).props).toMatchObject({ closeDisabled: true, size: 'form', pinFooter: true });
   await act(async () => { actions(tree).props.onSecondaryPress(); });
   expect(dialogs(tree)).toHaveLength(1);
   await act(async () => finishSave());
@@ -168,6 +169,7 @@ test('busy operations keep the reminder open with the full reason and permit a l
   const errorText = tree.root.findAllByType(Text).find(node => node.props.children === reason);
   expect(errorText).toBeDefined();
   expect(errorText!.props.numberOfLines).toBeUndefined();
+  expect(tree.root.findByType(AppModalCard).props).toMatchObject({ closeDisabled: false, size: 'form', pinFooter: true });
   expect(actions(tree).props.primaryDisabled).toBe(false);
   await act(async () => { actions(tree).props.onPrimaryPress(); });
   expect(Updates.reloadAsync).toHaveBeenCalledTimes(1);

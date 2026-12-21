@@ -319,20 +319,20 @@ export default function InternalLabelsScreen() {
       </View>
       <AppModal transparent visible={!!editing} initialFocusRef={quantityRef} animationType="fade" onRequestClose={() => setEditing(null)}>
         {editing && (
-          <LabelQuantityCard overlayStyle={styles.modalOverlay} onClose={() => setEditing(null)}
+          <LabelQuantityCard compact overlayStyle={styles.modalOverlay} onClose={() => setEditing(null)}
             footer={<View style={styles.toolRow}>
               <UiToolbarButton label="取消" containerStyle={button} onPress={() => setEditing(null)} />
               <UiToolbarButton label="确认打印" primary containerStyle={button} onPress={confirmQuantity} />
             </View>}>
             {keyboardOpen => <View style={local.stack}>
+              <Text style={styles.emptyDesc}>原数量 {editing.quantity}</Text>
+              <IntegerInput ref={quantityRef} value={quantity} placeholder="请输入正确数量" accessibilityLabel="正确数量"
+                onChangeText={text => { setQuantity(text); setQuantityError(''); }} returnKeyType="done" onSubmitEditing={Keyboard.dismiss} />
               <Text style={styles.emptyTitle} numberOfLines={keyboardOpen ? 1 : undefined} ellipsizeMode="middle">
                 {editing.inventoryCode} · {numberOf(editing)}
               </Text>
-              <Text style={styles.emptyDesc}>原数量 {editing.quantity} · 只改标签，不改库存和单据</Text>
-              <IntegerInput ref={quantityRef} value={quantity} placeholder="请输入正确数量" accessibilityLabel="正确数量"
-                onChangeText={text => { setQuantity(text); setQuantityError(''); }} returnKeyType="done" onSubmitEditing={Keyboard.dismiss} />
               {!!quantityError && <Text style={{ color: theme.error }}>{quantityError}</Text>}
-              <Text style={styles.emptyDesc}>包号不变，换贴后到「标签打印」确认。</Text>
+              <Text style={styles.emptyDesc}>只改标签，不改库存和单据。包号不变，换贴后到「标签打印」确认。</Text>
             </View>}
           </LabelQuantityCard>
         )}
