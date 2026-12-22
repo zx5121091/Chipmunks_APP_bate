@@ -75,12 +75,7 @@ export const createStyles = (theme: Theme, { fontScale }: ScaledSize) => {
       fontWeight: '600',
     },
     // 添加按钮
-    addButton: {
-      paddingHorizontal: Spacing.xl,
-      minWidth: 148,
-    },
     addButtonWrap: {
-      alignSelf: 'center',
       marginTop: Spacing.sm,
     },
     // Modal

@@ -106,7 +106,10 @@ it.each([
   const size = { ...viewport, scale: 1 };
   Dimensions.set({ window: size, screen: size });
   await act(async () => { root = TestRenderer.create(<WarehouseManagementScreen />); });
-  await act(async () => { root!.root.findByType(AnimatedButton).props.onPress(); });
+  const add = root!.root.findByType(AnimatedButton);
+  expect(StyleSheet.flatten(add.props.containerStyle)).toMatchObject({ alignSelf: 'center', minWidth: '60%', maxWidth: '100%' });
+  expect(StyleSheet.flatten(add.props.style)).toMatchObject({ width: 'auto', minWidth: 48, minHeight: 48 });
+  await act(async () => { add.props.onPress(); });
   const card = root!.root.findByType(AppModalCard);
   expect(card.props.size).toBe('auto');
   expect(card.props.stretchBody).toBeUndefined();

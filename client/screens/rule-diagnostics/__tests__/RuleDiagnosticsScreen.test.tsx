@@ -96,6 +96,11 @@ it('loads the local snapshot once, checks all rules, and opens the exact rule ed
   expect(getAllRules).toHaveBeenCalledTimes(1);
   expect(diagnoseRuleConfiguration).toHaveBeenCalledWith(rules);
   expect(rendered()).toContain('结构交叉风险');
+  const tools = root.root.findAllByType(UiToolbarButton);
+  expect(tools.find(item => item.props.label === '编辑 A规则')?.props.size).toBe('standalone');
+  for (const label of ['诊断样本', '清空']) {
+    expect(tools.find(item => item.props.label === label)?.props.containerStyle).toMatchObject({ flex: 1 });
+  }
   await pressTool('编辑 A规则');
   expect(mockPush).toHaveBeenCalledWith('/rules', { editRuleId: 'A', returnTo: 'rule-diagnostics' });
 });

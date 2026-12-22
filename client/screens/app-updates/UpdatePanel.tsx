@@ -20,6 +20,6 @@ export function UpdateAction({ label, onPress, disabled }: {
   onPress: () => void;
   disabled: boolean;
 }) {
-  return <UiToolbarButton label={label} onPress={onPress} disabled={disabled} primary
+  return <UiToolbarButton size="standalone" label={label} onPress={onPress} disabled={disabled} primary
     containerStyle={{ marginTop: Spacing.md }} />;
 }

@@ -5,7 +5,8 @@ import { AppState, Linking, StyleSheet, Text, View, useWindowDimensions } from '
 import { AppIcon } from '@/components/AppIcon';
 import { useTheme } from '@/hooks/useTheme';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
-import { getUiPrimaryLight, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
+import { UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
+import { UiToolbarButton } from '@/components/UiRedesign';
 import { getScanGuideSize, isQrInsideScanGuide } from '@/utils/scanGuide';
 
 export function SyncPairingCamera({ onScan, onClose, onError }: { onScan: (value: string) => void; onClose: () => void; onError: () => void }) {
@@ -97,10 +98,8 @@ export function SyncPairingCamera({ onScan, onClose, onError }: { onScan: (value
     </View> : <View style={styles.permission}>
         <Text style={{ color: theme.textPrimary }}>使用摄像头扫描连接码需要相机权限，也可以返回使用 PDA 扫描头。</Text>
         {!!permissionError && <Text accessibilityRole="alert" style={{ color: theme.error }}>{permissionError}</Text>}
-        <TouchableOpacity accessibilityRole="button" style={[styles.button, { backgroundColor: theme.primary }, getUiPrimaryLight(theme)]}
-          onPress={enableCamera}>
-          <Text style={{ color: theme.buttonPrimaryText }}>{permission?.canAskAgain === false ? '打开权限设置' : '允许使用相机'}</Text>
-        </TouchableOpacity>
+        <UiToolbarButton size="standalone" primary onPress={enableCamera}
+          label={permission?.canAskAgain === false ? '打开权限设置' : '允许使用相机'} />
       </View>}
     <Text style={[styles.hint, { color: theme.textSecondary }]}>将电脑端二维码完整放入框内，识别后自动连接</Text>
   </View>;
@@ -117,6 +116,5 @@ const createStyles = () => StyleSheet.create({
   bottomLeft: { bottom: -1, left: -1, borderBottomWidth: 3, borderLeftWidth: 3 },
   bottomRight: { bottom: -1, right: -1, borderBottomWidth: 3, borderRightWidth: 3 },
   permission: { flex: 1, justifyContent: 'center', padding: 24, gap: 20 },
-  button: { minHeight: 48, padding: 12, alignItems: 'center', justifyContent: 'center', borderRadius: UI_REDESIGN_TOKENS.radius.control },
   hint: { padding: 16, textAlign: 'center' },
 });

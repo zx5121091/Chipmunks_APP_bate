@@ -20,7 +20,7 @@ import {
 import { MIN_TOUCH_TARGET, rf } from '@/utils/responsive';
 
 type IconName = AppIconName;
-type UiButtonSize = 'default' | 'compact';
+type UiButtonSize = 'default' | 'compact' | 'standalone';
 
 interface UiListSectionProps {
   children: React.ReactNode;
@@ -316,17 +316,21 @@ export function UiToolbarButton({
   const resolvedVariant: UiButtonVariant =
     variant ?? (danger ? 'danger' : primary ? 'primary' : 'secondary');
   const isCompact = compact || size === 'compact';
+  const standalone = size === 'standalone';
+  const wrapContent = standalone || fitContent;
   const { color: contentColor, ...surface } = getUiActionColors(theme, resolvedVariant, disabled && !loading, color);
   const iconSize = isCompact ? 14 : 16;
 
   return (
     <AnimatedButton
-      containerStyle={fitContent ? [styles.toolbarContentSlot, containerStyle] : containerStyle}
+      containerStyle={wrapContent
+        ? [styles.toolbarContentSlot, standalone && styles.toolbarStandaloneSlot, containerStyle]
+        : containerStyle}
       accessibilityLabel={accessibilityLabel}
       style={[
         styles.toolbarButton,
         isCompact ? styles.toolbarButtonCompact : styles.toolbarButtonDefault,
-        fitContent && styles.toolbarContentButton,
+        wrapContent && styles.toolbarContentButton,
         surface,
         resolvedVariant === 'primary' && !color && !disabled && getUiPrimaryLight(theme),
         style,
@@ -346,6 +350,7 @@ export function UiToolbarButton({
         style={[
           styles.toolbarButtonText,
           isCompact && styles.toolbarButtonTextCompact,
+          standalone && styles.toolbarStandaloneLabel,
           labelStyle,
           { color: contentColor },
         ]}
@@ -528,6 +533,12 @@ const createStyles = (theme: Theme) =>
       flexShrink: 1,
       minWidth: MIN_TOUCH_TARGET,
       maxWidth: '100%',
+    },
+    // A shared minimum keeps short actions aligned while allowing longer labels to grow.
+    toolbarStandaloneSlot: { minWidth: '60%' },
+    toolbarStandaloneLabel: {
+      fontSize: Typography.body.fontSize,
+      lineHeight: Typography.body.lineHeight,
     },
     toolbarContentButton: {
       width: 'auto',

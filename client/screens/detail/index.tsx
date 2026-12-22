@@ -299,7 +299,7 @@ ${remarksContent ? `备注: ${remarksContent}\n` : ''}原始内容: ${record.raw
       <Screen backgroundColor={theme.backgroundRoot} statusBarStyle={isDark ? 'light' : 'dark'}>
         <View style={styles.errorContainer}>
           <Text style={styles.errorText}>{error || '记录不存在'}</Text>
-          <UiToolbarButton variant="primary" label="返回" accessibilityLabel="返回上一页" onPress={handleBack} containerStyle={styles.backButton} />
+          <UiToolbarButton size="standalone" variant="primary" label="返回" accessibilityLabel="返回上一页" onPress={handleBack} />
         </View>
       </Screen>
     );
@@ -421,15 +421,15 @@ ${remarksContent ? `备注: ${remarksContent}\n` : ''}原始内容: ${record.raw
         
         {/* 操作按钮 */}
         <View style={styles.actionsContainer}>
-          <UiToolbarButton variant="primary" label="复制内容" onPress={handleCopy} />
+          <UiToolbarButton size="standalone" variant="primary" label="复制内容" onPress={handleCopy} />
           {record.operation_type === 'sales_return' ? (
-            <UiToolbarButton label="补充退货备注" onPress={() => {
+            <UiToolbarButton size="standalone" label="补充退货备注" onPress={() => {
               setNotesDraft(record.user_notes || '');
               setNotesSaveError(null);
               setNotesEditorVisible(true);
             }} />
           ) : null}
-          <UiToolbarButton label="返回" accessibilityLabel="返回上一页" onPress={handleBack} />
+          <UiToolbarButton size="standalone" label="返回" accessibilityLabel="返回上一页" onPress={handleBack} />
         </View>
       </ScrollView>
 

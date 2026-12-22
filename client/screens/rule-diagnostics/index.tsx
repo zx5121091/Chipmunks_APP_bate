@@ -193,7 +193,7 @@ export default function RuleDiagnosticsScreen() {
         <Text style={styles.detail}>规则供应商：{candidate.ruleSupplierName || '未关联'}{`\n`}物料供应商：{candidate.materialSupplierName || '未设置或未找到物料'}</Text>
         {candidate.priorityExplanation.map((text, index) => <Text key={index} style={styles.detail}>{text}</Text>)}
       </> : null}
-      {rulesById.has(candidate.ruleId) ? <UiToolbarButton label={`编辑 ${candidate.ruleName}`} icon="edit-2" containerStyle={styles.fullWidthAction} variant="secondary" disabled={loading || !!loadError} onPress={() => editRule(candidate.ruleId)} /> : null}
+      {rulesById.has(candidate.ruleId) ? <UiToolbarButton label={`编辑 ${candidate.ruleName}`} icon="edit-2" size="standalone" variant="secondary" disabled={loading || !!loadError} onPress={() => editRule(candidate.ruleId)} /> : null}
     </View>
   );
 
@@ -219,7 +219,7 @@ export default function RuleDiagnosticsScreen() {
                 <Text style={styles.detail}>配置检查用于发现已知问题与交叉风险。真实二维码是否会被其他规则识别，可在下方扫描验证。</Text>
                 {disabledRules.length > 0 ? <Text style={styles.detail}>已停用，不参与实际选择：{disabledRules.map(rule => rule.name).join('、')}</Text> : null}
               </> : null}
-              {loadError ? <><Text accessibilityRole="alert" style={styles.problemText}>{loadError}</Text><UiToolbarButton label="重试加载" icon="refresh-cw" containerStyle={styles.fullWidthAction} variant="secondary" onPress={() => { void load(); }} /></> : null}
+              {loadError ? <><Text accessibilityRole="alert" style={styles.problemText}>{loadError}</Text><UiToolbarButton label="重试加载" icon="refresh-cw" size="standalone" variant="secondary" onPress={() => { void load(); }} /></> : null}
             </View>
 
             <View style={styles.card}>
@@ -250,7 +250,7 @@ export default function RuleDiagnosticsScreen() {
               <Text style={styles.detail}>已检查全部启用规则；下面按实际选中、预期、其他匹配、未匹配的顺序展示各规则解析结果。</Text>
               <Text style={styles.detail}>“实际选择”指解析规则选择。业务保存还会核对供应商、ERP 在单、数量和追溯码等信息。</Text>
               {candidates.slice(0, candidateLimit).map(candidateCard)}
-              {candidates.length > candidateLimit ? <UiToolbarButton label={`再看 ${Math.min(6, candidates.length - candidateLimit)} 条候选`} icon="chevrons-down" containerStyle={styles.fullWidthAction} variant="secondary" onPress={() => setCandidateLimit(value => value + 6)} /> : null}
+              {candidates.length > candidateLimit ? <UiToolbarButton label={`再看 ${Math.min(6, candidates.length - candidateLimit)} 条候选`} icon="chevrons-down" size="standalone" variant="secondary" onPress={() => setCandidateLimit(value => value + 6)} /> : null}
             </View> : null}
 
             <View style={styles.card}>
@@ -268,7 +268,7 @@ export default function RuleDiagnosticsScreen() {
             <Text style={styles.title}>{item.title}</Text>
             <Text selectable style={styles.detail}>{item.detail}</Text>
             <View style={styles.issueActions}>
-              {item.ruleIds.map(id => rulesById.has(id) ? <UiToolbarButton key={id} label={`编辑 ${rulesById.get(id)!.name}`} icon="edit-2" containerStyle={styles.fullWidthAction} variant="secondary" disabled={loading || !!loadError} onPress={() => editRule(id)} /> : null)}
+              {item.ruleIds.map(id => rulesById.has(id) ? <UiToolbarButton key={id} label={`编辑 ${rulesById.get(id)!.name}`} icon="edit-2" size="standalone" variant="secondary" disabled={loading || !!loadError} onPress={() => editRule(id)} /> : null)}
             </View>
           </View>
         )}
@@ -292,7 +292,6 @@ const createStyles = (theme: Theme) => StyleSheet.create({
   sampleInput: { minHeight: 100, maxHeight: 180 },
   actions: { flexDirection: 'row', gap: Spacing.sm },
   rowAction: { flex: 1, minWidth: 0 },
-  fullWidthAction: { width: '100%', minWidth: 0, alignSelf: 'stretch' },
   smallAction: { minHeight: MIN_TOUCH_TARGET, justifyContent: 'center' },
   raw: { ...Typography.caption, color: theme.textSecondary, lineHeight: 19 },
   candidate: { borderWidth: 1, borderColor: theme.borderLight, borderRadius: UI_REDESIGN_TOKENS.radius.card, padding: Spacing.sm, gap: Spacing.xs },

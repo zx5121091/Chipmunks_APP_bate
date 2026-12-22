@@ -329,7 +329,7 @@ export default function SettingsToolsScreen() {
   </Screen>;
 }
 function ActionButton({ label, onPress, disabled = false }: { label: string; onPress: () => void; disabled?: boolean }) {
-  return <UiToolbarButton primary label={label} onPress={onPress} disabled={disabled}
+  return <UiToolbarButton size="standalone" primary label={label} onPress={onPress} disabled={disabled}
     containerStyle={{ marginVertical: Spacing.md }} />;
 }
 const createStyles = (theme: Theme) => StyleSheet.create({

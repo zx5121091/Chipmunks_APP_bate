@@ -107,7 +107,6 @@ export const createStyles = (theme: Theme) => {
       textAlign: 'center',
       marginBottom: Spacing.md,
     },
-    backButton: { width: 128 },
     // Modal样式
     modalOverlay: {
       flex: 1,

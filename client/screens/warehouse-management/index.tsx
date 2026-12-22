@@ -287,8 +287,8 @@ export default function WarehouseManagementScreen() {
         <UiToolbarButton
           label="新增仓库"
           variant="primary"
+          size="standalone"
           containerStyle={styles.addButtonWrap}
-          style={styles.addButton}
           onPress={() => handleOpenModal()}
         />
       </ScrollView>

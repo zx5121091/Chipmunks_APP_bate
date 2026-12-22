@@ -21,8 +21,8 @@ import { useTheme } from '@/hooks/useTheme';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { RuleOptionPicker } from './RuleOptionPicker';
 import { useModalSteps } from '@/components/AppModalFlow';
-import { Typography, type Theme } from '@/constants/theme';
-import { getUiPrimaryLight, UI_REDESIGN_TOKENS } from '@/constants/uiRedesign';
+import { Typography } from '@/constants/theme';
+import { UiToolbarButton } from '@/components/UiRedesign';
 import { MIN_TOUCH_TARGET } from '@/utils/responsive';
 
 const inspectSample = (sample: string, rule: QRCodeRule) => {
@@ -111,12 +111,8 @@ export function RuleSamplePanel({ sample, onSampleChange, rule, rules, configura
         <Text style={[Typography.caption, { flex: 1, color: theme.textSecondary }]}>发现相同分隔符和段数的规则：{structuralMatches.map(item => item.name).join('、')}。录入扫码样本后会按真实优先级验证。</Text>
       </View>}
       {!!sample && <>
-        <TouchableOpacity accessibilityRole="button" accessibilityLabel="拆分并逐段分配"
-          disabled={!!configurationError || (!suggestions.length && !canMap)} onPress={startMapping}
-          style={[styles.assignButton, { opacity: configurationError || (!suggestions.length && !canMap) ? 0.4 : 1 }]}>
-          <AppIcon name="list" size={18} color={theme.buttonPrimaryText} />
-          <Text style={[Typography.smallMedium, { color: theme.buttonPrimaryText }]}>拆分并逐段分配</Text>
-        </TouchableOpacity>
+        <UiToolbarButton size="standalone" primary label="拆分并逐段分配" accessibilityLabel="拆分并逐段分配" icon="list"
+          disabled={!!configurationError || (!suggestions.length && !canMap)} onPress={startMapping} />
           <Text style={[Typography.caption, { color: theme.textSecondary }]}>
             {suggestions.length ? `推荐分隔符：${suggestions[0].label} · ${suggestions[0].fieldCount}段` : '未发现明确分隔符，请手动设置'}
           </Text>
@@ -207,7 +203,7 @@ export function RuleSamplePanel({ sample, onSampleChange, rule, rules, configura
   );
 }
 
-const createStyles = (theme: Theme) => StyleSheet.create({
+const createStyles = () => StyleSheet.create({
   section: { marginTop: 12, gap: 8 },
   heading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
   noticeRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 6 },
@@ -216,9 +212,4 @@ const createStyles = (theme: Theme) => StyleSheet.create({
   row: { minHeight: 64, flexDirection: 'row', alignItems: 'center', paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, gap: 12 },
   mapping: { minHeight: MIN_TOUCH_TARGET, width: 104, flexDirection: 'row', justifyContent: 'flex-end', alignItems: 'center', gap: 4 },
   iconButton: { width: MIN_TOUCH_TARGET, height: MIN_TOUCH_TARGET, alignItems: 'center', justifyContent: 'center' },
-  assignButton: {
-    minHeight: MIN_TOUCH_TARGET, borderRadius: UI_REDESIGN_TOKENS.radius.control,
-    backgroundColor: theme.primary, ...getUiPrimaryLight(theme),
-    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8,
-  },
 });
