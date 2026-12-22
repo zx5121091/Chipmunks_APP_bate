@@ -2840,6 +2840,30 @@ it('keeps old inbound details readable without assigning one of several conflict
   ]));
 });
 
+it('groups stock code case variants consistently in inbound and count summaries, preserving stored details', async () => {
+  const model = 'MIXED-STOCK-TEST';
+  const codes = ['Pro.TEST.00', 'PRO.TEST.00'];
+  for (const [index, inventory_code] of codes.entries()) {
+    const row = { ...common, scan_model: model, inventory_code, quantity: index ? 7 : 1 };
+    await database.addInboundRecord({ ...row, inbound_no: model, in_date: '2026-12-22' });
+    await database.addInventoryCheckRecord({ ...row, check_no: model, check_type: 'whole', check_date: '2026-12-22' });
+  }
+  for (const summaries of [
+    await database.getInboundExportSummaryRows(warehouse.id),
+    await database.getInventoryCheckExportSummaryRows(warehouse.id),
+  ]) {
+    const rows = summaries.filter(row => row.scan_model === model);
+    expect(rows).toMatchObject([{ total_quantity: 8 }]);
+    expect(codes).toContain(rows[0].inventory_code);
+  }
+  for (const records of [
+    await database.getInboundRecordsByNo(model, warehouse.id, account),
+    await database.getInventoryCheckRecordsByNo(model, warehouse.id),
+  ]) {
+    expect(records.map(row => row.inventory_code).sort()).toEqual([...codes].sort());
+  }
+});
+
 it('preserves count-time codes, ERP snapshots and sync receipts after ordinary bindings change', async () => {
   const model = 'COUNT-SNAPSHOT-BINDING';
   const no = 'COUNT-SNAPSHOT';

@@ -1,7 +1,7 @@
 import { Platform } from 'react-native';
 import type { SQLiteDatabase } from 'expo-sqlite';
 import type { ErpAccountKey } from './erpAccounts';
-import { internalLabelPackageKey, type InternalLabelPackage } from './internalLabelCode';
+import { buildInternalLabel, internalLabelPackageKey, isInternalInventoryCode, type InternalLabelPackage } from './internalLabelCode';
 import type { LabelReprintTask } from './labelReprint';
 import { isWorkDraftStorageKey, workDraftStorage } from './workDraftIsolation';
 
@@ -115,13 +115,54 @@ export async function registryReferences(db: SQLiteDatabase, ids: string[], colu
   return used;
 }
 
+export class InternalPrintMismatchError extends Error {}
+
+/** 换贴只能改数量和版本。只有打印字段的大小写可以修正，二维码必须与登记逐字一致。 */
+export function verifyInternalPrintTask(
+  task: LabelReprintTask, label: InternalLabelPackage, row: InternalLabelRow,
+): LabelReprintTask {
+  const correction = task.internalAction === 'correction';
+  const expected = correction ? { ...label, quantity: task.quantity, revision: row.issued_revision } : label;
+  const wrongRevision = correction
+    ? row.pending_job_id !== task.id || row.issued_revision <= label.revision
+    : !!row.pending_job_id;
+  if (row.state !== 'active' || row.id !== label.packageId || task.internalPackageId !== label.packageId || wrongRevision ||
+      task.sourceQr !== buildInternalLabel(expected) || task.record.source_qr !== task.sourceQr ||
+      task.quantity !== expected.quantity || task.record.quantity !== expected.quantity) {
+    throw new InternalPrintMismatchError('内部标签的包号、版本、编码或数量与登记不一致，请核对当前标签');
+  }
+  const code = task.record.inventory_code;
+  if (code === label.inventoryCode) return task;
+  if (!code || !isInternalInventoryCode(code) || code.toUpperCase() !== label.inventoryCode.toUpperCase()) {
+    throw new InternalPrintMismatchError('打印任务的存货编码与内部标签登记不一致，请核对原包装');
+  }
+  return { ...task, record: { ...task.record, inventory_code: label.inventoryCode } };
+}
+
+export const isRejectedInternalPrint = (task: LabelReprintTask) =>
+  task.status === 'failed' && task.retryAllowed === false && task.errorCode === 'INVALID_LABEL_CONTENT' &&
+  !task.internalCanceled && !task.internalActivated;
+
+// The helper rejects malformed content before printing and normally disables retries.
+// Reopen only a verifiable case-only mismatch. Reading history never writes or sends a job.
+export function recoverRejectedInternalPrint(task: LabelReprintTask, label: InternalLabelPackage, row: InternalLabelRow) {
+  if (!isRejectedInternalPrint(task)) return task;
+  try {
+    const checked = verifyInternalPrintTask(task, label, row);
+    return checked === task ? task : { ...checked, retryAllowed: true };
+  } catch {
+    return task;
+  }
+}
+
 export function managementState(label: InternalLabelPackage, row: InternalLabelRow, jobs: LabelReprintTask[], used?: string) {
   const live = jobs.filter(job => !job.internalCanceled && job.status !== 'submitted');
   const busy = row.pending_job_id ? '待换贴，请到标签打印页处理'
     : [...printing.values()].includes(label.packageId) ? '正在打印'
     : live.some(job => job.resultUnknown || job.status === 'submitting') ? '打印结果待核对，请查看打印任务'
     : live.some(job => job.status === 'pending') ? '待打印，请查看打印任务' : '';
-  const printBlock = busy || (live.some(job => job.retryAllowed !== false) ? '打印失败，请在原任务重试' : '');
+  const printBlock = busy || (live.some(job => recoverRejectedInternalPrint(job, label, row).retryAllowed !== false)
+    ? '打印失败，请在原任务重试' : '');
   const deleteBlock = busy || (label.parentPackageId ? '拆包生成，保留追溯' : used || '');
   return { printBlock, deleteBlock };
 }

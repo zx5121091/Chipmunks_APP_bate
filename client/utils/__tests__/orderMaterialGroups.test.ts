@@ -4,6 +4,16 @@ import type { MaterialRecord } from '../database';
 const base = { order_no: 'A', warehouse_id: 'W', erp_account_key: 'account', operation_type: 'outbound',
   model: 'MODEL', inventory_code: 'CODE', package: 'PKG', version: 'V', batch: 'B1', productionDate: '2620', quantity: 2500 } as MaterialRecord;
 
+it('groups stock code case variants while keeping each batch and original code', () => {
+  const records = [
+    { ...base, inventory_code: 'Pro.TEST.00', quantity: 1 },
+    { ...base, inventory_code: 'PRO.TEST.00', quantity: 7, batch: 'B2' },
+  ];
+  const groups = groupOrderMaterials(records);
+  expect(groups).toMatchObject([{ inventoryCode: 'Pro.TEST.00', quantity: 8, recordCount: 2 }]);
+  expect(groups[0].batches.map(batch => batch.records[0].inventory_code)).toEqual(['Pro.TEST.00', 'PRO.TEST.00']);
+});
+
 it('sums four packages into three batch/date rows without modifying source records', () => {
   const records = [base, { ...base }, { ...base, productionDate: '2621' }, { ...base, batch: 'B2', productionDate: '2621' }];
   const before = JSON.stringify(records);

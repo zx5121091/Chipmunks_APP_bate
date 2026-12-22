@@ -1,4 +1,5 @@
 import type { ExcelSheet } from './excel';
+import { inventoryCodeGroupKey } from './inventoryCode';
 import {
   buildExcelSheet,
   buildExportFileNameWithSequence,
@@ -54,7 +55,7 @@ const toCellText = (value: string | number | null | undefined): string => {
 
 // ERP库存以存货编码为核对单位；同一编码即使历史型号文本有差异，也只生成一条差异记录。
 const getInventorySummaryKey = (record: InventoryExportRecord, index: number): string => {
-  const code = toCellText(record.inventory_code).trim().toLocaleLowerCase();
+  const code = inventoryCodeGroupKey(record.inventory_code);
   if (code) return JSON.stringify(['code', code]);
   const model = toCellText(record.scan_model).trim().toUpperCase();
   const version = toCellText(record.version).trim().toUpperCase();

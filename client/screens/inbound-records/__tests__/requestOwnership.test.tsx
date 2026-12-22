@@ -317,13 +317,13 @@ describe.each(variants)('$name document request ownership', variant => {
     }
   });
 
-  it('separates inventory codes, models and versions while keeping record quantities and trace details', async () => {
+  it('groups stock code case variants only when model and version match and keeps trace details', async () => {
     const record = (id: string, quantity: number, actual: number, extra: Partial<InboundRecord & InventoryCheckRecord> = {}) => ({
       id, inventory_code: 'INV-A', scan_model: 'MODEL-A', version: 'V1', quantity, actual_quantity: actual,
       batch: 'BATCH-A', productionDate: '2528', traceNo: 'TRACE-A', created_at: '2026/10/15 15:00', ...extra,
     } as InboundRecord & InventoryCheckRecord);
     jest.mocked(variant.read).mockResolvedValueOnce([
-      record('R1', 10, 7), record('R2', 20, 0, { traceNo: '  ' }),
+      record('R1', 10, 7, { inventory_code: 'Inv-A' }), record('R2', 20, 0, { traceNo: '  ' }),
       record('R3', 30, 25, { version: 'V2' }),
       record('R4', 40, 35, { inventory_code: 'INV-B' }),
       record('R5', 50, 45, { version: '' }),
@@ -343,9 +343,9 @@ describe.each(variants)('$name document request ownership', variant => {
       expect(groups()).toHaveLength(5);
       const sameVersion = groups().find(node => {
         const text = labels(node);
-        return text.includes('存货编码：INV-A') && text.includes('型号：MODEL-A') && text.includes('版本号：V1');
+        return text.includes('存货编码：Inv-A') && text.includes('型号：MODEL-A') && text.includes('版本号：V1');
       })!;
-      expect(labels(sameVersion).slice(0, 4)).toEqual(['存货编码：INV-A', '型号：MODEL-A', '版本号：V1', '2 条明细']);
+      expect(labels(sameVersion).slice(0, 4)).toEqual(['存货编码：Inv-A', '型号：MODEL-A', '版本号：V1', '2 条明细']);
       expect(labels(sameVersion)[4]).toBe(variant.name === 'inventory' ? '7' : '30');
       expect(groups().some(node => labels(node).includes('版本号：-'))).toBe(true);
       await act(async () => { sameVersion.props.onPress(); });

@@ -1,4 +1,5 @@
 import type { ExcelCellValue, ExcelSheet } from './excel';
+import { inventoryCodeGroupKey } from './inventoryCode';
 
 export type ExcelColumn<T> = {
   header: string;
@@ -118,13 +119,13 @@ export const buildMaterialDetailColumns = <
   ...buildMaterialTraceColumns<T>({ traceNoValue: options.traceNoValue }),
 ];
 
-export const getMaterialSummaryKey = (record: MaterialExportRecord): string => [
+export const getMaterialSummaryKey = (record: MaterialExportRecord): string => JSON.stringify([
   toCellText(record.warehouse_name),
-  toCellText(record.inventory_code),
+  inventoryCodeGroupKey(record.inventory_code),
   getMaterialModel(record),
   toCellText(record.version),
   toCellText(record.package),
-].join('|');
+]);
 
 export const createMaterialSummaryItem = (
   record: MaterialExportRecord

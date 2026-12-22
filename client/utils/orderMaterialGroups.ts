@@ -1,4 +1,5 @@
 import type { MaterialRecord } from '@/utils/database';
+import { inventoryCodeGroupKey } from './inventoryCode';
 
 export const normalizeOrderBatch = (value?: string | null): string => (value ?? '').trim().toLowerCase();
 
@@ -26,7 +27,7 @@ export function groupOrderMaterials(records: MaterialRecord[]): OrderMaterialGro
   const batches = new Map<string, OrderBatchGroup>();
   for (const record of records) {
     const key = JSON.stringify([record.order_no, record.warehouse_id, record.erp_account_key,
-      record.operation_type, record.model, record.inventory_code, record.version, record.package]);
+      record.operation_type, record.model, inventoryCodeGroupKey(record.inventory_code), record.version, record.package]);
     let group = groups.get(key);
     if (!group) {
       group = { key, model: record.model || '未知型号', inventoryCode: record.inventory_code || '',

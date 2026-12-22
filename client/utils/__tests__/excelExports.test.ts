@@ -85,6 +85,25 @@ describe('business Excel schemas', () => {
     }
   });
 
+  it('groups stock code case variants without rewriting inbound or count details', () => {
+    const base = { warehouse_name: 'A', scan_model: 'MODEL', version: 'V1', package: 'BOX' };
+    const rows = [
+      { ...base, inventory_code: 'Pro.TEST.00', quantity: 1 },
+      { ...base, inventory_code: 'PRO.TEST.00', quantity: 7 },
+    ];
+    const [inbound, inboundDetail] = buildInboundSheets(rows);
+    const [count, countDetail] = buildInventorySheets(rows.map(row => ({ ...row, check_type: 'whole', erp_quantity: 8 })));
+    expect(inbound.rows).toEqual([['A', 'Pro.TEST.00', 'MODEL', 'V1', 'BOX', 8]]);
+    expect(count.rows).toEqual([['Pro.TEST.00', 'MODEL', 8, 8, 0]]);
+    for (const detail of [inboundDetail, countDetail]) {
+      expect(detail.rows.map(row => getCell(detail.headers, row, EXCEL_HEADERS.inventoryCode)))
+        .toEqual(['Pro.TEST.00', 'PRO.TEST.00']);
+    }
+    for (const field of ['warehouse_name', 'scan_model', 'version', 'package', 'inventory_code']) {
+      expect(buildInboundSheets([rows[0], { ...rows[1], [field]: 'OTHER' }])[0].rows).toHaveLength(2);
+    }
+  });
+
   it('keeps inbound detail fields and aggregates quantities by material identity', () => {
     const sheets = buildInboundSheets([
       {

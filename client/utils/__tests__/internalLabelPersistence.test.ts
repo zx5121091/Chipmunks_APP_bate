@@ -299,6 +299,117 @@ it('rejects a backup containing only HLS inbound references without its package 
   } finally { sqlite.exec('ROLLBACK TO missing_internal_registry; RELEASE missing_internal_registry'); }
 });
 
+describe('internal print code safety', () => {
+  const syncConfig = { ip: '127.0.0.1', port: '8080' };
+  const storeFixture = (task: import('../labelReprint').LabelReprintTask) => {
+    sqlite.prepare('UPDATE [内部标签打印任务] SET task_json = ? WHERE id = ?').run(JSON.stringify(task), task.id);
+  };
+  const readJob = async (id: string) => (await labels.loadInternalLabelTasks()).tasks.find(t => t.id === id)!;
+  const mockReceipt = (jobId: string, copies: number) => {
+    const response = (payload: unknown) => ({ ok: true, status: 200, json: async () => payload });
+    return jest.spyOn(global, 'fetch').mockImplementation(jest.fn()
+      .mockResolvedValueOnce(response({
+        status: 'ok', serviceId: 'palm-warehouse-sync', labelReprintApiVersion: 1, labelReprintSessionId: 'test',
+        labelReprintSuppliers: [], labelReprintInternal: true, labelReprintInternalCreateSingle: true,
+        labelReprintInternalReprintSingle: true,
+      }))
+      .mockResolvedValueOnce(response({ success: true, state: 'submitted', jobId, copies })));
+  };
+
+  it.each(['create', 'reprint', 'correction'] as const)('recovers an old case-only %s rejection under its original ID', async action => {
+    const inventoryCode = 'Pro.TEST.' + action;
+    const [created] = await labels.createInternalLabelTasks(stock(inventoryCode), [8]);
+    if (action !== 'create') await database.storeInternalLabelPrintTask({ ...created, status: 'submitted' });
+    const original = action === 'create' ? created : action === 'reprint'
+      ? await labels.prepareManagedReprint(await database.requireActiveInternalLabel(created.sourceQr))
+      : await printing.applyLabelQuantityCorrection(await printing.prepareLabelReprint(created.sourceQr), 7);
+    const copies = action === 'correction' ? 2 : 1;
+    storeFixture({
+      ...original, status: 'failed', errorCode: 'INVALID_LABEL_CONTENT', retryAllowed: false,
+      lastError: '内部标签二维码中的存货编码与打印信息不一致', attemptCount: 1,
+      record: { ...original.record, inventory_code: inventoryCode.toUpperCase() },
+    });
+    const fetch = mockReceipt(original.id, copies);
+    try {
+      const loaded = await readJob(original.id);
+      expect(loaded).toMatchObject({ status: 'failed', retryAllowed: true, attemptCount: 1 });
+      if (action === 'reprint') {
+        const label = await database.requireActiveInternalLabel(created.sourceQr);
+        await expect(labels.prepareManagedReprint(label)).rejects.toThrow('原任务重试');
+      }
+      expect(fetch).not.toHaveBeenCalled();
+      const retry = () => printing.submitLabelReprint(loaded, { syncConfig, retryConfirmed: true });
+      const [first, repeated] = await Promise.all([retry(), retry()]);
+      expect(first).toMatchObject({ id: original.id, printedCopies: copies, status: 'submitted', attemptCount: 2 });
+      expect(repeated).toEqual(first);
+      expect(await retry()).toEqual(first);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(String(fetch.mock.calls[1][1]?.body))).toMatchObject({
+        print_job_id: original.id, retry_confirmed: true, record: original.record,
+      });
+      expect((await readJob(original.id)).record).toEqual(original.record);
+      if (action === 'correction') await labels.activateInternalLabelCorrection(first);
+      expect(await database.requireActiveInternalLabel(original.sourceQr)).toMatchObject({
+        inventoryCode, packageId: created.internalPackageId, quantity: original.quantity,
+      });
+    } finally { fetch.mockRestore(); }
+  });
+
+  it('corrects a retryable scan payload without changing the original label or reprint count', async () => {
+    const [created] = await issue('Pro.TEST.scan', [8]);
+    const scan = await printing.prepareLabelReprint(created.sourceQr);
+    const retry = { ...scan, status: 'failed' as const, retryAllowed: true, attemptCount: 1,
+      record: { ...scan.record, inventory_code: 'pro.test.scan' } };
+    const fetch = mockReceipt(scan.id, 2);
+    try {
+      const result = await printing.submitLabelReprint(retry, { syncConfig, retryConfirmed: true });
+      expect(result).toMatchObject({ id: scan.id, status: 'submitted', printedCopies: 2, record: scan.record });
+      const payload = JSON.parse(String(fetch.mock.calls[1][1]?.body));
+      expect(payload).toMatchObject({ print_job_id: scan.id, record: scan.record });
+      expect(payload).not.toHaveProperty('internal_action');
+      expect(retry.record.inventory_code).toBe('pro.test.scan');
+    } finally { fetch.mockRestore(); }
+  });
+
+  it('keeps invalid and canceled receipts blocked and rejects other stock codes before contacting the helper', async () => {
+    const [created] = await issue('Pro.TEST.block', [8]);
+    const label = await database.requireActiveInternalLabel(created.sourceQr);
+    const job = await labels.prepareManagedReprint(label);
+    const failed = { ...job, status: 'failed' as const, errorCode: 'INVALID_LABEL_CONTENT', retryAllowed: false,
+      lastError: '内部标签二维码中的存货编码与打印信息不一致', attemptCount: 1,
+      record: { ...job.record, inventory_code: label.inventoryCode.toUpperCase() } };
+    const fetch = jest.spyOn(global, 'fetch').mockRejectedValue(new Error('no network'));
+    try {
+      for (const change of [{ internalCanceled: true }, { errorCode: 'JOB_CONFLICT' },
+        { quantity: 9, record: { ...failed.record, quantity: 9 } },
+        { record: { ...failed.record, inventory_code: 'OTHER' } }]) {
+        storeFixture({ ...failed, ...change });
+        expect((await readJob(job.id)).retryAllowed).toBe(false);
+      }
+      const result = await printing.submitLabelReprint({
+        ...failed, retryAllowed: true, record: { ...job.record, inventory_code: 'OTHER' },
+      }, { syncConfig, retryConfirmed: true });
+      expect(result).toMatchObject({ status: 'failed', retryAllowed: false, lastError: expect.stringContaining('存货编码') });
+      expect((await readJob(job.id)).retryAllowed).toBe(false);
+      expect(fetch).not.toHaveBeenCalled();
+    } finally { fetch.mockRestore(); }
+  });
+
+  it('rejects a changed QR in a pending correction before printing or activating and allows cancellation', async () => {
+    const [original] = await issue('Pro.TEST.pending', [8]);
+    const change = await printing.applyLabelQuantityCorrection(await printing.prepareLabelReprint(original.sourceQr), 7);
+    const badQr = change.sourceQr.toUpperCase();
+    const altered = { ...change, sourceQr: badQr, record: { ...change.record, source_qr: badQr,
+      inventory_code: change.record.inventory_code!.toUpperCase() } };
+    storeFixture(altered);
+    await expect(database.checkInternalLabelPrint(altered)).rejects.toThrow('登记');
+    storeFixture({ ...altered, status: 'submitted' });
+    await expect(labels.activateInternalLabelCorrection(altered)).rejects.toThrow('登记');
+    await labels.cancelInternalLabelCorrection(altered);
+    expect((await database.requireActiveInternalLabel(original.sourceQr)).inventoryCode).toBe('Pro.TEST.pending');
+  });
+});
+
 it('reattaches to a live print while its receipt is saving and only recovers orphaned jobs as unknown', async () => {
   const [live, interrupted] = await labels.createInternalLabelTasks(stock('RES.RECOVERY'), [50, 50]);
   await database.storeInternalLabelPrintTask({ ...interrupted, status: 'submitting' });

@@ -1,6 +1,7 @@
 import { useDocumentDetails } from '@/hooks/useDocumentDetails';
 import { useDocumentResync } from '@/hooks/useDocumentResync';
 import { readInventoryResync } from '@/utils/documentResync';
+import { inventoryCodeGroupKey } from '@/utils/inventoryCode';
 import { useResponsiveStyles } from '@/hooks/useResponsiveStyles';
 import { UiPageHeader } from '@/components/UiRedesign';
 import { HistoryScopeFilter } from '@/components/history/HistoryScope';
@@ -60,7 +61,7 @@ function getDetailGroups(records: InventoryCheckRecord[]): InventoryDetailGroup[
     const inventoryCode = record.inventory_code?.trim() || '';
     const model = record.scan_model?.trim() || '-';
     const version = record.version?.trim() || '';
-    const key = JSON.stringify([inventoryCode, model, version]);
+    const key = JSON.stringify([inventoryCodeGroupKey(inventoryCode), model, version]);
     if (!groupMap.has(key)) {
       groupMap.set(key, {
         key,

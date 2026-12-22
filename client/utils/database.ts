@@ -58,6 +58,7 @@ import {
 import type { LabelReprintTask } from './labelReprint';
 import {
   INTERNAL_LABEL_PAGE_SIZE, managementState, registryJobs, registryPage, registryReferences,
+  isRejectedInternalPrint, recoverRejectedInternalPrint, verifyInternalPrintTask,
   type InternalLabelRow as InternalLabelPackageRow, type ManagedInternalLabel,
 } from './internalLabelRegistry';
 import {
@@ -5783,9 +5784,17 @@ export const readInternalLabelPrintTasks = async () => {
     const tasks: LabelReprintTask[] = [];
     const unreadableIds: string[] = [];
     for (const row of rows) {
-      const task = decodeInternalLabelJob(row.id, row.task_json);
-      if (task) tasks.push(task);
-      else unreadableIds.push(row.id);
+      let task = decodeInternalLabelJob(row.id, row.task_json);
+      if (!task) {
+        unreadableIds.push(row.id);
+        continue;
+      }
+      if (isRejectedInternalPrint(task) && task.internalPackageId) {
+        const pack = await readInternalLabelPackage(getDb(), task.internalPackageId);
+        const label = pack && safeJsonParseNullable<InternalLabelPackage>(pack.label_json, 'internalLabel.retry');
+        if (pack && label) task = recoverRejectedInternalPrint(task, label, pack);
+      }
+      tasks.push(task);
     }
     const isPending = (task: LabelReprintTask) => task.status === 'pending' || task.status === 'submitting' ||
       (task.status === 'failed' && task.retryAllowed !== false) ||
@@ -5794,21 +5803,26 @@ export const readInternalLabelPrintTasks = async () => {
   });
 };
 
-export const checkInternalLabelPrint = async (task: LabelReprintTask): Promise<void> => {
+/** Return a corrected copy only for a case-only legacy discrepancy. */
+export const checkInternalLabelPrint = async (task: LabelReprintTask): Promise<LabelReprintTask | undefined> => {
   await initDatabase();
-  await runDatabaseReadWithRetry('checkInternalLabelPrint', async () => {
+  return runDatabaseReadWithRetry('checkInternalLabelPrint', async () => {
     const database = getDb();
+    let checked: LabelReprintTask;
     if (task.internalAction === 'correction') {
       const row = await readInternalLabelPackage(database, task.internalPackageId || '');
       const stored = await getInternalLabelJob(database, task.id);
       if (row?.state !== 'active' || row.pending_job_id !== task.id || stored?.sourceQr !== task.sourceQr) {
         throw new Error('这项修改任务已失效，请重新扫描当前标签');
       }
+      checked = verifyInternalPrintTask(task, JSON.parse(row.label_json), row);
     } else {
       const { row, label } = await requireInternalLabelWithDatabase(database, task.sourceQr);
       assertInternalLabelReprintAvailable(row);
       if (task.internalAction === 'reprint') await assertInternalLabelSourcePrintSubmitted(database, label);
+      checked = verifyInternalPrintTask(task, label, row);
     }
+    return checked === task ? undefined : checked;
   });
 };
 
@@ -5834,8 +5848,11 @@ export const finishInternalLabelCorrection = async (taskId: string, activate: bo
     if (row?.state !== 'active' || row.pending_job_id !== task.id) throw new Error('该包装状态已变化，请重新扫码');
     if (activate && task.status !== 'submitted') throw new Error('请先打印新版标签并确认出纸');
     const current = JSON.parse(row.label_json) as InternalLabelPackage;
-    if (activate) await assertInternalLabelSourcePrintSubmitted(database, current);
-    const label = activate ? { ...current, ...parseInternalLabel(task.sourceQr) } : current;
+    if (activate) {
+      verifyInternalPrintTask(task, current, row);
+      await assertInternalLabelSourcePrintSubmitted(database, current);
+    }
+    const label = activate ? { ...current, quantity: task.quantity, revision: row.issued_revision } : current;
     await database.runAsync('UPDATE internal_label_packages SET label_json = ?, pending_job_id = NULL WHERE id = ?',
       [JSON.stringify(label), task.internalPackageId]);
     const finished = activate ? { ...task, internalActivated: true } : {
@@ -8899,7 +8916,7 @@ export const getInboundExportSummaryRows = async (
       getDb().getAllAsync<InboundExportSummaryRow>(
         `SELECT
         COALESCE(i.warehouse_name, '') AS warehouse_name,
-        COALESCE(NULLIF(TRIM(i.inventory_code), ''), ib.inventory_code, '') AS inventory_code,
+        MAX(COALESCE(NULLIF(TRIM(i.inventory_code), ''), ib.inventory_code, '')) AS inventory_code,
         COALESCE(i.scan_model, '') AS scan_model,
         COALESCE(i.version, '') AS version,
         COALESCE(i.package, '') AS package,
@@ -8913,7 +8930,7 @@ export const getInboundExportSummaryRows = async (
       ${whereClause}
       GROUP BY
         COALESCE(i.warehouse_name, ''),
-        COALESCE(NULLIF(TRIM(i.inventory_code), ''), ib.inventory_code, ''),
+        UPPER(COALESCE(NULLIF(TRIM(i.inventory_code), ''), ib.inventory_code, '')),
         COALESCE(i.scan_model, ''),
         COALESCE(i.version, ''),
         COALESCE(i.package, ''),
@@ -9553,7 +9570,7 @@ export const getInventoryCheckExportSummaryRows = async (
       getDb().getAllAsync<InventoryCheckExportSummaryRow>(
         `SELECT
         COALESCE(c.warehouse_name, '') AS warehouse_name,
-        COALESCE(c.inventory_code, '') AS inventory_code,
+        MAX(COALESCE(TRIM(c.inventory_code), '')) AS inventory_code,
         COALESCE(c.scan_model, '') AS scan_model,
         COALESCE(c.version, '') AS version,
         COALESCE(c.package, '') AS package,
@@ -9563,7 +9580,7 @@ export const getInventoryCheckExportSummaryRows = async (
       ${whereClause}
       GROUP BY
         COALESCE(c.warehouse_name, ''),
-        COALESCE(c.inventory_code, ''),
+        UPPER(COALESCE(TRIM(c.inventory_code), '')),
         COALESCE(c.scan_model, ''),
         COALESCE(c.version, ''),
         COALESCE(c.package, ''),

@@ -27,7 +27,7 @@ import { isQRCode } from '@/utils/qrcodeParser';
 import { assertRuleSupplierForScan, RuleSupplierValidationError, supplierNameKey } from '@/utils/ruleSupplierValidation';
 import { nextLabelTraceNo, rewriteLabelQrQuantity } from '@/utils/labelQrQuantity';
 import { buildInternalLabel, isInternalLabelInput, type InternalLabelPackage } from '@/utils/internalLabelCode';
-import { trackInternalPrint } from '@/utils/internalLabelRegistry';
+import { InternalPrintMismatchError, trackInternalPrint } from '@/utils/internalLabelRegistry';
 import { logger } from '@/utils/logger';
 import { DONGWEI_SUPPLIER, getDongweiRuleFieldCount } from '@/utils/dongweiLabel';
 import { isRongpaiSupplier, getRongpaiFieldCount } from '@/utils/rongpaiLabel';
@@ -535,7 +535,7 @@ const performSubmission = async (
   };
   try {
     checkActive(options);
-    if (task.internalPackageId) await checkInternalLabelPrint(task);
+    if (task.internalPackageId) task = (await checkInternalLabelPrint(task)) ?? task;
     if (task.internalAction) {
       const finished = await storeInternalLabelPrintTask(task);
       if (finished) return finished;
@@ -662,6 +662,8 @@ const performSubmission = async (
   } catch (error) {
     const failure = error instanceof LabelReprintSubmissionError
       ? error
+      : error instanceof InternalPrintMismatchError
+      ? new LabelReprintSubmissionError(error.message, 'INTERNAL_LABEL_MISMATCH', false)
       : error instanceof DongweiPrintCompatibilityError
       ? new LabelReprintSubmissionError(error.message, error.code)
       : new LabelReprintSubmissionError(task.internalPackageId && error instanceof Error
