@@ -2510,6 +2510,8 @@ export default function PDAScanScreen() {
           throw new Error('出库作业已变化或记录未恢复，请重新扫描');
         }
         const normalizedInventoryCode = normalizeInventoryCode(inventoryCode);
+        // ERP matching ignores case. Internal label records must retain the printed spelling.
+        const storedInventoryCode = internalPackage?.inventoryCode ?? normalizedInventoryCode;
         const scannedSpecification = internalPackage?.specification.trim();
         const displayModel = scannedSpecification || internalPackage?.inventoryCode || normalizedModel;
         let successToastText = `已扫码：${normalizedModel}`;
@@ -2599,7 +2601,7 @@ export default function PDAScanScreen() {
                 ruleId,
                 ruleName,
                 customFields,
-                inventoryCode: normalizedInventoryCode,
+                inventoryCode: storedInventoryCode,
                 warehouseId: workWarehouse.id,
                 warehouseName: workWarehouse.name,
               },
@@ -2646,7 +2648,7 @@ export default function PDAScanScreen() {
           ruleId,
           ruleName,
           customFields,
-          inventoryCode: normalizedInventoryCode,
+          inventoryCode: storedInventoryCode,
           warehouseId: workWarehouse.id,
           warehouseName: workWarehouse.name,
         };

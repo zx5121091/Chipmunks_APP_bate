@@ -125,6 +125,54 @@ describe('unpack native submission response', () => {
       message: expect.stringContaining('其他公司') });
   });
 
+  describe('internal split retries', () => {
+    const parentPackageId = 'PARENT00000001';
+    const inventoryCode = 'Pro.TEST-Mx.00';
+    const labels = ['CHILDSHIP00001', 'CHILDLEFT00001'].map((packageId, i) => ({
+      inventoryCode, inventoryName: '内部适配器', specification: 'TEST',
+      accountKey: 'shanghai-chipmunk' as const, warehouseName: '无锡总仓', warehouseCode: '001',
+      packageId, parentPackageId, quantity: i ? 7 : 1, revision: 1,
+    }));
+    const legacy = records.map((record, i) => ({
+      ...record, inventory_code: inventoryCode.toUpperCase(), label_type: i ? 'remaining' as const : 'shipped' as const,
+      new_quantity: String(labels[i].quantity), new_sourceNo: labels[i].packageId,
+      package_key: internalLabelPackageKey(labels[i].packageId), parent_package_key: internalLabelPackageKey(parentPackageId),
+      source_qr: buildInternalLabel(labels[i]),
+    }));
+
+    beforeEach(() => {
+      jest.mocked(requireActiveInternalLabel).mockResolvedValueOnce(labels[0]).mockResolvedValueOnce(labels[1]);
+    });
+
+    it('exports registered casing for both legacy children without changing their QR, package or print job', async () => {
+      const { buildUnpackLabelSheet: buildSheet } = jest.requireActual<typeof import('../labelExport')>('../labelExport');
+      jest.mocked(buildUnpackLabelSheet).mockImplementationOnce(buildSheet);
+      const original = JSON.stringify(legacy);
+      await submitUnpackRecordsToComputer(legacy, config, { retryConfirmed: true });
+      expect(JSON.stringify(legacy)).toBe(original);
+      const [[sheet], , , , , , , options] = jest.mocked(syncExcelToComputer).mock.calls[0];
+      expect(options?.queryParams).toMatchObject({ print_job_id: 'pair-1', retry_confirmed: 'true' });
+      expect(options?.acceptNativePrintPolicySkip).toBe(false);
+      expect(sheet.rows).toHaveLength(2);
+      sheet.rows.forEach((row, i) => {
+        expect(row[sheet.headers.indexOf('存货编码')]).toBe(inventoryCode);
+        expect(row[sheet.headers.indexOf('原始二维码')]).toBe(legacy[i].source_qr);
+        expect(row[sheet.headers.indexOf('箱号')]).toBe(labels[i].packageId);
+        expect(row[sheet.headers.indexOf('标签数量')]).toBe(labels[i].quantity);
+      });
+      expect(getSupplierForInventoryBinding).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { inventory_code: 'Pro.OTHER.00' }, { inventory_code: '' }, { new_quantity: '9' },
+      { new_sourceNo: 'OTHERBOX000012' }, { parent_package_key: 'HLS:OTHERBOX000012' },
+    ])('blocks the entire pair for a real mismatch in the second label %j', async mismatch => {
+      await expect(submitUnpackRecordsToComputer([legacy[0], { ...legacy[1], ...mismatch }], config, { retryConfirmed: true }))
+        .rejects.toThrow('不一致');
+      expect(syncExcelToComputer).not.toHaveBeenCalled();
+    });
+  });
+
   it('stops a split retry before the helper if a registered child code is now obsolete', async () => {
     const parentPackageId = 'PARENT00000001';
     const labels = ['CHILDSHIP00001', 'CHILDLEFT00001'].map((packageId, index) => ({
@@ -134,7 +182,7 @@ describe('unpack native submission response', () => {
     }));
     const internalRecords = records.map((record, index) => ({ ...record,
       package_key: internalLabelPackageKey(labels[index].packageId), parent_package_key: internalLabelPackageKey(parentPackageId),
-      source_qr: buildInternalLabel(labels[index]),
+      source_qr: buildInternalLabel(labels[index]), new_quantity: String(labels[index].quantity), new_sourceNo: labels[index].packageId,
     }));
     jest.mocked(requireActiveInternalLabel).mockResolvedValueOnce(labels[0]).mockRejectedValueOnce(new Error('内部标签版本已失效'));
     await expect(submitUnpackRecordsToComputer(internalRecords, config, { retryConfirmed: true })).rejects.toThrow('版本已失效');

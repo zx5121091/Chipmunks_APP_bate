@@ -62,6 +62,14 @@ export function buildInternalLabel(code: InternalLabelCode): string {
   return result;
 }
 
+/** Older outbound scans persisted the uppercase ERP lookup key instead of the label's original code. */
+export function resolveInternalSplitInventoryCode(label: InternalLabelCode, storedCode?: string | null): string {
+  if (storedCode !== label.inventoryCode && storedCode !== label.inventoryCode.toUpperCase()) {
+    throw new Error('拆包记录的存货编码与内部标签登记不一致，请核对原包装');
+  }
+  return label.inventoryCode;
+}
+
 export const internalLabelPackageKey = (packageId: string): string => `${PREFIX}:${packageId}`;
 /** Visual aid only. Matches the internal print template, never the identity used in storage. */
 export const shortPackageNumber = (packageId: string) => '#' + packageId.slice(-6);

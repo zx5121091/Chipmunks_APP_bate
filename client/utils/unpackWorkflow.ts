@@ -7,7 +7,7 @@ import {
 import { formatSyncErrorMessage, syncExcelToComputer } from '@/utils/excel';
 import { loadStoredSyncConfig } from '@/utils/syncConfig';
 import { buildUnpackLabelSheet } from '@/utils/labelExport';
-import { internalLabelPackageKey, isInternalLabelPackageKey } from '@/utils/internalLabelCode';
+import { internalLabelPackageKey, isInternalLabelPackageKey, resolveInternalSplitInventoryCode } from '@/utils/internalLabelCode';
 import { parseQuantity } from '@/utils/quantity';
 import { DONGWEI_SUPPLIER } from '@/utils/dongweiLabel';
 import { assertDongweiSixPrintSupported, assertRongpaiEightPrintSupported, DongweiPrintCompatibilityError } from '@/utils/dongweiPrintCompatibility';
@@ -15,7 +15,7 @@ import { isRongpaiSupplier } from '@/utils/rongpaiLabel';
 
 const NATIVE_LABEL_PRINT_MODE = 'native_tsc_supplier_v2';
 
-const enrichUnpackRecordsWithSuppliers = async (
+const prepareUnpackPrintRecords = async (
   records: UnpackRecord[]
 ): Promise<UnpackRecord[]> => {
   const supplierCache = new Map<string, string | null>();
@@ -23,7 +23,17 @@ const enrichUnpackRecordsWithSuppliers = async (
 
   for (const record of records) {
     if (isInternalLabelPackageKey(record.parent_package_key)) {
-      enrichedRecords.push(record);
+      const label = await requireActiveInternalLabel(record.source_qr || '');
+      if (record.package_key !== internalLabelPackageKey(label.packageId) || !label.parentPackageId ||
+          record.parent_package_key !== internalLabelPackageKey(label.parentPackageId) ||
+          (record.new_sourceNo && record.new_sourceNo !== label.packageId)) {
+        throw new Error('拆包任务中的内部包号与当前登记不一致，请核对标签');
+      }
+      if (parseQuantity(record.new_quantity) !== label.quantity) {
+        throw new Error('拆包任务中的数量与内部标签登记不一致，请核对标签');
+      }
+      // Repair only the outgoing print field. Keep the original QR, pair ID and stored audit rows.
+      enrichedRecords.push({ ...record, inventory_code: resolveInternalSplitInventoryCode(label, record.inventory_code) });
       continue;
     }
     if (record.package_supplier) {
@@ -119,16 +129,9 @@ export const submitUnpackRecordsToComputer = async (
   const printableRecords = records.filter(record =>
     record.label_type !== 'remaining' || parseQuantity(record.new_quantity, { min: 0 }) !== 0);
   if (!printableRecords.length) throw new Error('拆包任务没有可打印的标签');
-  const internalRecords = printableRecords.filter(record => isInternalLabelPackageKey(record.parent_package_key));
-  for (const record of internalRecords) {
-    const label = await requireActiveInternalLabel(record.source_qr || '');
-    if (record.package_key !== internalLabelPackageKey(label.packageId) || !label.parentPackageId ||
-        record.parent_package_key !== internalLabelPackageKey(label.parentPackageId)) {
-      throw new Error('拆包任务中的内部包号与当前登记不一致，请核对标签');
-    }
-  }
+  const hasInternalLabels = printableRecords.some(record => isInternalLabelPackageKey(record.parent_package_key));
+  const enrichedRecords = await prepareUnpackPrintRecords(printableRecords);
   const config = syncConfig || (await loadLabelSyncConfig());
-  const enrichedRecords = await enrichUnpackRecordsWithSuppliers(printableRecords);
   if (enrichedRecords.some(record => isRongpaiSupplier(record.supplier) && record.qr_field_count === 8)) {
     await assertRongpaiEightPrintSupported(config);
   }
@@ -152,7 +155,7 @@ export const submitUnpackRecordsToComputer = async (
         ...(options.retryConfirmed === true ? { retry_confirmed: 'true' } : {}),
       },
       requireNativePrint: true,
-      acceptNativePrintPolicySkip: internalRecords.length === 0,
+      acceptNativePrintPolicySkip: !hasInternalLabels,
     }
   );
 
@@ -165,7 +168,7 @@ export const submitUnpackRecordsToComputer = async (
     throw new Error('打印结果待核对：回执缺少任务标识或任务标识不一致。请先核对是否出纸，再处理原任务');
   }
   if (result.nativePrintSkipped === true && result.nativePrint === true) {
-    if (internalRecords.length || !result.nativePrintSkipReason?.trim() || !result.nativePrintTemplateNames?.length) {
+    if (hasInternalLabels || !result.nativePrintSkipReason?.trim() || !result.nativePrintTemplateNames?.length) {
       throw new Error('同步助手返回的打印状态冲突，请先核对标签');
     }
     return {

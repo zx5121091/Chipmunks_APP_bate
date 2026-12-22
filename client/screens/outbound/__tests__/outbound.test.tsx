@@ -125,11 +125,11 @@ jest.mock('@/utils/database', () => ({
 const no = 'IO-2026-09-06-001';
 const warehouse = { id: 'W1', name: '无锡仓库', is_default: true, created_at: '' };
 const shanghaiWarehouse = { ...warehouse, id: 'W2', name: '无锡总仓' };
-function voucher(quantity = 3000, orderNo = no) {
+function voucher(quantity = 3000, orderNo = no, inventoryCode = 'A') {
   const account = getErpAccountByOutboundOrderNo(orderNo)!;
   return mapSaleDispatchVoucher(account, {
     Code: orderNo, Partner: { Name: 'Demo customer' }, Warehouse: { Name: account.expectedWarehouseName },
-    RDRecordDetails: [{ Inventory: { Code: 'A', Specification: 'Model A' }, Quantity: quantity }],
+    RDRecordDetails: [{ Inventory: { Code: inventoryCode, Specification: 'Model A' }, Quantity: quantity }],
   });
 }
 
@@ -372,7 +372,7 @@ describe('unsupported order formats and legacy local history', () => {
 describe('outbound internal package labels', () => {
   it('shows the complete registered specification on expansion while saving the original item data', async () => {
     const specification = '川土微,CA-IS2062VW,集成隔离电源,CAN隔离器,独立逻辑电源,封装:SOIC16-WB';
-    const pkg = { ...internalPackage(), specification, accountKey: voucher().accountKey };
+    const pkg = { ...internalPackage(), inventoryCode: 'a', specification, accountKey: voucher().accountKey };
     jest.mocked(database.requireActiveInternalLabel).mockResolvedValueOnce(pkg);
     await scan(no);
     await scan(buildInternalLabel(pkg));
@@ -442,11 +442,11 @@ describe('outbound internal package labels', () => {
     expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
   });
 
-  it('hands the registered internal package and exact split quantities to the unpack transaction', async () => {
-    const pkg = { ...internalPackage(), quantity: 477 };
+  it('preserves the registered mixed-case code and exact quantities when passing an internal split to the transaction', async () => {
+    const pkg = { ...internalPackage(), inventoryCode: 'Pro.TEST-Mx.00', quantity: 477 };
     const code = buildInternalLabel(pkg);
     jest.mocked(database.requireActiveInternalLabel).mockResolvedValueOnce(pkg);
-    jest.mocked(fetchSaleDispatchVoucher).mockResolvedValue(voucher(200));
+    jest.mocked(fetchSaleDispatchVoucher).mockResolvedValue(voucher(200, no, pkg.inventoryCode));
     jest.mocked(database.saveUnpackOperation).mockResolvedValueOnce({
       pairId: 'internal-split', shippedRecord: { new_quantity: '200' }, remainingRecord: { new_quantity: '277' },
     } as Awaited<ReturnType<typeof database.saveUnpackOperation>>);
@@ -456,7 +456,10 @@ describe('outbound internal package labels', () => {
     await act(async () => { await root.root.findByType(AppModalCard).props.footer.props.onPrimaryPress(); });
 
     expect(database.saveUnpackOperation).toHaveBeenCalledWith(expect.objectContaining({
-      material: expect.objectContaining({ package_key: internalLabelPackageKey(pkg.packageId), raw_content: code }),
+      material: expect.objectContaining({
+        package_key: internalLabelPackageKey(pkg.packageId), raw_content: code, inventory_code: pkg.inventoryCode,
+      }),
+      createMaterial: expect.objectContaining({ material: expect.objectContaining({ inventory_code: pkg.inventoryCode }) }),
       shippedQuantity: 200, remainingQuantity: 277,
     }));
     expect(database.addMaterialWithOrder).not.toHaveBeenCalled();

@@ -51,7 +51,8 @@ import { getSyncConfigError, normalizeSyncConfig } from './heartbeat';
 import { APP_NAME } from '@/constants/version';
 import { ERP_WAREHOUSE_DELETE_MESSAGE, getErpAccountByOutboundOrderNo, isErpManagedWarehouse } from './erpAccounts';
 import {
-  buildInternalLabel, internalLabelPackageKey, isInternalLabelInput, isInternalLabelPackageKey, parseInternalLabel, shortPackageNumber,
+  buildInternalLabel, internalLabelPackageKey, isInternalLabelInput, isInternalLabelPackageKey, parseInternalLabel,
+  resolveInternalSplitInventoryCode, shortPackageNumber,
   type InternalLabelPackage, type InternalLabelStock,
 } from './internalLabelCode';
 import type { LabelReprintTask } from './labelReprint';
@@ -6926,6 +6927,7 @@ const allocateInternalSplitLabels = async (
   remainingQuantity: number,
 ) => {
   const { label, row } = await requireInternalLabelWithDatabase(database, material.raw_content);
+  const inventoryCode = resolveInternalSplitInventoryCode(label, material.inventory_code);
   await assertInternalLabelSourcePrintSubmitted(database, label);
   if (row.pending_job_id) throw new Error('该包有待换贴的新版标签，请到「标签打印」页处理后再拆包');
   if (shippedQuantity + remainingQuantity !== label.quantity) {
@@ -6943,7 +6945,7 @@ const allocateInternalSplitLabels = async (
   const shipped = await makeChild(shippedQuantity);
   const remaining = await makeChild(remainingQuantity);
   await database.runAsync('UPDATE internal_label_packages SET state = ? WHERE id = ?', ['split', label.packageId]);
-  return { shared: { parent_package_key: internalLabelPackageKey(label.packageId) }, shipped, remaining };
+  return { shared: { parent_package_key: internalLabelPackageKey(label.packageId), inventory_code: inventoryCode }, shipped, remaining };
 };
 
 export const saveUnpackOperation = async (params: {

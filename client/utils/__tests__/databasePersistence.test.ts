@@ -348,6 +348,30 @@ it('accepts a registered internal return with no local shipment as unknown histo
     order_no: 'HLS-UNKNOWN-RETURN-AGAIN' }, requiredQuantity: 100 })).rejects.toThrow('已验收回库');
 });
 
+it('keeps the registered mixed-case inventory code on both children of an uppercase outbound record', async () => {
+  const { createInternalLabelTasks }: typeof import('../internalLabels') = require('../internalLabels');
+  const inventoryCode = 'Pro.TEST-Mx.00';
+  const [task] = await createInternalLabelTasks({ accountKey: account, warehouseName: warehouse.name,
+    warehouseCode: '001', inventoryCode, inventoryName: '内部适配器', specification: 'TEST', quantity: 8 }, [8]);
+  const scan = { ...material, id: 'HLS-CASE', order_no: 'HLS-CASE-ORDER', model: '内部适配器',
+    inventory_code: inventoryCode.toUpperCase(), traceNo: '', batch: '', quantity: 8, raw_content: task.sourceQr,
+    package_key: internalLabelPackageKey(task.internalPackageId!), package: '', version: '', productionDate: '', sourceNo: '' };
+  const params = { material: scan, createMaterial: { material: scan, customerName: '客户 A', warehouse },
+    shippedQuantity: 1, remainingQuantity: 7, newTraceNo: '', operationId: 'HLS-CASE-PAIR' };
+  const { pairId } = await database.saveUnpackOperation(params);
+  const records = await database.getUnpackPrintTaskRecords(pairId);
+  expect(records.map(row => row.new_quantity)).toEqual(['1', '7']);
+  for (const row of records) {
+    expect(row.inventory_code).toBe(inventoryCode);
+    expect(parseInternalLabel(row.source_qr!)).toMatchObject({
+      inventoryCode, quantity: Number(row.new_quantity), packageId: row.new_sourceNo,
+    });
+  }
+  expect((await database.getMaterial(scan.id))?.quantity).toBe(1);
+  await expect(database.requireActiveInternalLabel(task.sourceQr)).rejects.toThrow('已拆包');
+  await expect(database.deleteUnpackRecord(records[0].id)).rejects.toThrow('内部标签已确认拆包');
+});
+
 it('splits one registered internal package into two durable print labels with transactional rollback', async () => {
   const { createInternalLabelTasks }: typeof import('../internalLabels') = require('../internalLabels');
   const [task] = await createInternalLabelTasks({ accountKey: account, warehouseName: warehouse.name,
