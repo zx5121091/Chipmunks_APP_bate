@@ -187,6 +187,15 @@ describe('feedback speech scheduling', () => {
     expect(Speech.stop).toHaveBeenCalledTimes(4);
   });
 
+  it('distinguishes inbound rechecks, pending partial sync and already saved orders', async () => {
+    await feedbackWarning('inboundNoLongerComplete');
+    await feedbackWarning('inboundPartialPendingSync');
+    await feedbackError('orderComplete');
+    expect(jest.mocked(Speech.speak).mock.calls.map(([text]) => text)).toEqual([
+      '入库单有变，尚未扫齐', '部分入库已保存，待同步', '本单已入库，无需重扫',
+    ]);
+  });
+
   it('announces a completed outbound order with one clear priority message', async () => {
     await feedbackOutboundOrderComplete();
     await feedbackOutboundOrderComplete(true);
@@ -408,6 +417,58 @@ describe('feedback with delayed native operations', () => {
     await jest.runAllTimersAsync();
     await error;
     expect(nativeQueue).toEqual(['保存失败，请查看提示']);
+  });
+
+  it('replaces pending pack successes with one inbound scan notice and reports the saved result separately', async () => {
+    const done: (() => void)[] = [];
+    jest.mocked(speech.speak).mockImplementation((_text, options) => {
+      options?.onStart?.();
+      done.push(() => options?.onDone?.());
+    });
+    const packs = [feedback.feedbackSuccess(), feedback.feedbackSuccess()];
+    await jest.advanceTimersByTimeAsync(200);
+    const scanned = feedback.feedbackInboundScanComplete();
+    await jest.advanceTimersByTimeAsync(300);
+    done[0]();
+    done[1]();
+    await jest.advanceTimersByTimeAsync(300);
+    expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual(['成功', '本单已扫齐，请确认入库']);
+    const saved = feedback.feedbackInboundComplete(true);
+    await jest.advanceTimersByTimeAsync(300);
+    done[2]();
+    await Promise.all([...packs, scanned, saved]);
+    expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual([
+      '成功', '本单已扫齐，请确认入库', '入库完成',
+    ]);
+  });
+
+  it.each([false, true])('keeps only the current inbound result behind a warning (saved=%s)', async saved => {
+    const done: (() => void)[] = [];
+    jest.mocked(speech.speak).mockImplementation((_text, options) => {
+      options?.onStart?.();
+      done.push(() => options?.onDone?.());
+    });
+    const warning = feedback.feedbackError('draftUnconfirmed');
+    await jest.advanceTimersByTimeAsync(200);
+    const pack = feedback.feedbackSuccess();
+    const scanned = feedback.feedbackInboundScanComplete();
+    const confirmed = saved ? feedback.feedbackInboundComplete(true) : undefined;
+    await jest.advanceTimersByTimeAsync(300);
+    expect(speech.speak).toHaveBeenCalledTimes(1);
+    done[0]();
+    await jest.advanceTimersByTimeAsync(300);
+    expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual([
+      '暂存异常，请核对', saved ? '入库完成' : '本单已扫齐，请确认入库',
+    ]);
+    done[1]();
+    await Promise.all([warning, pack, scanned, confirmed]);
+  });
+
+  it('keeps inbound scan and save speech silent when muted', async () => {
+    await feedback.setSoundEnabled(false);
+    await feedback.feedbackInboundScanComplete();
+    await feedback.feedbackInboundComplete(true);
+    expect(speech.speak).not.toHaveBeenCalled();
   });
 
   it('drops old success speech on draft failure and does not let the next result cut the warning short', async () => {
@@ -798,8 +859,8 @@ describe('feedback with delayed native operations', () => {
 
 
 it.each([
-  [true, '本单已入库完成'],
-  [false, '本次入库已保存，本单尚未完成'],
+  [true, '入库完成'],
+  [false, '部分入库已保存'],
 ] as const)('announces the saved inbound result once (complete=%s)', async (complete, message) => {
   setSoundEnabled(true);
   jest.clearAllMocks();

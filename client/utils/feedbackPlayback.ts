@@ -32,6 +32,7 @@ let lastSpeechStartedAt = 0;
 let speechWarmupPromise: Promise<void> | null = null;
 let speechResetPromise: Promise<void> = Promise.resolve();
 let latestOrderReadyRequest = 0;
+let latestReplacementRequest = 0;
 type SpeechMode = 'enqueue' | 'replace' | 'order-ready' | 'scan-success' | 'urgent';
 type ProtectedSpeech = { kind: 'urgent' | 'completion'; finished: Promise<void>; finish: () => void };
 let protectedSpeech: ProtectedSpeech | null = null;
@@ -108,15 +109,19 @@ const queueSpeechStop = (reason: string, settleMs: number): Promise<void> => {
   return speechResetPromise;
 };
 
-const resetSpeechSession = (
-  reason: string,
-  settleMs = SPEECH_STOP_SETTLE_MS
-): Promise<void> => {
+const clearScanSuccessQueue = () => {
   clearTimeout(activeScanSuccess?.watchdog);
   activeScanSuccess?.settle();
   pendingScanSuccess?.settle();
   activeScanSuccess = null;
   pendingScanSuccess = null;
+};
+
+const resetSpeechSession = (
+  reason: string,
+  settleMs = SPEECH_STOP_SETTLE_MS
+): Promise<void> => {
+  clearScanSuccessQueue();
   return isWebPlatform ? Promise.resolve() : queueSpeechStop(reason, settleMs);
 };
 
@@ -278,6 +283,9 @@ async function speakChinese(
   // 已经起播的完成提示只需防止下一单的载入提示打断。
   const preceding = mode !== 'urgent' && (protectedSpeech?.kind === 'urgent' || mode === 'order-ready')
     ? protectedSpeech : null;
+  // 等待异常说完时也要替换过期的结果，避免保存后再补播「成功」和「请确认入库」。
+  const replacementRequest = preceding && mode === 'replace' ? ++latestReplacementRequest : null;
+  if (replacementRequest !== null) clearScanSuccessQueue();
   const shouldReplace = mode === 'urgent' || (!preceding && (mode === 'replace' || mode === 'order-ready'));
   const resetPromise = shouldReplace
     ? cancelSpeechSession(`priority:${normalizedText}`)
@@ -289,6 +297,7 @@ async function speakChinese(
     if (preceding) {
       await preceding.finished;
       if (orderReadyRequest !== null && orderReadyRequest !== latestOrderReadyRequest) return;
+      if (replacementRequest !== null && replacementRequest !== latestReplacementRequest) return;
     }
     if (!soundEnabled || generation !== speechSessionGeneration || !isPlaybackCurrent()) {
       return;

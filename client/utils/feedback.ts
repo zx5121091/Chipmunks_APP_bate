@@ -25,14 +25,15 @@ const issues = {
   wrongAccount: '不在当前账套',
   scanFailed: '扫码处理失败，请查看提示',
   orderUnavailable: '入库单不可用，请查看提示',
-  orderComplete: '本单已入库完成',
+  orderComplete: '本单已入库，无需重扫',
+  inboundNoLongerComplete: '入库单有变，尚未扫齐',
   warehouseInvalid: '仓库信息无效，请重新选择',
   accountSwitchFailed: '账套切换失败',
   accountUnavailable: '账套未开放',
   verificationFailed: '核验失败，请查看提示',
   savedPendingSync: '已保存，待同步',
   savedNeedsReview: '已保存，请核对提示',
-  inboundPartialPendingSync: '本次入库已保存，待同步，本单尚未完成',
+  inboundPartialPendingSync: '部分入库已保存，待同步',
   outboundLoadFailed: '出库数据加载失败，请重新加载',
   warehouseSwitchFailed: '仓库切换失败',
   databasePaused: '数据库暂未就绪，扫码已暂停',
@@ -92,8 +93,9 @@ export function feedbackBackupResult(status: 'uploaded' | 'localOnly' | 'failed'
 }
 
 export const feedbackInboundStart = () => playFeedback('开始入库', 'Success', 'replace');
+export const feedbackInboundScanComplete = () => playFeedback('本单已扫齐，请确认入库', 'Success', 'replace');
 export const feedbackInboundComplete = (complete = true) => playFeedback(
-  complete ? '本单已入库完成' : '本次入库已保存，本单尚未完成', 'Success', 'replace', true);
+  complete ? '入库完成' : '部分入库已保存', 'Success', 'replace', true);
 export const feedbackInventoryComplete = () => playFeedback('盘点完成', 'Success', 'replace', true);
 export const feedbackUnpackRequired = () => playFeedback('需要拆包', 'Warning', 'replace');
 export const feedbackUnpackComplete = () => playFeedback('拆包完成', 'Success', 'replace');

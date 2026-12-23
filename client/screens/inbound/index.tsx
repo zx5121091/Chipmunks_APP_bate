@@ -58,6 +58,7 @@ import {
   feedbackError,
   feedbackWarning,
   feedbackDuplicate,
+  feedbackInboundScanComplete,
   feedbackInboundComplete,
   feedbackClear,
   feedbackClearFailed,
@@ -83,7 +84,10 @@ import {
   hasMatchingTraceNo,
   sanitizeStructuredScannerInput,
 } from '@/utils/scannerInput';
-import { buildOutboundProgress as buildInboundProgress } from '@/utils/outboundProgress';
+import {
+  buildOutboundProgress as buildInboundProgress,
+  isOutboundOrderComplete as isInboundOrderComplete,
+} from '@/utils/outboundProgress';
 import {
   getErpAccountByKey,
   type ErpAccountConfig,
@@ -1013,8 +1017,8 @@ export default function InboundScreen() {
       loadScanRecords, loadSelectedErpVoucher, resetScannerInput, setActiveErpVoucher, showToast])
   );
 
-  // 处理扫描（带参数版本，供自动触发调用）
-  const persistScannedRecord = useCallback(async (record: ScanRecord, sessionId: number) => {
+  // 只有本包暂存确认且仍在当前单据时，才能播报成功或扫齐。
+  const persistScannedRecord = useCallback(async (record: ScanRecord, sessionId: number, completesOrder: boolean) => {
     if (!currentWarehouse || !isSessionActive(sessionId)) return;
 
     const retrying = scanQueueRef.current[0]?.validatedRecord === record;
@@ -1045,7 +1049,11 @@ export default function InboundScreen() {
     scanRecordsRef.current = nextRecords;
     setScanRecords(nextRecords);
     showToast(`已扫码：${record.model}`, 'success');
-    feedbackSuccess();
+    if (completesOrder) {
+      void feedbackInboundScanComplete();
+    } else {
+      void feedbackSuccess();
+    }
   }, [currentWarehouse, inboundDraftScope, isSessionActive, saveScanRecords, showToast]);
 
   const processScan = useCallback(
@@ -1077,7 +1085,11 @@ export default function InboundScreen() {
       try {
         if (validatedRecord) {
           // 重试原记录，保留 ID 和原始数据，避免一次已落盘但未确认的写入变成两条记录。
-          await persistScannedRecord(validatedRecord, sessionId);
+          // 失焦后重试时，单据数量可能已更新，不能沿用第一次暂存前的判断。
+          const completesOrder = !!activeErpVoucher && isInboundOrderComplete(getPurchaseReceiveBindingLines(activeErpVoucher), [
+            ...savedInboundRecordsRef.current.map(savedRecordToScan), ...scanRecordsRef.current, validatedRecord,
+          ]);
+          await persistScannedRecord(validatedRecord, sessionId, completesOrder);
           return;
         }
         // 解析二维码
@@ -1227,6 +1239,7 @@ export default function InboundScreen() {
           currentSupplier,
         });
 
+        let completesOrder = false;
         if (activeErpVoucher) {
           if (!inventoryCodeMatchKey) {
             showToast(
@@ -1237,7 +1250,9 @@ export default function InboundScreen() {
             return;
           }
 
-          const progress = buildInboundProgress(getPurchaseReceiveBindingLines(activeErpVoucher), [...savedInboundRecordsRef.current.map(savedRecordToScan), ...scanRecordsRef.current]);
+          const progress = buildInboundProgress(getPurchaseReceiveBindingLines(activeErpVoucher), [
+            ...savedInboundRecordsRef.current.map(savedRecordToScan), ...scanRecordsRef.current,
+          ]);
           const matchedLine = progress.find(line => line.inventoryCode === inventoryCodeMatchKey && line.sourceLineCount > 0);
           const requiredQuantity = matchedLine?.requiredQuantity || 0;
 
@@ -1267,6 +1282,9 @@ export default function InboundScreen() {
             feedbackOverQuantity();
             return;
           }
+          // 复用超量校验的进度，只有本包恰好补足当前物料时才检查其他物料。
+          completesOrder = matchedLine.remainingQuantity === quantity &&
+            progress.every(line => line === matchedLine || line.status === 'complete');
         }
 
         const traceNo = parsedRecord.traceNo?.trim() || '';
@@ -1310,7 +1328,7 @@ export default function InboundScreen() {
           customFields: parsedRecord.customFields,
         };
         if (!isSessionActive(sessionId) || erpVoucherRef.current !== activeErpVoucher) return;
-        await persistScannedRecord(newRecord, sessionId);
+        await persistScannedRecord(newRecord, sessionId, completesOrder);
       } catch (e) {
         if (!isSessionActive(sessionId)) return;
         if (e instanceof RuleSupplierValidationError) {
@@ -1540,6 +1558,7 @@ export default function InboundScreen() {
         }
         fullyComplete = progress.every(line => line.status === 'complete');
         if (!fullyComplete && !allowPartial) {
+          void feedbackWarning('inboundNoLongerComplete');
           alert.showAlert('本单尚未扫齐', 'ERP最新明细仍有物料未扫齐，是否保存本次已扫记录？保存后可以继续扫码。',
             [{ text: '继续扫码', style: 'cancel' }, { text: '保存本次入库', onPress: () => handleSaveInbound(true) }], 'warning');
           return;

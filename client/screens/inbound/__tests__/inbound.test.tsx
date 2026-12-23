@@ -13,7 +13,11 @@ import { ERP_ACCOUNTS } from '@/utils/erpAccounts';
 import { WarehouseScanInput } from '@/components/WarehouseScanInput';
 import { WarehouseConnectionStatus } from '@/components/WarehouseConnectionStatus';
 import { UiPageHeader, UiToolbarButton } from '@/components/UiRedesign';
-import { feedbackSuccess, feedbackInboundStart, feedbackInboundComplete, feedbackError, feedbackWarning, feedbackClear, feedbackClearFailed, feedbackNotBound, feedbackQueryFailed, feedbackQuerySuccess } from '@/utils/feedback';
+import {
+  feedbackSuccess, feedbackInboundStart, feedbackInboundScanComplete, feedbackInboundComplete,
+  feedbackError, feedbackWarning, feedbackClear, feedbackClearFailed, feedbackDeleted,
+  feedbackOverQuantity, feedbackNotBound, feedbackQueryFailed, feedbackQuerySuccess,
+} from '@/utils/feedback';
 import { fetchCurrentStockByInventoryCode } from '@/utils/erpCurrentStock';
 import { useToast } from '@/utils/toast';
 import { useCustomAlert } from '@/components/CustomAlert';
@@ -94,6 +98,7 @@ jest.mock('@/utils/toast', () => {
 jest.mock('@/utils/feedback', () => ({
   feedbackSuccess: jest.fn(), feedbackError: jest.fn(), feedbackWarning: jest.fn(),
   feedbackDuplicate: jest.fn(), feedbackClear: jest.fn(), feedbackInboundComplete: jest.fn(),
+  feedbackInboundScanComplete: jest.fn(),
   feedbackNotBound: jest.fn(), feedbackNotInOrder: jest.fn(), feedbackOverQuantity: jest.fn(),
   feedbackQuerySuccess: jest.fn(), feedbackQueryFailed: jest.fn(), feedbackClearFailed: jest.fn(),
   feedbackInboundStart: jest.fn(), feedbackDeleted: jest.fn(), feedbackAccountSwitched: jest.fn(),
@@ -308,7 +313,8 @@ describe.each([
     await tick();
     await act(async () => { scanner().props.onSubmitEditing(); });
     await tick();
-    expect(feedbackSuccess).toHaveBeenCalledTimes(3);
+    expect(feedbackSuccess).toHaveBeenCalledTimes(_name === 'inbound' ? 2 : 3);
+    expect(feedbackInboundScanComplete).toHaveBeenCalledTimes(_name === 'inbound' ? 1 : 0);
     expect(database.parseWithRule).toHaveBeenCalledTimes(3);
   });
 
@@ -481,7 +487,8 @@ it('preserves the conflicting scan and the queued scans in order through repeate
   await resume();
   expect(parsedCodes()).toEqual([saved, conflict, conflict, conflict, next, last, late]);
   expect(database.detectRule).toHaveBeenLastCalledWith(late, [updatedRule]);
-  expect(feedbackSuccess).toHaveBeenCalledTimes(5);
+  expect(feedbackSuccess).toHaveBeenCalledTimes(4);
+  expect(feedbackInboundScanComplete).toHaveBeenCalledTimes(1);
   const draft = JSON.parse((await AsyncStorage.getItem(draftKey))!) as { rawContent: string }[];
   expect(draft.map(record => record.rawContent)).toEqual([late, last, next, conflict, saved]);
   expect(scanner().props.editable).toBe(true);
@@ -1027,7 +1034,8 @@ describe('inbound scanner delivery boundaries', () => {
     await act(async () => { finishRules([rule]); });
     await tick(250);
     expect(jest.mocked(database.detectRule).mock.calls.map(([raw]) => raw)).toEqual([completeCode, next, third]);
-    expect(feedbackSuccess).toHaveBeenCalledTimes(3);
+    expect(feedbackSuccess).toHaveBeenCalledTimes(2);
+    expect(feedbackInboundScanComplete).toHaveBeenCalledTimes(1);
     expect(JSON.parse((await AsyncStorage.getItem(draftKey))!)).toHaveLength(3);
   });
 
@@ -1267,6 +1275,62 @@ it('keeps the pending receipt checkbox and model expansion independent after a f
   expect(expanded()).toBe(true);
 });
 
+it('announces the last inbound pack only after all five codes and their full quantities are stored', async () => {
+  const base = voucher(100);
+  const lines = ['A', 'B', 'C', 'D', 'E', 'e'].map(inventoryCode => ({
+    ...base.lines[0], inventoryCode, specification: `Model ${inventoryCode.toUpperCase()}`,
+  }));
+  jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue({ ...base, lines });
+  await mount();
+  for (const code of ['C', 'B', 'A', 'D', 'E']) {
+    const model = `Model ${code}`;
+    jest.mocked(database.parseWithRule).mockReturnValue({ standardFields: { model, quantity: '100' }, customFields: {} });
+    jest.mocked(database.getInventoryCodeByModel).mockResolvedValue(code);
+    await scan(`${model}/100`);
+  }
+  expect(complete().props.label).toBe('保存本次入库');
+  expect(feedbackSuccess).toHaveBeenCalledTimes(5);
+  expect(feedbackInboundScanComplete).not.toHaveBeenCalled();
+
+  let finishWrite!: () => void;
+  jest.mocked(AsyncStorage.multiSet).mockImplementationOnce(() => new Promise(resolve => { finishWrite = resolve; }));
+  await scan('Model E/100');
+  expect(feedbackInboundScanComplete).not.toHaveBeenCalled();
+  await act(async () => { finishWrite(); });
+  await tick();
+  expect(complete().props.label).toBe('完成入库');
+  expect(feedbackInboundScanComplete).toHaveBeenCalledTimes(1);
+  expect(feedbackSuccess).toHaveBeenCalledTimes(5);
+  expect(feedbackInboundComplete).not.toHaveBeenCalled();
+  expect(database.addInboundRecordsBatch).not.toHaveBeenCalled();
+
+  await scan('Model E/100');
+  expect(feedbackOverQuantity).toHaveBeenCalledTimes(1);
+  expect(feedbackInboundScanComplete).toHaveBeenCalledTimes(1);
+  expect(feedbackSuccess).toHaveBeenCalledTimes(5);
+});
+
+it('keeps a restored complete inbound draft silent and announces a new completion after deletion and rescan', async () => {
+  jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(100));
+  await mount();
+  await scan();
+  expect(feedbackInboundScanComplete).toHaveBeenCalledTimes(1);
+  await refresh();
+  expect(feedbackInboundScanComplete).toHaveBeenCalledTimes(1);
+  const list = root!.root.findByType(FlatList);
+  await act(async () => { list.findAllByType(AppPressable)[0].props.onPress(); });
+  const detail = list.findAllByType(TouchableOpacity).find(item => item.props.onLongPress);
+  await act(async () => { detail!.props.onLongPress(); });
+  await act(async () => { jest.mocked(useCustomAlert().showConfirm).mock.lastCall![2](); });
+  await tick();
+  expect(feedbackDeleted).toHaveBeenCalledTimes(1);
+  expect(feedbackInboundScanComplete).toHaveBeenCalledTimes(1);
+  await scan();
+  expect(feedbackInboundScanComplete).toHaveBeenCalledTimes(2);
+  expect(feedbackSuccess).not.toHaveBeenCalled();
+  expect(feedbackInboundComplete).not.toHaveBeenCalled();
+});
+
 it('waits for durable storage and rejects completion/clear during queued scanning', async () => {
   jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(300));
   await mount();
@@ -1285,7 +1349,8 @@ it('waits for durable storage and rejects completion/clear during queued scannin
   expect(AsyncStorage.multiRemove).not.toHaveBeenCalled();
   await act(async () => { resolveWrite(); });
   await tick();
-  expect(feedbackSuccess).toHaveBeenCalledTimes(3);
+  expect(feedbackSuccess).toHaveBeenCalledTimes(2);
+  expect(feedbackInboundScanComplete).toHaveBeenCalledTimes(1);
   expect(complete().props.disabled).toBe(false);
 });
 
@@ -1347,13 +1412,15 @@ it('retains failed and queued inbound scans until an explicit retry saves them i
   expect(draft.map(record => record.rawContent)).toEqual([late, third, second, first, saved]);
   expect(new Set(draft.map(record => record.id)).size).toBe(5);
   expect(draft.reduce((sum, record) => sum + record.quantity, 0)).toBe(500);
-  expect(feedbackSuccess).toHaveBeenCalledTimes(5);
+  expect(feedbackSuccess).toHaveBeenCalledTimes(4);
+  expect(feedbackInboundScanComplete).toHaveBeenCalledTimes(1);
   expect(scanner().props.actionLabel).toBe('提交入库扫码内容');
   expect(complete().props.disabled).toBe(false);
   expect(database.addInboundRecordsBatch).not.toHaveBeenCalled();
 });
 
-it('does not count a partial draft write on refocus and retries the same record', async () => {
+it.each([100, 300])('counts the last unconfirmed inbound pack only on retry after refocus (required=%i)', async required => {
+  jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(100));
   await mount();
   jest.mocked(AsyncStorage.multiSet).mockImplementationOnce(async entries => {
     for (const [key, value] of entries) {
@@ -1365,6 +1432,9 @@ it('does not count a partial draft write on refocus and retries the same record'
   const partialDraft = await AsyncStorage.getItem(draftKey);
   expect(partialDraft).not.toBeNull();
   expect(complete()).toBeUndefined();
+  expect(feedbackError).toHaveBeenCalledWith('draftUnconfirmed');
+  expect(feedbackInboundScanComplete).not.toHaveBeenCalled();
+  jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(required));
 
   await act(async () => {
     mockInboundScreenFocused = false;
@@ -1378,12 +1448,14 @@ it('does not count a partial draft write on refocus and retries the same record'
   expect(scanner().props.actionLabel).toBe('重试保存扫码');
   expect(complete()).toBeUndefined();
   expect(feedbackSuccess).not.toHaveBeenCalled();
+  expect(feedbackInboundScanComplete).not.toHaveBeenCalled();
 
   await act(async () => { scanner().props.onActionPress(); });
   await tick();
   expect(await AsyncStorage.getItem(draftKey)).toBe(partialDraft);
   expect(database.generateId).toHaveBeenCalledTimes(1);
-  expect(feedbackSuccess).toHaveBeenCalledTimes(1);
+  expect(feedbackSuccess).toHaveBeenCalledTimes(required === 100 ? 0 : 1);
+  expect(feedbackInboundScanComplete).toHaveBeenCalledTimes(required === 100 ? 1 : 0);
   expect(complete().props.disabled).toBe(false);
 });
 
@@ -1404,6 +1476,8 @@ it('revalidates quantities with the selected account and blocks stale completion
   expect(erp.fetchPurchaseReceiveVoucher).toHaveBeenLastCalledWith(account, no, { bypassCache: true });
   expect(complete().props.disabled).toBe(false);
   expect(useCustomAlert().showAlert).toHaveBeenCalledWith('本单尚未扫齐', expect.any(String), expect.any(Array), 'warning');
+  expect(feedbackWarning).toHaveBeenCalledWith('inboundNoLongerComplete');
+  expect(feedbackInboundComplete).not.toHaveBeenCalled();
 });
 
 it.each(['珠海极海半导体有限公司', '珠海领芯科技有限公司'])(
@@ -1421,12 +1495,14 @@ it.each(['珠海极海半导体有限公司', '珠海领芯科技有限公司'])
     await mount();
     await scan();
     expect(database.getInventoryCodeByModel).toHaveBeenCalledWith('Model A', 'V1');
-    expect(feedbackSuccess).toHaveBeenCalledTimes(1);
+    expect(feedbackSuccess).not.toHaveBeenCalled();
+    expect(feedbackInboundScanComplete).toHaveBeenCalledTimes(1);
     expect(complete().props.disabled).toBe(false);
     await act(async () => { root!.unmount(); });
     root = undefined;
     await mount();
     expect(complete().props.disabled).toBe(false);
+    expect(feedbackInboundScanComplete).toHaveBeenCalledTimes(1);
     await act(async () => { await complete().props.onPress(); });
     expect(database.addInboundRecordsBatch).toHaveBeenCalledWith([expect.objectContaining({
       erp_account_key: account.key, inventory_code: 'IC.00000255.00', quantity: 100,
@@ -1444,7 +1520,8 @@ it('blocks completion when a refreshed M-code receipt changes to an ineligible s
   jest.mocked(database.getInventoryCodeByModel).mockResolvedValue('IC.00000255.00');
   await mount();
   await scan();
-  expect(feedbackSuccess).toHaveBeenCalledTimes(1);
+  expect(feedbackSuccess).not.toHaveBeenCalled();
+  expect(feedbackInboundScanComplete).toHaveBeenCalledTimes(1);
   jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue({ ...incoming, partnerName: '其他供应商' });
   await act(async () => { await complete().props.onPress(); });
   expect(database.addInboundRecordsBatch).not.toHaveBeenCalled();
@@ -1477,7 +1554,8 @@ it('locks scanning while saving and commits once when confirmation is tapped twi
   });
   expect(scanner().props.editable).toBe(false);
   await scan();
-  expect(feedbackSuccess).toHaveBeenCalledTimes(1);
+  expect(feedbackSuccess).not.toHaveBeenCalled();
+  expect(feedbackInboundScanComplete).toHaveBeenCalledTimes(1);
   const removalGuard = jest.requireMock('expo-router/react-navigation').usePreventRemove;
   expect(removalGuard.mock.calls.at(-1)[0]).toBe(true);
   mockNavigation.dispatch.mockImplementationOnce(() => {
@@ -1596,12 +1674,16 @@ it('saves a partial receipt only after confirmation and speaks the partial outco
   await scan();
   expect(complete().props.disabled).toBe(false);
   expect(complete().props.label).toBe('保存本次入库');
+  expect(feedbackSuccess).toHaveBeenCalledTimes(1);
+  expect(feedbackInboundScanComplete).not.toHaveBeenCalled();
   await act(async () => { complete().props.onPress(); });
+  expect(feedbackInboundComplete).not.toHaveBeenCalled();
   expect(database.addInboundRecordsBatch).not.toHaveBeenCalled();
   const buttons = jest.mocked(useCustomAlert().showAlert).mock.calls.at(-1)![2]!;
   expect(buttons.map(button => button.text)).toEqual(['继续扫码', '保存本次入库']);
   await act(async () => { await buttons[1].onPress!(); });
   expect(database.addInboundRecordsBatch).toHaveBeenCalledWith(expect.any(Array), { completionStatus: 'partial', expectedSavedIds: [] });
+  expect(feedbackInboundComplete).toHaveBeenCalledTimes(1);
   expect(feedbackInboundComplete).toHaveBeenCalledWith(false);
   expect(mockNavigation.dispatch).toHaveBeenCalledTimes(1);
 });
@@ -1618,6 +1700,9 @@ it('resumes saved quantity, exports the full cumulative receipt and only saves n
   await mount();
   await scan();
   expect(complete().props.label).toBe('完成入库');
+  expect(feedbackInboundScanComplete).toHaveBeenCalledTimes(1);
+  expect(feedbackSuccess).not.toHaveBeenCalled();
+  expect(feedbackInboundComplete).not.toHaveBeenCalled();
   await act(async () => { await complete().props.onPress(); });
   expect(database.addInboundRecordsBatch).toHaveBeenCalledWith([expect.objectContaining({ quantity: 40, traceNo: 'NEW-TRACE' })],
     { completionStatus: 'complete', expectedSavedIds: [previous.id] });
@@ -1675,6 +1760,23 @@ it.each([[100, 'savedPendingSync'], [200, 'inboundPartialPendingSync']] as const
     expect(feedbackInboundComplete).not.toHaveBeenCalled();
   }
 );
+
+it('reports failed inbound confirmation without repeating a scan notice on a successful save retry', async () => {
+  jest.mocked(erp.fetchPurchaseReceiveVoucher).mockResolvedValue(voucher(100));
+  jest.mocked(database.addInboundRecordsBatch).mockRejectedValueOnce(new Error('disk full'));
+  await mount();
+  await scan();
+  await act(async () => { await complete().props.onPress(); });
+  expect(feedbackInboundScanComplete).toHaveBeenCalledTimes(1);
+  expect(feedbackError).toHaveBeenCalledWith('saveFailed');
+  expect(feedbackInboundComplete).not.toHaveBeenCalled();
+  expect(mockNavigation.dispatch).not.toHaveBeenCalled();
+  await act(async () => { await complete().props.onPress(); });
+  expect(feedbackInboundScanComplete).toHaveBeenCalledTimes(1);
+  expect(feedbackInboundComplete).toHaveBeenCalledTimes(1);
+  expect(feedbackInboundComplete).toHaveBeenCalledWith(true);
+  expect(feedbackSuccess).not.toHaveBeenCalled();
+});
 
 it('does not announce success or leave when partial persistence fails', async () => {
   jest.mocked(database.addInboundRecordsBatch).mockRejectedValueOnce(new Error('disk full'));
