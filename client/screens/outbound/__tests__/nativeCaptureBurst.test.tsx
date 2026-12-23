@@ -53,6 +53,7 @@ jest.mock('@/utils/toast', () => {
   return { useToast: () => toast };
 });
 jest.mock('@/utils/feedback', () => ({
+  orderReadyMessage: jest.requireActual('@/utils/feedback').orderReadyMessage,
   feedbackSuccess: jest.fn(), feedbackError: jest.fn(), feedbackWarning: jest.fn(),
   feedbackDuplicate: jest.fn(), feedbackNewOrder: jest.fn(), feedbackSwitchOrder: jest.fn(),
   feedbackNotBound: jest.fn(), feedbackNotInOrder: jest.fn(), feedbackOverQuantity: jest.fn(),

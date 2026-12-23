@@ -2,7 +2,7 @@
  * 掌上仓库唯一的作业声音入口。页面仅在结果确定且仍属当前作业时调用。
  * 不从按钮、提示框、ERP 或异常文本推断语音。导航、搜索、取消和后台任务保持安静。
  */
-import { playFeedback } from './feedbackPlayback';
+import { captureFeedbackLifecycle, playFeedback } from './feedbackPlayback';
 
 export {
   cleanupSounds, initSoundSetting, isSoundEnabled, pauseFeedbackForAppInactive,
@@ -46,9 +46,8 @@ const issues = {
   orderQuantityInvalid: '订单数量无效，本次未录入',
   returnOverQuantity: '退货数量超出，本次未录入',
   unpackInvalid: '拆包信息不完整，请查看提示',
-  unpackSavedNeedsReview: '拆包已保存，请查看提示',
   unpackFailed: '拆包失败，请查看提示',
-  unpackPrintPending: '拆包已保存，标签待处理',
+  unpackPrintPending: '标签待处理',
   syncFailed: '同步失败，请查看提示',
   syncNeedsReview: '同步结果待核对',
 } as const;
@@ -97,57 +96,87 @@ export const feedbackInboundScanComplete = () => playFeedback('本单已扫齐�
 export const feedbackInboundComplete = (complete = true) => playFeedback(
   complete ? '入库完成' : '部分入库已保存', 'Success', 'replace', true);
 export const feedbackInventoryComplete = () => playFeedback('盘点完成', 'Success', 'replace', true);
-export const feedbackUnpackRequired = () => playFeedback('需要拆包', 'Warning', 'replace');
-export const feedbackUnpackComplete = () => playFeedback('拆包完成', 'Success', 'replace');
-export const feedbackOutboundOrderComplete = (afterUnpack = false) => playFeedback(
-  afterUnpack ? '拆包完成，本单已扫完' : '本单已扫完，可扫描下一单', 'Success', 'replace', true);
+export const feedbackUnpackRequired = () => playFeedback('需要拆包', 'Warning', 'order-result');
+export const feedbackOutboundOrderComplete = () => playFeedback('本单已扫齐，可扫下一单', 'Success', 'order-result');
 
-export type OutboundOrderReadyStatus = 'loaded' | 'switched' | 'current' | 'complete';
+export type UnpackSaveResult = 'partial' | 'complete' | 'review';
+export type UnpackPrintReceipt = 'ok' | 'pending' | 'stale';
+const UNPACK_RECEIPT_WAIT_MS = 400;
+const unpackMessages = {
+  partial: { ok: '拆包完成', pending: '拆包已保存，标签待处理' },
+  complete: { ok: '拆包完成，本单已扫齐', pending: '本单已扫齐，标签待处理' },
+  review: { ok: '拆包已保存，请查看提示', pending: '拆包已保存，标签待处理，请核对' },
+};
 
-/** 扫描订单并恢复界面后的提示，与物料保存成功分开。 */
-export async function feedbackOutboundOrderReady(
-  status: OutboundOrderReadyStatus | 'verifying',
-  warehouseName?: string,
+// 先为本次拆包占一个播报位置。仅语音短暂等回执，不阻塞下一次扫码或标签提交。
+export function feedbackUnpackComplete(
+  result: UnpackSaveResult,
+  receipt: Promise<UnpackPrintReceipt>,
+  isCurrent: () => boolean,
 ) {
-  const messages = {
-    loaded: '订单已载入',
-    switched: '切换订单',
-    current: '当前订单，请继续扫码',
-    complete: '本单已扫完',
-    verifying: '订单正在核验，请稍候',
+  const messages = unpackMessages[result];
+  const active = captureFeedbackLifecycle();
+  const canReport = () => active() && isCurrent();
+  let pending = false;
+  let submitted = false;
+  const ready = new Promise<void>(resolve => {
+    const timer = setTimeout(resolve, UNPACK_RECEIPT_WAIT_MS);
+    const finish = (status: UnpackPrintReceipt) => {
+      clearTimeout(timer);
+      pending = status === 'pending';
+      resolve();
+      if (pending && submitted && canReport()) {
+        void playFeedback(issues.unpackPrintPending, 'Warning', 'order-result');
+      }
+    };
+    void receipt.then(finish, () => finish('pending'));
+  });
+  // 即使已过 400 毫秒，上一句仍在播放时收到的异常也能合并。
+  const read = () => {
+    if (!canReport()) return null;
+    submitted = true;
+    return pending ? messages.pending : messages.ok;
   };
-  const haptic = status === 'switched' || status === 'verifying'
-    ? 'Warning'
-    : 'Success';
-  const text = warehouseName ? `${messages[status]}，${warehouseName}` : messages[status];
-  await playFeedback(text, haptic, 'order-ready', status === 'complete');
+  return playFeedback({ ready, read }, result === 'review' ? 'Warning' : 'Success', 'order-result');
 }
 
-/** 销售退货使用专用文案，复用订单切换与原生完成播报的保护逻辑。 */
-export async function feedbackSalesReturnOrderReady(
-  status: OutboundOrderReadyStatus,
-  warehouseName?: string,
-) {
-  const messages = {
-    loaded: '销售退货单已载入',
-    switched: '切换退货单',
-    current: '当前退货单，请继续扫码',
-    complete: '本单退货已收齐',
-  };
-  const haptic = status === 'switched'
-    ? 'Warning'
-    : 'Success';
-  const text = warehouseName ? `${messages[status]}，${warehouseName}` : messages[status];
-  await playFeedback(text, haptic, 'order-ready', status === 'complete');
+export type OutboundOrderReadyStatus = 'loaded' | 'switched' | 'current' | 'complete' | 'switchedComplete';
+
+const outboundMessages = {
+  loaded: '订单已载入',
+  switched: '已切换订单',
+  current: '当前订单，请继续扫码',
+  complete: '该订单已完成',
+  switchedComplete: '该订单已完成，无需重扫',
+};
+const returnMessages = {
+  loaded: '销售退货单已载入',
+  switched: '已切换退货单',
+  current: '当前退货单，请继续扫码',
+  complete: '该退货单已收齐',
+  switchedComplete: '该退货单已收齐，无需重扫',
+};
+
+export function orderReadyMessage(status: OutboundOrderReadyStatus, isReturn: boolean) {
+  return (isReturn ? returnMessages : outboundMessages)[status];
 }
+
+/** 切单和重扫的屏幕提示与语音共用文案。非默认仓库追加在同一句中。 */
+function reportOrderReady(status: OutboundOrderReadyStatus | 'verifying', isReturn: boolean, warehouseName?: string) {
+  const message = status === 'verifying' ? '订单正在核验，请稍候' : orderReadyMessage(status, isReturn);
+  const haptic = status === 'switched' || status === 'switchedComplete' || status === 'verifying'
+    ? 'Warning' : 'Success';
+  const text = warehouseName ? `${message}，${warehouseName}` : message;
+  return playFeedback(text, haptic, 'order-ready', status === 'complete' || status === 'switchedComplete');
+}
+
+export const feedbackOutboundOrderReady = (status: OutboundOrderReadyStatus | 'verifying', warehouseName?: string) =>
+  reportOrderReady(status, false, warehouseName);
+export const feedbackSalesReturnOrderReady = (status: OutboundOrderReadyStatus, warehouseName?: string) =>
+  reportOrderReady(status, true, warehouseName);
 
 /** 仅在退货记录保存成功之后调用；收齐时只播报一条完成提示。 */
 export async function feedbackSalesReturnSaved(complete = false) {
   if (!complete) return feedbackSuccess();
-  await playFeedback(
-    '本单退货已收齐',
-    'Success',
-    'replace',
-    true
-  );
+  await playFeedback('本单退货已收齐', 'Success', 'order-result');
 }

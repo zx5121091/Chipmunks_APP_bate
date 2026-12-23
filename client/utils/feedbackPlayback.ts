@@ -2,12 +2,24 @@
  * 全局语音与振动的播放队列。业务文案和优先级统一放在 feedback.ts。
  */
 
+import { requireOptionalNativeModule } from 'expo';
 import * as Haptics from 'expo-haptics';
 import * as Speech from 'expo-speech';
 import { getPortableSetting, setPortableSetting } from './portableSettings';
 import { AppState, Platform } from 'react-native';
 import { STORAGE_KEYS } from '@/constants/config';
 import { logger } from './logger';
+
+// 新 APK 使用可释放重连的系统 TTS。旧版 APK、iOS 和预览环境仍可加载原通道。
+type SpeechStatus = 'done' | 'stopped' | 'rejected' | 'error';
+type AndroidSpeech = {
+  warmup(): Promise<boolean>;
+  speak(text: string, rate: number): Promise<SpeechStatus>;
+  stop(): Promise<boolean>;
+  reset(): void;
+};
+const androidSpeech = Platform.OS === 'android'
+  ? requireOptionalNativeModule<AndroidSpeech>('WarehouseSpeech') : null;
 
 // 声音开关状态缓存（同步访问）
 let soundEnabled: boolean = true;
@@ -27,15 +39,23 @@ function publishSoundSetting(value: boolean) {
   soundSettingListeners.forEach(listener => listener());
 }
 let speechSessionGeneration = 0;
+let engineRevision = 0;
+let feedbackLifecycle = 0;
+let stopping = false;
+let stopSettleMs = 0;
 let speechReadyAt = 0;
-let lastSpeechStartedAt = 0;
+let lastSpeechStartedAt = -Infinity;
 let speechWarmupPromise: Promise<void> | null = null;
 let speechResetPromise: Promise<void> = Promise.resolve();
-let latestOrderReadyRequest = 0;
 let latestReplacementRequest = 0;
-type SpeechMode = 'enqueue' | 'replace' | 'order-ready' | 'scan-success' | 'urgent';
-type ProtectedSpeech = { kind: 'urgent' | 'completion'; finished: Promise<void>; finish: () => void };
-let protectedSpeech: ProtectedSpeech | null = null;
+type SpeechMode = 'enqueue' | 'replace' | 'order-ready' | 'order-result' | 'scan-success' | 'urgent';
+type SpeechText = string | { ready: Promise<void>; read: () => string | null };
+type ProtectedSpeech = {
+  kind: 'urgent' | 'completion' | 'notice';
+  finished: Promise<void>;
+  finish: () => void;
+};
+const protectedQueue: ProtectedSpeech[] = [];
 type ScanSuccessSpeech = {
   text: string;
   generation: number;
@@ -51,6 +71,7 @@ const SCAN_SUCCESS_RATE = 1.3;
 const SPEECH_MIN_INTERVAL_MS = 120;
 const SPEECH_STOP_SETTLE_MS = Platform.OS === 'android' ? 120 : 40;
 const SPEECH_RESUME_SETTLE_MS = Platform.OS === 'android' ? 350 : 120;
+const SPEECH_STOP_TIMEOUT_MS = 1200;
 const SPEECH_FINISH_TIMEOUT_MS = 2500;
 const SCAN_SUCCESS_PLAYBACK_TIMEOUT_MS = 5000;
 const PLAYBACK_CALLBACK_TIMEOUT_MS = 10000;
@@ -83,28 +104,60 @@ const performNotificationHaptic = async (type: Haptics.NotificationFeedbackType)
   await Haptics.notificationAsync(type);
 };
 
+// 系统校时可能回拨数分钟。用单调时钟计算播放间隔，兼容环境也限制单次等待。
+const playbackTime = () => globalThis.performance?.now?.() ?? Date.now();
+
 const waitForSpeechReady = async (): Promise<void> => {
-  const waitMs = speechReadyAt - Date.now();
+  const waitMs = speechReadyAt - playbackTime();
   if (waitMs > 0) {
-    await delay(waitMs);
+    await delay(Math.min(waitMs, SPEECH_RESUME_SETTLE_MS));
   }
 
-  const sinceLastSpeech = Date.now() - lastSpeechStartedAt;
-  if (sinceLastSpeech < SPEECH_MIN_INTERVAL_MS) {
+  const sinceLastSpeech = playbackTime() - lastSpeechStartedAt;
+  if (sinceLastSpeech >= 0 && sinceLastSpeech < SPEECH_MIN_INTERVAL_MS) {
     await delay(SPEECH_MIN_INTERVAL_MS - sinceLastSpeech);
   }
 };
 
+async function bounded<T>(operation: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([operation, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function resetEngine() {
+  engineRevision += 1;
+  speechWarmupPromise = null;
+  try {
+    androidSpeech?.reset();
+  } catch (error) {
+    logger.warn('[Feedback] 释放语音引擎失败', error);
+  }
+}
+
 const queueSpeechStop = (reason: string, settleMs: number): Promise<void> => {
-  // 串行停止，避免较早的异步 stop 在新提示开始后才返回。
-  speechResetPromise = speechResetPromise.then(async () => {
+  // 停止期间不会提交新语音。共用这一次停止，避免连续扫码叠加多轮超时。
+  stopSettleMs = Math.max(stopSettleMs, settleMs);
+  if (stopping) return speechResetPromise;
+  stopping = true;
+  speechResetPromise = Promise.resolve().then(async () => {
     try {
-      await Speech.stop();
+      const operation = androidSpeech ? androidSpeech.stop() : Speech.stop();
+      const stopped = await bounded<boolean | void>(operation, SPEECH_STOP_TIMEOUT_MS, '停止语音超时');
+      if (stopped === false) throw new Error('语音引擎未停止');
     } catch (error) {
       logger.warn(`[Feedback] 停止语音失败(${reason}):`, error);
+      resetEngine();
+    } finally {
+      speechReadyAt = Math.max(speechReadyAt, playbackTime() + stopSettleMs);
+      stopSettleMs = 0;
+      stopping = false;
     }
-
-    speechReadyAt = Math.max(speechReadyAt, Date.now() + settleMs);
   });
   return speechResetPromise;
 };
@@ -131,18 +184,16 @@ const warmupSpeechEngine = (reason: string): Promise<void> => {
   }
 
   if (!speechWarmupPromise) {
-    // Native voice discovery is just a warmup. A lost callback must not block future speech.
-    let timer: ReturnType<typeof setTimeout>;
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error('语音预热超时')), WARMUP_TIMEOUT_MS);
+    const revision = engineRevision;
+    speechWarmupPromise = Promise.resolve().then(async () => {
+      const operation = androidSpeech ? androidSpeech.warmup() : Speech.getAvailableVoicesAsync();
+      const ready = await bounded<boolean | Speech.Voice[]>(operation, WARMUP_TIMEOUT_MS, '语音预热超时');
+      if (ready === false) throw new Error('语音引擎初始化失败');
+    }).catch(error => {
+      if (revision !== engineRevision) return;
+      resetEngine();
+      logger.warn(`[Feedback] 预热语音引擎失败(${reason}):`, error);
     });
-    speechWarmupPromise = Promise.race([Promise.resolve().then(() => Speech.getAvailableVoicesAsync()), timeout])
-      .then(() => undefined)
-      .catch((error) => {
-        speechWarmupPromise = null;
-        logger.warn(`[Feedback] 预热语音引擎失败(${reason}):`, error);
-      })
-      .finally(() => clearTimeout(timer));
   }
 
   return speechWarmupPromise;
@@ -152,30 +203,35 @@ const cancelSpeechSession = (
   reason: string,
   settleMs = SPEECH_STOP_SETTLE_MS
 ): Promise<void> => {
+  if (reason !== 'priority') feedbackLifecycle += 1;
   speechSessionGeneration += 1;
-  protectedSpeech?.finish();
+  for (const playback of [...protectedQueue]) playback.finish();
   return resetSpeechSession(reason, settleMs);
 };
 
+// 从请求登记开始占位，直到原生结束回调。调用方的 2.5 秒超时不等于播报结束。
 const protectPlayback = (kind: ProtectedSpeech['kind']): ProtectedSpeech => {
-  // 以原生结束回调为准，不能把反馈 Promise 的 2.5 秒超时当成语音播放结束。
-  protectedSpeech?.finish();
   let resolveFinished!: () => void;
   const finished = new Promise<void>((resolve) => { resolveFinished = resolve; });
   const playback: ProtectedSpeech = {
     kind,
     finished,
     finish: () => {
-      clearTimeout(timeout);
-      if (protectedSpeech === playback) protectedSpeech = null;
+      const index = protectedQueue.indexOf(playback);
+      if (index >= 0) protectedQueue.splice(index, 1);
       resolveFinished();
     },
   };
-  // 原生回调丢失时解除等待；接续提示仍采用 enqueue，不会主动截断正在播放的语音。
-  const timeout = setTimeout(playback.finish, PLAYBACK_CALLBACK_TIMEOUT_MS);
-  protectedSpeech = playback;
+  protectedQueue.push(playback);
   return playback;
 };
+
+// 打印回执可能晚于静音、离开前台或清理操作。重新开启声音也不补播旧回执。
+export function captureFeedbackLifecycle() {
+  const at = feedbackLifecycle;
+  const enabled = soundEnabled && (!AppState.currentState || AppState.currentState === 'active');
+  return () => enabled && soundEnabled && at === feedbackLifecycle;
+}
 
 /**
  * 初始化声音开关状态
@@ -244,7 +300,7 @@ export function isSoundEnabled(): boolean {
  * 播放中文语音
  */
 async function speakChinese(
-  text: string,
+  text: SpeechText,
   mode: SpeechMode = 'enqueue',
   isOrderCompletion = false,
   scanSuccess?: { request: ScanSuccessSpeech; onFinished: () => void },
@@ -252,12 +308,13 @@ async function speakChinese(
 ) {
   let submitted = false;
   let playbackFinished = false;
+  let callbackTimer: ReturnType<typeof setTimeout> | undefined;
   const isPlaybackCurrent = () => !scanSuccess ||
     (activeScanSuccess === scanSuccess.request && scanSuccess.request.generation === speechSessionGeneration);
   const notifyPlaybackFinished = () => {
     if (playbackFinished) return;
     playbackFinished = true;
-    clearTimeout(scanSuccess?.request.watchdog);
+    clearTimeout(callbackTimer);
     scanSuccess?.onFinished();
   };
   if (!soundEnabled) {
@@ -272,38 +329,42 @@ async function speakChinese(
     return;
   }
 
-  const normalizedText = text.trim();
-  if (!normalizedText) {
+  if (typeof text === 'string' && !text.trim()) {
     notifyPlaybackFinished();
     return;
   }
 
-  const orderReadyRequest = mode === 'order-ready' ? ++latestOrderReadyRequest : null;
-  // 拒收/未保存从发出请求就受保护，避免下一包成功或完成提示抢先。新的异常仍可打断。
-  // 已经起播的完成提示只需防止下一单的载入提示打断。
-  const preceding = mode !== 'urgent' && (protectedSpeech?.kind === 'urgent' || mode === 'order-ready')
-    ? protectedSpeech : null;
-  // 等待异常说完时也要替换过期的结果，避免保存后再补播「成功」和「请确认入库」。
+  // 同一次完成提示后连续切单，仅保留最后一张单的载入提示。已保存的整单结果不能合并。
+  const isNotice = mode === 'order-ready';
+  const isResult = mode === 'order-result';
+  const tail = protectedQueue[protectedQueue.length - 1];
+  if (isNotice && tail?.kind === 'notice' && protectedQueue.length > 1) tail.finish();
+  const last = protectedQueue[protectedQueue.length - 1];
+  const preceding = mode === 'urgent' ? undefined
+    : isNotice && last?.kind === 'notice' ? undefined
+    : mode === 'replace' && !protectedQueue.some(entry => entry.kind === 'urgent') ? undefined
+    : last;
   const replacementRequest = preceding && mode === 'replace' ? ++latestReplacementRequest : null;
-  if (replacementRequest !== null) clearScanSuccessQueue();
-  const shouldReplace = mode === 'urgent' || (!preceding && (mode === 'replace' || mode === 'order-ready'));
-  const resetPromise = shouldReplace
-    ? cancelSpeechSession(`priority:${normalizedText}`)
-    : speechResetPromise;
+  const replacesSuccess = isNotice || isResult || mode === 'replace';
+  if (preceding && replacesSuccess) clearScanSuccessQueue();
+  const shouldReplace = mode === 'urgent' || (!preceding && replacesSuccess);
+  const resetPromise = shouldReplace ? cancelSpeechSession('priority') : speechResetPromise;
   const generation = speechSessionGeneration;
-  const urgent = mode === 'urgent' ? protectPlayback('urgent') : null;
+  const guard = mode === 'urgent' ? protectPlayback('urgent')
+    : isNotice ? protectPlayback(isOrderCompletion && !preceding ? 'completion' : 'notice')
+    : isResult || isOrderCompletion ? protectPlayback('completion') : null;
+  const current = () => soundEnabled && (!AppState.currentState || AppState.currentState === 'active') &&
+    generation === speechSessionGeneration && isPlaybackCurrent() &&
+    (!guard || protectedQueue.includes(guard)) &&
+    (replacementRequest === null || replacementRequest === latestReplacementRequest);
   try {
     await resetPromise;
-    if (preceding) {
-      await preceding.finished;
-      if (orderReadyRequest !== null && orderReadyRequest !== latestOrderReadyRequest) return;
-      if (replacementRequest !== null && replacementRequest !== latestReplacementRequest) return;
-    }
-    if (!soundEnabled || generation !== speechSessionGeneration || !isPlaybackCurrent()) {
-      return;
-    }
-
-    await warmupSpeechEngine('before-speak');
+    if (preceding) await preceding.finished;
+    if (!current()) return;
+    if (guard && isOrderCompletion) guard.kind = 'completion';
+    const warmup = warmupSpeechEngine('before-speak');
+    if (typeof text !== 'string') await text.ready;
+    await warmup;
     // Recovery can queue a stop while another utterance is waiting to speak.
     for (;;) {
       const pendingStop = speechResetPromise;
@@ -311,13 +372,12 @@ async function speakChinese(
       await waitForSpeechReady();
       if (pendingStop === speechResetPromise) break;
     }
-    if (!soundEnabled || generation !== speechSessionGeneration || !isPlaybackCurrent()) {
-      return;
-    }
+    if (!current()) return;
+    const normalizedText = (typeof text === 'string' ? text : text.read())?.trim();
+    if (!normalizedText) return;
 
     await new Promise<void>((resolve) => {
       let settled = false;
-      let completionPlayback: ProtectedSpeech | null = null;
       const resolveOnce = () => {
         if (settled) {
           return;
@@ -328,44 +388,57 @@ async function speakChinese(
       };
       const finishPlayback = () => {
         if (playbackFinished) return;
-        completionPlayback?.finish();
-        urgent?.finish();
+        guard?.finish();
         notifyPlaybackFinished();
         resolveOnce();
       };
       const timeoutId = setTimeout(resolveOnce, SPEECH_FINISH_TIMEOUT_MS);
 
-      if (scanSuccess) {
-        const recoverScanSuccess = async () => {
-          // Native stop is global. Let an already-playing order completion finish first.
-          if (protectedSpeech) await protectedSpeech.finished;
-          if (playbackFinished || !isPlaybackCurrent()) return;
-          logger.warn('[Feedback] 成功语音结束回调超时，恢复播报队列');
-          // Queue the native stop before handing the slot to a pending success.
-          void queueSpeechStop('scan-success-timeout', SPEECH_RESUME_SETTLE_MS);
-          finishPlayback();
-        };
-        scanSuccess.request.watchdog = setTimeout(() => { void recoverScanSuccess(); }, SCAN_SUCCESS_PLAYBACK_TIMEOUT_MS);
-      }
-      Speech.speak(normalizedText, {
-        language: 'zh-CN',
-        pitch: 1.0,
-        rate,
-        onStart: () => {
-          if (!playbackFinished && isPlaybackCurrent() && generation === speechSessionGeneration) {
-            lastSpeechStartedAt = Date.now();
-            if (isOrderCompletion) completionPlayback = protectPlayback('completion');
-          }
-        },
-        onDone: finishPlayback,
-        onStopped: finishPlayback,
-        onError: (error) => {
-          if (playbackFinished) return;
+      let revision = engineRevision;
+      const ownsEngine = () => !playbackFinished && current() && revision === engineRevision;
+      const onError = (error: unknown) => {
+        if (ownsEngine()) {
           logger.error('播放语音失败:', error);
-          speechReadyAt = Math.max(speechReadyAt, Date.now() + SPEECH_RESUME_SETTLE_MS);
-          finishPlayback();
-        },
-      });
+          resetEngine();
+          speechReadyAt = Math.max(speechReadyAt, playbackTime() + SPEECH_RESUME_SETTLE_MS);
+        }
+        finishPlayback();
+      };
+      const onStart = () => {
+        if (ownsEngine()) lastSpeechStartedAt = playbackTime();
+      };
+
+      // 只计算提交后的时间。调用方提前返回，不能释放仍在播放的整单提示。
+      callbackTimer = setTimeout(() => {
+        if (ownsEngine()) {
+          logger.warn('[Feedback] 未收到语音结束回执，恢复播报队列');
+          resetEngine();
+          // 旧版通道没有 reset，先停止旧播放再交接给下一句。
+          if (!androidSpeech && scanSuccess) void queueSpeechStop('scan-success-timeout', SPEECH_RESUME_SETTLE_MS);
+        }
+        finishPlayback();
+      }, scanSuccess ? SCAN_SUCCESS_PLAYBACK_TIMEOUT_MS : PLAYBACK_CALLBACK_TIMEOUT_MS);
+      if (scanSuccess) scanSuccess.request.watchdog = callbackTimer;
+
+      if (androidSpeech) {
+        const submit = async () => {
+          onStart();
+          let status = await androidSpeech.speak(normalizedText, rate);
+          // 只有明确未被系统接收时才在新连接重试一次。超时或播放中报错不重播。
+          if (status === 'rejected' && ownsEngine()) {
+            resetEngine();
+            revision = engineRevision;
+            status = await androidSpeech.speak(normalizedText, rate);
+          }
+          if (status === 'done' || status === 'stopped') finishPlayback();
+          else onError(new Error('Android 语音服务未完成播报'));
+        };
+        void submit().catch(onError);
+      } else {
+        Speech.speak(normalizedText, {
+          language: 'zh-CN', pitch: 1.0, rate, onStart, onDone: finishPlayback, onStopped: finishPlayback, onError,
+        });
+      }
       submitted = true;
     });
 
@@ -375,6 +448,7 @@ async function speakChinese(
   } catch (error) {
     logger.error('播放语音失败:', error);
     if (generation === speechSessionGeneration) {
+      resetEngine();
       await resetSpeechSession('speak-error', SPEECH_RESUME_SETTLE_MS);
       await warmupSpeechEngine('speak-error');
     }
@@ -383,7 +457,7 @@ async function speakChinese(
     // A cancelled preparation never reached the native queue. A submitted
     // utterance keeps its slot even after the caller's 2.5-second wait expires.
     if (!submitted) {
-      urgent?.finish();
+      guard?.finish();
       notifyPlaybackFinished();
     }
   }
@@ -436,14 +510,14 @@ const queueScanSuccess = (text: string): Promise<void> => {
 
 // 仅供 feedback.ts 调用。业务页面不直接控制语音队列或振动。
 export async function playFeedback(
-  text: string | null,
+  text: SpeechText | null,
   haptic: 'Success' | 'Warning' | 'Error' | null,
   mode: SpeechMode = 'enqueue',
   isOrderCompletion = false,
 ): Promise<void> {
   if (AppState.currentState && AppState.currentState !== 'active') return;
   // 先登记语音，振动与播报互不阻塞。静音只关闭语音。
-  const speech = !text ? undefined : mode === 'scan-success' ? queueScanSuccess(text)
+  const speech = !text ? undefined : mode === 'scan-success' && typeof text === 'string' ? queueScanSuccess(text)
     : speakChinese(text, mode, isOrderCompletion);
   if (haptic) {
     try {
@@ -477,6 +551,6 @@ export async function resumeFeedbackAfterAppActive() {
     logger.warn('[Feedback] 恢复声音设置失败:', error);
   }
 
-  speechReadyAt = Math.max(speechReadyAt, Date.now() + SPEECH_STOP_SETTLE_MS);
+  speechReadyAt = Math.max(speechReadyAt, playbackTime() + SPEECH_STOP_SETTLE_MS);
   void warmupSpeechEngine('app-active');
 }

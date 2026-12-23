@@ -31,6 +31,8 @@ import {
   subscribeSoundSetting,
 } from '@/utils/feedback';
 
+jest.mock('expo', () => ({ requireOptionalNativeModule: jest.fn(() => null) }));
+
 jest.mock('expo-haptics', () => ({
   AndroidHaptics: {
     Confirm: 'confirm',
@@ -178,9 +180,9 @@ describe('feedback speech scheduling', () => {
   it('prioritizes each unpack stage over ordinary scan feedback', async () => {
     await feedbackSuccess();
     await feedbackUnpackRequired();
-    await feedbackUnpackComplete();
+    await feedbackUnpackComplete('partial', Promise.resolve('ok'), () => true);
     await feedbackUnpackRequired();
-    await feedbackUnpackComplete();
+    await feedbackUnpackComplete('partial', Promise.resolve('ok'), () => true);
     expect(jest.mocked(Speech.speak).mock.calls.map(([text]) => text)).toEqual([
       '成功', '需要拆包', '拆包完成', '需要拆包', '拆包完成',
     ]);
@@ -198,11 +200,11 @@ describe('feedback speech scheduling', () => {
 
   it('announces a completed outbound order with one clear priority message', async () => {
     await feedbackOutboundOrderComplete();
-    await feedbackOutboundOrderComplete(true);
+    await feedbackUnpackComplete('complete', Promise.resolve('ok'), () => true);
 
     expect(jest.mocked(Speech.speak).mock.calls.map(([text]) => text)).toEqual([
-      '本单已扫完，可扫描下一单',
-      '拆包完成，本单已扫完',
+      '本单已扫齐，可扫下一单',
+      '拆包完成，本单已扫齐',
     ]);
     expect(Speech.stop).toHaveBeenCalledTimes(2);
   });
@@ -212,12 +214,15 @@ describe('feedback speech scheduling', () => {
     await feedbackOutboundOrderReady('switched');
     await feedbackOutboundOrderReady('current');
     await feedbackOutboundOrderReady('complete');
+    await feedbackOutboundOrderReady('switchedComplete');
+    await feedbackSalesReturnOrderReady('switchedComplete');
     await feedbackOutboundOrderReady('verifying');
 
     expect(jest.mocked(Speech.speak).mock.calls.map(([text]) => text)).toEqual([
-      '订单已载入', '切换订单', '当前订单，请继续扫码', '本单已扫完', '订单正在核验，请稍候',
+      '订单已载入', '已切换订单', '当前订单，请继续扫码', '该订单已完成',
+      '该订单已完成，无需重扫', '该退货单已收齐，无需重扫', '订单正在核验，请稍候',
     ]);
-    expect(Speech.stop).toHaveBeenCalledTimes(5);
+    expect(Speech.stop).toHaveBeenCalledTimes(7);
   });
 
   it('keeps waiting tactile and distinguishes a rejected scan from a draft with an unknown outcome', async () => {
@@ -240,7 +245,7 @@ describe('feedback speech scheduling', () => {
     await feedbackSalesReturnOrderReady('complete', 'B仓');
 
     expect(jest.mocked(Speech.speak).mock.calls.map(([text]) => text)).toEqual([
-      '订单已载入，苏州仓库', '切换订单，B仓', '本单退货已收齐，B仓',
+      '订单已载入，苏州仓库', '已切换订单，B仓', '该退货单已收齐，B仓',
     ]);
   });
 
@@ -252,7 +257,7 @@ describe('feedback speech scheduling', () => {
     await feedbackSalesReturnSaved();
     await feedbackSalesReturnSaved(true);
     expect(jest.mocked(Speech.speak).mock.calls.map(([text]) => text)).toEqual([
-      '销售退货单已载入', '切换退货单', '当前退货单，请继续扫码', '本单退货已收齐',
+      '销售退货单已载入', '已切换退货单', '当前退货单，请继续扫码', '该退货单已收齐',
       '成功', '本单退货已收齐',
     ]);
     expect(jest.mocked(Speech.speak).mock.calls.map(([, options]) => options?.rate)).toEqual([1, 1, 1, 1, 1.3, 1]);
@@ -281,7 +286,7 @@ describe('feedback speech scheduling', () => {
     await feedbackClear();
     await feedbackClearFailed();
     await feedbackUnpackRequired();
-    await feedbackUnpackComplete();
+    await feedbackUnpackComplete('partial', Promise.resolve('ok'), () => true);
     await feedbackOutboundOrderComplete();
     await feedbackOutboundOrderReady('complete');
     await feedbackSalesReturnOrderReady('complete');
@@ -349,6 +354,103 @@ describe('feedback with delayed native operations', () => {
     jest.useRealTimers();
   });
 
+  it.each(['outbound', 'return'] as const)(
+    'reserves the %s completion before native start, then speaks the switch before a saved pack',
+    async direction => {
+      const calls: Parameters<typeof speech.speak>[1][] = [];
+      jest.mocked(speech.speak).mockImplementation((_text, options) => { calls.push(options); });
+      const said = () => jest.mocked(speech.speak).mock.calls.map(([text]) => text);
+      const first = direction === 'outbound' ? feedback.feedbackOutboundOrderComplete() : feedback.feedbackSalesReturnSaved(true);
+      const firstText = direction === 'outbound' ? '本单已扫齐，可扫下一单' : '本单退货已收齐';
+      const switched = feedback.feedbackOutboundOrderReady('switched');
+      const pack = feedback.feedbackSuccess();
+      await jest.advanceTimersByTimeAsync(300);
+      expect(said()).toEqual([firstText]);
+      calls[0]?.onStart?.();
+      await jest.advanceTimersByTimeAsync(3000);
+      expect(said()).toEqual([firstText]);
+      calls[0]?.onDone?.();
+      await jest.advanceTimersByTimeAsync(300);
+      expect(said()).toEqual([firstText, '已切换订单']);
+      calls[1]?.onStart?.();
+      calls[1]?.onDone?.();
+      await jest.advanceTimersByTimeAsync(300);
+      expect(said()).toEqual([firstText, '已切换订单', '成功']);
+      calls[2]?.onDone?.();
+      expect(speech.stop).toHaveBeenCalledTimes(1);
+      await Promise.all([first, switched, pack]);
+    }
+  );
+
+  it('keeps two consecutive one-pack orders distinct before the first utterance starts', async () => {
+    const first = feedback.feedbackOutboundOrderComplete();
+    const next = feedback.feedbackOutboundOrderReady('switched');
+    const last = feedback.feedbackOutboundOrderComplete();
+    await jest.runAllTimersAsync();
+    await Promise.all([first, next, last]);
+    expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual([
+      '本单已扫齐，可扫下一单', '已切换订单', '本单已扫齐，可扫下一单',
+    ]);
+  });
+
+  it.each([
+    ['complete', 'ok', '拆包完成，本单已扫齐'],
+    ['complete', 'pending', '本单已扫齐，标签待处理'],
+    ['partial', 'ok', '拆包完成'],
+    ['partial', 'pending', '拆包已保存，标签待处理'],
+    ['review', 'ok', '拆包已保存，请查看提示'],
+    ['review', 'pending', '拆包已保存，标签待处理，请核对'],
+  ] as const)('merges the %s split with an early %s receipt into exactly one result', async (state, result, expected) => {
+    const response = deferred<'ok' | 'pending'>();
+    const split = feedback.feedbackUnpackComplete(state, response.promise, () => true);
+    await jest.advanceTimersByTimeAsync(200);
+    response.resolve(result);
+    await jest.advanceTimersByTimeAsync(800);
+    await split;
+    expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual([expected]);
+  });
+
+  it('combines a pending label received while the unpack prompt is still playing', async () => {
+    const done: (() => void)[] = [];
+    jest.mocked(speech.speak).mockImplementation((_text, options) => {
+      options?.onStart?.();
+      done.push(() => options?.onDone?.());
+    });
+    void feedback.feedbackUnpackRequired();
+    await jest.advanceTimersByTimeAsync(250);
+    const receipt = deferred<'pending'>();
+    void feedback.feedbackUnpackComplete('complete', receipt.promise, () => true);
+    await jest.advanceTimersByTimeAsync(650);
+    receipt.resolve('pending');
+    await jest.advanceTimersByTimeAsync(100);
+    expect(speech.speak).toHaveBeenCalledTimes(1);
+    done[0]();
+    await jest.advanceTimersByTimeAsync(250);
+    done[1]();
+    await jest.advanceTimersByTimeAsync(500);
+    expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual([
+      '需要拆包', '本单已扫齐，标签待处理',
+    ]);
+  });
+
+  it('finishes the one-pack split before a late print warning and does not repeat the saved status', async () => {
+    const calls: Parameters<typeof speech.speak>[1][] = [];
+    jest.mocked(speech.speak).mockImplementation((_text, options) => { options?.onStart?.(); calls.push(options); });
+    const response = deferred<'ok' | 'pending'>();
+    const split = feedback.feedbackUnpackComplete('complete', response.promise, () => true);
+    await jest.advanceTimersByTimeAsync(650);
+    expect(speech.speak).toHaveBeenCalledTimes(1);
+    response.resolve('pending');
+    await jest.advanceTimersByTimeAsync(300);
+    expect(speech.speak).toHaveBeenCalledTimes(1);
+    calls[0]?.onDone?.();
+    await jest.advanceTimersByTimeAsync(300);
+    expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual(['拆包完成，本单已扫齐', '标签待处理']);
+    expect(speech.stop).toHaveBeenCalledTimes(1);
+    calls[1]?.onDone?.();
+    await split;
+  });
+
   it('does not announce an old success when its vibration finishes after a new error', async () => {
     const vibration = deferred<void>();
     jest.mocked(haptics.notificationAsync).mockImplementationOnce(() => vibration.promise);
@@ -379,7 +481,7 @@ describe('feedback with delayed native operations', () => {
     expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual(['请先扫描订单']);
   });
 
-  it('serializes delayed stops and keeps only the latest competing priority event', async () => {
+  it('shares a delayed stop and keeps only the latest competing priority event', async () => {
     const firstStop = deferred<void>();
     jest.mocked(speech.stop).mockImplementationOnce(() => firstStop.promise);
     const firstOrder = feedback.feedbackOutboundOrderReady('loaded');
@@ -388,7 +490,7 @@ describe('feedback with delayed native operations', () => {
 
     const secondOrder = feedback.feedbackOutboundOrderReady('switched');
     const latestError = feedback.feedbackError('orderLoadFailed');
-    await jest.runAllTimersAsync();
+    await jest.advanceTimersByTimeAsync(900);
     expect(speech.stop).toHaveBeenCalledTimes(1);
     expect(speech.speak).not.toHaveBeenCalled();
 
@@ -396,8 +498,67 @@ describe('feedback with delayed native operations', () => {
     await jest.runAllTimersAsync();
     await Promise.all([firstOrder, secondOrder, latestError]);
     expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual(['订单加载失败，请查看提示']);
-    expect(speech.stop).toHaveBeenCalledTimes(3);
+    expect(speech.stop).toHaveBeenCalledTimes(1);
   });
+
+  it('keeps the next announcement audible after the device clock moves backwards', async () => {
+    void feedback.feedbackInboundStart();
+    await jest.advanceTimersByTimeAsync(500);
+    jest.setSystemTime(Date.now() - 60 * 60 * 1000);
+    void feedback.feedbackOutboundOrderComplete();
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual([
+      '开始入库', '本单已扫齐，可扫下一单',
+    ]);
+  });
+
+  it('releases the whole app after a lost stop response, even if it resolves much later', async () => {
+    const lost = deferred<void>();
+    jest.mocked(speech.stop).mockReturnValueOnce(lost.promise);
+    const first = feedback.feedbackOutboundOrderReady('loaded');
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(speech.speak).not.toHaveBeenCalled();
+    const pack = feedback.feedbackSuccess();
+    await jest.advanceTimersByTimeAsync(1500);
+    const invalid = feedback.feedbackError('scanInvalid');
+    await jest.advanceTimersByTimeAsync(2500);
+    const inbound = feedback.feedbackInboundStart();
+    await jest.advanceTimersByTimeAsync(4000);
+    const saved = feedback.feedbackSuccess();
+    await jest.advanceTimersByTimeAsync(5000);
+    const complete = feedback.feedbackOutboundOrderComplete();
+    await jest.advanceTimersByTimeAsync(30000);
+    await Promise.all([first, pack, invalid, inbound, saved, complete]);
+    expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual([
+      '订单已载入', '成功', '无法识别，请检查标签', '开始入库', '成功', '本单已扫齐，可扫下一单',
+    ]);
+    lost.resolve();
+    await jest.runAllTimersAsync();
+    expect(speech.speak).toHaveBeenCalledTimes(6);
+  });
+
+  it.each(['pause', 'mute', 'screen', 'cleanup'] as const)(
+    'drops an old split receipt after %s even when speech has resumed', async action => {
+      let active = true;
+      const receipt = deferred<'pending'>();
+      void feedback.feedbackUnpackComplete('complete', receipt.promise, () => active);
+      await jest.advanceTimersByTimeAsync(700);
+      if (action === 'mute') {
+        await feedback.setSoundEnabled(false);
+        await feedback.setSoundEnabled(true);
+      } else if (action === 'pause') {
+        await feedback.pauseFeedbackForAppInactive();
+        await feedback.resumeFeedbackAfterAppActive();
+      } else if (action === 'screen') {
+        active = false;
+      } else {
+        feedback.cleanupSounds();
+      }
+      receipt.resolve('pending');
+      await jest.runAllTimersAsync();
+      expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual(['拆包完成，本单已扫齐']);
+    }
+  );
 
   it('bounds queued successes and clears the pending success when a later scan fails', async () => {
     const nativeQueue: string[] = [];
@@ -606,34 +767,25 @@ describe('feedback with delayed native operations', () => {
     await Promise.all(saves);
   });
 
-  it('waits for an already-playing order completion before stopping a stalled success', async () => {
-    const recoveryStop = deferred<void>();
-    jest.mocked(speech.stop).mockResolvedValueOnce(undefined).mockReturnValueOnce(recoveryStop.promise);
+  it('discards stale successes waiting behind a completion when another order becomes ready', async () => {
     const callbacks: Parameters<typeof speech.speak>[1][] = [];
     jest.mocked(speech.speak).mockImplementation((_text, options) => {
       options?.onStart?.();
       callbacks.push(options);
     });
-    void feedback.feedbackOutboundOrderComplete();
+    const first = feedback.feedbackOutboundOrderComplete();
     await jest.advanceTimersByTimeAsync(500);
-    expect(speech.stop).toHaveBeenCalledTimes(1);
-    void feedback.feedbackSuccess();
-    void feedback.feedbackSuccess();
-    void feedback.feedbackOutboundOrderReady('loaded');
+    const stale = [feedback.feedbackSuccess(), feedback.feedbackSuccess()];
+    const next = feedback.feedbackOutboundOrderReady('loaded');
     await jest.advanceTimersByTimeAsync(5500);
-    expect(speech.speak).toHaveBeenCalledTimes(2);
+    expect(speech.speak).toHaveBeenCalledTimes(1);
     expect(speech.stop).toHaveBeenCalledTimes(1);
-
     callbacks[0]?.onDone?.();
     await jest.advanceTimersByTimeAsync(500);
-    expect(speech.stop).toHaveBeenCalledTimes(2);
-    expect(speech.speak).toHaveBeenCalledTimes(2);
-    recoveryStop.resolve(undefined);
-    await jest.advanceTimersByTimeAsync(500);
-    expect(jest.mocked(speech.speak).mock.calls.slice(2).map(([text]) => text).sort())
-      .toEqual(['成功', '订单已载入'].sort());
-    callbacks[2]?.onDone?.();
-    callbacks[3]?.onDone?.();
+    expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text))
+      .toEqual(['本单已扫齐，可扫下一单', '订单已载入']);
+    callbacks[1]?.onDone?.();
+    await Promise.all([first, next, ...stale]);
   });
 
   it('clears pending scan speech on a native submission failure and accepts a later fresh success', async () => {
@@ -740,7 +892,7 @@ describe('feedback with delayed native operations', () => {
       done[0]();
       await jest.advanceTimersByTimeAsync(200);
       expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual([
-        fromMaterialScan ? '本单已扫完，可扫描下一单' : '本单已扫完', '本单已扫完',
+        fromMaterialScan ? '本单已扫齐，可扫下一单' : '该订单已完成', '该订单已完成',
       ]);
       expect(speech.stop).toHaveBeenCalledTimes(1);
       done[1]();
@@ -764,7 +916,7 @@ describe('feedback with delayed native operations', () => {
     await jest.advanceTimersByTimeAsync(200);
     expect(speech.stop).toHaveBeenCalledTimes(2);
     expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual([
-      '本单已扫完', '订单加载失败，请查看提示',
+      '该订单已完成', '订单加载失败，请查看提示',
     ]);
     done.forEach((finish) => finish());
     await jest.runAllTimersAsync();
@@ -788,7 +940,7 @@ describe('feedback with delayed native operations', () => {
     done[0]();
     await jest.advanceTimersByTimeAsync(200);
     expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual([
-      '本单已扫完', '当前订单，请继续扫码',
+      '该订单已完成', '当前订单，请继续扫码',
     ]);
     expect(speech.stop).toHaveBeenCalledTimes(1);
     done[1]();
@@ -826,7 +978,7 @@ describe('feedback with delayed native operations', () => {
       done[0]();
       await jest.advanceTimersByTimeAsync(200);
       expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual([
-        '本单退货已收齐', '订单已载入',
+        fromSaved ? '本单退货已收齐' : '该退货单已收齐', '订单已载入',
       ]);
       expect(speech.stop).toHaveBeenCalledTimes(1);
       done[1]();
@@ -857,6 +1009,137 @@ describe('feedback with delayed native operations', () => {
   });
 });
 
+
+describe('Android speech engine recovery', () => {
+  const createEngine = () => ({
+    warmup: jest.fn(async () => true),
+    stop: jest.fn(async () => true),
+    reset: jest.fn(),
+    speak: jest.fn(async (_text: string, _rate: number): Promise<string> => 'done'),
+  });
+  let engine: ReturnType<typeof createEngine>;
+  let feedback: typeof import('@/utils/feedback');
+  let originalPlatform: string;
+
+  beforeEach(() => {
+    jest.resetModules();
+    jest.useFakeTimers();
+    const { Platform, AppState } = require('react-native');
+    originalPlatform = Platform.OS;
+    Platform.OS = 'android';
+    AppState.currentState = 'active';
+    engine = createEngine();
+    require('expo').requireOptionalNativeModule.mockImplementation((name: string) =>
+      name === 'WarehouseSpeech' ? engine : null);
+    feedback = require('@/utils/feedback');
+  });
+
+  afterEach(async () => {
+    await jest.runAllTimersAsync();
+    expect(require('expo-speech').speak).not.toHaveBeenCalled();
+    require('react-native').Platform.OS = originalPlatform;
+    jest.useRealTimers();
+  });
+
+  it.each(['lost', 'false', 'throw'] as const)('reconnects when stopping returns %s', async failure => {
+    const stop = deferred<boolean>();
+    if (failure === 'lost') engine.stop.mockReturnValueOnce(stop.promise);
+    else if (failure === 'false') engine.stop.mockResolvedValueOnce(false);
+    else engine.stop.mockRejectedValueOnce(new Error('disconnected'));
+    const start = feedback.feedbackInboundStart();
+    await jest.advanceTimersByTimeAsync(1800);
+    await start;
+    expect(engine.reset).toHaveBeenCalledTimes(1);
+    expect(engine.speak).toHaveBeenCalledWith('开始入库', 1);
+    stop.resolve(false);
+    const scan = feedback.feedbackSuccess();
+    await jest.advanceTimersByTimeAsync(400);
+    await scan;
+    expect(engine.speak).toHaveBeenLastCalledWith('成功', 1.3);
+    expect(engine.reset).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['failed', 'lost'] as const)('uses a new connection after %s initialization', async failure => {
+    const init = deferred<boolean>();
+    engine.warmup.mockReturnValueOnce(init.promise);
+    const query = feedback.feedbackQuerySuccess();
+    if (failure === 'failed') init.resolve(false);
+    await jest.advanceTimersByTimeAsync(3000);
+    await query;
+    expect(engine.reset).toHaveBeenCalledTimes(1);
+    expect(engine.speak).toHaveBeenCalledWith('查询成功', 1);
+    init.resolve(false);
+    void feedback.feedbackInventoryComplete();
+    await jest.advanceTimersByTimeAsync(600);
+    expect(engine.speak).toHaveBeenLastCalledWith('盘点完成', 1);
+    expect(engine.warmup).toHaveBeenCalledTimes(2);
+    expect(engine.reset).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['done', 'rejected'] as const)('only retries a rejected submission once, retry=%s', async result => {
+    engine.speak.mockResolvedValueOnce('rejected').mockResolvedValueOnce(result);
+    const saved = feedback.feedbackOutboundOrderComplete();
+    await jest.runAllTimersAsync();
+    await saved;
+    expect(engine.speak.mock.calls).toEqual([['本单已扫齐，可扫下一单', 1], ['本单已扫齐，可扫下一单', 1]]);
+    expect(engine.reset).toHaveBeenCalledTimes(result === 'done' ? 1 : 2);
+  });
+
+  it.each(['error', 'throw'] as const)('never repeats an uncertain utterance after %s', async failure => {
+    if (failure === 'throw') engine.speak.mockRejectedValueOnce(new Error('unavailable'));
+    else engine.speak.mockResolvedValueOnce('error');
+    void feedback.feedbackInboundComplete();
+    void feedback.feedbackOutboundOrderReady('loaded');
+    await jest.runAllTimersAsync();
+    expect(engine.reset).toHaveBeenCalledTimes(1);
+    expect(engine.speak.mock.calls.map(([text]) => text)).toEqual(['入库完成', '订单已载入']);
+  });
+
+  it.each(['success', 'order', 'query'] as const)('detaches a silent %s and ignores its late failure', async kind => {
+    const lost = deferred<string>();
+    engine.speak.mockReturnValueOnce(lost.promise);
+    if (kind === 'success') {
+      void feedback.feedbackSuccess();
+      void feedback.feedbackSuccess();
+    } else if (kind === 'order') {
+      void feedback.feedbackOutboundOrderComplete();
+      void feedback.feedbackOutboundOrderReady('switched');
+    } else {
+      void feedback.feedbackQuerySuccess();
+    }
+    await jest.advanceTimersByTimeAsync(kind === 'success' ? 5700 : 10800);
+    expect(engine.reset).toHaveBeenCalledTimes(1);
+    if (kind === 'query') void feedback.feedbackQuerySuccess();
+    await jest.advanceTimersByTimeAsync(500);
+    expect(engine.speak).toHaveBeenCalledTimes(2);
+    expect(engine.speak.mock.calls[1][0]).toBe(kind === 'order' ? '已切换订单' : kind === 'success' ? '成功' : '查询成功');
+    lost.resolve('rejected');
+    await jest.runAllTimersAsync();
+    expect(engine.reset).toHaveBeenCalledTimes(1);
+    expect(engine.speak).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry old speech after a background stop times out or after muting', async () => {
+    const old = deferred<string>();
+    engine.speak.mockReturnValueOnce(old.promise);
+    engine.stop.mockReturnValueOnce(deferred<boolean>().promise);
+    void feedback.feedbackSuccess();
+    await jest.advanceTimersByTimeAsync(200);
+    const pause = feedback.pauseFeedbackForAppInactive();
+    await jest.advanceTimersByTimeAsync(1500);
+    await pause;
+    await feedback.resumeFeedbackAfterAppActive();
+    void feedback.feedbackInboundStart();
+    await jest.advanceTimersByTimeAsync(600);
+    old.resolve('rejected');
+    await feedback.setSoundEnabled(false);
+    void feedback.feedbackSuccess();
+    await jest.runAllTimersAsync();
+    expect(engine.speak.mock.calls.map(([text]) => text)).toEqual(['成功', '开始入库']);
+    expect(engine.reset).toHaveBeenCalledTimes(1);
+    expect(require('expo-haptics').performAndroidHapticsAsync).toHaveBeenCalledTimes(3);
+  });
+});
 
 it.each([
   [true, '入库完成'],

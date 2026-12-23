@@ -87,7 +87,10 @@ import {
   feedbackDuplicate,
   feedbackOutboundOrderReady,
   feedbackSalesReturnOrderReady,
+  orderReadyMessage,
   type OutboundOrderReadyStatus,
+  type UnpackSaveResult,
+  type UnpackPrintReceipt,
   feedbackSalesReturnSaved,
   feedbackNotBound,
   feedbackNotInOrder,
@@ -516,6 +519,12 @@ type RefreshedErpVoucherState = {
   warehouse: Warehouse;
 };
 
+const ORDER_NOTICE_INTERVAL_MS = 2000;
+const orderNoticeKey = (voucher: SaleDispatchVoucher, warehouseId: string, progress?: ReturnType<typeof buildSaleDispatchProgress>) =>
+  JSON.stringify([voucher.accountKey, normalizeOrderNoCandidate(voucher.code), warehouseId,
+    voucher.lines.map(line => [line.inventoryCode, line.quantity]),
+    progress?.map(line => [line.inventoryCode, line.scannedQuantity])]);
+
 function announceErpOrderReady(status: OutboundOrderReadyStatus, warehouse: Warehouse, isReturn: boolean) {
   const feedback = isReturn ? feedbackSalesReturnOrderReady : feedbackOutboundOrderReady;
   const name = warehouse.name.trim();
@@ -749,6 +758,7 @@ export default function PDAScanScreen() {
   const postProcessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const screenActiveRef = useRef(true);
   const pageSessionRef = useRef(0);
+  const lastOrderNoticeRef = useRef<{ key: string; at: number } | null>(null);
   const [reloadGeneration, setReloadGeneration] = useState(0);
   const [initializationError, setInitializationError] = useState<string | null>(null);
   const initializingRef = useRef(true);
@@ -969,12 +979,27 @@ export default function PDAScanScreen() {
     if (args[1] === 'error') pausePendingScans();
   }, [notifyToast, pausePendingScans]);
 
+  // 只合并同单同进度的语音。每次重扫都要先重新读取并核验订单。
+  const reportReadyOrder = useCallback((voucher: SaleDispatchVoucher, warehouse: Warehouse, entry: 'current' | 'switched' | 'loaded') => {
+    const progress = buildSaleDispatchProgress(voucher.lines, scanRecordsRef.current);
+    const complete = progress.length > 0 && progress.every(line => line.status === 'complete');
+    const isReturn = getSaleDispatchDirection(voucher.lines) === 'sales_return';
+    const status = complete ? (entry === 'switched' ? 'switchedComplete' : 'complete') : entry;
+    showToast(orderReadyMessage(status, isReturn), 'success');
+    const key = orderNoticeKey(voucher, warehouse.id, complete ? undefined : progress);
+    const previous = lastOrderNoticeRef.current;
+    const at = Date.now();
+    if (entry === 'current' && previous?.key === key && at >= previous.at && at - previous.at < ORDER_NOTICE_INTERVAL_MS) return;
+    lastOrderNoticeRef.current = { key, at };
+    void announceErpOrderReady(status, warehouse, isReturn);
+  }, [showToast]);
+
   const submitPrintTask = useCallback(async (pairId: string, no: string, warehouseId: string,
     sessionId = pageSessionRef.current, options?: {
       closeOnSuccess?: boolean;
       retryConfirmed?: boolean;
       warehouseWarning?: string;
-    }) => {
+    }): Promise<UnpackPrintReceipt> => {
     const ownsCurrentOrder = () => isCurrentSession(sessionId) && orderNoRef.current === no &&
       currentWarehouseRef.current?.id === warehouseId;
     const notifyPrintStatus = (message: string, type: 'success' | 'warning') => {
@@ -983,33 +1008,33 @@ export default function PDAScanScreen() {
     if (isCurrentSession(sessionId)) setRetryingPrintTask(pairId);
     try {
       const task = await submitUnpackPrintTask(pairId, undefined, { retryConfirmed: options?.retryConfirmed === true });
-      if (ownsCurrentOrder()) {
-        await refreshPrintTasks(no, warehouseId, sessionId);
-        if (!ownsCurrentOrder()) return;
-        if (task.status === 'submitted') {
-          notifyPrintStatus(task.last_message || '标签任务已提交同步助手', 'success');
-          // 自动提交已有拆包完成语音。手动重试只报告提交回执，不代表实际出纸。
-          if (options?.retryConfirmed) void feedbackPrintResult('submitted');
-          if (options?.closeOnSuccess) setShowPrintTasks(false);
-        } else if (task.status === 'skipped') {
-          notifyPrintStatus('该供应商标签按策略跳过打印', 'warning');
-        } else {
-          notifyPrintStatus(task.status === 'failed'
-            ? `标签任务失败，记录已保留：${task.last_error || '请打开标签任务处理'}`
-            : '标签任务仍在处理中，请查看任务状态', 'warning');
-          void feedbackWarning('unpackPrintPending');
-        }
+      if (!ownsCurrentOrder()) return 'stale';
+      await refreshPrintTasks(no, warehouseId, sessionId);
+      if (!ownsCurrentOrder()) return 'stale';
+      if (task.status === 'submitted') {
+        notifyPrintStatus(task.last_message || '标签任务已提交同步助手', 'success');
+        // 自动提交由拆包结果统一播报。手动重试只报告提交回执，不代表实际出纸。
+        if (options?.retryConfirmed) void feedbackPrintResult('submitted');
+        if (options?.closeOnSuccess) setShowPrintTasks(false);
+        return 'ok';
       }
+      if (task.status === 'skipped') {
+        notifyPrintStatus('该供应商标签按策略跳过打印', 'warning');
+        return 'ok';
+      }
+      notifyPrintStatus(task.status === 'failed'
+        ? `标签任务失败，记录已保留：${task.last_error || '请打开标签任务处理'}`
+        : '标签任务仍在处理中，请查看任务状态', 'warning');
     } catch (error) {
-      if (ownsCurrentOrder()) {
-        await refreshPrintTasks(no, warehouseId, sessionId).catch(logger.warn);
-        if (!ownsCurrentOrder()) return;
-        notifyPrintStatus(`拆包已保存，标签待处理：${getUnpackSyncFailureMessage(error)}`, 'warning');
-        void feedbackWarning('unpackPrintPending');
-      }
+      if (!ownsCurrentOrder()) return 'stale';
+      await refreshPrintTasks(no, warehouseId, sessionId).catch(logger.warn);
+      if (!ownsCurrentOrder()) return 'stale';
+      notifyPrintStatus(`拆包已保存，标签待处理：${getUnpackSyncFailureMessage(error)}`, 'warning');
     } finally {
       if (isCurrentSession(sessionId)) setRetryingPrintTask((current) => current === pairId ? null : current);
     }
+    if (options?.retryConfirmed) void feedbackWarning('unpackPrintPending');
+    return 'pending';
   }, [isCurrentSession, notifyToast, refreshPrintTasks]);
 
   useEffect(() => {
@@ -1176,6 +1201,7 @@ export default function PDAScanScreen() {
   useFocusEffect(
     useCallback(() => {
       const sessionId = ++pageSessionRef.current;
+      lastOrderNoticeRef.current = null;
       logger.log('[扫码出库] 初始化页面访问:', { sessionId, reloadGeneration });
       screenActiveRef.current = true;
       resetScannerInput({ clearNative: true });
@@ -2119,12 +2145,8 @@ export default function PDAScanScreen() {
                   erpVoucherRef.current !== activeErpVoucher || !isErpVoucherVerified(activeErpVoucher)) {
                 throw new Error('本单记录或ERP核验状态已变化，请重新扫描订单');
               }
-              const isReturn = getSaleDispatchDirection(activeErpVoucher.lines) === 'sales_return';
-              const complete = isSaleDispatchOrderComplete(activeErpVoucher.lines, scanRecordsRef.current);
               erpRecoveryOrderNoRef.current = '';
-              showToast(isReturn ? (complete ? '本单退货已收齐' : '当前退货单，请继续扫码')
-                : (complete ? '本单已扫完' : '当前订单，请继续扫码'), 'success');
-              void announceErpOrderReady(complete ? 'complete' : 'current', workWarehouse, isReturn);
+              reportReadyOrder(activeErpVoucher, workWarehouse, 'current');
               return 'order-ready';
             }
 
@@ -2259,26 +2281,7 @@ export default function PDAScanScreen() {
                 erpVoucherRef.current !== readyVoucher || !isErpVoucherVerified(readyVoucher)) {
               throw new Error('本单记录或ERP核验状态已变化，请重新扫描订单');
             }
-            const isReturn = getSaleDispatchDirection(readyVoucher.lines) === 'sales_return';
-            const currentOrderComplete = isSaleDispatchOrderComplete(readyVoucher.lines, scanRecordsRef.current);
-            let orderLoadedMessage = '订单已载入';
-            if (currentOrderComplete) {
-              orderLoadedMessage = '本单已扫完';
-            } else if (isSameOrder) {
-              orderLoadedMessage = '当前订单，请继续扫码';
-            } else if (isSwitchingOrder) {
-              orderLoadedMessage = '订单已切换';
-            }
-            if (isReturn) {
-              orderLoadedMessage = currentOrderComplete ? '本单退货已收齐'
-                : isSameOrder ? '当前退货单，请继续扫码'
-                  : isSwitchingOrder ? '已切换退货单' : '销售退货单已载入';
-            }
-
-            showToast(orderLoadedMessage, 'success');
-            const status = currentOrderComplete ? 'complete'
-              : isSameOrder ? 'current' : isSwitchingOrder ? 'switched' : 'loaded';
-            void announceErpOrderReady(status, readyWarehouse, isReturn);
+            reportReadyOrder(readyVoucher, readyWarehouse, isSameOrder ? 'current' : isSwitchingOrder ? 'switched' : 'loaded');
             return 'order-ready';
           }
 
@@ -2719,8 +2722,10 @@ export default function PDAScanScreen() {
             isSaleDispatchOrderComplete(activeErpVoucher.lines, nextRecords);
         }
 
+        lastOrderNoticeRef.current = orderJustCompleted && activeErpVoucher
+          ? { key: orderNoticeKey(activeErpVoucher, workWarehouse.id), at: Date.now() } : null;
         const resultText = orderJustCompleted
-          ? (isReturnScan ? '本单退货已收齐，已收物料可再次出库' : '本单已扫完，可扫描下一单')
+          ? (isReturnScan ? '本单退货已收齐，已收物料可再次出库' : '本单已扫齐，可扫下一单')
           : successToastText;
         const bindingHint = bindingMatch.matchKind === 'generic' ? ' · 使用通用绑定' : '';
         showToast([`${resultText}${bindingHint}`, check.warning].filter(Boolean).join('\n'), 'success');
@@ -2814,6 +2819,7 @@ export default function PDAScanScreen() {
       pausePendingScans,
       isErpVoucherVerified,
       loadOrderMaterials,
+      reportReadyOrder,
       markErpVoucherVerified,
       markErpVoucherUnverified,
       outboundOrderRule,
@@ -2976,6 +2982,7 @@ export default function PDAScanScreen() {
               if (item.operationType === 'sales_return') await trackWrite(deleteSalesReturn(item.id));
               else await trackWrite(deleteMaterial(item.id));
               if (!isCurrentSession(sessionId) || orderNoRef.current !== orderNo) return;
+              lastOrderNoticeRef.current = null;
               const remainingItems = scanRecordsRef.current.filter(record => record.id !== item.id);
               scanRecordsRef.current = remainingItems;
               setScanRecords(remainingItems);
@@ -3280,6 +3287,7 @@ export default function PDAScanScreen() {
     let unpackSaved = false;
     let orderJustCompleted = false;
     let pendingPrintPairId: string | null = null;
+    let unpackFeedback: UnpackSaveResult | null = null;
     const unpackOperation = { saving: false, committed: false };
     unpackOperationRef.current = unpackOperation;
     setUnpackPhase('checking');
@@ -3402,10 +3410,12 @@ export default function PDAScanScreen() {
       setOutboundUnpackNotes('');
       setUnpackPhase(null);
       const resultText = orderJustCompleted
-        ? `拆包完成：出库 ${pending.shippedQuantity}，本单已扫完，可扫描下一单`
+        ? `拆包完成：出库 ${pending.shippedQuantity}，本单已扫齐，可扫下一单`
         : `拆包完成：出库 ${pending.shippedQuantity}，剩余 ${pending.remainingQuantity}`;
       showToast([resultText, pending.warehouseWarning].filter(Boolean).join('\n'), 'success');
-      void (orderJustCompleted ? feedbackOutboundOrderComplete(true) : feedbackUnpackComplete());
+      lastOrderNoticeRef.current = orderJustCompleted
+        ? { key: orderNoticeKey(voucher, warehouse.id), at: Date.now() } : null;
+      unpackFeedback = orderJustCompleted ? 'complete' : 'partial';
       resumePendingScanCodes(120, sessionId);
     } catch (error) {
       if (!isCurrentSession(sessionId) || unpackOperationRef.current !== unpackOperation) return;
@@ -3428,7 +3438,7 @@ export default function PDAScanScreen() {
         pendingOutboundUnpackRef.current = null;
         setPendingOutboundUnpack(null);
         setOutboundUnpackNotes('');
-        void feedbackWarning('unpackSavedNeedsReview');
+        unpackFeedback = 'review';
         resumePendingScanCodes(120, sessionId);
       } else {
         void feedbackError(error instanceof InternalLabelAccountMismatchError ? 'wrongAccount' : 'unpackFailed');
@@ -3441,9 +3451,12 @@ export default function PDAScanScreen() {
       }
       // A completed split owns this print exactly once, even if its page was closed.
       if (pendingPrintPairId) {
-        void submitPrintTask(pendingPrintPairId, savedPayload.orderNo, warehouse.id, sessionId, {
+        const receipt = submitPrintTask(pendingPrintPairId, savedPayload.orderNo, warehouse.id, sessionId, {
           warehouseWarning: pending.warehouseWarning,
         });
+        if (unpackFeedback) {
+          void feedbackUnpackComplete(unpackFeedback, receipt, () => isCurrentSession(sessionId));
+        }
       }
     }
   }, [

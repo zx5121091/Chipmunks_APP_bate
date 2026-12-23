@@ -16,7 +16,7 @@ import { useToast } from '@/utils/toast';
 import { STORAGE_KEYS } from '@/constants/config';
 import { useCustomAlert } from '@/components/CustomAlert';
 import { buildRuleConflictDiagnostic, formatRuleConflictDiagnostic } from '@/utils/ruleConflictDiagnosis';
-import { BackHandler, FlatList, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { AppState, BackHandler, FlatList, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { DEFAULT_OUTBOUND_ORDER_RULE } from '@/utils/outboundOrderRule';
 import { OUTBOUND_VERIFICATION_TTL_MS } from '@/utils/outboundProgress';
 import { scanQueue, QueueItemStatus, type QueueItem } from '@/utils/scanQueue';
@@ -77,7 +77,16 @@ jest.mock('@/utils/toast', () => {
   const toast = { showToast: jest.fn(), ToastContainer: () => null };
   return { useToast: () => toast };
 });
+jest.mock('expo-speech', () => ({
+  getAvailableVoicesAsync: jest.fn(async () => []),
+  stop: jest.fn(async () => undefined),
+  speak: jest.fn((_text: string, options: { onStart: () => void; onDone: () => void }) => {
+    options.onStart();
+    options.onDone();
+  }),
+}));
 jest.mock('@/utils/feedback', () => ({
+  orderReadyMessage: jest.requireActual('@/utils/feedback').orderReadyMessage,
   feedbackSuccess: jest.fn(), feedbackError: jest.fn(), feedbackWarning: jest.fn(),
   feedbackDuplicate: jest.fn(), feedbackNewOrder: jest.fn(), feedbackSwitchOrder: jest.fn(),
   feedbackNotBound: jest.fn(), feedbackNotInOrder: jest.fn(), feedbackOverQuantity: jest.fn(),
@@ -133,6 +142,7 @@ function voucher(quantity = 3000, orderNo = no, inventoryCode = 'A') {
   });
 }
 
+const initialAppState = AppState.currentState;
 let root: TestRenderer.ReactTestRenderer;
 async function tick(ms = 200) {
   await act(async () => { await jest.advanceTimersByTimeAsync(ms); });
@@ -233,6 +243,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  AppState.currentState = initialAppState;
   await act(async () => { root.unmount(); });
   jest.useRealTimers();
 });
@@ -463,7 +474,8 @@ describe('outbound internal package labels', () => {
       shippedQuantity: 200, remainingQuantity: 277,
     }));
     expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
-    expect(feedbackOutboundOrderComplete).toHaveBeenCalledWith(true);
+    expect(feedbackUnpackComplete).toHaveBeenCalledWith('complete', expect.any(Promise), expect.any(Function));
+    expect(feedbackOutboundOrderComplete).not.toHaveBeenCalled();
   });
 
   it('recovers the vendor label after a confirmed internal scanner frame before any vendor rules are cached', async () => {
@@ -579,7 +591,7 @@ it('loads a negative order as returns and releases each saved partial receipt be
 });
 
 it.each([[-1, 'current'], [-100, 'complete']] as const)(
-  'restores independently saved return history and repeats the verified %s return status', async (quantity, status) => {
+  'restores independently saved return history and debounces only repeat reads of the same %s return status', async (quantity, status) => {
     jest.mocked(fetchSaleDispatchVoucher).mockResolvedValueOnce(voucher(-100));
     const returned: database.SalesReturnRecord = {
       ...historical(Math.abs(quantity)), operation_type: 'sales_return',
@@ -590,6 +602,10 @@ it.each([[-1, 'current'], [-100, 'complete']] as const)(
     await scan(no);
     jest.mocked(feedbackSalesReturnOrderReady).mockClear();
     await scan(no);
+    expect(feedbackSalesReturnOrderReady).not.toHaveBeenCalled();
+    await tick(2100);
+    await scan(no);
+    expect(feedbackSalesReturnOrderReady).toHaveBeenCalledTimes(1);
     expect(feedbackSalesReturnOrderReady).toHaveBeenCalledWith(status);
     expect(feedbackOutboundOrderReady).not.toHaveBeenCalled();
     expect(root.root.findByType(FlatList).props.data[0].scannedQuantity).toBe(Math.abs(quantity));
@@ -716,7 +732,7 @@ it('announces a different order as switched even when the previous order has no 
 it.each([
   [100, 'current'],
   [3000, 'complete'],
-] as const)('reloads repeated order history once and announces its verified %s-unit state as %s', async (quantity, announcement) => {
+] as const)('checks every repeated order but only speaks the changed %s-unit state as %s once', async (quantity, announcement) => {
   await scan(no);
   jest.mocked(database.getMaterialsByOrder).mockResolvedValue([historical(quantity)]);
   jest.mocked(feedbackOutboundOrderReady).mockClear();
@@ -727,9 +743,7 @@ it.each([
 
   expect(database.getMaterialsByOrder).toHaveBeenCalledTimes(2);
   expect(database.getMaterialsByOrder).toHaveBeenCalledWith(no, warehouse.id);
-  expect(jest.mocked(feedbackOutboundOrderReady).mock.calls).toEqual([
-    [announcement], [announcement],
-  ]);
+  expect(jest.mocked(feedbackOutboundOrderReady).mock.calls).toEqual([[announcement]]);
   expect(root.root.findByType(FlatList).props.data[0]).toMatchObject({
     requiredQuantity: 3000,
     scannedQuantity: quantity,
@@ -877,8 +891,8 @@ it.each([false, true])('gives completion precedence when switching between compl
   expect(useToast().showToast).not.toHaveBeenCalled();
   await act(async () => { finishLoad(voucher(3000, secondNo)); });
   await tick();
-  expect(jest.mocked(feedbackOutboundOrderReady).mock.calls).toEqual([['complete']]);
-  expect(jest.mocked(useToast().showToast).mock.calls).toEqual([['本单已扫完', 'success']]);
+  expect(jest.mocked(feedbackOutboundOrderReady).mock.calls).toEqual([['switchedComplete']]);
+  expect(jest.mocked(useToast().showToast).mock.calls).toEqual([['该订单已完成，无需重扫', 'success']]);
   expect(root.root.findByType(FlatList).props.data[0]).toMatchObject({ scannedQuantity: 3000, status: 'complete' });
   expect(useToast().showToast).not.toHaveBeenCalledWith(expect.stringContaining('切换仓库'), expect.anything());
   expect(useCustomAlert().showConfirm).not.toHaveBeenCalled();
@@ -1092,9 +1106,10 @@ it.each([
     orderNo, actualWarehouse.id, getErpAccountByOutboundOrderNo(orderNo)?.key,
   );
   await scan(orderNo);
-  expect(jest.mocked(feedbackOutboundOrderReady).mock.calls).toEqual([
-    ['loaded', warehouseName], ['current', warehouseName],
-  ]);
+  expect(jest.mocked(feedbackOutboundOrderReady).mock.calls).toEqual([['loaded', warehouseName]]);
+  await tick(2100);
+  await scan(orderNo);
+  expect(feedbackOutboundOrderReady).toHaveBeenLastCalledWith('current', warehouseName);
 });
 
 it.each([
@@ -1376,7 +1391,12 @@ it.each([false, true])('reloads committed quantities after legacy acknowledgemen
   expect(scanQueue.acknowledgeRecovered).toHaveBeenCalledTimes(1);
   expect(database.getMaterialsByOrder).toHaveBeenCalledTimes(2);
   expect(root.root.findByType(FlatList).props.data[0]).toMatchObject({ scannedQuantity: 100, status: 'complete' });
-  expect(feedbackWarning).toHaveBeenCalledWith(unpack ? 'unpackSavedNeedsReview' : 'savedNeedsReview');
+  if (unpack) {
+    expect(feedbackUnpackComplete).toHaveBeenCalledWith('review', expect.any(Promise), expect.any(Function));
+    expect(feedbackWarning).not.toHaveBeenCalled();
+  } else {
+    expect(feedbackWarning).toHaveBeenCalledWith('savedNeedsReview');
+  }
   expect(feedbackSuccess).not.toHaveBeenCalled();
   expect(feedbackOutboundOrderComplete).not.toHaveBeenCalled();
   jest.mocked(database.parseWithRule).mockReturnValue({ standardFields: { model: 'Model A', quantity: '100' }, customFields: {} });
@@ -1567,8 +1587,9 @@ it.each(['failed', 'pending', 'exception'] as const)(
     expect(database.saveUnpackOperation).toHaveBeenCalledTimes(1);
     expect(submitUnpackPrintTask).toHaveBeenCalledTimes(1);
     expect(feedbackPrintResult).not.toHaveBeenCalled();
-    expect(feedbackWarning).toHaveBeenCalledTimes(1);
-    expect(feedbackWarning).toHaveBeenCalledWith('unpackPrintPending');
+    expect(feedbackWarning).not.toHaveBeenCalled();
+    expect(feedbackUnpackComplete).toHaveBeenCalledTimes(1);
+    await expect(jest.mocked(feedbackUnpackComplete).mock.calls[0][1]).resolves.toBe('pending');
     expect(feedbackError).not.toHaveBeenCalled();
   },
 );
@@ -1795,6 +1816,96 @@ it('drops a late database-ready signal after leaving the outbound screen', async
   expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
 });
 
+it.each(['submitted', 'failed', 'pending'] as const)(
+  'reports a one-pack split once with the automatic %s receipt and never adds a second completion', async status => {
+    AppState.currentState = 'active';
+    const actual = jest.requireActual<typeof import('@/utils/feedback')>('@/utils/feedback');
+    jest.mocked(feedbackUnpackRequired).mockImplementationOnce(actual.feedbackUnpackRequired);
+    jest.mocked(feedbackUnpackComplete).mockImplementationOnce(actual.feedbackUnpackComplete);
+    jest.mocked(fetchSaleDispatchVoucher).mockResolvedValue(voucher(100));
+    await scan(no);
+    jest.mocked(database.parseWithRule).mockReturnValue({
+      standardFields: { model: 'Model A', quantity: '150', traceNo: 'ONE-PACK' }, customFields: {},
+    });
+    jest.mocked(database.saveUnpackOperation).mockResolvedValueOnce({
+      pairId: 'only-pack', shippedRecord: { new_quantity: '100' }, remainingRecord: { new_quantity: '50' },
+    } as Awaited<ReturnType<typeof database.saveUnpackOperation>>);
+    jest.mocked(submitUnpackPrintTask).mockResolvedValueOnce({ status } as database.UnpackPrintTask);
+    await scan('Model A/150/ONE-PACK');
+    expect(feedbackUnpackRequired).toHaveBeenCalledTimes(1);
+    expect(feedbackUnpackComplete).not.toHaveBeenCalled();
+    await act(async () => { await root.root.findByType(AppModalCard).props.footer.props.onPrimaryPress(); });
+    await tick();
+    expect(database.saveUnpackOperation).toHaveBeenCalledTimes(1);
+    expect(submitUnpackPrintTask).toHaveBeenCalledTimes(1);
+    expect(feedbackUnpackComplete).toHaveBeenCalledTimes(1);
+    const [state, receipt] = jest.mocked(feedbackUnpackComplete).mock.calls[0];
+    expect(state).toBe('complete');
+    await expect(receipt).resolves.toBe(status === 'submitted' ? 'ok' : 'pending');
+    expect(feedbackOutboundOrderComplete).not.toHaveBeenCalled();
+    expect(feedbackSuccess).not.toHaveBeenCalled();
+    expect(feedbackWarning).not.toHaveBeenCalled();
+    expect(feedbackPrintResult).not.toHaveBeenCalled();
+    await tick(1000);
+    const speech = require('expo-speech') as typeof import('expo-speech');
+    expect(jest.mocked(speech.speak).mock.calls.map(([text]) => text)).toEqual([
+      '需要拆包', status === 'submitted' ? '拆包完成，本单已扫齐' : '本单已扫齐，标签待处理',
+    ]);
+  }
+);
+
+it.each([[100, 'complete'], [99, 'partial']] as const)(
+  'only announces a five-code split as complete with four full codes (last history %i)', async (quantity, state) => {
+    const order = voucher(100);
+    const others = ['B', 'C', 'D', 'E'];
+    order.lines.push(...others.map(code => ({ ...order.lines[0], inventoryCode: code, specification: 'Model ' + code })));
+    jest.mocked(fetchSaleDispatchVoucher).mockResolvedValue(order);
+    jest.mocked(database.getMaterialsByOrder).mockResolvedValue(others.map(code => ({
+      ...historical(code === 'E' ? quantity : 100), id: 'saved-' + code, model: 'Model ' + code, inventory_code: code,
+    })));
+    await scan(no);
+    let resolvePrint!: (task: database.UnpackPrintTask) => void;
+    jest.mocked(submitUnpackPrintTask).mockReturnValueOnce(new Promise(resolve => { resolvePrint = resolve; }));
+    jest.mocked(database.parseWithRule).mockReturnValue({
+      standardFields: { model: 'Model A', quantity: '150', traceNo: 'FIFTH' }, customFields: {},
+    });
+    jest.mocked(database.saveUnpackOperation).mockResolvedValueOnce({
+      pairId: 'fifth-pack', shippedRecord: { new_quantity: '100' }, remainingRecord: { new_quantity: '50' },
+    } as Awaited<ReturnType<typeof database.saveUnpackOperation>>);
+    await scan('Model A/150/FIFTH');
+    await act(async () => { await root.root.findByType(AppModalCard).props.footer.props.onPrimaryPress(); });
+    await tick();
+    expect(feedbackUnpackComplete).toHaveBeenCalledTimes(1);
+    const [result, receipt] = jest.mocked(feedbackUnpackComplete).mock.calls[0];
+    expect(result).toBe(state);
+    expect(feedbackOutboundOrderComplete).not.toHaveBeenCalled();
+    const next = 'IO-2026-09-06-002';
+    jest.mocked(database.getMaterialsByOrder).mockResolvedValue([]);
+    jest.mocked(fetchSaleDispatchVoucher).mockResolvedValueOnce(voucher(100, next));
+    await scan(next);
+    expect(feedbackOutboundOrderReady).toHaveBeenLastCalledWith('switched');
+    await act(async () => { resolvePrint({ status: 'failed' } as database.UnpackPrintTask); });
+    await expect(receipt).resolves.toBe('stale');
+    expect(feedbackWarning).not.toHaveBeenCalledWith('unpackPrintPending');
+    expect(submitUnpackPrintTask).toHaveBeenCalledTimes(1);
+  }
+);
+
+it('silences immediate order rescans after a final commit but permits a later status check', async () => {
+  jest.mocked(fetchSaleDispatchVoucher).mockResolvedValue(voucher(100));
+  await scan(no);
+  await scan('Model A/100');
+  jest.mocked(database.getMaterialsByOrder).mockResolvedValue([historical(100)]);
+  await scan(no);
+  await scan(no);
+  expect(feedbackOutboundOrderComplete).toHaveBeenCalledTimes(1);
+  expect(jest.mocked(feedbackOutboundOrderReady).mock.calls).toEqual([['loaded']]);
+  await tick(2100);
+  await scan(no);
+  expect(jest.mocked(feedbackOutboundOrderReady).mock.calls).toEqual([['loaded'], ['complete']]);
+  expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(1);
+});
+
 it('announces once when the last ERP material is committed', async () => {
   await scan(no);
   jest.mocked(database.parseWithRule).mockReturnValue({
@@ -1807,7 +1918,7 @@ it('announces once when the last ERP material is committed', async () => {
   expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(1);
   expect(feedbackOutboundOrderComplete).toHaveBeenCalledTimes(1);
   expect(feedbackSuccess).not.toHaveBeenCalled();
-  expect(useToast().showToast).toHaveBeenCalledWith('本单已扫完，可扫描下一单', 'success');
+  expect(useToast().showToast).toHaveBeenCalledWith('本单已扫齐，可扫下一单', 'success');
 });
 
 it('reuses the same order verification for 15 minutes without extending it after each package', async () => {
@@ -1961,8 +2072,9 @@ it('commits a merged-line unpack only once when confirmation is tapped twice', a
   expect(database.saveUnpackOperation).toHaveBeenCalledWith(expect.objectContaining({
     shippedQuantity: 1500, remainingQuantity: 1000,
   }));
-  expect(feedbackUnpackComplete).not.toHaveBeenCalled();
-  expect(feedbackOutboundOrderComplete).toHaveBeenCalledWith(true);
+  expect(feedbackUnpackComplete).toHaveBeenCalledTimes(1);
+  expect(feedbackUnpackComplete).toHaveBeenCalledWith('complete', expect.any(Promise), expect.any(Function));
+  expect(feedbackOutboundOrderComplete).not.toHaveBeenCalled();
   expect(feedbackSuccess).not.toHaveBeenCalled();
 });
 
@@ -1989,6 +2101,7 @@ it.each([false, true])('announces unpack completion only for committed data (lis
   }
   await act(async () => { await root.root.findByType(AppModalCard).props.footer.props.onPrimaryPress(); });
   expect(feedbackUnpackComplete).toHaveBeenCalledTimes(saved ? 1 : 0);
+  if (saved) expect(feedbackUnpackComplete).toHaveBeenCalledWith('partial', expect.any(Promise), expect.any(Function));
   expect(feedbackOutboundOrderComplete).toHaveBeenCalledTimes(0);
   expect(feedbackSuccess).not.toHaveBeenCalled();
   expect(useToast().showToast).toHaveBeenCalledWith(
@@ -2174,8 +2287,9 @@ it('counts an available 20-unit remainder first and splits only 180 from a fresh
   expect(database.saveUnpackOperation).toHaveBeenCalledWith(expect.objectContaining({
     shippedQuantity: 180, remainingQuantity: 2320,
   }));
-  expect(feedbackUnpackComplete).not.toHaveBeenCalled();
-  expect(feedbackOutboundOrderComplete).toHaveBeenCalledWith(true);
+  expect(feedbackUnpackComplete).toHaveBeenCalledTimes(1);
+  expect(feedbackUnpackComplete).toHaveBeenCalledWith('complete', expect.any(Promise), expect.any(Function));
+  expect(feedbackOutboundOrderComplete).not.toHaveBeenCalled();
 });
 
 it.each(['2617', ''])('shows production date %j instead of repeating the model in expanded ERP details', async productionDate => {
@@ -3260,7 +3374,7 @@ it('publishes a different ERP warehouse and order together while the warehouse w
 
     expect(feedbackOutboundOrderReady).toHaveBeenCalledTimes(1);
     expect(feedbackOutboundOrderReady).toHaveBeenCalledWith('switched');
-    expect(useToast().showToast).toHaveBeenCalledWith('订单已切换', 'success');
+    expect(useToast().showToast).toHaveBeenCalledWith('已切换订单', 'success');
     expect(database.addMaterialWithOrder).toHaveBeenCalledTimes(1);
     expect(database.addMaterialWithOrder).toHaveBeenCalledWith(expect.objectContaining({
       order_no: secondNo, warehouse_id: shanghaiWarehouse.id, customer_name: 'Customer B',
@@ -3325,7 +3439,7 @@ it('keeps cached order verification quiet and emits only the final successful sw
 
   await act(async () => { finishVerification(voucher(300, secondNo)); });
   await tick();
-  expect(jest.mocked(useToast().showToast).mock.calls).toEqual([['订单已切换', 'success']]);
+  expect(jest.mocked(useToast().showToast).mock.calls).toEqual([['已切换订单', 'success']]);
   expect(jest.mocked(feedbackOutboundOrderReady).mock.calls).toEqual([['switched']]);
   expect(fetchSaleDispatchVoucher).toHaveBeenCalledTimes(3);
   expect(database.addMaterialWithOrder).not.toHaveBeenCalled();
