@@ -2,8 +2,10 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const ts = require('../client/node_modules/typescript');
+const { createRequire } = require('node:module');
 const root = path.resolve(__dirname, '..');
+const requireClient = createRequire(path.join(root, 'client/package.json'));
+const ts = requireClient('typescript');
 const baselinePath = path.join(root, 'output/motion-before-2026-11-01.json');
 const baselineAvailable = fs.existsSync(baselinePath);
 const baseline = baselineAvailable ? JSON.parse(fs.readFileSync(baselinePath, 'utf8')) : {};

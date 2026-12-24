@@ -9,7 +9,7 @@ const withWarehouseAndroid = require('../plugins/withWarehouseAndroid');
 const withWarehouseKeyboard = require('../plugins/withWarehouseKeyboard');
 
 const root = path.resolve(__dirname, '..');
-const read = name => fs.readFileSync(path.join(root, name), 'utf8').replace(/\r\n/g, '\n');
+const read = name => fs.readFileSync(path.resolve(root, name), 'utf8').replace(/\r\n/g, '\n');
 const javaPath = 'android/app/src/main/java/com/chipmunks/traceability/';
 const activitySource = read(`${javaPath}MainActivity.kt`);
 const applicationSource = read(`${javaPath}MainApplication.kt`);
@@ -103,14 +103,15 @@ test('native policy preserves IME state bits and covers existing as well as recr
 });
 
 test('installed React Native exposes the public Modal window hook after its resize override', () => {
-  const base = 'node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/';
-  const modal = read(`${base}views/modal/ReactModalHostView.kt`);
+  const reactNative = path.dirname(require.resolve('react-native/package.json'));
+  const readReactSource = name => read(path.join(reactNative, 'ReactAndroid/src/main/java/com/facebook/react', name));
+  const modal = readReactSource('views/modal/ReactModalHostView.kt');
   const resize = modal.indexOf('window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)');
   const hook = modal.indexOf('.onExtraWindowCreate(window)', resize);
   assert.ok(resize >= 0 && hook > resize, 'Recheck the native integration when React Native changes Modal creation');
-  const context = read(`${base}bridge/ReactContext.java`);
+  const context = readReactSource('bridge/ReactContext.java');
   assert.match(context, /CopyOnWriteArraySet<ExtraWindowEventListener>/);
   assert.match(context, /public void addExtraWindowEventListener\(ExtraWindowEventListener listener\)/);
-  assert.match(read(`${base}uimanager/ThemedReactContext.kt`), /reactApplicationContext\.onExtraWindowCreate\(window\)/);
-  assert.match(read(`${base}ReactHost.kt`), /fun addReactInstanceEventListener\(listener: ReactInstanceEventListener\)/);
+  assert.match(readReactSource('uimanager/ThemedReactContext.kt'), /reactApplicationContext\.onExtraWindowCreate\(window\)/);
+  assert.match(readReactSource('ReactHost.kt'), /fun addReactInstanceEventListener\(listener: ReactInstanceEventListener\)/);
 });
