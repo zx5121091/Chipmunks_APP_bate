@@ -119,7 +119,10 @@ export default function OrdersScreen() {
   const targetWarehouseId = targetOrderNo ? params.warehouseId?.trim() : undefined;
   const targetKey = targetOrderNo ? JSON.stringify([targetOrderNo, targetWarehouseId]) : '';
 
-  const [filteredOrders, setFilteredOrders] = useState<Order[]>([]);
+  // 只在查询结果生效时换列表，输入和等待期间保留正在查看的位置。
+  const [{ filteredOrders, historyScope }, setHistoryResult] = useState({
+    filteredOrders: [] as Order[], historyScope: '',
+  });
   const [historyLoading, setHistoryLoading] = useState(false);
   const [searchText, setSearchText] = useState('');
   const [searchType, setSearchType] = useState<OrderSearchType>('order');
@@ -128,6 +131,9 @@ export default function OrdersScreen() {
   // 仓库相关状态
   const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
   const [currentWarehouse, setCurrentWarehouse] = useState<Warehouse | null>(null);
+  // 首次解析默认仓库时保留滑入中的列表，仅显式切仓时重置当前单。
+  const [currentListWarehouse, setCurrentListWarehouse] = useState('');
+  const currentScope = `current:${targetKey}:${currentListWarehouse}`;
   const [showWarehousePicker, setShowWarehousePicker] = useState(false);
 
   // 订单视图状态
@@ -444,7 +450,7 @@ export default function OrdersScreen() {
         timeFilterValue: queryTimeFilter,
       });
 
-      if (isCurrent()) setFilteredOrders(filtered);
+      if (isCurrent()) setHistoryResult({ filteredOrders: filtered, historyScope: searchKey });
     } catch (error) {
       logger.error('加载数据失败:', error);
     } finally {
@@ -511,7 +517,7 @@ export default function OrdersScreen() {
           warehouseId: currentWarehouse?.id,
           timeFilterValue: getQueryTimeFilter(timeFilter),
         }).then((result) => {
-          if (isCurrent()) setFilteredOrders(result);
+          if (isCurrent()) setHistoryResult({ filteredOrders: result, historyScope: searchKey });
         }).catch((error) => {
           logger.error('搜索订单失败:', error);
         }).finally(() => {
@@ -560,7 +566,7 @@ export default function OrdersScreen() {
           appliedTargetRef.current = { key: targetKey, warehouseId: preferredWarehouseId };
           if (isNewTarget && targetKey) {
             clearExpandedOrder();
-            setFilteredOrders([]);
+            setHistoryResult({ filteredOrders: [], historyScope: '' });
             setTimeFilter('current');
             await loadDataForWarehouseRef.current(warehouse?.id, 'current');
           } else {
@@ -590,7 +596,9 @@ export default function OrdersScreen() {
       }
       appliedTargetRef.current.warehouseId = undefined;
       setCurrentWarehouse(warehouse);
-      setFilteredOrders([]);
+      setCurrentListWarehouse(warehouse.id);
+      // 立即移走旧仓单据，等新查询返回再重置列表，避免加载期间重复挂载。
+      setHistoryResult(previous => ({ ...previous, filteredOrders: [] }));
       setCurrentOrder(null);
       setCurrentOrderMaterials([]);
       setShowWarehousePicker(false);
@@ -954,6 +962,7 @@ export default function OrdersScreen() {
 
           {timeFilter === 'current' ? (
             <DocumentFlatList
+              scopeKey={currentScope}
               data={currentRows}
               keyExtractor={listRowKey}
               renderItem={renderCurrentMaterialItem}
@@ -969,6 +978,7 @@ export default function OrdersScreen() {
             />
           ) : (
             <DocumentFlatList
+              scopeKey={historyScope ? `history:${historyScope}` : currentScope}
               data={historyRows}
               keyExtractor={listRowKey}
               renderItem={renderOrderItem}

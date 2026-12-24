@@ -111,7 +111,7 @@ export default function InboundRecordsScreen() {
   const pageActiveRef = useRef(false);
   const pageSessionRef = useRef(0);
   const documentRequestRef = useRef(0);
-  const [documents, setDocuments] = useState<InboundDocumentSummary[]>([]);
+  const [{ documents, scopeKey }, setResult] = useState({ documents: [] as InboundDocumentSummary[], scopeKey: '' });
   const [documentsLoaded, setDocumentsLoaded] = useState(false);
   const { expandedDetailGroupKeys, setExpandedDetailGroupKeys, toggleDetailGroup } = useHistoryGroupExpansion();
   const [loading, setLoading] = useState(true);
@@ -142,7 +142,7 @@ export default function InboundRecordsScreen() {
       const rows = await getInboundDocumentSummaries(warehouseId || undefined);
       if (!isCurrent()) return null;
       refreshDetails(rows, ownsPage);
-      setDocuments(rows);
+      setResult({ documents: rows, scopeKey: warehouseId ?? '' });
       setDocumentsLoaded(true);
       return { rows, isCurrent };
     } catch {
@@ -303,6 +303,7 @@ export default function InboundRecordsScreen() {
           selectedKey={selectedWarehouseId} count={documents.length} onSelect={handleWarehouseSelect}
         >
           <HistoryDocumentList
+            scopeKey={scopeKey}
             display={historyDisplay} theme={theme} styles={styles}
             documents={visibleDocuments} getDocumentKey={getDocumentKey} detailsByKey={detailsByKey}
             expandedKeys={expandedKeys} expandedGroupKeys={expandedDetailGroupKeys} syncingKeys={syncingKeys}

@@ -109,7 +109,7 @@ export default function InventoryRecordsScreen() {
   const pageActiveRef = useRef(false);
   const pageSessionRef = useRef(0);
   const documentRequestRef = useRef(0);
-  const [documents, setDocuments] = useState<InventoryCheckDocumentSummary[]>([]);
+  const [{ documents, scopeKey }, setResult] = useState({ documents: [] as InventoryCheckDocumentSummary[], scopeKey: '' });
   const [documentsLoaded, setDocumentsLoaded] = useState(false);
   const { expandedDetailGroupKeys, setExpandedDetailGroupKeys, toggleDetailGroup } = useHistoryGroupExpansion();
   const [loading, setLoading] = useState(true);
@@ -140,7 +140,7 @@ export default function InventoryRecordsScreen() {
       const rows = await getInventoryCheckDocumentSummaries(undefined, accountKey || undefined);
       if (!isCurrent()) return null;
       refreshDetails(rows, ownsPage);
-      setDocuments(rows);
+      setResult({ documents: rows, scopeKey: accountKey ?? '' });
       setDocumentsLoaded(true);
       return { rows, isCurrent };
     } catch {
@@ -288,6 +288,7 @@ export default function InventoryRecordsScreen() {
           selectedKey={selectedAccountKey} count={documents.length} onSelect={handleAccountSelect}
         >
           <HistoryDocumentList
+            scopeKey={scopeKey}
             display={historyDisplay} theme={theme} styles={styles}
             documents={visibleDocuments} getDocumentKey={getDocumentKey} detailsByKey={detailsByKey}
             expandedKeys={expandedKeys} expandedGroupKeys={expandedDetailGroupKeys} syncingKeys={syncingKeys}

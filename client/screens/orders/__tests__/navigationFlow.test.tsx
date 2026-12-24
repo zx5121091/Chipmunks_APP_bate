@@ -241,7 +241,11 @@ describe.each([
       const rows = list.props.data;
       expect(list.instance).toBe(instance);
       await act(async () => { list.props.onScrollBeginDrag({}); });
-      expect(list.props).toMatchObject({ windowSize: 3, maxToRenderPerBatch: 4 });
+      expect(list.props).toMatchObject({
+        windowSize: 5, maxToRenderPerBatch: variant.Screen === OrdersScreen ? 5 : 4, updateCellsBatchingPeriod: 32,
+        maintainVisibleContentPosition: { minIndexForVisible: 0 }, removeClippedSubviews: false,
+      });
+      expect(list.props.getItemLayout).toBeUndefined();
       expect(list.props.data).toBe(rows);
       expect(list.instance).toBe(instance);
       expect(read).toHaveBeenCalledTimes(1);
@@ -381,16 +385,96 @@ describe('Android document entry lifecycle', () => {
     const original = list().instance;
     await act(async () => { list().props.onScrollBeginDrag({}); });
     await act(async () => { emitStack('transitionEnd'); jest.advanceTimersByTime(1000); });
-    expect(list().props).toMatchObject({ windowSize: 3, maxToRenderPerBatch: 4 });
-    expect(list().props.updateCellsBatchingPeriod).toBeUndefined();
+    expect(list().props).toMatchObject({ windowSize: 5, maxToRenderPerBatch: 5, updateCellsBatchingPeriod: 32 });
     expect(list().instance).toBe(original);
     expect(mockListeners.size).toBe(0);
   });
 
-  it.each(['header', 'hardware'])('keeps the visible order and list intact throughout %s back', async source => {
+  it.each([
+    { Screen: InventoryRecordsScreen, all: '全部账套', next: '账套 B', query: getInventoryCheckDocumentSummaries },
+    { Screen: InboundRecordsScreen, all: '全部仓库', next: '仓库 B', query: getInboundDocumentSummaries },
+  ])('discards old positions only when the selected $all result arrives', async variant => {
+    const records = () => root!.root.findAllByType(FlatList).find(node => node.props.refreshControl)!;
+    await act(async () => { root = TestRenderer.create(<variant.Screen />); });
+    await act(async () => { emitStack('transitionEnd'); records().props.onScrollBeginDrag({}); });
+    const initial = records().instance;
+    let finish!: () => void;
+    jest.mocked(variant.query).mockReturnValueOnce(new Promise<never[]>(resolve => { finish = () => resolve([]); }));
+    await pressText(root!, variant.all);
+    await pressText(root!, variant.next);
+    expect(records().instance).toBe(initial);
+    await act(async () => { finish(); });
+    const filtered = records().instance;
+    expect(filtered).not.toBe(initial);
+    expect(records().props.windowSize).toBe(5);
+    expect(mockListeners.size).toBe(0);
+    await act(async () => { await records().props.refreshControl.props.onRefresh(); });
+    expect(records().instance).toBe(filtered);
+    await pressText(root!, variant.next);
+    await pressText(root!, variant.all);
+    expect(records().instance).not.toBe(filtered);
+  });
+
+  it('separates warehouse, current, history and committed search positions without replaying entry', async () => {
+    mockParams.orderNo = order.order_no;
+    await mount();
+    await act(async () => { list().props.onScrollBeginDrag({}); });
+    const first = list().instance;
+    await pressText(root!, '仓库 A');
+    await pressText(root!, '仓库 B');
+    await act(async () => { jest.advanceTimersByTime(300); });
+    const second = list().instance;
+    expect(second).not.toBe(first);
+    await pressText(root!, '当天');
+    const today = list().instance;
+    expect(today).not.toBe(second);
+    await pressText(root!, '全部');
+    const all = list().instance;
+    expect(all).not.toBe(today);
+    const input = root!.root.findByType(TextInput);
+    await act(async () => { input.props.onChangeText('ORD'); });
+    expect(list().instance).toBe(all);
+    await act(async () => { await jest.advanceTimersByTimeAsync(150); });
+    const searched = list().instance;
+    expect(searched).not.toBe(all);
+    expect(root!.root.findByType(TextInput).instance).toBe(input.instance);
+    await act(async () => { historyCard().props.onPress(); });
+    expect(list().instance).toBe(searched);
+    await changeFocus(false);
+    await changeFocus(true);
+    expect(list().instance).toBe(searched);
+    expect(list().props.windowSize).toBe(5);
+    expect(mockListeners.size).toBe(0);
+  });
+
+  it('clears the previous warehouse immediately and resets history only once the next orders arrive', async () => {
+    await mount();
+    await pressText(root!, '全部');
+    await act(async () => { list().props.onScrollBeginDrag({}); });
+    const previous = list().instance;
+    let finish!: () => void;
+    jest.mocked(getQueryFilteredOrders).mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve([{ ...order, id: 'other-order', warehouse_id: 'W2' }]);
+    }));
+    await pressText(root!, '仓库 A');
+    await pressText(root!, '仓库 B');
+    await act(async () => { jest.advanceTimersByTime(300); });
+    expect(list().instance).toBe(previous);
+    expect(list().props.data).toHaveLength(0);
+    await act(async () => { finish(); });
+    expect(list().instance).not.toBe(previous);
+    expect(list().props.data[0].order.warehouse_id).toBe('W2');
+    expect(list().props).toMatchObject({ windowSize: 5, maxToRenderPerBatch: 5 });
+  });
+
+  it.each([
+    { source: 'header', dragged: false }, { source: 'hardware', dragged: false },
+    { source: 'header', dragged: true }, { source: 'hardware', dragged: true },
+  ])('keeps the visible order and list intact throughout $source back (dragged: $dragged)', async ({ source, dragged }) => {
     mockParams.orderNo = order.order_no;
     await mount();
     await act(async () => { emitStack('transitionEnd'); });
+    if (dragged) await act(async () => { list().props.onScrollBeginDrag({}); });
     const instance = list().instance;
     const rows = list().props.data;
     const render = jest.spyOn(instance, 'render');
@@ -406,7 +490,7 @@ describe('Android document entry lifecycle', () => {
     expect(mockBack).toHaveBeenCalledTimes(1);
     expect(list().instance).toBe(instance);
     expect(list().props.data).toBe(rows);
-    expect(list().props.windowSize).toBe(2);
+    expect(list().props.windowSize).toBe(dragged ? 5 : 2);
     expect(textContent(root!)).toContain('MODEL-A');
     expect(render).not.toHaveBeenCalled();
   });

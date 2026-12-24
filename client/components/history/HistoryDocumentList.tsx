@@ -36,6 +36,7 @@ type Props<Document, Row> = {
   display: HistoryDisplay<Document, Row>;
   theme: Theme;
   styles: ReturnType<typeof createStyles>;
+  scopeKey: string;
   documents: Document[];
   detailsByKey: Record<string, DocumentDetails<Row, HistoryDetailGroup<Row>>>;
   expandedKeys: ReadonlySet<string>;
@@ -54,7 +55,7 @@ type Props<Document, Row> = {
 
 /** 单头、型号和包装都作为同一列表的独立行，只有最后一行补齐卡片底边。 */
 function HistoryDocumentListView<Document extends HistorySummary, Row extends HistoryRecord>({
-  display, theme, styles, documents, detailsByKey, expandedKeys, expandedGroupKeys, syncingKeys,
+  display, theme, styles, scopeKey, documents, detailsByKey, expandedKeys, expandedGroupKeys, syncingKeys,
   getDocumentKey, onToggleDocument, onToggleGroup, onDeleteDocument, onDeleteRecord, onResyncDocument,
   loading, refreshing, onRefresh,
 }: Props<Document, Row>) {
@@ -151,6 +152,7 @@ function HistoryDocumentListView<Document extends HistorySummary, Row extends Hi
 
   return (
     <DocumentFlatList<ListRow>
+      scopeKey={scopeKey}
       style={styles.list}
       data={rows}
       keyExtractor={keyExtractor}
